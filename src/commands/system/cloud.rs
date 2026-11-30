@@ -2,6 +2,7 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -15,7 +16,7 @@ use sivtr_core::workspace;
 
 use crate::cli::{
     ShareAction, ShareAttachArgs, ShareCommand, ShareCreateArgs, ShareRegisterArgs,
-    ShareRevokeArgs, SyncAction, SyncCommand, SyncInitArgs, SyncRemoteArgs,
+    ShareRevokeArgs, SyncAction, SyncCommand, SyncGcArgs, SyncInitArgs, SyncRemoteArgs,
 };
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -30,6 +31,7 @@ pub fn execute_sync(command: &SyncCommand) -> Result<()> {
         SyncAction::Init(args) => sync_init(args),
         SyncAction::Now(args) => sync_now(args),
         SyncAction::Status(args) => sync_status(args),
+        SyncAction::Gc(args) => sync_gc(args),
     }
 }
 
@@ -145,6 +147,40 @@ fn sync_status(args: &SyncRemoteArgs) -> Result<()> {
         }
         for changed in &report.changed {
             println!("changed: {changed}");
+        }
+        Ok(())
+    }
+}
+
+fn sync_gc(args: &SyncGcArgs) -> Result<()> {
+    let mut settings = load_settings(args.remote.as_deref())?;
+    if let Some(key_file) = args.key_file.as_deref() {
+        settings.key_file = key_file.to_path_buf();
+    }
+    let backend = backend_for_remote(&settings.remote)?;
+    let key = cloud::load_library_key(&settings.key_file)?;
+    let report = cloud::garbage_collect(
+        backend.as_ref(),
+        &key,
+        Duration::from_secs(args.grace_hours.saturating_mul(3600)),
+        args.dry_run,
+    )?;
+    if args.json {
+        print_json(&report)
+    } else {
+        println!(
+            "generation {}: {} scanned, {} referenced, {} orphaned, {} deleted, {} retained",
+            report.generation,
+            report.scanned,
+            report.referenced,
+            report.orphaned,
+            report.deleted,
+            report.retained
+        );
+        if report.dry_run {
+            println!("dry run: nothing deleted");
+        } else {
+            println!("bytes deleted: {}", report.bytes_deleted);
         }
         Ok(())
     }
@@ -528,6 +564,10 @@ impl CloudBackend for S3Backend {
                 .await
                 .map_err(anyhow::Error::from)
         })
+    }
+
+    fn list(&self, _prefix: &str) -> Result<Vec<cloud::CloudObject>> {
+        bail!("garbage collection is not supported for s3:// remotes yet")
     }
 }
 

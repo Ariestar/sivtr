@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
@@ -82,6 +83,18 @@ pub struct SyncPushReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct GcReport {
+    pub generation: u64,
+    pub scanned: usize,
+    pub referenced: usize,
+    pub orphaned: usize,
+    pub deleted: usize,
+    pub retained: usize,
+    pub bytes_deleted: u64,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct SyncPullReport {
     pub generation: u64,
     pub sessions_added: usize,
@@ -145,11 +158,19 @@ pub struct CapabilityPayload {
 }
 
 /// Blocking object backend. Implementations must keep secrets out of errors.
+#[derive(Debug, Clone)]
+pub struct CloudObject {
+    pub key: String,
+    pub modified: Option<SystemTime>,
+    pub size: u64,
+}
+
 pub trait CloudBackend {
     fn put(&self, key: &str, bytes: &[u8]) -> Result<()>;
     fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<bool>;
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>>;
     fn delete(&self, key: &str) -> Result<()>;
+    fn list(&self, prefix: &str) -> Result<Vec<CloudObject>>;
 }
 
 pub fn settings_path() -> PathBuf {
@@ -1130,6 +1151,67 @@ pub fn sync_status(
     })
 }
 
+pub fn garbage_collect(
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    grace: Duration,
+    dry_run: bool,
+) -> Result<GcReport> {
+    let catalog = read_catalog(backend, key)?;
+    ensure!(
+        catalog.generation > 0,
+        "remote catalog is missing; refusing to garbage collect"
+    );
+    ensure!(
+        backend.list("caps/")?.is_empty(),
+        "remote has capabilities; revoke them before garbage collection"
+    );
+    let mut referenced = HashSet::new();
+    for entry in &catalog.sessions {
+        let session_key = session_key(key, &entry.provider, &entry.session_id);
+        let scope = chunk_scope(&session_key, &entry.session_id);
+        for chunk in &entry.chunks {
+            referenced.insert(chunk_key(&chunk.hash, &scope)?);
+        }
+    }
+
+    let now = SystemTime::now();
+    let mut report = GcReport {
+        generation: catalog.generation,
+        scanned: 0,
+        referenced: referenced.len(),
+        orphaned: 0,
+        deleted: 0,
+        retained: 0,
+        bytes_deleted: 0,
+        dry_run,
+    };
+    for object in backend.list("objects/")? {
+        report.scanned += 1;
+        if referenced.contains(&object.key) {
+            continue;
+        }
+        report.orphaned += 1;
+        let old_enough = match object.modified {
+            Some(modified) => now
+                .duration_since(modified)
+                .map(|age| age >= grace)
+                .unwrap_or(false),
+            None => grace.is_zero(),
+        };
+        if !old_enough {
+            report.retained += 1;
+            continue;
+        }
+        if !dry_run {
+            backend.delete(&object.key)?;
+        }
+        report.deleted += 1;
+        report.bytes_deleted += object.size;
+    }
+    Ok(report)
+}
+
 fn load_session_usage(
     conn: &Connection,
     provider: &str,
@@ -1474,6 +1556,38 @@ fn unique_temp_path(path: &Path) -> Result<PathBuf> {
     Ok(path.with_file_name(temporary))
 }
 
+fn collect_cloud_objects(
+    root: &Path,
+    key_prefix: &str,
+    relative: &Path,
+    output: &mut Vec<CloudObject>,
+) -> Result<()> {
+    for entry in fs::read_dir(root)
+        .with_context(|| format!("Failed to list cloud directory {}", root.display()))?
+    {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let name = entry.file_name();
+        let relative = relative.join(&name);
+        if file_type.is_dir() {
+            collect_cloud_objects(&entry.path(), key_prefix, &relative, output)?;
+        } else if file_type.is_file() {
+            let metadata = entry.metadata()?;
+            let relative_key = relative.to_string_lossy().replace('\\', "/");
+            output.push(CloudObject {
+                key: if key_prefix.is_empty() {
+                    relative_key
+                } else {
+                    format!("{key_prefix}/{relative_key}")
+                },
+                modified: metadata.modified().ok(),
+                size: metadata.len(),
+            });
+        }
+    }
+    Ok(())
+}
+
 impl CloudBackend for LocalDirBackend {
     fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
         let path = self.resolve(key)?;
@@ -1535,6 +1649,21 @@ impl CloudBackend for LocalDirBackend {
         }
         Ok(())
     }
+
+    fn list(&self, prefix: &str) -> Result<Vec<CloudObject>> {
+        let prefix = prefix.trim_matches('/');
+        let root = if prefix.is_empty() {
+            self.root.clone()
+        } else {
+            self.resolve(prefix)?
+        };
+        if !root.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut objects = Vec::new();
+        collect_cloud_objects(&root, prefix, Path::new(""), &mut objects)?;
+        Ok(objects)
+    }
 }
 
 #[cfg(test)]
@@ -1589,6 +1718,21 @@ mod tests {
         fn delete(&self, key: &str) -> Result<()> {
             self.objects.lock().expect("mutex poisoned").remove(key);
             Ok(())
+        }
+
+        fn list(&self, prefix: &str) -> Result<Vec<CloudObject>> {
+            Ok(self
+                .objects
+                .lock()
+                .expect("mutex poisoned")
+                .iter()
+                .filter(|(key, _)| key.starts_with(prefix))
+                .map(|(key, bytes)| CloudObject {
+                    key: key.clone(),
+                    modified: None,
+                    size: bytes.len() as u64,
+                })
+                .collect())
         }
     }
 
@@ -1981,6 +2125,107 @@ mod tests {
                 .sessions_added
                 == 0
         );
+    }
+
+    #[test]
+    fn garbage_collect_refuses_while_capabilities_exist() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        let records = vec![terminal_record("shared-gc", 1, "shared", "payload")];
+        store::upsert_session(
+            &conn,
+            &SessionUpsert {
+                provider: "terminal",
+                session_id: "shared-gc",
+                source_path: Path::new("memory://shared-gc"),
+                cwd: None,
+                workspace_key: "",
+                title: None,
+                stamp: (1, 0, 7),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("insert session");
+        let backend = MemoryBackend::new();
+        let key = [62_u8; 32];
+        sync_push(&conn, &backend, &key, "device").expect("push");
+        backend.put("caps/cap-1", b"encrypted").expect("capability");
+        assert!(garbage_collect(&backend, &key, Duration::ZERO, true).is_err());
+    }
+
+    #[test]
+    fn local_backend_lists_objects_recursively() {
+        let directory = tempfile::tempdir().expect("temp cloud");
+        let backend = LocalDirBackend::new(directory.path().to_path_buf());
+        backend
+            .put("objects/scope/aa/one", b"one")
+            .expect("put one");
+        backend
+            .put("objects/scope/bb/two", b"two")
+            .expect("put two");
+        backend
+            .put("catalog.json.enc", b"catalog")
+            .expect("put catalog");
+        let mut objects = backend.list("objects/").expect("list");
+        objects.sort_by(|left, right| left.key.cmp(&right.key));
+        assert_eq!(
+            objects
+                .iter()
+                .map(|object| object.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["objects/scope/aa/one", "objects/scope/bb/two"]
+        );
+        assert_eq!(objects.iter().map(|object| object.size).sum::<u64>(), 6);
+        assert!(objects.iter().all(|object| object.modified.is_some()));
+    }
+
+    #[test]
+    fn garbage_collect_removes_orphaned_chunks() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        let insert = |text: &str| {
+            let records = vec![terminal_record("gc-session", 1, "gc", text)];
+            store::upsert_session(
+                &conn,
+                &SessionUpsert {
+                    provider: "terminal",
+                    session_id: "gc-session",
+                    source_path: Path::new("memory://gc-session"),
+                    cwd: None,
+                    workspace_key: "",
+                    title: None,
+                    stamp: (1, 0, text.len() as u64),
+                    fingerprint: 0,
+                    records: &records,
+                    usage_events: &[],
+                },
+            )
+            .expect("insert session");
+        };
+        insert("old payload");
+        let backend = MemoryBackend::new();
+        let key = [61_u8; 32];
+        sync_push(&conn, &backend, &key, "device").expect("initial push");
+        insert("new payload");
+        sync_push(&conn, &backend, &key, "device").expect("replacement push");
+
+        let dry_run = garbage_collect(&backend, &key, Duration::ZERO, true).expect("dry run");
+        assert!(dry_run.orphaned > 0);
+        assert_eq!(dry_run.deleted, dry_run.orphaned);
+        assert_eq!(dry_run.retained, 0);
+        let scanned = backend.list("objects/").expect("objects").len();
+        assert_eq!(scanned, dry_run.scanned);
+
+        let collected = garbage_collect(&backend, &key, Duration::ZERO, false).expect("collect");
+        assert_eq!(collected.deleted, dry_run.deleted);
+        assert!(collected.bytes_deleted > 0);
+        assert_eq!(
+            backend.list("objects/").expect("objects").len(),
+            collected.scanned - collected.deleted
+        );
+        assert!(verify_remote(&backend, &key).is_ok());
     }
 
     #[test]
