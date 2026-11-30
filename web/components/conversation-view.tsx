@@ -45,10 +45,13 @@ function statusTone(status: string, exitCode: number | null): StatusTone {
   return "pending";
 }
 
-function StatusIcon({ tone }: { tone: StatusTone }) {
-  if (tone === "failure") return <CircleX className="h-3 w-3 text-danger" />;
-  if (tone === "success") return <CheckCircle2 className="h-3 w-3 text-verified" />;
-  return <Clock3 className="h-3 w-3 text-muted" />;
+function StatusIcon({ tone, label = true }: { tone: StatusTone; label?: boolean }) {
+  const icon = tone === "failure"
+    ? <CircleX className="h-3 w-3 text-danger" aria-hidden="true" />
+    : tone === "success"
+      ? <CheckCircle2 className="h-3 w-3 text-verified" aria-hidden="true" />
+      : <Clock3 className="h-3 w-3 text-muted" aria-hidden="true" />;
+  return <>{icon}{label ? <span className="sr-only">{tone}</span> : null}</>;
 }
 
 function RecordItem({ record, defaultOpen }: { record: SessionRecord; defaultOpen: boolean }) {
@@ -60,7 +63,7 @@ function RecordItem({ record, defaultOpen }: { record: SessionRecord; defaultOpe
         <span className="w-7 shrink-0 font-mono text-[9px] text-muted">#{record.idx + 1}</span>
         <span className="min-w-0 flex-1"><span className="clamp-2 block font-medium text-ink">{record.title}</span><span className="mt-0.5 block font-mono text-[9px] text-muted">{record.workRef}</span></span>
         <span className="hidden font-mono text-[9px] text-muted sm:block">{record.at}</span>
-        {record.outcome !== "unknown" ? <span className="flex shrink-0 items-center gap-1 font-mono text-[9px] text-muted"><StatusIcon tone={tone} />{record.outcome}</span> : null}
+        {record.outcome !== "unknown" ? <span className="flex shrink-0 items-center gap-1 font-mono text-[9px] text-muted"><StatusIcon tone={tone} label={false} />{record.outcome}</span> : null}
       </summary>
       <div className="ml-5 space-y-1 border-l border-rule pl-3">
         {record.parts.map((part) => <PartCard key={`${record.workRef}-${part.seq}`} part={part} />)}

@@ -7,8 +7,9 @@ import { Bot, FileStack, FolderGit2, Search } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { SessionTable } from "@/components/session-table";
+import { sessionCloudState } from "@/lib/session-state";
 import { fetchJson } from "@/lib/utils";
-import type { Session } from "@/lib/types";
+import type { CloudEnrichment, CloudStatus, Session } from "@/lib/types";
 
 export function LibraryClient() {
   const params = useSearchParams();
@@ -26,8 +27,21 @@ export function LibraryClient() {
     queryFn: () => fetchJson<{ matches: Session[] }>(`/api/search?q=${encodeURIComponent(query)}`),
     enabled: query.trim().length > 0,
   });
+  const cloud = useQuery<{ cloudStatus: CloudStatus | null }>({
+    queryKey: ["cloud"],
+    queryFn: () => fetchJson<{ cloudStatus: CloudStatus | null }>("/api/cloud"),
+    staleTime: 60_000,
+  });
 
-  const base = query.trim() ? search.data?.matches ?? [] : all.data?.sessions ?? [];
+  const base = useMemo(
+    () => query.trim() ? search.data?.matches ?? [] : all.data?.sessions ?? [],
+    [query, search.data?.matches, all.data?.sessions],
+  );
+  const enrichment = useMemo<CloudEnrichment | undefined>(() => {
+    if (cloud.data) return { status: cloud.data.cloudStatus, available: true };
+    if (cloud.isError) return { status: null, available: false };
+    return undefined;
+  }, [cloud.data, cloud.isError]);
   const workspaces = useMemo(() => {
     const counts = new Map<string, number>();
     for (const session of all.data?.sessions ?? []) {
@@ -37,10 +51,12 @@ export function LibraryClient() {
       .map(([key, count]) => ({ key, count }))
       .sort((left, right) => right.count - left.count);
   }, [all.data?.sessions]);
-  const sessions = base.filter((session) =>
-    (workspace === "all" || session.workspace === workspace) &&
-    (provider === "all" || session.provider === provider),
-  );
+  const sessions = useMemo(() => base
+    .filter((session) =>
+      (workspace === "all" || session.workspace === workspace) &&
+      (provider === "all" || session.provider === provider),
+    )
+    .map((session) => ({ ...session, state: sessionCloudState(session.id, enrichment) })), [base, workspace, provider, enrichment]);
 
   return (
     <div className="grid grid-cols-1 border border-rule bg-card xl:grid-cols-[200px_minmax(0,1fr)]">

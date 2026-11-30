@@ -1,10 +1,11 @@
-import { CheckCircle2, HardDrive, TriangleAlert } from "lucide-react";
+import { CheckCircle2, CloudOff, HardDrive, TriangleAlert } from "lucide-react";
 import type { SessionState } from "@/lib/types";
 
 const map: Record<SessionState, { label: string; short: string; Icon: typeof CheckCircle2; className: string }> = {
   synced: { label: "SYNC", short: "S", Icon: CheckCircle2, className: "border-verified/30 text-verified" },
   changed: { label: "DIRTY", short: "D", Icon: TriangleAlert, className: "border-warn/30 text-warn" },
   local: { label: "LOC", short: "L", Icon: HardDrive, className: "border-rule text-muted" },
+  unavailable: { label: "N/A", short: "?", Icon: CloudOff, className: "border-rule text-muted" },
 };
 
 export function StatusStamp({ state }: { state: SessionState }) {

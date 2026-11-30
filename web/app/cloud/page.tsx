@@ -69,7 +69,7 @@ export default function CloudPage() {
           ].map(({ Icon, label, value }) => (
             <Tooltip key={label}>
               <TooltipTrigger asChild>
-                <div className="flex h-24 flex-col items-center justify-center gap-2">
+                <div tabIndex={0} className="flex h-24 flex-col items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent">
                   <Icon className="h-4 w-4 text-muted" aria-hidden="true" />
                   <span className="sr-only">{label}: </span>
                   <span className="font-mono text-xs tabular text-ink">{value}</span>
@@ -109,7 +109,7 @@ export default function CloudPage() {
           {cells.map(({ Icon, label, value, tone }) => (
             <Tooltip key={label}>
               <TooltipTrigger asChild>
-                <div className="min-w-0 px-3 py-3">
+                <div tabIndex={0} className="min-w-0 px-3 py-3 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent">
                   <Icon className={`h-3.5 w-3.5 ${tone}`} aria-hidden="true" />
                   <div className="mt-1 truncate font-mono text-xs text-ink"><span className="sr-only">{label}: </span>{value}</div>
                 </div>

@@ -1,4 +1,4 @@
-export type SessionState = "synced" | "changed" | "local";
+export type SessionState = "synced" | "changed" | "local" | "unavailable";
 
 export type Turn = {
   role: "user" | "assistant" | "action" | "record";

@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { decode } from "@msgpack/msgpack";
+import { sessionCloudState } from "./session-state";
 import type { Capability, CloudEnrichment, CloudStatus, ConversationPart, LibraryStats, Session, SessionRecord, Turn } from "./types";
 
 const execFileAsync = promisify(execFile);
@@ -237,7 +238,7 @@ export async function getLibraryStats(): Promise<LibraryStats> {
   }
 }
 
-export async function getSessions(cloudStatus?: CloudStatus | null): Promise<Session[]> {
+export async function getSessions(enrichment?: CloudEnrichment): Promise<Session[]> {
   const dbPath = join(sivtrHome(), "cache", "archive.db");
   if (!existsSync(dbPath)) return [];
   const db = new DatabaseSync(dbPath, { readOnly: true });
@@ -258,18 +259,11 @@ export async function getSessions(cloudStatus?: CloudStatus | null): Promise<Ses
   } finally {
     db.close();
   }
-  const cloud = cloudStatus === undefined ? (await getCloudEnrichment()).status : cloudStatus;
   return rows.map((row) => {
     const provider = row.provider || "unknown";
     const sessionId = row.session_id || "";
     const id = `${provider}/${sessionId}`;
-    const state: Session["state"] = !cloud
-      ? "local"
-      : cloud.changed.includes(id)
-        ? "changed"
-        : cloud.missing.includes(id)
-          ? "local"
-          : "synced";
+    const state = sessionCloudState(id, enrichment);
     return {
       id,
       callNumber: callNumber(sessionId),
@@ -283,7 +277,7 @@ export async function getSessions(cloudStatus?: CloudStatus | null): Promise<Ses
       state,
       revision: null,
       source: "local archive",
-      cloudGeneration: cloud?.generation ?? null,
+      cloudGeneration: enrichment?.status?.generation ?? null,
       updatedAt: displayTime(row.ended_at || row.started_at),
       startedAt: row.started_at ?? null,
       endedAt: row.ended_at ?? null,
@@ -417,8 +411,8 @@ function getSessionRecords(provider: string, sessionId: string): SessionRecord[]
   }
 }
 
-export async function getSession(id: string, cloudStatus?: CloudStatus | null): Promise<Session | null> {
-  const sessions = await getSessions(cloudStatus);
+export async function getSession(id: string, enrichment?: CloudEnrichment): Promise<Session | null> {
+  const sessions = await getSessions(enrichment);
   const session = sessions.find((item) => item.id === id);
   if (!session) return null;
   const separator = id.indexOf("/");

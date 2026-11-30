@@ -4,7 +4,7 @@ import { ArrowLeft, Database, KeyRound } from "lucide-react";
 import { ConversationView } from "@/components/conversation-view";
 import { SessionFacts } from "@/components/session-facts";
 import { ShareActions } from "@/components/share-actions";
-import { StatusStamp } from "@/components/status-stamp";
+import { SessionStatus } from "@/components/session-status";
 import { Button } from "@/components/ui/button";
 import { getSession } from "@/lib/sivtr";
 
@@ -22,7 +22,7 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
             <span className="truncate text-xs font-semibold">{session.title}</span>
             <span className="hidden shrink-0 font-mono text-[10px] text-muted sm:inline">{session.callNumber}</span>
           </div>
-          <StatusStamp state={session.state} />
+          <SessionStatus id={session.id} state={session.state} />
         </div>
         <SessionFacts session={session} />
         <div className="p-3">

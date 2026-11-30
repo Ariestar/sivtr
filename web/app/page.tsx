@@ -3,6 +3,7 @@ import { Activity, ArrowUpRight, Bot, CalendarClock, Cloud, Database, FileStack,
 import { SessionTable } from "@/components/session-table";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { sessionCloudState } from "@/lib/session-state";
 import { getCloudEnrichment, getLibraryStats, getSessions } from "@/lib/sivtr";
 
 export const dynamic = "force-dynamic";
@@ -17,8 +18,8 @@ function formatDuration(ms: number) {
 }
 
 export default async function HomePage() {
-  const enrichment = await getCloudEnrichment();
-  const [sessions, stats] = await Promise.all([getSessions(enrichment.status), getLibraryStats()]);
+  const [rows, stats, enrichment] = await Promise.all([getSessions(), getLibraryStats(), getCloudEnrichment()]);
+  const sessions = rows.map((session) => ({ ...session, state: sessionCloudState(session.id, enrichment) }));
   const cloud = enrichment.status;
   const cloudBadge = !enrichment.available
     ? { variant: "warning" as const, label: "UNAVAILABLE" }

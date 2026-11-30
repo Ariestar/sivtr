@@ -64,7 +64,11 @@ export function ShareActions({ session }: { session: Session }) {
     <div>
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 font-mono text-[9px] uppercase tracking-[0.08em] text-muted"><KeyRound className="h-3 w-3" /> access</div>
-        <Dialog open={open} onOpenChange={(next) => { setOpen(next); if (!next) { setRecipient(""); create.reset(); } }}>
+        <Dialog open={open} onOpenChange={(next) => {
+          if (!next && create.isPending) return;
+          setOpen(next);
+          if (!next) { setRecipient(""); create.reset(); }
+        }}>
           <DialogTrigger asChild><Button size="sm" variant="outline">Create</Button></DialogTrigger>
           <DialogContent>
             <DialogHeader>
@@ -79,7 +83,7 @@ export function ShareActions({ session }: { session: Session }) {
               <p className="text-[11px] text-muted">The recipient device must already be registered on the cloud remote.</p>
               {create.isError ? <p className="text-[11px] text-danger">{create.error instanceof Error ? create.error.message : "Create failed"}</p> : null}
               <div className="flex justify-end gap-2">
-                <DialogClose asChild><Button type="button" variant="outline">Cancel</Button></DialogClose>
+                <DialogClose asChild><Button type="button" variant="outline" disabled={create.isPending}>Cancel</Button></DialogClose>
                 <Button type="submit" variant="primary" disabled={!recipient.trim() || create.isPending}>{create.isPending ? "Creating…" : "Create"}</Button>
               </div>
             </form>

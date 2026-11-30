@@ -58,6 +58,7 @@ export function AppShell({
   const cloud = useQuery<{ cloudStatus: { generation: number; remote: string | null } | null }>({
     queryKey: ["cloud"],
     queryFn: () => fetchJson<{ cloudStatus: { generation: number; remote: string | null } | null }>("/api/cloud"),
+    staleTime: 60_000,
   });
   const sync = useMutation({
     mutationFn: () => fetchJson<{ generation?: number }>("/api/sync", { method: "POST" }),
