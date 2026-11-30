@@ -1,0 +1,50 @@
+import Link from "next/link";
+import { notFound } from "next/navigation";
+import { ArrowLeft, Database, KeyRound } from "lucide-react";
+import { ConversationView } from "@/components/conversation-view";
+import { SessionFacts } from "@/components/session-facts";
+import { ShareActions } from "@/components/share-actions";
+import { StatusStamp } from "@/components/status-stamp";
+import { Button } from "@/components/ui/button";
+import { getSession } from "@/lib/sivtr";
+
+export default async function SessionPage({ params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  const session = await getSession(decodeURIComponent(id));
+  if (!session) notFound();
+
+  return (
+    <div className="grid grid-cols-1 gap-3 xl:grid-cols-[minmax(0,1.3fr)_minmax(300px,.7fr)]">
+      <section className="min-w-0 border border-rule bg-card">
+        <div className="flex h-10 items-center justify-between gap-3 border-b border-rule px-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <Button asChild variant="ghost" size="icon"><Link href="/library" aria-label="Back to library"><ArrowLeft className="h-3.5 w-3.5" /></Link></Button>
+            <span className="truncate text-xs font-semibold">{session.title}</span>
+            <span className="hidden shrink-0 font-mono text-[10px] text-muted sm:inline">{session.callNumber}</span>
+          </div>
+          <StatusStamp state={session.state} />
+        </div>
+        <SessionFacts session={session} />
+        <div className="p-3">
+          <div className="mb-2 flex items-center gap-2 text-xs font-semibold"><Database className="h-3.5 w-3.5 text-muted" /> Conversation</div>
+          <ConversationView records={session.recordEntries} />
+        </div>
+      </section>
+
+      <aside className="min-w-0 space-y-3">
+        <section className="border border-rule bg-card">
+          <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><Database className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Provenance</h2></div>
+          <dl className="divide-y divide-rule p-3 font-mono text-[10px]">
+            <div><dt className="text-muted">session</dt><dd className="mt-1 break-all text-ink">{decodeURIComponent(id)}</dd></div>
+            <div className="pt-2"><dt className="text-muted">source path</dt><dd className="mt-1 break-all text-ink">{session.sourcePath}</dd></div>
+            <div className="pt-2"><dt className="text-muted">revision</dt><dd className="mt-1 text-ink">{session.revision ?? "—"}</dd></div>
+          </dl>
+        </section>
+        <section className="border border-rule bg-card">
+          <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><KeyRound className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Sharing</h2></div>
+          <div className="p-3"><ShareActions session={session} /></div>
+        </section>
+      </aside>
+    </div>
+  );
+}
