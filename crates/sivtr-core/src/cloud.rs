@@ -1151,6 +1151,15 @@ pub fn sync_status(
     })
 }
 
+fn chunk_keys_for_entry(entry: &SessionEntry, session_key: &[u8; 32]) -> Result<Vec<String>> {
+    let scope = chunk_scope(session_key, &entry.session_id);
+    entry
+        .chunks
+        .iter()
+        .map(|chunk| chunk_key(&chunk.hash, &scope))
+        .collect()
+}
+
 pub fn garbage_collect(
     backend: &dyn CloudBackend,
     key: &[u8; 32],
@@ -1169,10 +1178,7 @@ pub fn garbage_collect(
     let mut referenced = HashSet::new();
     for entry in &catalog.sessions {
         let session_key = session_key(key, &entry.provider, &entry.session_id);
-        let scope = chunk_scope(&session_key, &entry.session_id);
-        for chunk in &entry.chunks {
-            referenced.insert(chunk_key(&chunk.hash, &scope)?);
-        }
+        referenced.extend(chunk_keys_for_entry(entry, &session_key)?);
     }
 
     let now = SystemTime::now();
