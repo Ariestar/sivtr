@@ -16,6 +16,8 @@ pub enum SyncAction {
     Now(SyncRemoteArgs),
     /// Show cloud sync state
     Status(SyncRemoteArgs),
+    /// Remove unreferenced encrypted objects from the remote
+    Gc(SyncGcArgs),
 }
 
 #[derive(Parser, Debug)]
@@ -64,6 +66,29 @@ pub struct SyncRemoteArgs {
     /// Remove cached sessions absent from the remote catalog after refresh
     #[arg(long)]
     pub prune: bool,
+
+    /// Emit the complete machine-readable report
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SyncGcArgs {
+    /// Override the saved remote URL
+    #[arg(long)]
+    pub remote: Option<String>,
+
+    /// Override the saved library key path
+    #[arg(long)]
+    pub key_file: Option<PathBuf>,
+
+    /// Keep unreferenced objects newer than this many hours
+    #[arg(long, default_value_t = 24)]
+    pub grace_hours: u64,
+
+    /// Report unreferenced objects without deleting them
+    #[arg(long)]
+    pub dry_run: bool,
 
     /// Emit the complete machine-readable report
     #[arg(long)]
