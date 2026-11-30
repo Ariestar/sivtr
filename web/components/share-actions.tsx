@@ -1,0 +1,106 @@
+"use client";
+
+import { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
+import { KeyRound, Share2 } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { fetchJson } from "@/lib/utils";
+import type { Capability, Session } from "@/lib/types";
+
+function sessionScope(id: string) {
+  const separator = id.indexOf("/");
+  return `session:${separator >= 0 ? id.slice(separator + 1) : id}`;
+}
+
+export function ShareActions({ session }: { session: Session }) {
+  const queryClient = useQueryClient();
+  const [open, setOpen] = useState(false);
+  const [recipient, setRecipient] = useState("");
+  const { data, isError } = useQuery<{ capabilities: Capability[] }>({
+    queryKey: ["shares"],
+    queryFn: () => fetchJson<{ capabilities: Capability[] }>("/api/shares"),
+  });
+  const revoke = useMutation({
+    mutationFn: async (id: string) => {
+      await fetchJson<{ revoked: string }>("/api/shares", {
+        method: "DELETE",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id }),
+      });
+    },
+    onSuccess: () => {
+      toast.success("Revoked");
+      queryClient.invalidateQueries({ queryKey: ["shares"] });
+    },
+    onError: () => toast.error("Revoke failed"),
+  });
+  const create = useMutation({
+    mutationFn: () =>
+      fetchJson<{ capability_id?: string }>("/api/shares", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ scope: sessionScope(session.id), recipient: recipient.trim() }),
+      }),
+    onSuccess: (data) => {
+      toast.success(data.capability_id ? `Capability ${data.capability_id} created` : "Capability created");
+      setOpen(false);
+      setRecipient("");
+      queryClient.invalidateQueries({ queryKey: ["shares"] });
+    },
+    onError: (error) => toast.error(error instanceof Error ? error.message : "Create failed"),
+  });
+
+  const scope = sessionScope(session.id);
+  const relevant = (data?.capabilities ?? []).filter((capability) =>
+    capability.scope === scope ||
+    capability.scope === `provider:${session.provider}` ||
+    capability.scope === "all",
+  );
+
+  return (
+    <div>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 font-mono text-[9px] uppercase tracking-[0.08em] text-muted"><KeyRound className="h-3 w-3" /> access</div>
+        <Dialog open={open} onOpenChange={(next) => {
+          if (!next && create.isPending) return;
+          setOpen(next);
+          if (!next) { setRecipient(""); create.reset(); }
+        }}>
+          <DialogTrigger asChild><Button size="sm" variant="outline">Create</Button></DialogTrigger>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Create capability</DialogTitle>
+              <DialogDescription>Scope: {session.callNumber}. Recipient gains read access only.</DialogDescription>
+            </DialogHeader>
+            <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); if (recipient.trim()) create.mutate(); }}>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium" htmlFor="recipient">Recipient</label>
+                <Input id="recipient" value={recipient} onChange={(event) => setRecipient(event.target.value)} placeholder="device name registered on the remote" required />
+              </div>
+              <p className="text-[11px] text-muted">The recipient device must already be registered on the cloud remote.</p>
+              {create.isError ? <p className="text-[11px] text-danger">{create.error instanceof Error ? create.error.message : "Create failed"}</p> : null}
+              <div className="flex justify-end gap-2">
+                <DialogClose asChild><Button type="button" variant="outline" disabled={create.isPending}>Cancel</Button></DialogClose>
+                <Button type="submit" variant="primary" disabled={!recipient.trim() || create.isPending}>{create.isPending ? "Creating…" : "Create"}</Button>
+              </div>
+            </form>
+          </DialogContent>
+        </Dialog>
+      </div>
+      <div className="mt-2 border-t border-rule">
+        {isError ? (
+          <div className="py-3 text-xs text-muted">Could not load access.</div>
+        ) : relevant.slice(0, 3).map((capability) => (
+          <div key={capability.id} className="flex items-center justify-between gap-2 border-b border-rule/60 py-2 text-[10px]">
+            <span className="min-w-0"><span className="block truncate font-mono">{capability.id}</span><span className="block truncate text-muted">{capability.scope} · {capability.recipient}</span></span>
+            <Button size="sm" variant="outline" disabled={capability.status === "revoked"} onClick={() => revoke.mutate(capability.id)}>{capability.status === "revoked" ? "Revoked" : "Revoke"}</Button>
+          </div>
+        ))}
+        {!isError && relevant.length === 0 && <div className="flex items-center gap-2 py-3 text-xs text-muted"><Share2 className="h-3.5 w-3.5" /> 0</div>}
+      </div>
+    </div>
+  );
+}

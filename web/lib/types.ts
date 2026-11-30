@@ -1,0 +1,117 @@
+export type SessionState = "synced" | "changed" | "local" | "unavailable";
+
+export type Turn = {
+  role: "user" | "assistant" | "action" | "record";
+  at: string;
+  text: string;
+};
+
+export type PartCategory = "user" | "assistant" | "thinking" | "skill" | "tool-call" | "tool-output" | "shell" | "error";
+
+export type ConversationPart = {
+  seq: number;
+  at: string;
+  kind: "message" | "action";
+  category: PartCategory;
+  role: string;
+  actor: string;
+  target: string;
+  title: string;
+  input: string;
+  output: string;
+  status: string;
+  exitCode: number | null;
+};
+
+export type SessionRecord = {
+  idx: number;
+  workRef: string;
+  title: string;
+  at: string;
+  outcome: string;
+  exitCode: number | null;
+  parts: ConversationPart[];
+};
+
+export type Session = {
+  id: string;
+  callNumber: string;
+  title: string;
+  provider: string;
+  workspace: string;
+  project: string;
+  sourcePath: string;
+  records: number;
+  duration: string;
+  state: SessionState;
+  revision: number | null;
+  source: string;
+  cloudGeneration: number | null;
+  updatedAt: string;
+  startedAt: string | null;
+  endedAt: string | null;
+  starred: boolean;
+  sizeBytes: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  models: string[];
+  preview: string;
+  turns: Turn[];
+  recordEntries: SessionRecord[];
+};
+
+export type Capability = {
+  id: string;
+  scope: string;
+  recipient: string;
+  permission: "read" | "copy";
+  createdAt: string;
+  expiresAt: string | null;
+  status: "active" | "expiring" | "revoked";
+};
+
+export type ProviderStat = {
+  key: string;
+  sessions: number;
+  records: number;
+};
+
+export type ProjectStat = {
+  key: string;
+  sessions: number;
+  records: number;
+};
+
+export type LibraryStats = {
+  activeDays: number;
+  sessions: number;
+  records: number;
+  workspaces: number;
+  secretFindings: number;
+  starredSessions: number;
+  totalDurationMs: number;
+  providers: ProviderStat[];
+  projects: ProjectStat[];
+  usage: {
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    requests: number;
+    costMicrodollars: number;
+  };
+};
+
+export type CloudStatus = {
+  generation: number;
+  localSessions: number;
+  remoteSessions: number;
+  missing: string[];
+  changed: string[];
+  remote: string | null;
+};
+
+export type CloudEnrichment = {
+  status: CloudStatus | null;
+  available: boolean;
+};
