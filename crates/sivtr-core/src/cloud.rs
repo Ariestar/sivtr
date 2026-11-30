@@ -376,6 +376,10 @@ pub fn create_capability(
     id: &str,
 ) -> Result<Capability> {
     let _lock = acquire_cloud_lock(backend)?;
+    ensure!(
+        read_capability(backend, id)?.is_none(),
+        "capability `{id}` already exists; revoke it before republishing"
+    );
     let catalog = read_catalog(backend, library_key)?;
     let matches = sessions_in_scope(&catalog, &scope);
     if let CapabilityScope::Session(session_id) = &scope {
@@ -2274,6 +2278,56 @@ mod tests {
                 .expect("pull")
                 .sessions_added
                 == 0
+        );
+    }
+
+    #[test]
+    fn capability_id_cannot_be_republished() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        let records = vec![terminal_record("published", 1, "published", "payload")];
+        store::upsert_session(
+            &conn,
+            &SessionUpsert {
+                provider: "terminal",
+                session_id: "published",
+                source_path: Path::new("memory://published"),
+                cwd: None,
+                workspace_key: "",
+                title: None,
+                stamp: (1, 0, 7),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("insert session");
+        let backend = MemoryBackend::new();
+        let key = [63_u8; 32];
+        let recipient = [64_u8; 32];
+        sync_push(&conn, &backend, &key, "device").expect("push");
+        create_capability(
+            &backend,
+            &key,
+            &recipient_public_key(&recipient),
+            CapabilityScope::Session("published".into()),
+            "published-id",
+        )
+        .expect("first capability");
+        assert!(create_capability(
+            &backend,
+            &key,
+            &recipient_public_key(&recipient),
+            CapabilityScope::Provider("terminal".into()),
+            "published-id",
+        )
+        .is_err());
+        let capability = read_capability(&backend, "published-id")
+            .expect("read")
+            .expect("published");
+        assert_eq!(
+            capability.scope,
+            CapabilityScope::Session("published".into())
         );
     }
 
