@@ -1,9 +1,26 @@
 import type { CloudEnrichment, SessionState } from "./types";
 
-export function sessionCloudState(id: string, enrichment?: CloudEnrichment): SessionState {
-  if (!enrichment?.available) return "unavailable";
-  if (!enrichment.status) return "local";
-  if (enrichment.status.changed.includes(id)) return "changed";
-  if (enrichment.status.missing.includes(id)) return "local";
+export type CloudStateIndex = {
+  available: boolean;
+  offline: boolean;
+  changed: ReadonlySet<string>;
+  missing: ReadonlySet<string>;
+};
+
+export function cloudStateIndex(enrichment?: CloudEnrichment): CloudStateIndex {
+  const status = enrichment?.status;
+  return {
+    available: Boolean(enrichment?.available),
+    offline: !status,
+    changed: new Set(status?.changed ?? []),
+    missing: new Set(status?.missing ?? []),
+  };
+}
+
+export function sessionCloudState(id: string, index: CloudStateIndex): SessionState {
+  if (!index.available) return "unavailable";
+  if (index.offline) return "local";
+  if (index.changed.has(id)) return "changed";
+  if (index.missing.has(id)) return "local";
   return "synced";
 }

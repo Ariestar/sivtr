@@ -1,10 +1,9 @@
+import { Suspense } from "react";
 import Link from "next/link";
-import { Activity, ArrowUpRight, Bot, CalendarClock, Cloud, Database, FileStack, FolderGit2, RefreshCw, ShieldAlert, Timer } from "lucide-react";
-import { SessionTable } from "@/components/session-table";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { sessionCloudState } from "@/lib/session-state";
-import { getCloudEnrichment, getLibraryStats, getSessions } from "@/lib/sivtr";
+import { Activity, ArrowUpRight, Bot, CalendarClock, Database, FileStack, FolderGit2, ShieldAlert, Timer } from "lucide-react";
+import { OverviewSessions } from "@/components/overview-sessions";
+import { SyncPanel, SyncPanelFallback } from "@/components/sync-panel";
+import { getLibraryStats, getSessions } from "@/lib/sivtr";
 
 export const dynamic = "force-dynamic";
 
@@ -18,16 +17,7 @@ function formatDuration(ms: number) {
 }
 
 export default async function HomePage() {
-  const [rows, stats, enrichment] = await Promise.all([getSessions(), getLibraryStats(), getCloudEnrichment()]);
-  const sessions = rows.map((session) => ({ ...session, state: sessionCloudState(session.id, enrichment) }));
-  const cloud = enrichment.status;
-  const cloudBadge = !enrichment.available
-    ? { variant: "warning" as const, label: "UNAVAILABLE" }
-    : !cloud
-      ? { variant: "default" as const, label: "OFFLINE" }
-      : cloud.changed.length + cloud.missing.length > 0
-        ? { variant: "warning" as const, label: `${cloud.changed.length + cloud.missing.length} ISSUES` }
-        : { variant: "verified" as const, label: "CLEAN" };
+  const [sessions, stats] = await Promise.all([getSessions(), getLibraryStats()]);
   const workspaces = Object.entries(
     sessions.reduce<Record<string, { sessions: number; records: number }>>((acc, session) => {
       const key = session.workspace || "—";
@@ -59,19 +49,9 @@ export default async function HomePage() {
       </section>
 
       <div className="grid grid-cols-1 gap-3 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)]">
-        <section className="border border-rule bg-card">
-          <div className="flex h-10 items-center justify-between border-b border-rule px-3">
-            <div className="flex items-center gap-2"><Cloud className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Sync</h2></div>
-            <Badge variant={cloudBadge.variant}>{cloudBadge.label}</Badge>
-          </div>
-          <div className="divide-y divide-rule">
-            <div className="flex items-center justify-between px-3 py-2.5 text-[11px]"><span className="text-muted">Remote</span><span className="truncate font-mono">{cloud?.remote?.split("/").filter(Boolean).slice(-1)[0] ?? "—"}</span></div>
-            <div className="flex items-center justify-between px-3 py-2.5 text-[11px]"><span className="text-muted">Generation</span><span className="font-mono">{cloud?.generation ?? "—"}</span></div>
-            <div className="flex items-center justify-between px-3 py-2.5 text-[11px]"><span className="text-muted">Changed</span><span className="font-mono">{cloud?.changed.length ?? 0}</span></div>
-            <div className="flex items-center justify-between px-3 py-2.5 text-[11px]"><span className="text-muted">Missing</span><span className="font-mono">{cloud?.missing.length ?? 0}</span></div>
-          </div>
-          <div className="p-2"><Button asChild variant="outline" className="w-full"><Link href="/cloud"><RefreshCw className="h-3.5 w-3.5" /> Open cloud</Link></Button></div>
-        </section>
+        <Suspense fallback={<SyncPanelFallback />}>
+          <SyncPanel />
+        </Suspense>
 
         <section className="border border-rule bg-card">
           <div className="flex h-10 items-center justify-between border-b border-rule px-3">
@@ -107,7 +87,7 @@ export default async function HomePage() {
           <div className="flex items-center gap-2"><Database className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Recent sessions</h2></div>
           <Link href="/library" className="flex items-center gap-1 font-mono text-[10px] text-muted hover:text-ink">Open library <ArrowUpRight className="h-3 w-3" /></Link>
         </div>
-        <SessionTable sessions={sessions.slice(0, 7)} />
+        <OverviewSessions sessions={sessions.slice(0, 7)} />
       </section>
 
     </div>

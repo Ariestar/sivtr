@@ -2,7 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { StatusStamp } from "@/components/status-stamp";
-import { sessionCloudState } from "@/lib/session-state";
+import { cloudStateIndex, sessionCloudState } from "@/lib/session-state";
 import { fetchJson } from "@/lib/utils";
 import type { CloudStatus, SessionState } from "@/lib/types";
 
@@ -17,5 +17,5 @@ export function SessionStatus({ id, state: initialState }: { id: string; state: 
     : isError
       ? { status: null, available: false }
       : undefined;
-  return <StatusStamp state={enrichment ? sessionCloudState(id, enrichment) : initialState} />;
+  return <StatusStamp state={enrichment ? sessionCloudState(id, cloudStateIndex(enrichment)) : initialState} />;
 }

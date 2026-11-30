@@ -7,7 +7,7 @@ import { Bot, FileStack, FolderGit2, Search } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { SessionTable } from "@/components/session-table";
-import { sessionCloudState } from "@/lib/session-state";
+import { cloudStateIndex, sessionCloudState } from "@/lib/session-state";
 import { fetchJson } from "@/lib/utils";
 import type { CloudEnrichment, CloudStatus, Session } from "@/lib/types";
 
@@ -42,6 +42,7 @@ export function LibraryClient() {
     if (cloud.isError) return { status: null, available: false };
     return undefined;
   }, [cloud.data, cloud.isError]);
+  const stateIndex = useMemo(() => cloudStateIndex(enrichment), [enrichment]);
   const workspaces = useMemo(() => {
     const counts = new Map<string, number>();
     for (const session of all.data?.sessions ?? []) {
@@ -56,7 +57,7 @@ export function LibraryClient() {
       (workspace === "all" || session.workspace === workspace) &&
       (provider === "all" || session.provider === provider),
     )
-    .map((session) => ({ ...session, state: sessionCloudState(session.id, enrichment) })), [base, workspace, provider, enrichment]);
+    .map((session) => ({ ...session, state: sessionCloudState(session.id, stateIndex) })), [base, workspace, provider, stateIndex]);
 
   return (
     <div className="grid grid-cols-1 border border-rule bg-card xl:grid-cols-[200px_minmax(0,1fr)]">

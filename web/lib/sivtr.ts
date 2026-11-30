@@ -6,7 +6,6 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { decode } from "@msgpack/msgpack";
-import { sessionCloudState } from "./session-state";
 import type { Capability, CloudEnrichment, CloudStatus, ConversationPart, LibraryStats, Session, SessionRecord, Turn } from "./types";
 
 const execFileAsync = promisify(execFile);
@@ -238,7 +237,7 @@ export async function getLibraryStats(): Promise<LibraryStats> {
   }
 }
 
-export async function getSessions(enrichment?: CloudEnrichment): Promise<Session[]> {
+export async function getSessions(): Promise<Session[]> {
   const dbPath = join(sivtrHome(), "cache", "archive.db");
   if (!existsSync(dbPath)) return [];
   const db = new DatabaseSync(dbPath, { readOnly: true });
@@ -263,7 +262,7 @@ export async function getSessions(enrichment?: CloudEnrichment): Promise<Session
     const provider = row.provider || "unknown";
     const sessionId = row.session_id || "";
     const id = `${provider}/${sessionId}`;
-    const state = sessionCloudState(id, enrichment);
+    const state: Session["state"] = "unavailable";
     return {
       id,
       callNumber: callNumber(sessionId),
@@ -277,7 +276,7 @@ export async function getSessions(enrichment?: CloudEnrichment): Promise<Session
       state,
       revision: null,
       source: "local archive",
-      cloudGeneration: enrichment?.status?.generation ?? null,
+      cloudGeneration: null,
       updatedAt: displayTime(row.ended_at || row.started_at),
       startedAt: row.started_at ?? null,
       endedAt: row.ended_at ?? null,
@@ -411,8 +410,8 @@ function getSessionRecords(provider: string, sessionId: string): SessionRecord[]
   }
 }
 
-export async function getSession(id: string, enrichment?: CloudEnrichment): Promise<Session | null> {
-  const sessions = await getSessions(enrichment);
+export async function getSession(id: string): Promise<Session | null> {
+  const sessions = await getSessions();
   const session = sessions.find((item) => item.id === id);
   if (!session) return null;
   const separator = id.indexOf("/");
