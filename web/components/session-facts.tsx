@@ -27,12 +27,13 @@ function Fact({ icon: Icon, label, value }: { icon: typeof Cloud; label: string;
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <div className="flex min-w-0 items-center gap-2 px-3 py-2" aria-label={`${label}: ${value}`}>
-          <Icon className="h-3.5 w-3.5 shrink-0 text-muted" />
+        <div tabIndex={0} className="flex min-w-0 items-center gap-2 px-3 py-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent">
+          <Icon className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
+          <span className="sr-only">{label}: </span>
           <span className="truncate font-mono text-[10px] text-ink">{value}</span>
         </div>
       </TooltipTrigger>
-      <TooltipContent>{label}</TooltipContent>
+      <TooltipContent className="max-w-xs break-all">{label}: {value}</TooltipContent>
     </Tooltip>
   );
 }

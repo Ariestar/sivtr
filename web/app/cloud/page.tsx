@@ -1,6 +1,8 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useRouter } from "next/navigation";
+import { toast } from "sonner";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -14,22 +16,33 @@ import {
   RefreshCw,
   ShieldCheck,
 } from "lucide-react";
-import { Button } from "@/components/ui/button";
 import { IconButton } from "@/components/ui/icon-button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { fetchJson } from "@/lib/utils";
 import type { CloudStatus, Session } from "@/lib/types";
 
 export default function CloudPage() {
+  const queryClient = useQueryClient();
+  const router = useRouter();
   const { data, isLoading, isError, refetch } = useQuery<{ cloudStatus: CloudStatus | null }>({
     queryKey: ["cloud"],
-    queryFn: async () => (await fetch("/api/cloud")).json(),
+    queryFn: () => fetchJson<{ cloudStatus: CloudStatus | null }>("/api/cloud"),
   });
   const local = useQuery<{ sessions: Session[] }>({
     queryKey: ["sessions"],
-    queryFn: async () => (await fetch("/api/sessions")).json(),
+    queryFn: () => fetchJson<{ sessions: Session[] }>("/api/sessions"),
   });
   const cloud = data?.cloudStatus ?? null;
+  const sync = useMutation({
+    mutationFn: () => fetchJson<Record<string, unknown>>("/api/sync", { method: "POST" }),
+    onSuccess: () => {
+      toast.success("Sync complete");
+      queryClient.invalidateQueries();
+      router.refresh();
+    },
+    onError: (error) => toast.error(error instanceof Error ? error.message : "Sync failed"),
+  });
 
   if (isLoading) return <Skeleton className="h-[420px] w-full" />;
   if (isError) return (
@@ -39,8 +52,9 @@ export default function CloudPage() {
     </div>
   );
   if (!cloud) {
-    const sessions = local.data?.sessions ?? [];
-    const providers = new Set(sessions.map((session) => session.provider)).size;
+    const sessions = local.data?.sessions;
+    const localValue = (value: number | undefined) => local.isLoading ? "…" : local.isError ? "—" : String(value ?? 0);
+    const providers = sessions ? new Set(sessions.map((session) => session.provider)).size : undefined;
     return (
       <div className="border border-rule bg-card">
         <div className="flex h-11 items-center justify-between border-b border-rule px-3">
@@ -49,14 +63,15 @@ export default function CloudPage() {
         </div>
         <div className="grid grid-cols-3 divide-x divide-rule">
           {[
-            { Icon: Database, label: "Local sessions", value: sessions.length },
-            { Icon: Layers3, label: "Providers", value: providers },
+            { Icon: Database, label: "Local sessions", value: localValue(sessions?.length) },
+            { Icon: Layers3, label: "Providers", value: localValue(providers) },
             { Icon: HardDrive, label: "Mode", value: "local" },
           ].map(({ Icon, label, value }) => (
             <Tooltip key={label}>
               <TooltipTrigger asChild>
-                <div className="flex h-24 flex-col items-center justify-center gap-2" aria-label={`${label}: ${value}`}>
-                  <Icon className="h-4 w-4 text-muted" />
+                <div className="flex h-24 flex-col items-center justify-center gap-2">
+                  <Icon className="h-4 w-4 text-muted" aria-hidden="true" />
+                  <span className="sr-only">{label}: </span>
                   <span className="font-mono text-xs tabular text-ink">{value}</span>
                 </div>
               </TooltipTrigger>
@@ -86,21 +101,17 @@ export default function CloudPage() {
       <section className="border border-rule bg-card">
         <div className="flex h-11 items-center justify-between border-b border-rule px-3">
           <Cloud className="h-4 w-4 text-verified" />
-          <div className="flex gap-1">
-            <IconButton label="Sync"><RefreshCw className="h-3.5 w-3.5" /></IconButton>
-            <Tooltip>
-              <TooltipTrigger asChild><Button variant="outline" size="icon" aria-label="Verify"><CheckCircle2 className="h-3.5 w-3.5" /></Button></TooltipTrigger>
-              <TooltipContent>Verify</TooltipContent>
-            </Tooltip>
-          </div>
+          <IconButton label="Sync now" onClick={() => sync.mutate()} disabled={sync.isPending}>
+            <RefreshCw className={`h-3.5 w-3.5 ${sync.isPending ? "animate-spin" : ""}`} />
+          </IconButton>
         </div>
         <div className="grid grid-cols-2 divide-x divide-y divide-rule sm:grid-cols-3">
           {cells.map(({ Icon, label, value, tone }) => (
             <Tooltip key={label}>
               <TooltipTrigger asChild>
-                <div className="min-w-0 px-3 py-3" aria-label={`${label}: ${value}`}>
-                  <Icon className={`h-3.5 w-3.5 ${tone}`} />
-                  <div className="mt-1 truncate font-mono text-xs text-ink">{value}</div>
+                <div className="min-w-0 px-3 py-3">
+                  <Icon className={`h-3.5 w-3.5 ${tone}`} aria-hidden="true" />
+                  <div className="mt-1 truncate font-mono text-xs text-ink"><span className="sr-only">{label}: </span>{value}</div>
                 </div>
               </TooltipTrigger>
               <TooltipContent>{label}</TooltipContent>

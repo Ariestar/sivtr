@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ChevronRight,
   CircleX,
+  Clock3,
   FileOutput,
   MessageSquare,
   Sparkles,
@@ -35,8 +36,23 @@ export function ConversationView({ records }: { records: SessionRecord[] }) {
   );
 }
 
+type StatusTone = "success" | "failure" | "pending";
+
+function statusTone(status: string, exitCode: number | null): StatusTone {
+  const value = status.toLowerCase();
+  if (value.includes("fail") || value.includes("error") || value.includes("cancel") || (exitCode !== null && exitCode !== 0)) return "failure";
+  if (value.includes("complete") || value.includes("success") || value === "ok" || value === "done") return "success";
+  return "pending";
+}
+
+function StatusIcon({ tone }: { tone: StatusTone }) {
+  if (tone === "failure") return <CircleX className="h-3 w-3 text-danger" />;
+  if (tone === "success") return <CheckCircle2 className="h-3 w-3 text-verified" />;
+  return <Clock3 className="h-3 w-3 text-muted" />;
+}
+
 function RecordItem({ record, defaultOpen }: { record: SessionRecord; defaultOpen: boolean }) {
-  const failed = record.outcome.toLowerCase().includes("fail") || (record.exitCode !== null && record.exitCode !== 0);
+  const tone = statusTone(record.outcome, record.exitCode);
   return (
     <details className="group border-b border-rule/70 py-2" open={defaultOpen}>
       <summary className="flex cursor-pointer list-none items-start gap-2 text-[11px] [&::-webkit-details-marker]:hidden">
@@ -44,7 +60,7 @@ function RecordItem({ record, defaultOpen }: { record: SessionRecord; defaultOpe
         <span className="w-7 shrink-0 font-mono text-[9px] text-muted">#{record.idx + 1}</span>
         <span className="min-w-0 flex-1"><span className="clamp-2 block font-medium text-ink">{record.title}</span><span className="mt-0.5 block font-mono text-[9px] text-muted">{record.workRef}</span></span>
         <span className="hidden font-mono text-[9px] text-muted sm:block">{record.at}</span>
-        {record.outcome !== "unknown" ? <span className="flex shrink-0 items-center gap-1 font-mono text-[9px] text-muted">{failed ? <CircleX className="h-3 w-3 text-danger" /> : <CheckCircle2 className="h-3 w-3 text-verified" />}{record.outcome}</span> : null}
+        {record.outcome !== "unknown" ? <span className="flex shrink-0 items-center gap-1 font-mono text-[9px] text-muted"><StatusIcon tone={tone} />{record.outcome}</span> : null}
       </summary>
       <div className="ml-5 space-y-1 border-l border-rule pl-3">
         {record.parts.map((part) => <PartCard key={`${record.workRef}-${part.seq}`} part={part} />)}
@@ -55,7 +71,7 @@ function RecordItem({ record, defaultOpen }: { record: SessionRecord; defaultOpe
 
 function PartCard({ part }: { part: ConversationPart }) {
   const meta = PART_META[part.category];
-  const failed = part.status.toLowerCase().includes("fail") || (part.exitCode !== null && part.exitCode !== 0);
+  const tone = statusTone(part.status, part.exitCode);
   return (
     <details className="group/part border-b border-rule/50 py-1.5">
       <summary className="flex cursor-pointer list-none flex-wrap items-center gap-2 font-mono text-[9px] text-muted [&::-webkit-details-marker]:hidden">
@@ -65,7 +81,7 @@ function PartCard({ part }: { part: ConversationPart }) {
         <span>{part.target}</span>
         {part.title ? <span className="clamp-2 max-w-[45%] text-ink/70">{part.title}</span> : null}
         <span className="ml-auto">{part.at}</span>
-        {failed ? <CircleX className="h-3 w-3 text-danger" /> : <CheckCircle2 className="h-3 w-3 text-verified" />}
+        <StatusIcon tone={tone} />
       </summary>
       {part.input ? <pre className="scroll-pane mt-1 max-h-40 overflow-auto whitespace-pre-wrap rounded-sm bg-surface p-2 font-mono text-[10px] text-ink/80">{part.input}</pre> : null}
       {part.output ? <pre className="scroll-pane mt-1 max-h-52 overflow-auto whitespace-pre-wrap rounded-sm border border-rule bg-card p-2 font-mono text-[10px] text-ink/80">{part.output}</pre> : null}

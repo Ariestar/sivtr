@@ -1,4 +1,4 @@
-export type SessionState = "synced" | "conflict" | "remote" | "local";
+export type SessionState = "synced" | "changed" | "local";
 
 export type Turn = {
   role: "user" | "assistant" | "action" | "record";
@@ -109,4 +109,9 @@ export type CloudStatus = {
   missing: string[];
   changed: string[];
   remote: string | null;
+};
+
+export type CloudEnrichment = {
+  status: CloudStatus | null;
+  available: boolean;
 };

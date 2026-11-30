@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -24,7 +24,7 @@ import { ThemeToggle } from "@/components/theme-toggle";
 import { Button } from "@/components/ui/button";
 import { IconButton } from "@/components/ui/icon-button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { cn } from "@/lib/utils";
+import { cn, fetchJson } from "@/lib/utils";
 
 const nav = [
   { href: "/", label: "Overview", icon: LayoutDashboard },
@@ -49,6 +49,7 @@ export function AppShell({
   initialCollapsed?: boolean;
 }) {
   const pathname = usePathname();
+  const router = useRouter();
   const queryClient = useQueryClient();
   const [collapsed, setCollapsed] = useState(initialCollapsed);
   useEffect(() => {
@@ -56,17 +57,14 @@ export function AppShell({
   }, [collapsed]);
   const cloud = useQuery<{ cloudStatus: { generation: number; remote: string | null } | null }>({
     queryKey: ["cloud"],
-    queryFn: async () => (await fetch("/api/cloud")).json(),
+    queryFn: () => fetchJson<{ cloudStatus: { generation: number; remote: string | null } | null }>("/api/cloud"),
   });
   const sync = useMutation({
-    mutationFn: async () => {
-      const response = await fetch("/api/sync", { method: "POST" });
-      if (!response.ok) throw new Error("Sync failed");
-      return response.json();
-    },
+    mutationFn: () => fetchJson<{ generation?: number }>("/api/sync", { method: "POST" }),
     onSuccess: (data) => {
       toast.success(`Generation ${data.generation ?? "ready"}`);
       queryClient.invalidateQueries();
+      router.refresh();
     },
     onError: () => toast.error("Sync failed"),
   });

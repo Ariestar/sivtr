@@ -3,7 +3,7 @@ import { Activity, ArrowUpRight, Bot, CalendarClock, Cloud, Database, FileStack,
 import { SessionTable } from "@/components/session-table";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { getCloudStatus, getLibraryStats, getSessions } from "@/lib/sivtr";
+import { getCloudEnrichment, getLibraryStats, getSessions } from "@/lib/sivtr";
 
 export const dynamic = "force-dynamic";
 
@@ -17,7 +17,16 @@ function formatDuration(ms: number) {
 }
 
 export default async function HomePage() {
-  const [sessions, stats, cloud] = await Promise.all([getSessions(), getLibraryStats(), getCloudStatus()]);
+  const enrichment = await getCloudEnrichment();
+  const [sessions, stats] = await Promise.all([getSessions(enrichment.status), getLibraryStats()]);
+  const cloud = enrichment.status;
+  const cloudBadge = !enrichment.available
+    ? { variant: "warning" as const, label: "UNAVAILABLE" }
+    : !cloud
+      ? { variant: "default" as const, label: "OFFLINE" }
+      : cloud.changed.length + cloud.missing.length > 0
+        ? { variant: "warning" as const, label: `${cloud.changed.length + cloud.missing.length} ISSUES` }
+        : { variant: "verified" as const, label: "CLEAN" };
   const workspaces = Object.entries(
     sessions.reduce<Record<string, { sessions: number; records: number }>>((acc, session) => {
       const key = session.workspace || "—";
@@ -37,8 +46,6 @@ export default async function HomePage() {
     { Icon: ShieldAlert, label: "Findings", value: compact.format(stats.secretFindings) },
     { Icon: Activity, label: "Tokens", value: compact.format(stats.usage.inputTokens + stats.usage.outputTokens + stats.usage.cacheReadTokens) },
   ];
-  const issues = cloud ? cloud.changed.length + cloud.missing.length : 0;
-
   return (
     <div className="space-y-3">
       <section className="grid grid-cols-2 border border-rule bg-card sm:grid-cols-4">
@@ -54,7 +61,7 @@ export default async function HomePage() {
         <section className="border border-rule bg-card">
           <div className="flex h-10 items-center justify-between border-b border-rule px-3">
             <div className="flex items-center gap-2"><Cloud className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Sync</h2></div>
-            {cloud ? <Badge variant={issues ? "warning" : "verified"}>{issues ? `${issues} ISSUES` : "CLEAN"}</Badge> : <Badge>OFFLINE</Badge>}
+            <Badge variant={cloudBadge.variant}>{cloudBadge.label}</Badge>
           </div>
           <div className="divide-y divide-rule">
             <div className="flex items-center justify-between px-3 py-2.5 text-[11px]"><span className="text-muted">Remote</span><span className="truncate font-mono">{cloud?.remote?.split("/").filter(Boolean).slice(-1)[0] ?? "—"}</span></div>

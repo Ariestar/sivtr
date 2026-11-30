@@ -63,6 +63,10 @@ textarea {
   outline-offset: 1px;
 }
 
+.bg-rail :focus-visible {
+  outline-color: rgb(255 255 255 / 0.9);
+}
+
 * {
   scrollbar-color: rgb(var(--muted) / 0.35) transparent;
   scrollbar-width: thin;

@@ -1,12 +1,13 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
 import { Bot, FileStack, FolderGit2, Search } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { SessionTable } from "@/components/session-table";
+import { fetchJson } from "@/lib/utils";
 import type { Session } from "@/lib/types";
 
 export function LibraryClient() {
@@ -18,21 +19,24 @@ export function LibraryClient() {
 
   const all = useQuery<{ sessions: Session[] }>({
     queryKey: ["library-sessions"],
-    queryFn: async () => (await fetch("/api/sessions")).json(),
+    queryFn: () => fetchJson<{ sessions: Session[] }>("/api/sessions"),
   });
   const search = useQuery<{ matches: Session[] }>({
     queryKey: ["library-search", query],
-    queryFn: async () => (await fetch(`/api/search?q=${encodeURIComponent(query)}`)).json(),
+    queryFn: () => fetchJson<{ matches: Session[] }>(`/api/search?q=${encodeURIComponent(query)}`),
     enabled: query.trim().length > 0,
   });
 
   const base = query.trim() ? search.data?.matches ?? [] : all.data?.sessions ?? [];
-  const workspaces = [...new Map(
-    (all.data?.sessions ?? []).map((session) => [
-      session.workspace,
-      { key: session.workspace, count: (all.data?.sessions ?? []).filter((item) => item.workspace === session.workspace).length },
-    ]),
-  ).values()].sort((left, right) => right.count - left.count);
+  const workspaces = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const session of all.data?.sessions ?? []) {
+      counts.set(session.workspace, (counts.get(session.workspace) ?? 0) + 1);
+    }
+    return [...counts.entries()]
+      .map(([key, count]) => ({ key, count }))
+      .sort((left, right) => right.count - left.count);
+  }, [all.data?.sessions]);
   const sessions = base.filter((session) =>
     (workspace === "all" || session.workspace === workspace) &&
     (provider === "all" || session.provider === provider),
@@ -52,7 +56,7 @@ export function LibraryClient() {
 
       <section className="min-w-0">
         <div className="flex flex-wrap items-center gap-2 border-b border-rule px-3 py-2">
-          <form className="flex min-w-0 flex-1 items-center gap-1" onSubmit={(event) => { event.preventDefault(); setQuery(draft); }}>
+          <form className="flex w-full min-w-0 items-center gap-1 sm:w-auto sm:flex-1" onSubmit={(event) => { event.preventDefault(); setQuery(draft); }}>
             <div className="relative min-w-0 flex-1"><Search className="pointer-events-none absolute left-2 top-2 h-3.5 w-3.5 text-muted" /><Input value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="Search all sessions" className="h-8 pl-8 text-xs" /></div>
             <button type="submit" className="grid h-8 w-8 place-items-center rounded-md bg-accent text-accent-ink" aria-label="Search"><Search className="h-3.5 w-3.5" /></button>
           </form>

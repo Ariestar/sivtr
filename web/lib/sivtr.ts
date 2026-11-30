@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { decode } from "@msgpack/msgpack";
-import type { Capability, CloudStatus, ConversationPart, LibraryStats, Session, SessionRecord, Turn } from "./types";
+import type { Capability, CloudEnrichment, CloudStatus, ConversationPart, LibraryStats, Session, SessionRecord, Turn } from "./types";
 
 const execFileAsync = promisify(execFile);
 
@@ -47,7 +47,8 @@ type RawWorkSet = { records?: RawWorkRecord[] };
 function cliBinary() {
   if (process.env.SIVTR_BIN) return process.env.SIVTR_BIN;
   const root = resolve(process.cwd(), "..");
-  return join(root, "target", "debug", "sivtr.exe");
+  const binary = process.platform === "win32" ? "sivtr.exe" : "sivtr";
+  return join(root, "target", "debug", binary);
 }
 
 async function runSivtr(args: string[]) {
@@ -161,6 +162,14 @@ export async function getCloudStatus(): Promise<CloudStatus | null> {
   }
 }
 
+export async function getCloudEnrichment(): Promise<CloudEnrichment> {
+  try {
+    return { status: await getCloudStatus(), available: true };
+  } catch {
+    return { status: null, available: false };
+  }
+}
+
 export async function getLibraryStats(): Promise<LibraryStats> {
   const dbPath = join(sivtrHome(), "cache", "archive.db");
   if (!existsSync(dbPath)) {
@@ -228,7 +237,7 @@ export async function getLibraryStats(): Promise<LibraryStats> {
   }
 }
 
-export async function getSessions(): Promise<Session[]> {
+export async function getSessions(cloudStatus?: CloudStatus | null): Promise<Session[]> {
   const dbPath = join(sivtrHome(), "cache", "archive.db");
   if (!existsSync(dbPath)) return [];
   const db = new DatabaseSync(dbPath, { readOnly: true });
@@ -249,7 +258,7 @@ export async function getSessions(): Promise<Session[]> {
   } finally {
     db.close();
   }
-  const cloud = await getCloudStatus();
+  const cloud = cloudStatus === undefined ? (await getCloudEnrichment()).status : cloudStatus;
   return rows.map((row) => {
     const provider = row.provider || "unknown";
     const sessionId = row.session_id || "";
@@ -257,9 +266,9 @@ export async function getSessions(): Promise<Session[]> {
     const state: Session["state"] = !cloud
       ? "local"
       : cloud.changed.includes(id)
-        ? "conflict"
+        ? "changed"
         : cloud.missing.includes(id)
-          ? "remote"
+          ? "local"
           : "synced";
     return {
       id,
@@ -369,7 +378,7 @@ function getSessionRecords(provider: string, sessionId: string): SessionRecord[]
       .get(provider, sessionId) as { id?: number } | undefined;
     if (!session?.id) return [];
     const rows = db.prepare(`
-      SELECT idx, blob FROM records WHERE session_row = ? ORDER BY idx LIMIT 100
+      SELECT idx, blob FROM records WHERE session_row = ? ORDER BY idx
     `).all(session.id) as Array<{ idx: number; blob: Uint8Array }>;
     return rows.flatMap((row) => {
       try {
@@ -408,8 +417,8 @@ function getSessionRecords(provider: string, sessionId: string): SessionRecord[]
   }
 }
 
-export async function getSession(id: string): Promise<Session | null> {
-  const sessions = await getSessions();
+export async function getSession(id: string, cloudStatus?: CloudStatus | null): Promise<Session | null> {
+  const sessions = await getSessions(cloudStatus);
   const session = sessions.find((item) => item.id === id);
   if (!session) return null;
   const separator = id.indexOf("/");
@@ -495,6 +504,11 @@ export async function getCapabilities(): Promise<Capability[]> {
       };
     }),
   );
+}
+
+export async function createCapability(scope: string, recipient: string) {
+  const output = await runSivtr(["share", "create", "--scope", scope, "--to", recipient, "--json"]);
+  return parseJson<{ capability_id?: string }>(output);
 }
 
 export async function revokeCapability(id: string) {

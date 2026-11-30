@@ -3,16 +3,17 @@
 import Link from "next/link";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { KeyRound, Share2, ShieldCheck, Trash2 } from "lucide-react";
+import { KeyRound, RefreshCw, Share2, ShieldCheck, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { fetchJson } from "@/lib/utils";
 import type { Capability } from "@/lib/types";
 
 export default function SharesPage() {
   const queryClient = useQueryClient();
-  const { data, isLoading } = useQuery<{ capabilities: Capability[] }>({
+  const { data, isLoading, isError, refetch } = useQuery<{ capabilities: Capability[] }>({
     queryKey: ["shares"],
-    queryFn: async () => (await fetch("/api/shares")).json(),
+    queryFn: () => fetchJson<{ capabilities: Capability[] }>("/api/shares"),
   });
   const revoke = useMutation({
     mutationFn: async (id: string) => {
@@ -36,7 +37,12 @@ export default function SharesPage() {
         <Share2 className="h-4 w-4 text-muted" />
         <span className="rounded-sm border border-rule px-1.5 py-0.5 font-mono text-[10px] text-muted">{data?.capabilities.length ?? 0}</span>
       </div>
-      {isLoading ? <Skeleton className="m-3 h-64" /> : data?.capabilities.length === 0 ? (
+      {isLoading ? <Skeleton className="m-3 h-64" /> : isError ? (
+        <div className="flex h-48 flex-col items-center justify-center gap-3">
+          <span className="text-xs text-muted">Could not load capabilities.</span>
+          <Button size="sm" variant="outline" onClick={() => refetch()}><RefreshCw className="h-3.5 w-3.5" /> Retry</Button>
+        </div>
+      ) : data?.capabilities.length === 0 ? (
         <div className="flex h-48 flex-col items-center justify-center gap-3">
           <KeyRound className="h-5 w-5 text-muted" />
           <Button asChild size="sm"><Link href="/library">New capability</Link></Button>
