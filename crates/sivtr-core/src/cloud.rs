@@ -159,6 +159,13 @@ pub struct CapabilityPayload {
     pub sessions: Vec<ScopedSession>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CapabilityPin {
+    schema_version: u32,
+    capability_id: String,
+    object_keys: Vec<String>,
+}
+
 /// Blocking object backend. Implementations must keep secrets out of errors.
 #[derive(Debug, Clone)]
 pub struct CloudObject {
@@ -369,6 +376,10 @@ pub fn create_capability(
     id: &str,
 ) -> Result<Capability> {
     let _lock = acquire_cloud_lock(backend)?;
+    ensure!(
+        read_capability(backend, id)?.is_none(),
+        "capability `{id}` already exists; revoke it before republishing"
+    );
     let catalog = read_catalog(backend, library_key)?;
     let matches = sessions_in_scope(&catalog, &scope);
     if let CapabilityScope::Session(session_id) = &scope {
@@ -407,10 +418,12 @@ pub fn create_capability(
         created_at: now_rfc3339(),
         expires_at: None,
     };
-    backend.put(
-        &format!("caps/{id}.enc"),
-        &serde_json::to_vec(&capability).context("Failed to serialize capability")?,
-    )?;
+    write_capability_pin(backend, library_key, id, &payload)?;
+    let bytes = serde_json::to_vec(&capability).context("Failed to serialize capability")?;
+    if let Err(error) = backend.put(&format!("caps/{id}.enc"), &bytes) {
+        let _ = backend.delete(&capability_pin_key(id));
+        return Err(error);
+    }
     Ok(capability)
 }
 
@@ -445,7 +458,9 @@ pub fn unwrap_capability(
 
 pub fn revoke_capability(backend: &dyn CloudBackend, id: &str) -> Result<()> {
     let _lock = acquire_cloud_lock(backend)?;
-    backend.delete(&format!("caps/{id}.enc"))
+    backend.delete(&format!("caps/{id}.enc"))?;
+    backend.delete(&capability_pin_key(id))?;
+    Ok(())
 }
 
 pub fn sessions_in_scope(catalog: &Catalog, scope: &CapabilityScope) -> Vec<SessionEntry> {
@@ -503,6 +518,56 @@ fn capability_key(shared_secret: &[u8], id: &str) -> [u8; 32] {
 
 fn capability_aad(id: &str) -> String {
     format!("sivtr-capability-v{SCHEMA_VERSION}:{id}")
+}
+
+fn capability_pin_key(id: &str) -> String {
+    format!("pins/{id}.enc")
+}
+
+fn capability_pin_aad(id: &str) -> String {
+    format!("sivtr-cloud-pin-v{SCHEMA_VERSION}:{id}")
+}
+
+fn capability_pin_keys(payload: &CapabilityPayload) -> Result<Vec<String>> {
+    let mut keys = Vec::new();
+    for scoped in &payload.sessions {
+        keys.extend(chunk_keys_for_entry(&scoped.entry, &scoped.session_key)?);
+    }
+    Ok(keys)
+}
+
+fn write_capability_pin(
+    backend: &dyn CloudBackend,
+    library_key: &[u8; 32],
+    id: &str,
+    payload: &CapabilityPayload,
+) -> Result<()> {
+    let pin = CapabilityPin {
+        schema_version: SCHEMA_VERSION,
+        capability_id: id.to_string(),
+        object_keys: capability_pin_keys(payload)?,
+    };
+    let plaintext = serde_json::to_vec(&pin).context("Failed to serialize capability pin")?;
+    let envelope = encrypt(&plaintext, library_key, &capability_pin_aad(id))?;
+    backend.put(&capability_pin_key(id), &envelope)
+}
+
+fn read_capability_pin(
+    backend: &dyn CloudBackend,
+    library_key: &[u8; 32],
+    id: &str,
+) -> Result<Option<CapabilityPin>> {
+    let Some(envelope) = backend.get(&capability_pin_key(id))? else {
+        return Ok(None);
+    };
+    let plaintext = decrypt(&envelope, library_key, &capability_pin_aad(id))?;
+    let pin: CapabilityPin =
+        serde_json::from_slice(&plaintext).context("Failed to parse capability pin")?;
+    ensure!(
+        pin.schema_version == SCHEMA_VERSION && pin.capability_id == id,
+        "capability pin does not match capability `{id}`"
+    );
+    Ok(Some(pin))
 }
 
 pub fn read_catalog(backend: &dyn CloudBackend, key: &[u8; 32]) -> Result<Catalog> {
@@ -1243,11 +1308,18 @@ pub fn garbage_collect(
         catalog.generation > 0,
         "remote catalog is missing; refusing to garbage collect"
     );
-    ensure!(
-        backend.list("caps/")?.is_empty(),
-        "remote has capabilities; revoke them before garbage collection"
-    );
     let mut referenced = HashSet::new();
+    for capability in backend.list("caps/")? {
+        let id = capability
+            .key
+            .strip_prefix("caps/")
+            .and_then(|key| key.strip_suffix(".enc"))
+            .with_context(|| format!("invalid capability object `{}`", capability.key))?;
+        let pin = read_capability_pin(backend, key, id)?.with_context(|| {
+            format!("capability `{id}` has no pin; revoke or recreate it before gc")
+        })?;
+        referenced.extend(pin.object_keys);
+    }
     for entry in &catalog.sessions {
         let session_key = session_key(key, &entry.provider, &entry.session_id);
         referenced.extend(chunk_keys_for_entry(entry, &session_key)?);
@@ -2207,6 +2279,108 @@ mod tests {
                 .sessions_added
                 == 0
         );
+    }
+
+    #[test]
+    fn capability_id_cannot_be_republished() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        let records = vec![terminal_record("published", 1, "published", "payload")];
+        store::upsert_session(
+            &conn,
+            &SessionUpsert {
+                provider: "terminal",
+                session_id: "published",
+                source_path: Path::new("memory://published"),
+                cwd: None,
+                workspace_key: "",
+                title: None,
+                stamp: (1, 0, 7),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("insert session");
+        let backend = MemoryBackend::new();
+        let key = [63_u8; 32];
+        let recipient = [64_u8; 32];
+        sync_push(&conn, &backend, &key, "device").expect("push");
+        create_capability(
+            &backend,
+            &key,
+            &recipient_public_key(&recipient),
+            CapabilityScope::Session("published".into()),
+            "published-id",
+        )
+        .expect("first capability");
+        assert!(create_capability(
+            &backend,
+            &key,
+            &recipient_public_key(&recipient),
+            CapabilityScope::Provider("terminal".into()),
+            "published-id",
+        )
+        .is_err());
+        let capability = read_capability(&backend, "published-id")
+            .expect("read")
+            .expect("published");
+        assert_eq!(
+            capability.scope,
+            CapabilityScope::Session("published".into())
+        );
+    }
+
+    #[test]
+    fn capability_pin_preserves_chunks_until_revoke() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        let insert = |text: &str| {
+            let records = vec![terminal_record("pin-session", 1, "pin", text)];
+            store::upsert_session(
+                &conn,
+                &SessionUpsert {
+                    provider: "terminal",
+                    session_id: "pin-session",
+                    source_path: Path::new("memory://pin-session"),
+                    cwd: None,
+                    workspace_key: "",
+                    title: None,
+                    stamp: (1, 0, text.len() as u64),
+                    fingerprint: 0,
+                    records: &records,
+                    usage_events: &[],
+                },
+            )
+            .expect("insert session");
+        };
+        insert("old pinned payload");
+        let backend = MemoryBackend::new();
+        let library_key = [71_u8; 32];
+        let recipient = [72_u8; 32];
+        sync_push(&conn, &backend, &library_key, "device").expect("push");
+        create_capability(
+            &backend,
+            &library_key,
+            &recipient_public_key(&recipient),
+            CapabilityScope::Session("pin-session".into()),
+            "cap-pin",
+        )
+        .expect("create capability");
+        insert("new payload");
+        sync_push(&conn, &backend, &library_key, "device").expect("second push");
+
+        let pinned =
+            garbage_collect(&backend, &library_key, Duration::ZERO, false).expect("pinned gc");
+        assert_eq!(pinned.deleted, 0);
+        assert!(verify_remote(&backend, &library_key).is_ok());
+
+        revoke_capability(&backend, "cap-pin").expect("revoke");
+        let released =
+            garbage_collect(&backend, &library_key, Duration::ZERO, false).expect("released gc");
+        assert!(released.orphaned > 0);
+        assert!(released.deleted > 0);
+        assert!(verify_remote(&backend, &library_key).is_ok());
     }
 
     #[test]
