@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="editors/vscode/icon.png" alt="sivtr logo" width="96" height="96">
+  <img src="docs/logo.svg" alt="sivtr logo" width="96" height="96">
 </p>
 
 <h1 align="center">sivtr</h1>
