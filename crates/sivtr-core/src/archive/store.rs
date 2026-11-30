@@ -6,6 +6,7 @@
 //! row by session id *or* source path first, keeping one row per file even
 //! when the derived session id changes between parses.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -60,6 +61,16 @@ pub struct SessionUpsert<'a> {
 /// source path) was updated in place. The session, records, findings, and
 /// usage events commit together so a failed write never stamps partial data.
 pub fn upsert_session(conn: &Connection, up: &SessionUpsert) -> Result<bool> {
+    Ok(upsert_session_versioned(conn, up)?.0)
+}
+
+/// Upsert one session and return the committed row identity. Cloud restore
+/// uses the returned revision for its hash cache instead of reading the row
+/// again after another connection could have replaced it.
+pub fn upsert_session_versioned(
+    conn: &Connection,
+    up: &SessionUpsert,
+) -> Result<(bool, SessionRow)> {
     let (started_at, ended_at) = session_time_bounds(up.records);
     let cwd_norm = up
         .cwd
@@ -70,19 +81,21 @@ pub fn upsert_session(conn: &Connection, up: &SessionUpsert) -> Result<bool> {
     let tx = conn
         .unchecked_transaction()
         .context("Failed to begin the archive upsert transaction")?;
-    let id_row: Option<i64> = tx
+    let id_row: Option<(i64, i64, i64)> = tx
         .query_row(
-            "SELECT id FROM sessions WHERE provider = ?1 AND session_id = ?2",
+            "SELECT id, content_revision, starred
+             FROM sessions WHERE provider = ?1 AND session_id = ?2",
             params![up.provider, up.session_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .context("Failed to look up archived session by id")?;
-    let path_row: Option<i64> = tx
+    let path_row: Option<(i64, i64, i64)> = tx
         .query_row(
-            "SELECT id FROM sessions WHERE provider = ?1 AND source_path = ?2",
+            "SELECT id, content_revision, starred
+             FROM sessions WHERE provider = ?1 AND source_path = ?2",
             params![up.provider, up.source_path.to_string_lossy()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .context("Failed to look up archived session by path")?;
@@ -92,21 +105,22 @@ pub fn upsert_session(conn: &Connection, up: &SessionUpsert) -> Result<bool> {
     // belongs to a different file loses that claim: the current file wins
     // the id, keeping one row per source file.
     let existing_row = match (id_row, path_row) {
-        (Some(id), Some(path)) if id != path => {
+        (Some((id, _, _)), Some((path, revision, starred))) if id != path => {
             tx.execute("DELETE FROM sessions WHERE id = ?1", [id])
                 .context("Failed to release a session id claimed by another file")?;
-            Some(path)
+            Some((path, revision, starred))
         }
         (Some(row), _) | (_, Some(row)) => Some(row),
         (None, None) => None,
     };
-    let session_row = match existing_row {
-        Some(row) => {
+    let (session_row, content_revision, starred) = match existing_row {
+        Some((row, revision, starred)) => {
+            let next_revision = revision.saturating_add(1);
             tx.execute(
                 "UPDATE sessions SET session_id = ?2, source_path = ?3, cwd = ?4, cwd_norm = ?5,
                  workspace_key = ?6, title = ?7, started_at = ?8, ended_at = ?9, record_count = ?10,
                  project = ?11, mtime_secs = ?12, mtime_nanos = ?13, size = ?14,
-                 files_fingerprint = ?15,
+                 files_fingerprint = ?15, content_revision = ?16,
                  synced_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
                  WHERE id = ?1",
                 params![
@@ -125,22 +139,20 @@ pub fn upsert_session(conn: &Connection, up: &SessionUpsert) -> Result<bool> {
                     up.stamp.1 as i64,
                     up.stamp.2 as i64,
                     up.fingerprint as i64,
+                    next_revision,
                 ],
             )
             .with_context(|| format!("Failed to update archived session {}", up.session_id))?;
-            // The matched row id, not `last_insert_rowid`: the record
-            // replacement below rewrites `records` rows before the rowid is
-            // read again, which would re-point it at the last inserted
-            // record.
-            row
+            (row, next_revision, starred != 0)
         }
         None => {
             tx.execute(
                 "INSERT INTO sessions (provider, session_id, source_path, cwd, cwd_norm,
                  workspace_key, title, started_at, ended_at, record_count, project,
-                 mtime_secs, mtime_nanos, size, files_fingerprint, synced_at)
+                 mtime_secs, mtime_nanos, size, files_fingerprint, content_revision,
+                 synced_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                 ?15, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+                 ?15, 1, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
                 params![
                     up.provider,
                     up.session_id,
@@ -160,7 +172,7 @@ pub fn upsert_session(conn: &Connection, up: &SessionUpsert) -> Result<bool> {
                 ],
             )
             .with_context(|| format!("Failed to insert archived session {}", up.session_id))?;
-            tx.last_insert_rowid()
+            (tx.last_insert_rowid(), 1, false)
         }
     };
     let inserted = existing_row.is_none();
@@ -168,8 +180,35 @@ pub fn upsert_session(conn: &Connection, up: &SessionUpsert) -> Result<bool> {
     replace_records(&tx, session_row, up.records)?;
     replace_secret_findings(&tx, session_row, up.records)?;
     replace_usage_events(&tx, session_row, up.usage_events)?;
+    tx.execute(
+        "DELETE FROM cloud_session_cache WHERE session_row = ?1",
+        [session_row],
+    )
+    .context("Failed to invalidate cached cloud hash")?;
     tx.commit().context("Failed to commit archived session")?;
-    Ok(inserted)
+
+    Ok((
+        inserted,
+        SessionRow {
+            row_id: session_row,
+            provider: up.provider.to_string(),
+            session_id: up.session_id.to_string(),
+            source_path: up.source_path.to_string_lossy().into_owned(),
+            cwd: up.cwd.map(str::to_string),
+            workspace_key: up.workspace_key.to_string(),
+            title: up.title.map(str::to_string),
+            project,
+            starred,
+            started_at,
+            ended_at,
+            record_count: up.records.len() as i64,
+            mtime_secs: up.stamp.0 as i64,
+            mtime_nanos: up.stamp.1 as i64,
+            size: up.stamp.2 as i64,
+            files_fingerprint: up.fingerprint as i64,
+            content_revision,
+        },
+    ))
 }
 
 /// Store output from `sivtr run` or `sivtr pipe` in the terminal archive.
@@ -544,8 +583,45 @@ pub struct SessionRow {
     pub provider: String,
     pub session_id: String,
     pub source_path: String,
+    pub cwd: Option<String>,
+    pub workspace_key: String,
+    pub title: Option<String>,
     pub project: String,
     pub starred: bool,
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    pub record_count: i64,
+    pub mtime_secs: i64,
+    pub mtime_nanos: i64,
+    pub size: i64,
+    pub files_fingerprint: i64,
+    pub content_revision: i64,
+}
+
+const SESSION_ROW_COLUMNS: &str = "id, provider, session_id, source_path, cwd, workspace_key,
+    title, project, starred, started_at, ended_at, record_count, mtime_secs, mtime_nanos,
+    size, files_fingerprint, content_revision";
+
+fn session_row_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
+    Ok(SessionRow {
+        row_id: row.get(0)?,
+        provider: row.get(1)?,
+        session_id: row.get(2)?,
+        source_path: row.get(3)?,
+        cwd: row.get(4)?,
+        workspace_key: row.get(5)?,
+        title: row.get(6)?,
+        project: row.get(7)?,
+        starred: row.get::<_, i64>(8)? != 0,
+        started_at: row.get(9)?,
+        ended_at: row.get(10)?,
+        record_count: row.get(11)?,
+        mtime_secs: row.get(12)?,
+        mtime_nanos: row.get(13)?,
+        size: row.get(14)?,
+        files_fingerprint: row.get(15)?,
+        content_revision: row.get(16)?,
+    })
 }
 
 pub fn list_session_rows(
@@ -554,30 +630,153 @@ pub fn list_session_rows(
     session_id: Option<&str>,
     starred: Option<bool>,
 ) -> Result<Vec<SessionRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, provider, session_id, source_path, project, starred
-         FROM sessions
-         WHERE (?1 IS NULL OR provider = ?1)
-           AND (?2 IS NULL OR session_id = ?2)
-           AND (?3 IS NULL OR starred = ?3)
-         ORDER BY COALESCE(ended_at, started_at, synced_at) DESC, id DESC",
-    )?;
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {SESSION_ROW_COLUMNS}
+             FROM sessions
+             WHERE (?1 IS NULL OR provider = ?1)
+               AND (?2 IS NULL OR session_id = ?2)
+               AND (?3 IS NULL OR starred = ?3)
+             ORDER BY COALESCE(ended_at, started_at, synced_at) DESC, id DESC"
+        ))
+        .context("Failed to prepare archived session listing")?;
     let rows = stmt
         .query_map(
             params![provider, session_id, starred.map(i64::from)],
-            |row| {
-                Ok(SessionRow {
-                    row_id: row.get(0)?,
-                    provider: row.get(1)?,
-                    session_id: row.get(2)?,
-                    source_path: row.get(3)?,
-                    project: row.get(4)?,
-                    starred: row.get::<_, i64>(5)? != 0,
-                })
-            },
-        )?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+            session_row_from,
+        )
+        .context("Failed to query archived sessions")?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("Failed to read archived session row")?;
     Ok(rows)
+}
+
+pub fn session_row_by_key(
+    conn: &Connection,
+    provider: &str,
+    session_id: &str,
+) -> Result<Option<SessionRow>> {
+    conn.query_row(
+        &format!(
+            "SELECT {SESSION_ROW_COLUMNS} FROM sessions WHERE provider = ?1 AND session_id = ?2"
+        ),
+        params![provider, session_id],
+        session_row_from,
+    )
+    .optional()
+    .context("Failed to read archived session row")
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedCloudHash {
+    pub mtime_secs: i64,
+    pub mtime_nanos: i64,
+    pub size: i64,
+    pub files_fingerprint: i64,
+    pub record_count: i64,
+    pub content_revision: i64,
+    pub content_hash: String,
+}
+
+pub type CloudHashMap = HashMap<i64, CachedCloudHash>;
+
+pub fn cloud_hash_map(conn: &Connection) -> Result<CloudHashMap> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT session_row, mtime_secs, mtime_nanos, size, files_fingerprint,
+                    record_count, content_revision, content_hash
+             FROM cloud_session_cache",
+        )
+        .context("Failed to prepare cloud hash cache listing")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                CachedCloudHash {
+                    mtime_secs: row.get(1)?,
+                    mtime_nanos: row.get(2)?,
+                    size: row.get(3)?,
+                    files_fingerprint: row.get(4)?,
+                    record_count: row.get(5)?,
+                    content_revision: row.get(6)?,
+                    content_hash: row.get(7)?,
+                },
+            ))
+        })
+        .context("Failed to query cloud hash cache")?;
+    let mut cache = CloudHashMap::new();
+    for row in rows {
+        let (session_row, hash) = row.context("Failed to read cloud hash cache row")?;
+        cache.insert(session_row, hash);
+    }
+    Ok(cache)
+}
+
+pub fn cached_cloud_hash<'a>(cache: &'a CloudHashMap, row: &SessionRow) -> Option<&'a str> {
+    let cached = cache.get(&row.row_id)?;
+    (cached.mtime_secs == row.mtime_secs
+        && cached.mtime_nanos == row.mtime_nanos
+        && cached.size == row.size
+        && cached.files_fingerprint == row.files_fingerprint
+        && cached.record_count == row.record_count
+        && cached.content_revision == row.content_revision)
+        .then_some(cached.content_hash.as_str())
+}
+
+pub fn store_cloud_hashes(conn: &Connection, entries: &[(SessionRow, String)]) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let transaction = conn
+        .unchecked_transaction()
+        .context("Failed to begin the cloud hash cache transaction")?;
+    {
+        let mut statement = transaction
+            .prepare(
+                "INSERT INTO cloud_session_cache (
+                     session_row, mtime_secs, mtime_nanos, size, files_fingerprint,
+                     record_count, content_revision, content_hash
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(session_row) DO UPDATE SET
+                     mtime_secs = excluded.mtime_secs,
+                     mtime_nanos = excluded.mtime_nanos,
+                     size = excluded.size,
+                     files_fingerprint = excluded.files_fingerprint,
+                     record_count = excluded.record_count,
+                     content_revision = excluded.content_revision,
+                     content_hash = excluded.content_hash",
+            )
+            .context("Failed to prepare cloud hash cache writes")?;
+        for (row, content_hash) in entries {
+            let revision: Option<i64> = transaction
+                .query_row(
+                    "SELECT content_revision FROM sessions WHERE id = ?1",
+                    [row.row_id],
+                    |result| result.get(0),
+                )
+                .optional()
+                .context("Failed to validate cloud hash cache revision")?;
+            if revision != Some(row.content_revision) {
+                continue;
+            }
+            statement
+                .execute(params![
+                    row.row_id,
+                    row.mtime_secs,
+                    row.mtime_nanos,
+                    row.size,
+                    row.files_fingerprint,
+                    row.record_count,
+                    row.content_revision,
+                    content_hash,
+                ])
+                .context("Failed to cache cloud content hash")?;
+        }
+    }
+    transaction
+        .commit()
+        .context("Failed to commit cloud hash cache")?;
+    Ok(())
 }
 
 pub fn remove_missing_sessions(

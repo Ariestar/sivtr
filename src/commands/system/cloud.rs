@@ -106,9 +106,10 @@ fn sync_now(args: &SyncRemoteArgs) -> Result<()> {
         }))
     } else {
         println!(
-            "sync generation {}: {} pushed, {} added, {} unchanged",
+            "sync generation {}: {} pushed, {} removed, {} added, {} unchanged",
             pushed.generation,
             pushed.sessions_written,
+            pushed.sessions_removed,
             pulled.sessions_added,
             pulled.sessions_unchanged
         );

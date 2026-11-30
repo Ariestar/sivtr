@@ -136,7 +136,32 @@ async function configuredRemote() {
   }
 }
 
-export async function getCloudStatus(): Promise<CloudStatus | null> {
+let cloudStatusCache: { value: Promise<CloudStatus | null>; expiresAt: number } | null = null;
+
+export function invalidateCloudStatus() {
+  cloudStatusCache = null;
+}
+
+export function getCloudStatus(): Promise<CloudStatus | null> {
+  if (cloudStatusCache && cloudStatusCache.expiresAt > Date.now()) {
+    return cloudStatusCache.value;
+  }
+  const value = loadCloudStatus();
+  cloudStatusCache = { value, expiresAt: Number.MAX_SAFE_INTEGER };
+  value.then(
+    () => {
+      if (cloudStatusCache?.value === value) {
+        cloudStatusCache = { value, expiresAt: Date.now() + 30_000 };
+      }
+    },
+    () => {
+      if (cloudStatusCache?.value === value) cloudStatusCache = null;
+    },
+  );
+  return value;
+}
+
+async function loadCloudStatus(): Promise<CloudStatus | null> {
   const remote = await configuredRemote();
   try {
     const output = await runSivtr(["sync", "status", "--json"]);
