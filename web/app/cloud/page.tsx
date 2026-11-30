@@ -45,7 +45,7 @@ export default function CloudPage() {
       <div className="border border-rule bg-card">
         <div className="flex h-11 items-center justify-between border-b border-rule px-3">
           <div className="flex items-center gap-2 text-xs text-muted"><CloudOff className="h-4 w-4" /> offline</div>
-          <code className="rounded-sm bg-paper px-2 py-1 font-mono text-[10px]">sivtr sync init --remote …</code>
+          <code className="rounded-sm bg-surface px-2 py-1 font-mono text-[10px]">sivtr sync init --remote …</code>
         </div>
         <div className="grid grid-cols-3 divide-x divide-rule">
           {[

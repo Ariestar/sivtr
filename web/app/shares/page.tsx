@@ -39,7 +39,7 @@ export default function SharesPage() {
       {isLoading ? <Skeleton className="m-3 h-64" /> : data?.capabilities.length === 0 ? (
         <div className="flex h-48 flex-col items-center justify-center gap-3">
           <KeyRound className="h-5 w-5 text-muted" />
-          <Button asChild size="sm"><Link href="/sessions">New capability</Link></Button>
+          <Button asChild size="sm"><Link href="/library">New capability</Link></Button>
         </div>
       ) : (
         <>

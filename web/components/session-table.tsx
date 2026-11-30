@@ -19,7 +19,7 @@ export function SessionTable({ sessions, limit, empty }: { sessions: Session[]; 
         <Link
           key={session.id}
           href={`/sessions/${encodeURIComponent(session.id)}`}
-          className="console-row grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2 border-b border-rule/70 px-3 py-2.5 last:border-b-0 hover:bg-paper focus-visible:bg-paper focus-visible:outline-none lg:grid-cols-[92px_minmax(0,1fr)_minmax(120px,.6fr)_68px_54px_64px_76px_54px_18px] lg:items-center lg:gap-2"
+          className="console-row grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2 border-b border-rule/70 px-3 py-2.5 last:border-b-0 hover:bg-surface focus-visible:bg-surface focus-visible:outline-none lg:grid-cols-[92px_minmax(0,1fr)_minmax(120px,.6fr)_68px_54px_64px_76px_54px_18px] lg:items-center lg:gap-2"
         >
           <span className="hidden font-mono text-[10px] text-muted lg:block">{session.callNumber}</span>
           <span className="min-w-0">

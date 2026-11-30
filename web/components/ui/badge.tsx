@@ -7,7 +7,7 @@ const badgeVariants = cva(
   {
     variants: {
       variant: {
-        default: "border-rule bg-paper text-ink",
+        default: "border-rule bg-surface text-ink",
         verified: "border-verified/30 bg-verified/5 text-verified",
         warning: "border-warn/30 bg-warn/5 text-warn",
         danger: "border-danger/30 bg-danger/5 text-danger",

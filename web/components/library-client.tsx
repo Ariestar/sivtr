@@ -43,9 +43,9 @@ export function LibraryClient() {
       <aside className="hidden min-h-0 flex-col border-r border-rule xl:flex">
         <div className="flex h-10 items-center justify-between border-b border-rule px-3"><FolderGit2 className="h-3.5 w-3.5 text-muted" /><span className="font-mono text-[9px] text-muted">{workspaces.length}</span></div>
         <div className="scroll-pane flex-1 overflow-y-auto p-2">
-          <button onClick={() => setWorkspace("all")} className={`flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[11px] ${workspace === "all" ? "bg-paper text-ink" : "text-muted hover:bg-paper hover:text-ink"}`}><FileStack className="h-3.5 w-3.5" /><span className="truncate">All</span><span className="ml-auto font-mono text-[10px]">{all.data?.sessions.length ?? 0}</span></button>
+          <button onClick={() => setWorkspace("all")} className={`flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[11px] ${workspace === "all" ? "bg-surface text-ink" : "text-muted hover:bg-surface hover:text-ink"}`}><FileStack className="h-3.5 w-3.5" /><span className="truncate">All</span><span className="ml-auto font-mono text-[10px]">{all.data?.sessions.length ?? 0}</span></button>
           {workspaces.map((item) => (
-            <button key={item.key} onClick={() => setWorkspace(item.key)} className={`flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[11px] ${workspace === item.key ? "bg-paper text-ink" : "text-muted hover:bg-paper hover:text-ink"}`}><FolderGit2 className="h-3.5 w-3.5" /><span className="truncate">{item.key.split(/[\\/]/).filter(Boolean).slice(-1)[0] || item.key}</span><span className="ml-auto font-mono text-[10px]">{item.count}</span></button>
+            <button key={item.key} onClick={() => setWorkspace(item.key)} className={`flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[11px] ${workspace === item.key ? "bg-surface text-ink" : "text-muted hover:bg-surface hover:text-ink"}`}><FolderGit2 className="h-3.5 w-3.5" /><span className="truncate">{item.key.split(/[\\/]/).filter(Boolean).slice(-1)[0] || item.key}</span><span className="ml-auto font-mono text-[10px]">{item.count}</span></button>
           ))}
         </div>
       </aside>
@@ -54,7 +54,7 @@ export function LibraryClient() {
         <div className="flex flex-wrap items-center gap-2 border-b border-rule px-3 py-2">
           <form className="flex min-w-0 flex-1 items-center gap-1" onSubmit={(event) => { event.preventDefault(); setQuery(draft); }}>
             <div className="relative min-w-0 flex-1"><Search className="pointer-events-none absolute left-2 top-2 h-3.5 w-3.5 text-muted" /><Input value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="Search all sessions" className="h-8 pl-8 text-xs" /></div>
-            <button type="submit" className="grid h-8 w-8 place-items-center rounded-md bg-rail text-white" aria-label="Search"><Search className="h-3.5 w-3.5" /></button>
+            <button type="submit" className="grid h-8 w-8 place-items-center rounded-md bg-accent text-accent-ink" aria-label="Search"><Search className="h-3.5 w-3.5" /></button>
           </form>
           <select value={provider} onChange={(event) => setProvider(event.target.value)} aria-label="Provider" className="h-8 w-24 rounded-md border border-rule bg-card px-2 font-mono text-[10px]"><option value="all">ALL SOURCES</option>{[...new Set((all.data?.sessions ?? []).map((session) => session.provider))].sort().map((name) => <option key={name} value={name}>{name}</option>)}</select>
           <select value={workspace} onChange={(event) => setWorkspace(event.target.value)} aria-label="Workspace" className="h-8 w-28 rounded-md border border-rule bg-card px-2 font-mono text-[10px] xl:hidden"><option value="all">ALL WORKSPACES</option>{workspaces.map((item) => <option key={item.key} value={item.key}>{item.key.split(/[\\/]/).filter(Boolean).slice(-1)[0] || item.key}</option>)}</select>

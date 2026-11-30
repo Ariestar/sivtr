@@ -8,10 +8,12 @@ const config: Config = {
       colors: {
         paper: "rgb(var(--paper) / <alpha-value>)",
         card: "rgb(var(--card) / <alpha-value>)",
+        surface: "rgb(var(--surface) / <alpha-value>)",
         rail: "rgb(var(--rail) / <alpha-value>)",
         ink: "rgb(var(--ink) / <alpha-value>)",
         muted: "rgb(var(--muted) / <alpha-value>)",
-        vermilion: "rgb(var(--vermilion) / <alpha-value>)",
+        accent: "rgb(var(--accent) / <alpha-value>)",
+        "accent-ink": "rgb(var(--accent-ink) / <alpha-value>)",
         verified: "rgb(var(--verified) / <alpha-value>)",
         warn: "rgb(var(--warn) / <alpha-value>)",
         danger: "rgb(var(--danger) / <alpha-value>)",
@@ -27,7 +29,7 @@ const config: Config = {
         lg: "8px",
       },
       boxShadow: {
-        overlay: "0 8px 24px rgba(2, 6, 23, 0.28)",
+        overlay: "0 8px 24px rgba(0, 0, 0, 0.24)",
       },
     },
   },

@@ -27,7 +27,7 @@ export const DropdownMenuItem = React.forwardRef<
   <DropdownPrimitive.Item
     ref={ref}
     className={cn(
-      "cursor-pointer select-none rounded-sm px-2 py-1.5 text-xs text-ink outline-none focus:bg-paper data-[disabled]:opacity-50",
+      "cursor-pointer select-none rounded-sm px-2 py-1.5 text-xs text-ink outline-none focus:bg-surface data-[disabled]:opacity-50",
       className,
     )}
     {...props}

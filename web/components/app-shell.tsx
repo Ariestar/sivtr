@@ -127,7 +127,7 @@ export function AppShell({
           ].map(({ icon: Icon, label }) => (
             <Tooltip key={label}>
               <TooltipTrigger asChild>
-                <button type="button" aria-label={label} className="rounded-sm p-1.5 text-white/45 hover:bg-white/5 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-vermilion">
+                <button type="button" aria-label={label} className="rounded-sm p-1.5 text-white/45 hover:bg-white/5 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
                   <Icon className="h-3.5 w-3.5" />
                 </button>
               </TooltipTrigger>
@@ -180,7 +180,7 @@ export function AppShell({
                       aria-label={item.label}
                       className={cn(
                         "grid h-7 w-8 shrink-0 place-items-center rounded-sm",
-                        active ? "bg-rail text-white" : "text-muted hover:text-ink",
+                        active ? "bg-ink text-paper" : "text-muted hover:text-ink",
                       )}
                     >
                       <Icon className="h-3.5 w-3.5" />

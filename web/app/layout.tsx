@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { cookies } from "next/headers";
 import "@fontsource/inter/400.css";
 import "@fontsource/inter/500.css";
@@ -13,6 +13,10 @@ import { AppShell } from "@/components/app-shell";
 export const metadata: Metadata = {
   title: "sivtr — session history cloud",
   description: "Browse, synchronize, and share terminal and AI session history.",
+};
+
+export const viewport: Viewport = {
+  themeColor: "#000000",
 };
 
 export default async function RootLayout({ children }: { children: React.ReactNode }) {

@@ -4,28 +4,32 @@
 
 :root {
   color-scheme: light;
-  --paper: 246 247 249;
+  --paper: 250 250 250;
   --card: 255 255 255;
-  --rail: 15 23 42;
-  --ink: 17 24 39;
-  --muted: 71 85 105;
-  --vermilion: 194 65 43;
-  --verified: 21 128 61;
-  --warn: 180 83 9;
+  --surface: 244 244 245;
+  --rail: 10 10 10;
+  --ink: 10 10 10;
+  --muted: 115 115 115;
+  --accent: 10 10 10;
+  --accent-ink: 255 255 255;
+  --verified: 63 63 70;
+  --warn: 24 24 27;
   --danger: 185 28 28;
-  --rule: 226 232 240;
+  --rule: 229 229 229;
 }
 
 .dark {
   color-scheme: dark;
   --paper: 0 0 0;
-  --card: 10 10 10;
+  --card: 0 0 0;
+  --surface: 10 10 10;
   --rail: 0 0 0;
-  --ink: 245 245 245;
-  --muted: 163 163 163;
-  --vermilion: 255 90 54;
-  --verified: 74 222 128;
-  --warn: 251 191 36;
+  --ink: 250 250 250;
+  --muted: 138 138 138;
+  --accent: 250 250 250;
+  --accent-ink: 0 0 0;
+  --verified: 212 212 212;
+  --warn: 250 250 250;
   --danger: 248 113 113;
   --rule: 38 38 38;
 }
@@ -51,11 +55,11 @@ body {
 
 input,
 textarea {
-  caret-color: rgb(var(--vermilion));
+  caret-color: rgb(var(--accent));
 }
 
 :focus-visible {
-  outline: 2px solid rgb(var(--vermilion));
+  outline: 2px solid rgb(var(--accent));
   outline-offset: 1px;
 }
 

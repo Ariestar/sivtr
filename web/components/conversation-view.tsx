@@ -15,11 +15,11 @@ import type { ConversationPart, SessionRecord } from "@/lib/types";
 
 const PART_META: Record<ConversationPart["category"], { label: string; Icon: typeof Bot; className: string }> = {
   user: { label: "USER", Icon: UserRound, className: "text-ink" },
-  assistant: { label: "ASSISTANT", Icon: Bot, className: "text-verified" },
-  thinking: { label: "THINKING", Icon: Brain, className: "text-purple-600 dark:text-purple-400" },
-  skill: { label: "SKILL", Icon: Sparkles, className: "text-warn" },
-  "tool-call": { label: "TOOL", Icon: Wrench, className: "text-blue-600 dark:text-blue-400" },
-  "tool-output": { label: "RESULT", Icon: FileOutput, className: "text-blue-600 dark:text-blue-400" },
+  assistant: { label: "ASSISTANT", Icon: Bot, className: "text-ink" },
+  thinking: { label: "THINKING", Icon: Brain, className: "text-muted" },
+  skill: { label: "SKILL", Icon: Sparkles, className: "text-ink" },
+  "tool-call": { label: "TOOL", Icon: Wrench, className: "text-muted" },
+  "tool-output": { label: "RESULT", Icon: FileOutput, className: "text-muted" },
   shell: { label: "SHELL", Icon: Terminal, className: "text-ink" },
   error: { label: "ERROR", Icon: CircleX, className: "text-danger" },
 };
@@ -67,7 +67,7 @@ function PartCard({ part }: { part: ConversationPart }) {
         <span className="ml-auto">{part.at}</span>
         {failed ? <CircleX className="h-3 w-3 text-danger" /> : <CheckCircle2 className="h-3 w-3 text-verified" />}
       </summary>
-      {part.input ? <pre className="scroll-pane mt-1 max-h-40 overflow-auto whitespace-pre-wrap rounded-sm bg-paper p-2 font-mono text-[10px] text-ink/80">{part.input}</pre> : null}
+      {part.input ? <pre className="scroll-pane mt-1 max-h-40 overflow-auto whitespace-pre-wrap rounded-sm bg-surface p-2 font-mono text-[10px] text-ink/80">{part.input}</pre> : null}
       {part.output ? <pre className="scroll-pane mt-1 max-h-52 overflow-auto whitespace-pre-wrap rounded-sm border border-rule bg-card p-2 font-mono text-[10px] text-ink/80">{part.output}</pre> : null}
     </details>
   );

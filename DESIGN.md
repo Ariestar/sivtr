@@ -2,16 +2,17 @@
 name: sivtr
 description: A compact admin console for managed terminal and AI session history.
 colors:
-  ground: "#F6F7F9"
+  ground: "#FAFAFA"
   surface: "#FFFFFF"
-  rail: "#0F172A"
-  ink: "#111827"
-  muted: "#64748B"
-  action: "#C2412B"
-  healthy: "#15803D"
-  attention: "#B45309"
+  raised: "#F4F4F5"
+  rail: "#0A0A0A"
+  ink: "#0A0A0A"
+  muted: "#737373"
+  action: "#0A0A0A"
+  healthy: "#3F3F46"
+  attention: "#18181B"
   conflict: "#B91C1C"
-  rule: "#E2E8F0"
+  rule: "#E5E5E5"
 typography:
   display:
     fontFamily: "Inter, ui-sans-serif, system-ui, sans-serif"
@@ -59,7 +60,7 @@ components:
     padding: "0 12px"
     height: "32px"
   button-primary-hover:
-    backgroundColor: "rgba(194, 65, 43, 0.9)"
+    backgroundColor: "rgba(10, 10, 10, 0.9)"
     textColor: "{colors.surface}"
     rounded: "{rounded.md}"
     padding: "0 12px"
@@ -132,14 +133,14 @@ components:
 
 **Creative North Star: "The Continuous Console"**
 
-The web app is one continuous operations surface, not a collection of objects on a page. A deep navy rail, a 48px toolbar, and a full-height split of dense session table and flush inspector share a single grid, a single hairline rule, and a single component vocabulary. Nothing lifts, tilts, or announces itself as an artifact; hierarchy comes from column position, spacing, and the quiet vermilion marker on the selected row.
+The web app is one continuous operations surface, not a collection of objects on a page. A black rail, a 48px toolbar, and a full-height split of dense session table and flush inspector share a single grid, a single hairline rule, and a single component vocabulary. Nothing lifts, tilts, or announces itself as an artifact; hierarchy comes from column position, spacing, and a monochrome accent reserved for actions.
 
 Density is the personality. Mono call numbers, counts, generations, and time values sit in fixed columns while Inter carries titles and short prose. Every panel is a white data surface on a neutral ground, divided by hairlines rather than decorative edges. The base layer is deliberately borrowed: shadcn/ui wrappers over Radix for dialogs, tabs, menus, tooltips, and inputs, with TanStack Query for shared state. No hand-rolled base widgets.
 
 Trust is compressed into icons rather than repeated as prose. The rail footer and settings rows are icon-only, with labels and values exposed through tooltips and aria-labels; provenance keeps the explicit `managed / server-decrypted` line. The app makes no zero-knowledge claim.
 
 **Key Characteristics:**
-- Neutral ground, white data surfaces, a 208px navy rail, and one vermilion action/selection accent.
+- Neutral ground, white data surfaces, a 208px black rail, and one monochrome action accent.
 - A flat table/inspector split where selecting a row updates the inspector in place.
 - 44px panel headers, 28–32px controls, hairline dividers, and 3–5px radii.
 - IBM Plex Mono for identifiers, counts, time values, and provenance; Inter for reading text.
@@ -148,44 +149,49 @@ Trust is compressed into icons rather than repeated as prose. The rail footer an
 
 ## Colors
 
-The palette is a neutral console ground with one action accent and three strictly semantic state colors.
+The palette is a neutral console ground with one monochrome action accent and one semantic conflict color.
 
 ### Primary
-- **Console Vermilion** (#C2412B): the primary Sync action, the 2px selected-row marker, focus rings, text caret, and the no-remote signal. It is the only accent used for action and selection.
+- **Console Contrast** (#0A0A0A in light, #FAFAFA in dark): the primary Sync action, focus rings, text caret, active tabs, and the selected-row marker. It is the only action accent; there is no chromatic brand color.
 
 ### Secondary
-- **Healthy Green** (#15803D): synced and clean states only — state labels and the clean badge.
-- **Attention Amber** (#B45309): missing-session and managed-key attention states only.
-- **Conflict Red** (#B91C1C): conflict state and changed-locally signals only. These three are semantic state colors, never decorative accents.
+- **Healthy Gray** (#3F3F46): synced and clean states only — state labels and the clean badge.
+- **Attention Contrast** (#18181B): missing-session and managed-key attention states only.
+- **Conflict Red** (#B91C1C): conflict state and failed actions only. It is the single semantic color, never a decorative accent.
 
 ### Neutral
-- **Console Ground** (#F6F7F9): page background, row hover and selection wash, the code strip, and scrollbar track. This is the Tailwind `paper` token.
-- **Data Surface** (#FFFFFF): table panels, inspector, toolbar, dialogs, menus, inputs, and text on dark fills.
-- **Deep Navy Rail** (#0F172A): the navigation rail, default button fill, tooltips, dialog scrim at 40%, and text selection.
-- **Ink** (#111827): titles, body text, and values on white surfaces.
-- **Muted Slate** (#64748B): column heads, field labels, secondary metadata, and inactive text.
-- **Rule Gray** (#E2E8F0): all hairline borders, cell dividers, and quiet input strokes.
+- **Console Ground** (#FAFAFA): page background and scrollbar track. This is the Tailwind `paper` token.
+- **Data Surface** (#FFFFFF): table panels, inspector, toolbar, dialogs, menus, and inputs.
+- **Raised Surface** (#F4F4F5): row hover, selection wash, and code strips. This is the Tailwind `surface` token.
+- **Black Rail** (#0A0A0A): the navigation rail, dialog scrim at 40%, and text selection.
+- **Ink** (#0A0A0A): titles, body text, and values on light surfaces.
+- **Muted Gray** (#737373): column heads, field labels, secondary metadata, and inactive text.
+- **Rule Gray** (#E5E5E5): all hairline borders, cell dividers, and quiet input strokes.
 
-**The Signal Budget Rule.** Vermilion is action and selection; green, amber, and red carry state only. Semantic color never decorates a neutral surface.
+**The Signal Budget Rule.** Contrast is action and selection; red carries conflict only. Semantic color never decorates a neutral surface.
 
 **The Declared Trust Rule.** Carry the managed-key / server-decrypted boundary in rail-footer and settings icons with tooltip/aria labels, and state `managed / server-decrypted` explicitly in provenance; never imply zero-knowledge or unbreakable privacy.
 
 ## Dark Mode
 
-The console ships light, dark, and system themes through `next-themes` (`class` strategy). Theme choice is user-controlled from the toolbar and persisted in local storage; the app also honors `prefers-color-scheme` in system mode. All colors resolve through CSS tokens so no component maintains a second dark palette.
+The console ships light, dark, and system themes through `next-themes` (`class` strategy). Dark is the default; theme choice is user-controlled from the toolbar and persisted in local storage, and system mode honors `prefers-color-scheme`. All colors resolve through CSS tokens so no component maintains a second dark palette.
 
 ### Dark Tokens
 
 - **Ground:** `#000000`
-- **Surface:** `#0A0A0A`
+- **Surface:** `#000000`
+- **Raised Surface:** `#0A0A0A`
 - **Rail:** `#000000`
-- **Ink:** `#F5F5F5`
-- **Muted:** `#A3A3A3`
+- **Ink:** `#FAFAFA`
+- **Muted:** `#8A8A8A`
+- **Accent:** `#FAFAFA`
+- **Accent Ink:** `#000000`
 - **Rule:** `#262626`
-- **Vermilion:** `#FF5A36`
-- **Healthy Green:** `#4ADE80`
-- **Attention Amber:** `#FBBF24`
+- **Healthy Gray:** `#D4D4D4`
+- **Attention Contrast:** `#FAFAFA`
 - **Conflict Red:** `#F87171`
+
+**The Pure Black Rule.** Dark mode uses true black for both the page and data surfaces; structure comes from hairlines and raised washes, never from tinted panels.
 
 **The One Token Rule.** Components use the same semantic classes in both themes; only the CSS custom properties change. Do not add component-specific theme overrides.
 
@@ -210,7 +216,7 @@ Both families are self-hosted through `@fontsource` imports in `web/app/layout.t
 
 ## Layout
 
-At md and wider the shell is a `208px 1fr` grid: a full-height navy rail beside a content column. The sticky toolbar is 48px tall (`h-12`) with a rule-gray bottom border; panel headers are 44px (`h-11`); the below-md horizontal nav is 36px (`h-9`) and puts Sync first. Main content is capped at 1500px with 16px side padding, rising to 24px at md+.
+At md and wider the shell is a `208px 1fr` grid: a full-height black rail beside a content column. The sticky toolbar is 48px tall (`h-12`) with a rule-gray bottom border; panel headers are 44px (`h-11`); the below-md horizontal nav is 36px (`h-9`) and puts Sync first. Main content is capped at 1500px with 16px side padding, rising to 24px at md+.
 
 The first viewport is a flat split at lg: a session table at `minmax(0,1.25fr)` and an inspector at `minmax(360px,.75fr)`, separated by one rule-gray border. Table columns use fixed tracks — call number 104px, session `minmax(0,1fr)`, provider 90px, records 64px, state 88px — with a 12px gap. Below lg the inspector stacks under the table and the numeric columns collapse into a compact mono subtitle; the mobile nav scrolls horizontally with Sync leading.
 
@@ -220,11 +226,11 @@ Rhythm is 4px micro spacing, 8px cell padding, 12px column gaps, 16px panel padd
 
 ## Elevation & Depth
 
-Surfaces are flat at rest. Depth exists only for transient overlays: dialogs, dropdown menus, and tooltips use one ambient token. The selected row's 2px vermilion inset marker is an inset accent, not a lift. Rows, panels, and the inspector carry no shadow.
+Surfaces are flat at rest. Depth exists only for transient overlays: dialogs, dropdown menus, and tooltips use one ambient token. The selected row's 2px contrast inset marker is an inset accent, not a lift. Rows, panels, and the inspector carry no shadow.
 
 ### Shadow Vocabulary
 - **Overlay** (`box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12)`): the single ambient lift for dialogs, dropdowns, and tooltips.
-- **Selection marker** (`box-shadow: inset 2px 0 0 0 #C2412B`): a flat 2px accent at the left edge of the selected row.
+- **Selection marker** (`box-shadow: inset 2px 0 0 0 #0A0A0A`): a flat 2px contrast accent at the left edge of the selected row.
 
 **The Ambient-Only Rule.** Static surfaces stay shadowless; the overlay token belongs to transient layers only.
 
@@ -236,13 +242,13 @@ Corners are small and functional: 3px on chips, badges, and the rail monogram; 5
 
 ### Buttons
 - **Shape:** 5px radius; 32px default height, 28px small variant, 32px square icon variant.
-- **Primary:** vermilion fill, white text, 12px horizontal padding — Sync and confirmations. Hover drops to 90% vermilion.
-- **Default:** navy fill with white text. **Outline:** white fill, rule border, ink text, paper hover. **Ghost:** transparent with ink text and a rule-gray hover wash.
-- **Focus / Disabled:** 2px vermilion ring with 1px paper offset; 50% opacity and no pointer events when disabled.
+- **Primary:** contrast fill (`accent`) with inverse text (`accent-ink`), 12px horizontal padding — Sync and confirmations. Hover drops to 90% opacity.
+- **Default:** same contrast fill. **Outline:** surface fill, rule border, ink text, raised-surface hover. **Ghost:** transparent with ink text and a raised-surface hover wash.
+- **Focus / Disabled:** 2px accent ring with 1px paper offset; 50% opacity and no pointer events when disabled.
 
 ### Inputs & Fields
-- **Style:** 32px height, 5px radius, rule-gray border, white fill, 10px horizontal padding, 12px ink text; compact fields use 28px and 11px text. Caret is vermilion.
-- **Focus:** 2px vermilion ring with a 1px paper offset. Disabled fields are not-allowed at 50% opacity. Selects match the same geometry.
+- **Style:** 32px height, 5px radius, rule-gray border, surface fill, 10px horizontal padding, 12px ink text; compact fields use 28px and 11px text. Caret is accent.
+- **Focus:** 2px accent ring with a 1px paper offset. Disabled fields are not-allowed at 50% opacity. Selects match the same geometry.
 
 ### State Chips & Status Cells
 - **Style:** 3px radius, 1px border, 10px uppercase mono with 0.08em tracking and 6px/2px padding; square-cornered and flat.
@@ -256,7 +262,7 @@ Corners are small and functional: 3px on chips, badges, and the rail monogram; 5
 ### Console Rows
 - **Shape:** flat, square-edged, bottom-bordered with rule gray at 70% opacity; 10px/12px cell padding.
 - **Content:** mono call number, title, provider, tabular record count, and state chip in fixed tracks at lg; stacked with a mono subtitle below lg.
-- **State:** hover and selection use a paper wash; the selected row adds the 2px vermilion inset marker. Focus-visible suppresses the default outline in favor of the wash.
+- **State:** hover and selection use a raised-surface wash; the selected row adds the 2px contrast inset marker. Focus-visible suppresses the default outline in favor of the wash.
 
 ### Inspector Pane
 - **Style:** flush white panel sharing the table's border; 44px header with title over a mono call number/revision line, then a three-cell metadata strip divided by hairlines.
@@ -264,10 +270,10 @@ Corners are small and functional: 3px on chips, badges, and the rail monogram; 5
 
 ### Tabs
 - **Style:** Radix trigger strip with a rule-gray bottom border; 11px medium text, 12px horizontal padding, and vertical rules between triggers.
-- **State:** active trigger gets a 2px vermilion bottom border and ink text; inactive is muted; focus uses the vermilion ring.
+- **State:** active trigger gets a 2px accent bottom border and ink text; inactive is muted; focus uses the accent ring.
 
 ### Navigation
-- **Style:** navy rail with white text at 65%, 32px items, 5px radius, 12px labels, and Lucide 14px icons. Below md the labels become compact chips in the sticky horizontal nav; active chips use navy on white.
+- **Style:** black rail with white text at 65%, 32px items, 5px radius, 12px labels, and Lucide 14px icons. Below md the labels become compact chips in the sticky horizontal nav; active chips use ink on paper.
 - **State:** active rail item is a 10% white wash with full white text; hover raises inactive items to a 5% white wash.
 
 ### Trust Indicators
@@ -282,7 +288,7 @@ Corners are small and functional: 3px on chips, badges, and the rail monogram; 5
 ### Do:
 - **Do** keep the 208px rail at md+ and replace it with the horizontal nav below md.
 - **Do** keep the 48px toolbar, 44px panel headers, and 28–32px controls.
-- **Do** mark the selected row with a 2px vermilion inset marker and a paper wash.
+- **Do** mark the selected row with a 2px contrast inset marker and a raised-surface wash.
 - **Do** carry trust through rail-footer and settings icons with tooltip/aria labels, and state `managed / server-decrypted` explicitly in provenance.
 - **Do** pair status and Cloud stat cells with an icon and a mono value; expose labels through tooltips/aria-labels.
 
