@@ -575,6 +575,7 @@ pub fn sync_push_excluding(
     let local_paths: HashMap<(String, String), (String, String)> = rows
         .iter()
         .filter(|row| !row.source_path.is_empty())
+        .filter(|row| !excluded.contains(&(row.provider.clone(), row.session_id.clone())))
         .map(|row| {
             (
                 (row.provider.clone(), row.source_path.clone()),
@@ -690,7 +691,9 @@ pub fn sync_push_excluding(
             removed_keys.insert(key);
         }
         for (key, entry) in sessions_by_key {
-            merged.insert(key, entry);
+            if !removed_keys.contains(&key) {
+                merged.insert(key, entry);
+            }
         }
         (
             merged.into_values().collect(),
@@ -1894,6 +1897,48 @@ mod tests {
             .collect::<BTreeMap<_, _>>();
         assert_eq!(paths.get("moved"), Some(&"memory://new"));
         assert_eq!(paths.get("new-owner"), Some(&"memory://old"));
+    }
+
+    #[test]
+    fn excluded_session_does_not_remove_a_stale_remote_path_owner() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        let upsert = |session_id: &str| {
+            let records = vec![terminal_record(session_id, 1, session_id, "payload")];
+            store::upsert_session(
+                &conn,
+                &SessionUpsert {
+                    provider: "terminal",
+                    session_id,
+                    source_path: Path::new("memory://shared-path"),
+                    cwd: None,
+                    workspace_key: "",
+                    title: None,
+                    stamp: (1, 0, 7),
+                    fingerprint: 0,
+                    records: &records,
+                    usage_events: &[],
+                },
+            )
+            .expect("upsert session");
+        };
+        upsert("remote-owner");
+        let backend = MemoryBackend::new();
+        let key = [55_u8; 32];
+        sync_push(&conn, &backend, &key, "device").expect("initial push");
+        conn.execute(
+            "DELETE FROM sessions WHERE provider = 'terminal' AND session_id = 'remote-owner'",
+            [],
+        )
+        .expect("delete local owner");
+        upsert("attached");
+        let excluded = BTreeSet::from([("terminal".to_string(), "attached".to_string())]);
+        let pushed =
+            sync_push_excluding(&conn, &backend, &key, "device", &excluded).expect("excluded push");
+        assert_eq!(pushed.sessions_removed, 0);
+        let catalog = read_catalog(&backend, &key).expect("catalog");
+        assert_eq!(catalog.sessions.len(), 1);
+        assert_eq!(catalog.sessions[0].session_id, "remote-owner");
     }
 
     #[test]
