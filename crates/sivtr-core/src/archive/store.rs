@@ -6,6 +6,7 @@
 //! row by session id *or* source path first, keeping one row per file even
 //! when the derived session id changes between parses.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -168,6 +169,11 @@ pub fn upsert_session(conn: &Connection, up: &SessionUpsert) -> Result<bool> {
     replace_records(&tx, session_row, up.records)?;
     replace_secret_findings(&tx, session_row, up.records)?;
     replace_usage_events(&tx, session_row, up.usage_events)?;
+    tx.execute(
+        "DELETE FROM cloud_session_cache WHERE session_row = ?1",
+        [session_row],
+    )
+    .context("Failed to invalidate cached cloud hash")?;
     tx.commit().context("Failed to commit archived session")?;
     Ok(inserted)
 }
@@ -544,8 +550,43 @@ pub struct SessionRow {
     pub provider: String,
     pub session_id: String,
     pub source_path: String,
+    pub cwd: Option<String>,
+    pub workspace_key: String,
+    pub title: Option<String>,
     pub project: String,
     pub starred: bool,
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    pub record_count: i64,
+    pub mtime_secs: i64,
+    pub mtime_nanos: i64,
+    pub size: i64,
+    pub files_fingerprint: i64,
+}
+
+const SESSION_ROW_COLUMNS: &str = "id, provider, session_id, source_path, cwd, workspace_key,
+    title, project, starred, started_at, ended_at, record_count, mtime_secs, mtime_nanos,
+    size, files_fingerprint";
+
+fn session_row_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
+    Ok(SessionRow {
+        row_id: row.get(0)?,
+        provider: row.get(1)?,
+        session_id: row.get(2)?,
+        source_path: row.get(3)?,
+        cwd: row.get(4)?,
+        workspace_key: row.get(5)?,
+        title: row.get(6)?,
+        project: row.get(7)?,
+        starred: row.get::<_, i64>(8)? != 0,
+        started_at: row.get(9)?,
+        ended_at: row.get(10)?,
+        record_count: row.get(11)?,
+        mtime_secs: row.get(12)?,
+        mtime_nanos: row.get(13)?,
+        size: row.get(14)?,
+        files_fingerprint: row.get(15)?,
+    })
 }
 
 pub fn list_session_rows(
@@ -554,30 +595,129 @@ pub fn list_session_rows(
     session_id: Option<&str>,
     starred: Option<bool>,
 ) -> Result<Vec<SessionRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, provider, session_id, source_path, project, starred
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {SESSION_ROW_COLUMNS}
          FROM sessions
          WHERE (?1 IS NULL OR provider = ?1)
            AND (?2 IS NULL OR session_id = ?2)
            AND (?3 IS NULL OR starred = ?3)
-         ORDER BY COALESCE(ended_at, started_at, synced_at) DESC, id DESC",
-    )?;
+         ORDER BY COALESCE(ended_at, started_at, synced_at) DESC, id DESC"
+    ))?;
     let rows = stmt
         .query_map(
             params![provider, session_id, starred.map(i64::from)],
-            |row| {
-                Ok(SessionRow {
-                    row_id: row.get(0)?,
-                    provider: row.get(1)?,
-                    session_id: row.get(2)?,
-                    source_path: row.get(3)?,
-                    project: row.get(4)?,
-                    starred: row.get::<_, i64>(5)? != 0,
-                })
-            },
+            session_row_from,
         )?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+pub fn session_row_by_key(
+    conn: &Connection,
+    provider: &str,
+    session_id: &str,
+) -> Result<Option<SessionRow>> {
+    conn.query_row(
+        &format!(
+            "SELECT {SESSION_ROW_COLUMNS} FROM sessions WHERE provider = ?1 AND session_id = ?2"
+        ),
+        params![provider, session_id],
+        session_row_from,
+    )
+    .optional()
+    .context("Failed to read archived session row")
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedCloudHash {
+    pub mtime_secs: i64,
+    pub mtime_nanos: i64,
+    pub size: i64,
+    pub files_fingerprint: i64,
+    pub record_count: i64,
+    pub content_hash: String,
+}
+
+pub type CloudHashMap = HashMap<i64, CachedCloudHash>;
+
+pub fn cloud_hash_map(conn: &Connection) -> Result<CloudHashMap> {
+    let mut stmt = conn.prepare(
+        "SELECT session_row, mtime_secs, mtime_nanos, size, files_fingerprint,
+                record_count, content_hash
+         FROM cloud_session_cache",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            CachedCloudHash {
+                mtime_secs: row.get(1)?,
+                mtime_nanos: row.get(2)?,
+                size: row.get(3)?,
+                files_fingerprint: row.get(4)?,
+                record_count: row.get(5)?,
+                content_hash: row.get(6)?,
+            },
+        ))
+    })?;
+    let mut cache = CloudHashMap::new();
+    for row in rows {
+        let (session_row, hash) = row?;
+        cache.insert(session_row, hash);
+    }
+    Ok(cache)
+}
+
+pub fn cached_cloud_hash<'a>(cache: &'a CloudHashMap, row: &SessionRow) -> Option<&'a str> {
+    let cached = cache.get(&row.row_id)?;
+    (cached.mtime_secs == row.mtime_secs
+        && cached.mtime_nanos == row.mtime_nanos
+        && cached.size == row.size
+        && cached.files_fingerprint == row.files_fingerprint
+        && cached.record_count == row.record_count)
+        .then_some(cached.content_hash.as_str())
+}
+
+pub fn store_cloud_hashes(conn: &Connection, entries: &[(SessionRow, String)]) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let transaction = conn
+        .unchecked_transaction()
+        .context("Failed to begin the cloud hash cache transaction")?;
+    {
+        let mut statement = transaction
+            .prepare(
+                "INSERT INTO cloud_session_cache (
+                     session_row, mtime_secs, mtime_nanos, size, files_fingerprint,
+                     record_count, content_hash
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(session_row) DO UPDATE SET
+                     mtime_secs = excluded.mtime_secs,
+                     mtime_nanos = excluded.mtime_nanos,
+                     size = excluded.size,
+                     files_fingerprint = excluded.files_fingerprint,
+                     record_count = excluded.record_count,
+                     content_hash = excluded.content_hash",
+            )
+            .context("Failed to prepare cloud hash cache writes")?;
+        for (row, content_hash) in entries {
+            statement
+                .execute(params![
+                    row.row_id,
+                    row.mtime_secs,
+                    row.mtime_nanos,
+                    row.size,
+                    row.files_fingerprint,
+                    row.record_count,
+                    content_hash,
+                ])
+                .context("Failed to cache cloud content hash")?;
+        }
+    }
+    transaction
+        .commit()
+        .context("Failed to commit cloud hash cache")?;
+    Ok(())
 }
 
 pub fn remove_missing_sessions(

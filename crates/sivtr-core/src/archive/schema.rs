@@ -94,6 +94,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
                 "DROP TABLE IF EXISTS record_embeddings;
                  DROP TABLE IF EXISTS embedding_generations;
                  DROP TABLE IF EXISTS embedding_state;
+                 DROP TABLE IF EXISTS cloud_session_cache;
                  DROP TABLE IF EXISTS usage_events;
                  DROP TABLE IF EXISTS secret_findings;
                  DROP TABLE IF EXISTS records;
@@ -165,6 +166,19 @@ CREATE INDEX IF NOT EXISTS idx_sessions_workspace
     ON sessions(workspace_key);
 CREATE INDEX IF NOT EXISTS idx_sessions_mtime
     ON sessions(provider, mtime_secs DESC, mtime_nanos DESC);
+
+-- Cloud content hashes are expensive (full record decode + canonical JSONL +
+-- SHA-256). Cache them keyed by the session row and the source stamp that
+-- produced the records; upserts invalidate the row.
+CREATE TABLE IF NOT EXISTS cloud_session_cache (
+    session_row       INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    mtime_secs        INTEGER NOT NULL,
+    mtime_nanos       INTEGER NOT NULL,
+    size              INTEGER NOT NULL,
+    files_fingerprint INTEGER NOT NULL,
+    record_count      INTEGER NOT NULL,
+    content_hash      TEXT NOT NULL
+);
 
 -- One row per WorkRecord, in ref-index order. `blob` is the full
 -- MessagePack record; `blob_light` is the metadata view with part text

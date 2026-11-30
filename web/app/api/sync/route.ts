@@ -1,9 +1,12 @@
 import { NextResponse } from "next/server";
-import { syncNow } from "@/lib/sivtr";
+import { invalidateCloudStatus, syncNow } from "@/lib/sivtr";
 
 export async function POST() {
+  invalidateCloudStatus();
   try {
-    return NextResponse.json(await syncNow());
+    const report = await syncNow();
+    invalidateCloudStatus();
+    return NextResponse.json(report);
   } catch (error) {
     return NextResponse.json({ error: (error as Error).message }, { status: 500 });
   }
