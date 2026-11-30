@@ -169,18 +169,19 @@ fn sync_gc(args: &SyncGcArgs) -> Result<()> {
         print_json(&report)
     } else {
         println!(
-            "generation {}: {} scanned, {} referenced, {} orphaned, {} deleted, {} retained",
-            report.generation,
-            report.scanned,
-            report.referenced,
-            report.orphaned,
-            report.deleted,
-            report.retained
+            "generation {}: {} scanned, {} referenced, {} orphaned, {} retained",
+            report.generation, report.scanned, report.referenced, report.orphaned, report.retained
         );
         if report.dry_run {
-            println!("dry run: nothing deleted");
+            println!(
+                "eligible for deletion: {} objects, {} bytes",
+                report.deleted, report.bytes_deleted
+            );
         } else {
-            println!("bytes deleted: {}", report.bytes_deleted);
+            println!(
+                "deleted: {} objects, {} bytes",
+                report.deleted, report.bytes_deleted
+            );
         }
         Ok(())
     }

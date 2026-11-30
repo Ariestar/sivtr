@@ -33,6 +33,8 @@ pub const MASTER_KEY_BYTES: usize = 32;
 pub const DEFAULT_CHUNK_BYTES: usize = 1024 * 1024;
 
 const CATALOG_KEY: &str = "catalog.json.enc";
+const LOCK_KEY: &str = "sync.lock";
+const LOCK_TTL: Duration = Duration::from_secs(30 * 60);
 const ENVELOPE_MAGIC: &[u8; 8] = b"SIVBKP01";
 const ENVELOPE_HEADER_BYTES: usize = 8 + 1 + 12;
 const TAG_BYTES: usize = 16;
@@ -173,6 +175,72 @@ pub trait CloudBackend {
     fn list(&self, prefix: &str) -> Result<Vec<CloudObject>>;
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct LockRecord {
+    owner: String,
+    expires_at: u64,
+}
+
+struct CloudLock<'a> {
+    backend: &'a dyn CloudBackend,
+    owner: String,
+}
+
+impl Drop for CloudLock<'_> {
+    fn drop(&mut self) {
+        let _ = release_cloud_lock(self.backend, &self.owner);
+    }
+}
+
+fn random_lock_owner() -> Result<String> {
+    let mut random = [0_u8; 8];
+    getrandom::fill(&mut random).context("OS random source unavailable")?;
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn acquire_cloud_lock(backend: &dyn CloudBackend) -> Result<CloudLock<'_>> {
+    let owner = random_lock_owner()?;
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let expires_at = now.saturating_add(LOCK_TTL.as_secs());
+    let payload = serde_json::to_vec(&LockRecord {
+        owner: owner.clone(),
+        expires_at,
+    })
+    .context("Failed to serialize cloud lock")?;
+    for _ in 0..2 {
+        if backend.put_if_absent(LOCK_KEY, &payload)? {
+            return Ok(CloudLock { backend, owner });
+        }
+        let Some(existing) = backend.get(LOCK_KEY)? else {
+            continue;
+        };
+        let expired = serde_json::from_slice::<LockRecord>(&existing)
+            .map(|record| record.expires_at <= now)
+            .unwrap_or(true);
+        if !expired {
+            anyhow::bail!("cloud sync is locked by another device");
+        }
+        backend.delete(LOCK_KEY)?;
+    }
+    anyhow::bail!("cloud sync is locked by another device")
+}
+
+fn release_cloud_lock(backend: &dyn CloudBackend, owner: &str) -> Result<()> {
+    let Some(existing) = backend.get(LOCK_KEY)? else {
+        return Ok(());
+    };
+    let Some(record) = serde_json::from_slice::<LockRecord>(&existing).ok() else {
+        return Ok(());
+    };
+    if record.owner == owner {
+        backend.delete(LOCK_KEY)?;
+    }
+    Ok(())
+}
+
 pub fn settings_path() -> PathBuf {
     workspace::home_dir().join("cloud.toml")
 }
@@ -300,6 +368,7 @@ pub fn create_capability(
     scope: CapabilityScope,
     id: &str,
 ) -> Result<Capability> {
+    let _lock = acquire_cloud_lock(backend)?;
     let catalog = read_catalog(backend, library_key)?;
     let matches = sessions_in_scope(&catalog, &scope);
     if let CapabilityScope::Session(session_id) = &scope {
@@ -375,6 +444,7 @@ pub fn unwrap_capability(
 }
 
 pub fn revoke_capability(backend: &dyn CloudBackend, id: &str) -> Result<()> {
+    let _lock = acquire_cloud_lock(backend)?;
     backend.delete(&format!("caps/{id}.enc"))
 }
 
@@ -580,6 +650,7 @@ pub fn sync_push_excluding(
     device_id: &str,
     excluded: &BTreeSet<(String, String)>,
 ) -> Result<SyncPushReport> {
+    let _lock = acquire_cloud_lock(backend)?;
     let previous = read_catalog(backend, key)?;
     let mut sessions_by_key: BTreeMap<(String, String), SessionEntry> = previous
         .sessions
@@ -1166,6 +1237,7 @@ pub fn garbage_collect(
     grace: Duration,
     dry_run: bool,
 ) -> Result<GcReport> {
+    let _lock = acquire_cloud_lock(backend)?;
     let catalog = read_catalog(backend, key)?;
     ensure!(
         catalog.generation > 0,
@@ -1572,13 +1644,17 @@ fn collect_cloud_objects(
         .with_context(|| format!("Failed to list cloud directory {}", root.display()))?
     {
         let entry = entry?;
-        let file_type = entry.file_type()?;
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("Failed to inspect cloud entry {}", entry.path().display()))?;
         let name = entry.file_name();
         let relative = relative.join(&name);
         if file_type.is_dir() {
             collect_cloud_objects(&entry.path(), key_prefix, &relative, output)?;
         } else if file_type.is_file() {
-            let metadata = entry.metadata()?;
+            let metadata = entry.metadata().with_context(|| {
+                format!("Failed to read cloud entry {}", entry.path().display())
+            })?;
             let relative_key = relative.to_string_lossy().replace('\\', "/");
             output.push(CloudObject {
                 key: if key_prefix.is_empty() {
@@ -2185,6 +2261,19 @@ mod tests {
         );
         assert_eq!(objects.iter().map(|object| object.size).sum::<u64>(), 6);
         assert!(objects.iter().all(|object| object.modified.is_some()));
+    }
+
+    #[test]
+    fn sync_lock_excludes_push_and_gc() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        let backend = MemoryBackend::new();
+        let key = [56_u8; 32];
+        let guard = acquire_cloud_lock(&backend).expect("lock");
+        assert!(sync_push(&conn, &backend, &key, "device").is_err());
+        assert!(garbage_collect(&backend, &key, Duration::ZERO, true).is_err());
+        drop(guard);
+        assert!(sync_push(&conn, &backend, &key, "device").is_ok());
     }
 
     #[test]
