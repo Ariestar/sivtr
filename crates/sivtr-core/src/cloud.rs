@@ -527,10 +527,7 @@ fn capability_pin_aad(id: &str) -> String {
 fn capability_pin_keys(payload: &CapabilityPayload) -> Result<Vec<String>> {
     let mut keys = Vec::new();
     for scoped in &payload.sessions {
-        let scope = chunk_scope(&scoped.session_key, &scoped.entry.session_id);
-        for chunk in &scoped.entry.chunks {
-            keys.push(chunk_key(&chunk.hash, &scope)?);
-        }
+        keys.extend(chunk_keys_for_entry(&scoped.entry, &scoped.session_key)?);
     }
     Ok(keys)
 }
