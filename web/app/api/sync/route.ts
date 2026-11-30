@@ -4,10 +4,10 @@ import { invalidateCloudStatus, syncNow } from "@/lib/sivtr";
 export async function POST() {
   invalidateCloudStatus();
   try {
-    const report = await syncNow();
-    invalidateCloudStatus();
-    return NextResponse.json(report);
+    return NextResponse.json(await syncNow());
   } catch (error) {
     return NextResponse.json({ error: (error as Error).message }, { status: 500 });
+  } finally {
+    invalidateCloudStatus();
   }
 }

@@ -5,7 +5,7 @@
 //! plaintext content hash. The encrypted manifest is written last so a crash
 //! during sync leaves the previous generation readable.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -439,6 +439,12 @@ pub fn sync_push(
     sync_push_excluding(conn, backend, key, device_id, &BTreeSet::new())
 }
 
+fn cache_cloud_hashes(conn: &Connection, updates: &[(store::SessionRow, String)]) {
+    if let Err(error) = store::store_cloud_hashes(conn, updates) {
+        crate::diagnostics::warn(format!("failed to cache cloud content hashes: {error:#}"));
+    }
+}
+
 struct SessionContent {
     canonical: Vec<u8>,
     usage_events: Vec<crate::usage::UsageEvent>,
@@ -527,6 +533,25 @@ fn session_metadata_equal(old: &SessionEntry, row: &store::SessionRow) -> bool {
         && usize::try_from(row.record_count).is_ok_and(|count| old.record_count == count)
 }
 
+fn reconcile_paths(
+    entries: &mut BTreeMap<(String, String), SessionEntry>,
+    local_keys: &HashSet<(String, String)>,
+    local_paths: &HashMap<(String, String), (String, String)>,
+) -> Vec<(String, String)> {
+    let stale = entries
+        .iter()
+        .filter_map(|(key, entry)| {
+            let path_key = (entry.provider.clone(), entry.source_path.clone());
+            let current = local_paths.get(&path_key)?;
+            (current != key && !local_keys.contains(key)).then(|| key.clone())
+        })
+        .collect::<Vec<_>>();
+    for key in &stale {
+        entries.remove(key);
+    }
+    stale
+}
+
 pub fn sync_push_excluding(
     conn: &Connection,
     backend: &dyn CloudBackend,
@@ -542,37 +567,36 @@ pub fn sync_push_excluding(
         .map(|entry| ((entry.provider.clone(), entry.session_id.clone()), entry))
         .collect();
     let cache = store::cloud_hash_map(conn)?;
-    let mut path_keys: HashMap<(String, String), (String, String)> = sessions_by_key
+    let rows = store::list_session_rows(conn, None, None, None)?;
+    let local_keys: HashSet<(String, String)> = rows
         .iter()
-        .map(|((provider, session_id), entry)| {
+        .map(|row| (row.provider.clone(), row.session_id.clone()))
+        .collect();
+    let local_paths: HashMap<(String, String), (String, String)> = rows
+        .iter()
+        .filter(|row| !row.source_path.is_empty())
+        .map(|row| {
             (
-                (provider.clone(), entry.source_path.clone()),
-                (provider.clone(), session_id.clone()),
+                (row.provider.clone(), row.source_path.clone()),
+                (row.provider.clone(), row.session_id.clone()),
             )
         })
         .collect();
+    let mut removed_keys = HashSet::new();
+    for key in reconcile_paths(&mut sessions_by_key, &local_keys, &local_paths) {
+        removed_keys.insert(key);
+    }
 
     let mut chunks_uploaded = 0usize;
     let mut chunks_reused = 0usize;
     let mut bytes_uploaded = 0u64;
     let mut sessions_written = 0usize;
-    let mut sessions_removed = 0usize;
     let mut cache_updates = Vec::new();
 
-    for row in store::list_session_rows(conn, None, None, None)? {
+    for row in rows {
         let map_key = (row.provider.clone(), row.session_id.clone());
         if excluded.contains(&map_key) {
             continue;
-        }
-        if !row.source_path.is_empty() {
-            let path_key = (row.provider.clone(), row.source_path.clone());
-            if let Some(existing) = path_keys.get(&path_key).cloned() {
-                if existing != map_key {
-                    sessions_by_key.remove(&existing);
-                    sessions_removed += 1;
-                }
-            }
-            path_keys.insert(path_key, map_key.clone());
         }
         let old = sessions_by_key.get(&map_key).cloned();
         let cached = store::cached_cloud_hash(&cache, &row).map(str::to_owned);
@@ -636,9 +660,9 @@ pub fn sync_push_excluding(
         );
     }
 
-    store::store_cloud_hashes(conn, &cache_updates)?;
+    cache_cloud_hashes(conn, &cache_updates);
 
-    if sessions_written == 0 && sessions_removed == 0 {
+    if previous.generation > 0 && sessions_written == 0 && removed_keys.is_empty() {
         return Ok(SyncPushReport {
             generation: previous.generation,
             sessions_total: previous.sessions.len(),
@@ -662,6 +686,9 @@ pub fn sync_push_excluding(
             .into_iter()
             .map(|entry| ((entry.provider.clone(), entry.session_id.clone()), entry))
             .collect();
+        for key in reconcile_paths(&mut merged, &local_keys, &local_paths) {
+            removed_keys.insert(key);
+        }
         for (key, entry) in sessions_by_key {
             merged.insert(key, entry);
         }
@@ -686,7 +713,7 @@ pub fn sync_push_excluding(
         generation,
         sessions_total: manifest.sessions.len(),
         sessions_written,
-        sessions_removed,
+        sessions_removed: removed_keys.len(),
         chunks_uploaded,
         chunks_reused,
         bytes_uploaded,
@@ -718,11 +745,16 @@ pub fn sync_pull_scope(
     let mut records_added = 0usize;
     let mut conflicts = Vec::new();
     let entries = sessions_in_scope(&manifest, scope);
-    let local_rows: HashMap<(String, String), store::SessionRow> =
+    let mut local_rows: HashMap<(String, String), store::SessionRow> =
         store::list_session_rows(conn, None, None, None)?
             .into_iter()
             .map(|row| ((row.provider.clone(), row.session_id.clone()), row))
             .collect();
+    let mut local_paths: HashMap<(String, String), (String, String)> = local_rows
+        .iter()
+        .filter(|(_, row)| !row.source_path.is_empty())
+        .map(|(key, row)| ((row.provider.clone(), row.source_path.clone()), key.clone()))
+        .collect();
     let cache = store::cloud_hash_map(conn)?;
     let mut cache_updates = Vec::new();
 
@@ -748,6 +780,15 @@ pub fn sync_pull_scope(
             continue;
         }
 
+        let path_key = (entry.provider.clone(), entry.source_path.clone());
+        if let Some(existing) = local_paths.get(&path_key) {
+            conflicts.push(format!(
+                "{}/{} source path is already archived as {}/{}",
+                entry.provider, entry.session_id, existing.0, existing.1
+            ));
+            continue;
+        }
+
         let json = download_session(
             backend,
             &session_key(key, &entry.provider, &entry.session_id),
@@ -769,7 +810,7 @@ pub fn sync_pull_scope(
             entry.session_id
         );
         let workspace_key = entry.workspace_key.clone();
-        store::upsert_session(
+        let (_, row) = store::upsert_session_versioned(
             conn,
             &SessionUpsert {
                 provider: &entry.provider,
@@ -793,13 +834,15 @@ pub fn sync_pull_scope(
         if entry.starred {
             store::set_session_starred(conn, &entry.provider, &entry.session_id, true)?;
         }
-        let row = store::session_row_by_key(conn, &entry.provider, &entry.session_id)?
-            .context("restored cloud session disappeared")?;
-        cache_updates.push((row, entry.content_hash.clone()));
+        cache_updates.push((row.clone(), entry.content_hash.clone()));
+        local_rows.insert(map_key, row);
+        if !entry.source_path.is_empty() {
+            local_paths.insert(path_key, (entry.provider.clone(), entry.session_id.clone()));
+        }
         added += 1;
         records_added += records.len();
     }
-    store::store_cloud_hashes(conn, &cache_updates)?;
+    cache_cloud_hashes(conn, &cache_updates);
 
     Ok(SyncPullReport {
         generation: manifest.generation,
@@ -824,11 +867,16 @@ pub fn sync_pull_capability(
     let mut unchanged = 0usize;
     let mut records_added = 0usize;
     let mut conflicts = Vec::new();
-    let local_rows: HashMap<(String, String), store::SessionRow> =
+    let mut local_rows: HashMap<(String, String), store::SessionRow> =
         store::list_session_rows(conn, None, None, None)?
             .into_iter()
             .map(|row| ((row.provider.clone(), row.session_id.clone()), row))
             .collect();
+    let mut local_paths: HashMap<(String, String), (String, String)> = local_rows
+        .iter()
+        .filter(|(_, row)| !row.source_path.is_empty())
+        .map(|(key, row)| ((row.provider.clone(), row.source_path.clone()), key.clone()))
+        .collect();
     let cache = store::cloud_hash_map(conn)?;
     let mut cache_updates = Vec::new();
 
@@ -855,6 +903,15 @@ pub fn sync_pull_capability(
             continue;
         }
 
+        let path_key = (entry.provider.clone(), entry.source_path.clone());
+        if let Some(existing) = local_paths.get(&path_key) {
+            conflicts.push(format!(
+                "{}/{} source path is already archived as {}/{}",
+                entry.provider, entry.session_id, existing.0, existing.1
+            ));
+            continue;
+        }
+
         let json = download_session(backend, &scoped.session_key, entry)?;
         let records = parse_jsonl(&json, &entry.session_id)?;
         ensure!(
@@ -872,7 +929,7 @@ pub fn sync_pull_capability(
             entry.session_id
         );
         let workspace_key = entry.workspace_key.clone();
-        store::upsert_session(
+        let (_, row) = store::upsert_session_versioned(
             conn,
             &SessionUpsert {
                 provider: &entry.provider,
@@ -896,13 +953,15 @@ pub fn sync_pull_capability(
         if entry.starred {
             store::set_session_starred(conn, &entry.provider, &entry.session_id, true)?;
         }
-        let row = store::session_row_by_key(conn, &entry.provider, &entry.session_id)?
-            .context("restored cloud session disappeared")?;
-        cache_updates.push((row, entry.content_hash.clone()));
+        cache_updates.push((row.clone(), entry.content_hash.clone()));
+        local_rows.insert(map_key, row);
+        if !entry.source_path.is_empty() {
+            local_paths.insert(path_key, (entry.provider.clone(), entry.session_id.clone()));
+        }
         added += 1;
         records_added += records.len();
     }
-    store::store_cloud_hashes(conn, &cache_updates)?;
+    cache_cloud_hashes(conn, &cache_updates);
 
     Ok(SyncPullReport {
         generation: 0,
@@ -1055,7 +1114,7 @@ pub fn sync_status(
             changed.push(label);
         }
     }
-    store::store_cloud_hashes(conn, &cache_updates)?;
+    cache_cloud_hashes(conn, &cache_updates);
 
     Ok(SyncStatus {
         generation: manifest.generation,
@@ -1182,18 +1241,37 @@ fn upload_chunks(
     let mut chunks = Vec::with_capacity(pieces.len());
     for batch in pieces.chunks(workers) {
         let prepared = std::thread::scope(|threads| {
-            let handles = batch
-                .iter()
-                .map(|piece| threads.spawn(move || prepare_chunk(key, session_id, piece)))
-                .collect::<Vec<_>>();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("cloud chunk worker panicked"))?
-                })
-                .collect::<Result<Vec<_>>>()
+            let mut handles = Vec::with_capacity(batch.len());
+            let mut first_error = None;
+            for piece in batch {
+                let piece = *piece;
+                match std::thread::Builder::new()
+                    .spawn_scoped(threads, move || prepare_chunk(key, session_id, piece))
+                {
+                    Ok(handle) => handles.push(handle),
+                    Err(error) => {
+                        first_error = Some(anyhow::Error::from(error));
+                        break;
+                    }
+                }
+            }
+            let mut prepared = Vec::with_capacity(handles.len());
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(chunk)) => prepared.push(chunk),
+                    Ok(Err(error)) => {
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
+                    Err(_) => {
+                        if first_error.is_none() {
+                            first_error = Some(anyhow::anyhow!("cloud chunk worker panicked"));
+                        }
+                    }
+                }
+            }
+            first_error.map_or(Ok(prepared), Err)
         })?;
         for prepared in prepared {
             let object_key = chunk_key(&prepared.hash, &scope)?;
@@ -1690,7 +1768,7 @@ mod tests {
             .changed
             .is_empty());
 
-        insert("second payload", (2, 0, 14));
+        insert("other payload", (1, 0, 13));
         assert_eq!(
             sync_status(&conn, &backend, &key)
                 .expect("changed status")
@@ -1704,6 +1782,118 @@ mod tests {
             .expect("clean status")
             .changed
             .is_empty());
+    }
+
+    #[test]
+    fn stale_revision_cannot_store_a_cloud_hash() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        let records = vec![terminal_record("revision", 1, "revision", "first")];
+        let (_, first) = store::upsert_session_versioned(
+            &conn,
+            &SessionUpsert {
+                provider: "terminal",
+                session_id: "revision",
+                source_path: Path::new("memory://revision"),
+                cwd: None,
+                workspace_key: "",
+                title: None,
+                stamp: (1, 0, 5),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("first insert");
+        let changed = vec![terminal_record("revision", 1, "revision", "other")];
+        let (_, second) = store::upsert_session_versioned(
+            &conn,
+            &SessionUpsert {
+                provider: "terminal",
+                session_id: "revision",
+                source_path: Path::new("memory://revision"),
+                cwd: None,
+                workspace_key: "",
+                title: None,
+                stamp: (1, 0, 5),
+                fingerprint: 0,
+                records: &changed,
+                usage_events: &[],
+            },
+        )
+        .expect("second insert");
+        assert!(first.content_revision < second.content_revision);
+
+        store::store_cloud_hashes(&conn, &[(first, "stale".into())]).expect("stale cache");
+        assert!(store::cloud_hash_map(&conn).expect("cache").is_empty());
+        store::store_cloud_hashes(&conn, &[(second, "fresh".into())]).expect("fresh cache");
+        let cache = store::cloud_hash_map(&conn).expect("cache");
+        assert_eq!(cache.len(), 1);
+        assert_eq!(
+            cache.values().next().expect("row").content_hash.as_str(),
+            "fresh"
+        );
+    }
+
+    #[test]
+    fn empty_remote_push_creates_an_initial_catalog() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        let backend = MemoryBackend::new();
+        let key = [53_u8; 32];
+        let pushed = sync_push(&conn, &backend, &key, "device").expect("push");
+        assert_eq!(pushed.generation, 1);
+        assert_eq!(pushed.sessions_total, 0);
+        let catalog = read_catalog(&backend, &key).expect("catalog");
+        assert_eq!(catalog.generation, 1);
+        assert!(catalog.sessions.is_empty());
+        assert_eq!(
+            sync_pull(&conn, &backend, &key)
+                .expect("pull")
+                .sessions_added,
+            0
+        );
+    }
+
+    #[test]
+    fn push_keeps_a_moved_session_and_the_new_path_owner() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        let upsert = |session_id: &str, path: &str| {
+            let records = vec![terminal_record(session_id, 1, session_id, "payload")];
+            store::upsert_session(
+                &conn,
+                &SessionUpsert {
+                    provider: "terminal",
+                    session_id,
+                    source_path: Path::new(path),
+                    cwd: None,
+                    workspace_key: "",
+                    title: None,
+                    stamp: (1, 0, 7),
+                    fingerprint: 0,
+                    records: &records,
+                    usage_events: &[],
+                },
+            )
+            .expect("upsert session");
+        };
+        upsert("moved", "memory://old");
+        let backend = MemoryBackend::new();
+        let key = [54_u8; 32];
+        sync_push(&conn, &backend, &key, "device").expect("initial push");
+        upsert("moved", "memory://new");
+        upsert("new-owner", "memory://old");
+        let pushed = sync_push(&conn, &backend, &key, "device").expect("moved push");
+        assert_eq!(pushed.sessions_removed, 0);
+        let catalog = read_catalog(&backend, &key).expect("catalog");
+        let paths = catalog
+            .sessions
+            .iter()
+            .map(|entry| (entry.session_id.as_str(), entry.source_path.as_str()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(paths.get("moved"), Some(&"memory://new"));
+        assert_eq!(paths.get("new-owner"), Some(&"memory://old"));
     }
 
     #[test]

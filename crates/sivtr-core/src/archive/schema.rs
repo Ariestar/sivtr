@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
@@ -47,6 +47,13 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     ensure_column(conn, "project", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column(conn, "starred", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(conn, "files_fingerprint", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "content_revision", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_table_column(
+        conn,
+        "cloud_session_cache",
+        "content_revision",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     let stored: Option<i64> = conn
         .query_row(
             "SELECT value FROM archive_meta WHERE key = 'schema_version'",
@@ -116,14 +123,18 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
 }
 
 fn ensure_column(conn: &Connection, name: &str, definition: &str) -> Result<()> {
+    ensure_table_column(conn, "sessions", name, definition)
+}
+
+fn ensure_table_column(conn: &Connection, table: &str, name: &str, definition: &str) -> Result<()> {
     let exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = ?1)",
-        [name],
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        params![table, name],
         |row| row.get(0),
     )?;
     if !exists {
         conn.execute(
-            &format!("ALTER TABLE sessions ADD COLUMN {name} {definition}"),
+            &format!("ALTER TABLE {table} ADD COLUMN {name} {definition}"),
             [],
         )?;
     }
@@ -154,6 +165,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     project       TEXT NOT NULL DEFAULT '',
     starred       INTEGER NOT NULL DEFAULT 0,
     files_fingerprint INTEGER NOT NULL DEFAULT 0,
+    content_revision INTEGER NOT NULL DEFAULT 0,
     mtime_secs    INTEGER NOT NULL DEFAULT 0,
     mtime_nanos   INTEGER NOT NULL DEFAULT 0,
     size          INTEGER NOT NULL DEFAULT 0,
@@ -177,6 +189,7 @@ CREATE TABLE IF NOT EXISTS cloud_session_cache (
     size              INTEGER NOT NULL,
     files_fingerprint INTEGER NOT NULL,
     record_count      INTEGER NOT NULL,
+    content_revision  INTEGER NOT NULL,
     content_hash      TEXT NOT NULL
 );
 
