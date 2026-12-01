@@ -101,6 +101,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
                 "DROP TABLE IF EXISTS record_embeddings;
                  DROP TABLE IF EXISTS embedding_generations;
                  DROP TABLE IF EXISTS embedding_state;
+                 DROP TABLE IF EXISTS cloud_restored_sessions;
                  DROP TABLE IF EXISTS cloud_session_cache;
                  DROP TABLE IF EXISTS usage_events;
                  DROP TABLE IF EXISTS secret_findings;
@@ -182,6 +183,12 @@ CREATE INDEX IF NOT EXISTS idx_sessions_mtime
 -- Cloud content hashes are expensive (full record decode + canonical JSONL +
 -- SHA-256). Cache them keyed by the session row and the source stamp that
 -- produced the records; upserts invalidate the row.
+-- Sessions materialized from the cloud have no local source file. Keep them
+-- out of source reconciliation until a real source upserts a matching row.
+CREATE TABLE IF NOT EXISTS cloud_restored_sessions (
+    session_row INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS cloud_session_cache (
     session_row       INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
     mtime_secs        INTEGER NOT NULL,

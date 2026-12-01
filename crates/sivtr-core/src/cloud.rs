@@ -994,6 +994,7 @@ pub fn sync_pull_scope(
         if entry.starred {
             store::set_session_starred(conn, &entry.provider, &entry.session_id, true)?;
         }
+        store::mark_cloud_restored(conn, row.row_id)?;
         cache_updates.push((row.clone(), entry.content_hash.clone()));
         local_rows.insert(map_key, row);
         if !entry.source_path.is_empty() {
@@ -1113,6 +1114,7 @@ pub fn sync_pull_capability(
         if entry.starred {
             store::set_session_starred(conn, &entry.provider, &entry.session_id, true)?;
         }
+        store::mark_cloud_restored(conn, row.row_id)?;
         cache_updates.push((row.clone(), entry.content_hash.clone()));
         local_rows.insert(map_key, row);
         if !entry.source_path.is_empty() {
@@ -1962,6 +1964,11 @@ mod tests {
             .expect("restored session exists");
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].title, "first");
+        assert_eq!(
+            store::remove_missing_sessions(&conn, "terminal", &[]).expect("source cleanup"),
+            0,
+            "cloud-restored sessions survive source reconciliation"
+        );
     }
 
     #[test]
