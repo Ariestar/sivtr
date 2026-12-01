@@ -970,7 +970,7 @@ pub fn sync_pull_scope(
             entry.session_id
         );
         let workspace_key = entry.workspace_key.clone();
-        let (_, row) = store::upsert_session_versioned(
+        let (_, row) = store::upsert_cloud_restored(
             conn,
             &SessionUpsert {
                 provider: &entry.provider,
@@ -1089,7 +1089,7 @@ pub fn sync_pull_capability(
             entry.session_id
         );
         let workspace_key = entry.workspace_key.clone();
-        let (_, row) = store::upsert_session_versioned(
+        let (_, row) = store::upsert_cloud_restored(
             conn,
             &SessionUpsert {
                 provider: &entry.provider,
@@ -1962,6 +1962,11 @@ mod tests {
             .expect("restored session exists");
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].title, "first");
+        assert_eq!(
+            store::remove_missing_sessions(&conn, "terminal", &[]).expect("source cleanup"),
+            0,
+            "cloud-restored sessions survive source reconciliation"
+        );
     }
 
     #[test]

@@ -71,6 +71,21 @@ pub fn upsert_session_versioned(
     conn: &Connection,
     up: &SessionUpsert,
 ) -> Result<(bool, SessionRow)> {
+    upsert_session_versioned_impl(conn, up, false)
+}
+
+/// Cloud materialization commits the archive row and its restored marker in
+/// one transaction so a failed marker write cannot expose a row to source
+/// reconciliation.
+pub fn upsert_cloud_restored(conn: &Connection, up: &SessionUpsert) -> Result<(bool, SessionRow)> {
+    upsert_session_versioned_impl(conn, up, true)
+}
+
+fn upsert_session_versioned_impl(
+    conn: &Connection,
+    up: &SessionUpsert,
+    cloud_restored: bool,
+) -> Result<(bool, SessionRow)> {
     let (started_at, ended_at) = session_time_bounds(up.records);
     let cwd_norm = up
         .cwd
@@ -185,6 +200,18 @@ pub fn upsert_session_versioned(
         [session_row],
     )
     .context("Failed to invalidate cached cloud hash")?;
+    tx.execute(
+        "DELETE FROM cloud_restored_sessions WHERE session_row = ?1",
+        [session_row],
+    )
+    .context("Failed to clear cloud restored marker")?;
+    if cloud_restored {
+        tx.execute(
+            "INSERT OR IGNORE INTO cloud_restored_sessions (session_row) VALUES (?1)",
+            [session_row],
+        )
+        .context("Failed to mark session as cloud restored")?;
+    }
     tx.commit().context("Failed to commit archived session")?;
 
     Ok((
@@ -787,7 +814,8 @@ pub fn remove_missing_sessions(
     if source_paths.is_empty() {
         return Ok(conn.execute(
             "DELETE FROM sessions
-             WHERE provider = ?1 AND source_path NOT LIKE ?2",
+             WHERE provider = ?1 AND source_path NOT LIKE ?2
+               AND id NOT IN (SELECT session_row FROM cloud_restored_sessions)",
             params![provider, format!("{CAPTURE_SOURCE_PREFIX}%")],
         )?);
     }
@@ -797,7 +825,8 @@ pub fn remove_missing_sessions(
     let sql = format!(
         "DELETE FROM sessions
          WHERE provider = ?1 AND source_path NOT LIKE ?2
-           AND source_path NOT IN ({placeholders})"
+           AND source_path NOT IN ({placeholders})
+           AND id NOT IN (SELECT session_row FROM cloud_restored_sessions)"
     );
     let capture_prefix = format!("{CAPTURE_SOURCE_PREFIX}%");
     let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(source_paths.len() + 2);
@@ -1225,6 +1254,29 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 1, "no duplicate rows");
+        std::env::remove_var("SIVTR_HOME");
+    }
+
+    #[test]
+    fn cloud_restored_session_survives_source_reconciliation() {
+        let _guard = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("SIVTR_HOME", dir.path());
+        let conn = crate::archive::open().unwrap();
+        let records = vec![terminal_record("cloud_restored", 1, "cloud")];
+        let up = sample_upsert(&records);
+        upsert_cloud_restored(&conn, &up).unwrap();
+        assert_eq!(remove_missing_sessions(&conn, "terminal", &[]).unwrap(), 0);
+        assert!(
+            load_records_by_key(&conn, "terminal", "session_1", BlobMode::Full)
+                .unwrap()
+                .is_some()
+        );
+
+        // A real source upsert clears the marker and returns the session to
+        // normal source reconciliation.
+        upsert_session(&conn, &up).unwrap();
+        assert_eq!(remove_missing_sessions(&conn, "terminal", &[]).unwrap(), 1);
         std::env::remove_var("SIVTR_HOME");
     }
 
