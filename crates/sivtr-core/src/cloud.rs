@@ -128,6 +128,12 @@ pub struct SyncStatus {
 pub struct CloudSettings {
     pub remote: String,
     pub key_file: PathBuf,
+    #[serde(default)]
+    pub credential_profile: Option<String>,
+    #[serde(default)]
+    pub s3_region: Option<String>,
+    #[serde(default)]
+    pub s3_endpoint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

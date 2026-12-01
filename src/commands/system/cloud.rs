@@ -6,17 +6,22 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use keyring::Entry;
 use object_store::{
-    aws::AmazonS3Builder, path::Path as ObjectPath, ObjectStore, ObjectStoreExt, PutMode,
-    PutOptions,
+    aws::{AmazonS3Builder, AmazonS3ConfigKey},
+    path::Path as ObjectPath,
+    ObjectStore, ObjectStoreExt, PutMode, PutOptions,
 };
+use serde::{Deserialize, Serialize};
 use sivtr_core::archive;
 use sivtr_core::cloud::{self, CapabilityScope, CloudBackend, CloudSettings, LocalDirBackend};
 use sivtr_core::workspace;
 
 use crate::cli::{
     ShareAction, ShareAttachArgs, ShareCommand, ShareCreateArgs, ShareRegisterArgs,
-    ShareRevokeArgs, SyncAction, SyncCommand, SyncGcArgs, SyncInitArgs, SyncRemoteArgs,
+    ShareRevokeArgs, SyncAction, SyncCommand, SyncCredentialsAction, SyncCredentialsCommand,
+    SyncCredentialsDeleteArgs, SyncCredentialsSetArgs, SyncCredentialsStatusArgs, SyncGcArgs,
+    SyncInitArgs, SyncRemoteArgs,
 };
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -32,6 +37,101 @@ pub fn execute_sync(command: &SyncCommand) -> Result<()> {
         SyncAction::Now(args) => sync_now(args),
         SyncAction::Status(args) => sync_status(args),
         SyncAction::Gc(args) => sync_gc(args),
+        SyncAction::Credentials(command) => sync_credentials(command),
+    }
+}
+
+const CREDENTIAL_SERVICE: &str = "sivtr-cloud";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredCredentials {
+    access_key_id: String,
+    secret_access_key: String,
+    #[serde(default)]
+    session_token: Option<String>,
+}
+
+fn credential_entry(profile: &str) -> Result<Entry> {
+    Entry::new(CREDENTIAL_SERVICE, profile)
+        .with_context(|| format!("Failed to open OS keychain profile `{profile}`"))
+}
+
+fn load_credentials(profile: &str) -> Result<Option<StoredCredentials>> {
+    match credential_entry(profile)?.get_password() {
+        Ok(secret) => Ok(Some(
+            serde_json::from_str(&secret).context("Stored cloud credentials are invalid")?,
+        )),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("Failed to read keychain profile `{profile}`"))
+        }
+    }
+}
+
+fn sync_credentials(command: &SyncCredentialsCommand) -> Result<()> {
+    match &command.action {
+        SyncCredentialsAction::Set(args) => credentials_set(args),
+        SyncCredentialsAction::Status(args) => credentials_status(args),
+        SyncCredentialsAction::Delete(args) => credentials_delete(args),
+    }
+}
+
+fn credentials_set(args: &SyncCredentialsSetArgs) -> Result<()> {
+    let bytes = std::fs::read(&args.from_file).with_context(|| {
+        format!(
+            "Failed to read credential file {}",
+            args.from_file.display()
+        )
+    })?;
+    let credentials: StoredCredentials =
+        serde_json::from_slice(&bytes).context("Credential file must contain JSON")?;
+    ensure!(
+        !credentials.access_key_id.trim().is_empty(),
+        "access_key_id is required"
+    );
+    ensure!(
+        !credentials.secret_access_key.trim().is_empty(),
+        "secret_access_key is required"
+    );
+    credential_entry(&args.profile)?
+        .set_password(&serde_json::to_string(&credentials)?)
+        .with_context(|| format!("Failed to store keychain profile `{}`", args.profile))?;
+    if args.json {
+        print_json(&serde_json::json!({ "profile": args.profile, "configured": true }))
+    } else {
+        println!("credentials stored in OS keychain: {}", args.profile);
+        Ok(())
+    }
+}
+
+fn credentials_status(args: &SyncCredentialsStatusArgs) -> Result<()> {
+    let configured = load_credentials(&args.profile)?.is_some();
+    if args.json {
+        print_json(&serde_json::json!({ "profile": args.profile, "configured": configured }))
+    } else {
+        println!(
+            "{}: {}",
+            args.profile,
+            if configured {
+                "configured"
+            } else {
+                "not configured"
+            }
+        );
+        Ok(())
+    }
+}
+
+fn credentials_delete(args: &SyncCredentialsDeleteArgs) -> Result<()> {
+    match credential_entry(&args.profile)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => {}
+        Err(error) => return Err(error).context("Failed to delete keychain profile"),
+    }
+    if args.json {
+        print_json(&serde_json::json!({ "profile": args.profile, "configured": false }))
+    } else {
+        println!("credentials deleted from OS keychain: {}", args.profile);
+        Ok(())
     }
 }
 
@@ -51,12 +151,19 @@ fn sync_init(args: &SyncInitArgs) -> Result<()> {
         cloud::settings_path().display()
     );
     let remote = normalize_remote(&args.remote)?;
-    let backend = backend_for_remote(&remote)?;
     let key_file = args
         .key_file
         .clone()
         .unwrap_or_else(|| workspace::home_dir().join("cloud.key"));
-    cloud::create_library_key(&key_file)?;
+    let settings = CloudSettings {
+        remote,
+        key_file,
+        credential_profile: args.credential_profile.clone(),
+        s3_region: args.s3_region.clone(),
+        s3_endpoint: args.s3_endpoint.clone(),
+    };
+    let backend = backend_for_settings(&settings)?;
+    cloud::create_library_key(&settings.key_file)?;
     let recipient_key = recipient_key_path(None);
     if !recipient_key.exists() {
         cloud::create_recipient_key(&recipient_key)?;
@@ -66,7 +173,6 @@ fn sync_init(args: &SyncInitArgs) -> Result<()> {
         &device_id()?,
         &cloud::recipient_public_key(&cloud::load_recipient_key(&recipient_key)?),
     )?;
-    let settings = CloudSettings { remote, key_file };
     cloud::save_settings(&settings)?;
     if args.json {
         print_json(&settings)
@@ -83,7 +189,7 @@ fn sync_now(args: &SyncRemoteArgs) -> Result<()> {
     if let Some(key_file) = args.key_file.as_deref() {
         settings.key_file = key_file.to_path_buf();
     }
-    let backend = backend_for_remote(&settings.remote)?;
+    let backend = backend_for_settings(&settings)?;
     let key = cloud::load_library_key(&settings.key_file)?;
     let mut conn = archive::open()?;
     let attached = load_attached_sessions()?;
@@ -130,7 +236,7 @@ fn sync_status(args: &SyncRemoteArgs) -> Result<()> {
     if let Some(key_file) = args.key_file.as_deref() {
         settings.key_file = key_file.to_path_buf();
     }
-    let backend = backend_for_remote(&settings.remote)?;
+    let backend = backend_for_settings(&settings)?;
     let key = cloud::load_library_key(&settings.key_file)?;
     let conn = archive::open()?;
     let report = cloud::sync_status(&conn, backend.as_ref(), &key)?;
@@ -157,7 +263,7 @@ fn sync_gc(args: &SyncGcArgs) -> Result<()> {
     if let Some(key_file) = args.key_file.as_deref() {
         settings.key_file = key_file.to_path_buf();
     }
-    let backend = backend_for_remote(&settings.remote)?;
+    let backend = backend_for_settings(&settings)?;
     let key = cloud::load_library_key(&settings.key_file)?;
     let report = cloud::garbage_collect(
         backend.as_ref(),
@@ -194,6 +300,9 @@ fn resolve_share_settings(
     let mut settings = cloud::load_settings()?.unwrap_or(CloudSettings {
         remote: String::new(),
         key_file: PathBuf::new(),
+        credential_profile: None,
+        s3_region: None,
+        s3_endpoint: None,
     });
     if let Some(remote) = remote_override {
         settings.remote = remote.to_string();
@@ -207,7 +316,7 @@ fn share_register(args: &ShareRegisterArgs) -> Result<()> {
         args.remote.as_deref(),
         "fresh home requires --remote when registering a device",
     )?;
-    let backend = backend_for_remote(&settings.remote)?;
+    let backend = backend_for_settings(&settings)?;
     let path = recipient_key_path(args.key_file.as_deref());
     let secret = if path.exists() {
         cloud::load_recipient_key(&path)?
@@ -229,7 +338,7 @@ fn share_register(args: &ShareRegisterArgs) -> Result<()> {
 
 fn share_create(args: &ShareCreateArgs) -> Result<()> {
     let settings = load_settings(None)?;
-    let backend = backend_for_remote(&settings.remote)?;
+    let backend = backend_for_settings(&settings)?;
     let library_key = cloud::load_library_key(&settings.key_file)?;
     let scope = parse_scope(&args.scope)?;
     let recipient = cloud::load_public_key(backend.as_ref(), &args.to)?;
@@ -251,7 +360,7 @@ fn share_attach(args: &ShareAttachArgs) -> Result<()> {
         args.remote.as_deref(),
         "fresh home requires --remote when attaching a capability",
     )?;
-    let backend = backend_for_remote(&settings.remote)?;
+    let backend = backend_for_settings(&settings)?;
     let capability = cloud::read_capability(backend.as_ref(), &args.capability_id)?
         .with_context(|| format!("capability `{}` is unavailable", args.capability_id))?;
     let recipient_path = recipient_key_path(args.key_file.as_deref());
@@ -320,7 +429,15 @@ fn share_revoke(args: &ShareRevokeArgs) -> Result<()> {
             .context("cloud sync is not initialized and no attachment record exists")?
             .remote
     };
-    let backend = backend_for_remote(&remote)?;
+    let mut settings = cloud::load_settings()?.unwrap_or(CloudSettings {
+        remote: String::new(),
+        key_file: PathBuf::new(),
+        credential_profile: None,
+        s3_region: None,
+        s3_endpoint: None,
+    });
+    settings.remote = remote;
+    let backend = backend_for_settings(&settings)?;
     cloud::revoke_capability(backend.as_ref(), &args.capability_id)?;
     let _ = std::fs::remove_file(attached_state_path(&args.capability_id));
     if args.json {
@@ -467,7 +584,21 @@ fn normalize_remote(remote: &str) -> Result<String> {
     Ok(remote.to_string())
 }
 
-fn backend_for_remote(remote: &str) -> Result<Box<dyn CloudBackend>> {
+fn backend_for_settings(settings: &CloudSettings) -> Result<Box<dyn CloudBackend>> {
+    backend_for_remote(
+        &settings.remote,
+        settings.credential_profile.as_deref(),
+        settings.s3_region.as_deref(),
+        settings.s3_endpoint.as_deref(),
+    )
+}
+
+fn backend_for_remote(
+    remote: &str,
+    credential_profile: Option<&str>,
+    region_override: Option<&str>,
+    endpoint_override: Option<&str>,
+) -> Result<Box<dyn CloudBackend>> {
     if let Some(path) = remote.strip_prefix("file://") {
         ensure!(!path.is_empty(), "file:// remote requires a path");
         return Ok(Box::new(LocalDirBackend::new(PathBuf::from(path))));
@@ -478,16 +609,37 @@ fn backend_for_remote(remote: &str) -> Result<Box<dyn CloudBackend>> {
             None => (rest, ""),
         };
         ensure!(!bucket.is_empty(), "s3:// remote requires a bucket");
-        let region = env::var("SIVTR_S3_REGION")
-            .or_else(|_| env::var("AWS_REGION"))
-            .unwrap_or_else(|_| "auto".to_string());
-        let mut builder = AmazonS3Builder::from_env()
-            .with_bucket_name(bucket)
-            .with_region(region);
-        if let Ok(endpoint) =
-            env::var("SIVTR_S3_ENDPOINT").or_else(|_| env::var("AWS_ENDPOINT_URL"))
+        let region = region_override
+            .map(str::to_string)
+            .or_else(|| env::var("SIVTR_S3_REGION").ok())
+            .or_else(|| env::var("AWS_REGION").ok())
+            .unwrap_or_else(|| "auto".to_string());
+        let mut builder = if credential_profile.is_some() {
+            AmazonS3Builder::new()
+        } else {
+            AmazonS3Builder::from_env()
+        }
+        .with_bucket_name(bucket)
+        .with_region(region);
+        if let Some(profile) = credential_profile {
+            let credentials = load_credentials(profile)?.with_context(|| {
+                format!("credential profile `{profile}` is not configured; run `sivtr sync credentials set`")
+            })?;
+            builder = builder
+                .with_access_key_id(credentials.access_key_id)
+                .with_secret_access_key(credentials.secret_access_key);
+            if let Some(token) = credentials.session_token {
+                builder = builder.with_token(token);
+            }
+        }
+        if let Some(endpoint) = endpoint_override
+            .map(str::to_string)
+            .or_else(|| env::var("SIVTR_S3_ENDPOINT").ok())
+            .or_else(|| env::var("AWS_ENDPOINT_URL").ok())
         {
-            builder = builder.with_endpoint(endpoint).with_allow_http(true);
+            builder = builder
+                .with_config(AmazonS3ConfigKey::S3Endpoint, endpoint)
+                .with_allow_http(true);
         }
         let store = builder
             .build()
@@ -588,6 +740,6 @@ mod tests {
 
     #[test]
     fn rejects_unknown_backend() {
-        assert!(backend_for_remote("gs://bucket").is_err());
+        assert!(backend_for_remote("gs://bucket", None, None, None).is_err());
     }
 }

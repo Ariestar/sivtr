@@ -18,6 +18,57 @@ pub enum SyncAction {
     Status(SyncRemoteArgs),
     /// Remove unreferenced encrypted objects from the remote
     Gc(SyncGcArgs),
+    /// Manage S3 credentials in the OS keychain
+    Credentials(SyncCredentialsCommand),
+}
+
+#[derive(Args, Debug)]
+pub struct SyncCredentialsCommand {
+    #[command(subcommand)]
+    pub action: SyncCredentialsAction,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SyncCredentialsAction {
+    /// Store credentials from a JSON file
+    Set(SyncCredentialsSetArgs),
+    /// Report whether a profile is configured, without revealing secrets
+    Status(SyncCredentialsStatusArgs),
+    /// Delete a stored profile
+    Delete(SyncCredentialsDeleteArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct SyncCredentialsSetArgs {
+    /// Profile name used by cloud.toml credential_profile
+    #[arg(long, default_value = "default")]
+    pub profile: String,
+
+    /// JSON file containing access_key_id, secret_access_key, and optional session_token
+    #[arg(long)]
+    pub from_file: PathBuf,
+
+    /// Emit the complete machine-readable report
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SyncCredentialsStatusArgs {
+    #[arg(long, default_value = "default")]
+    pub profile: String,
+
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SyncCredentialsDeleteArgs {
+    #[arg(long, default_value = "default")]
+    pub profile: String,
+
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -47,6 +98,18 @@ pub struct SyncInitArgs {
     /// Library key path; defaults to <SIVTR_HOME>/cloud.key
     #[arg(long)]
     pub key_file: Option<PathBuf>,
+
+    /// Keychain profile for S3 credentials
+    #[arg(long)]
+    pub credential_profile: Option<String>,
+
+    /// S3 region override
+    #[arg(long)]
+    pub s3_region: Option<String>,
+
+    /// S3-compatible endpoint override
+    #[arg(long)]
+    pub s3_endpoint: Option<String>,
 
     /// Emit the complete machine-readable report
     #[arg(long)]

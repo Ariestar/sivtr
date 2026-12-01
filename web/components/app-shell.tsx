@@ -25,6 +25,7 @@ import { Button } from "@/components/ui/button";
 import { IconButton } from "@/components/ui/icon-button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn, fetchJson } from "@/lib/utils";
+import type { CloudStatus } from "@/lib/types";
 
 const nav = [
   { href: "/", label: "Overview", icon: LayoutDashboard },
@@ -55,9 +56,9 @@ export function AppShell({
   useEffect(() => {
     document.cookie = `sivtr_sidebar_collapsed=${collapsed}; path=/; max-age=31536000; samesite=lax`;
   }, [collapsed]);
-  const cloud = useQuery<{ cloudStatus: { generation: number; remote: string | null } | null }>({
+  const cloud = useQuery<{ cloudStatus: CloudStatus | null }>({
     queryKey: ["cloud"],
-    queryFn: () => fetchJson<{ cloudStatus: { generation: number; remote: string | null } | null }>("/api/cloud"),
+    queryFn: () => fetchJson<{ cloudStatus: CloudStatus | null }>("/api/cloud"),
     staleTime: 60_000,
   });
   const sync = useMutation({
@@ -69,9 +70,22 @@ export function AppShell({
     },
     onError: () => toast.error("Sync failed"),
   });
-  const remote = cloud.data?.cloudStatus?.remote;
-  const remoteLeaf = remote ? remote.split("/").filter(Boolean).slice(-1)[0] : "local";
-  const generation = cloud.data?.cloudStatus?.generation ?? "—";
+  const status = cloud.data?.cloudStatus;
+  const remote = status?.remote;
+  const generation = status?.generation ?? "—";
+  const localOnly = status?.missing.length ?? 0;
+  const cloudOnly = status ? Math.max(0, status.remoteSessions - Math.max(0, status.localSessions - localOnly)) : 0;
+  const pending = status ? status.changed.length + localOnly + cloudOnly : 0;
+  const cloudLabel = cloud.isLoading
+    ? "checking cloud"
+    : cloud.isError
+      ? "cloud unavailable"
+      : !status
+        ? "local only"
+        : pending > 0
+          ? `${pending} pending`
+          : "in sync";
+  const cloudTone = status ? (pending > 0 ? "text-warn" : "text-verified") : "text-muted";
 
   return (
     <div className={cn("h-screen overflow-hidden md:grid", collapsed ? "md:grid-cols-[56px_1fr]" : "md:grid-cols-[208px_1fr]")}>
@@ -142,12 +156,12 @@ export function AppShell({
             <h1 className="text-sm font-semibold text-ink">{titleFor(pathname)}</h1>
             <Tooltip>
               <TooltipTrigger asChild>
-                <span className="flex min-w-0 items-center gap-1 truncate font-mono text-[10px] text-muted">
-                  {remote ? <Cloud className="h-3 w-3 shrink-0 text-verified" /> : <HardDrive className="h-3 w-3 shrink-0" />}
-                  <span className="truncate">{remoteLeaf}</span>
-                </span>
+                <Link href="/cloud" className="flex min-w-0 items-center gap-1 truncate font-mono text-[10px] text-muted hover:text-ink">
+                  {status || cloud.isLoading || cloud.isError ? <Cloud className={`h-3 w-3 shrink-0 ${cloudTone}`} /> : <HardDrive className="h-3 w-3 shrink-0" />}
+                  <span className="truncate">{cloudLabel}</span>
+                </Link>
               </TooltipTrigger>
-              <TooltipContent>{remote ?? "Local archive"}</TooltipContent>
+              <TooltipContent>{remote ?? cloudLabel}</TooltipContent>
             </Tooltip>
             <div className="ml-auto flex items-center gap-1">
               <ThemeToggle />

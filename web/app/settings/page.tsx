@@ -1,36 +1,303 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
-import { Cloud, Database, KeyRound, Layers3, Trash2 } from "lucide-react";
-import { fetchJson } from "@/lib/utils";
-import type { CloudStatus } from "@/lib/types";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import Link from "next/link";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
+import { Cloud, Database, FileStack, FolderGit2, HardDrive, KeyRound, Layers3, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Skeleton } from "@/components/ui/skeleton";
+import { fetchJson, formatBytes } from "@/lib/utils";
+import type { AppConfig } from "@/lib/app-config";
+import type { CloudStatus, LibraryStats } from "@/lib/types";
+
+type SystemInfo = {
+  home: string;
+  archiveDb: string;
+  archiveBytes: number;
+  configPath: string;
+  cloudConfigPath: string;
+  hasConfig: boolean;
+  hasCloud: boolean;
+  s3: {
+    region: string | null;
+    endpoint: string | null;
+    hasAccessKey: boolean;
+    hasSecretKey: boolean;
+    hasSessionToken: boolean;
+  };
+  cloudSettings: {
+    credentialProfile: string | null;
+    s3Region: string | null;
+    s3Endpoint: string | null;
+  };
+  stats: LibraryStats;
+};
+
+type StorageInfo = {
+  storage: {
+    total_bytes: number;
+    reclaimable_bytes: number;
+    archive: { database_bytes: number; reclaimable_bytes: number };
+    cache: { legacy_bytes: number; bm25_bytes: number; listing_bytes: number };
+  };
+};
+
+const defaults: AppConfig = {
+  editor: { command: "" },
+  sync: { maxAgeSecs: 15 },
+  hotkey: { chord: "alt+y" },
+  theme: { mode: "auto" },
+  mcp: { idleExitSecs: 60 },
+  embedding: { endpoint: "", model: "text-embedding-3-small", apiKeyEnv: "OPENAI_API_KEY", batchSize: 64 },
+  ptyProxy: { enabled: true },
+};
+
+function Detail({ Icon, label, value }: { Icon: typeof Cloud; label: string; value: string }) {
+  return (
+    <div className="grid grid-cols-[24px_88px_minmax(0,1fr)] items-start gap-2 px-3 py-2.5">
+      <Icon className="mt-0.5 h-3.5 w-3.5 text-muted" aria-hidden="true" />
+      <span className="font-mono text-[9px] uppercase tracking-[0.08em] text-muted">{label}</span>
+      <span className="break-all font-mono text-[10px] text-ink">{value}</span>
+    </div>
+  );
+}
+
+function Field({ label, children }: { label: string; children: ReactNode }) {
+  return <label className="grid grid-cols-[120px_minmax(0,1fr)] items-center gap-2 px-3 py-2"><span className="font-mono text-[9px] uppercase tracking-[0.08em] text-muted">{label}</span>{children}</label>;
+}
 
 export default function SettingsPage() {
-  const { data, isLoading, isError } = useQuery<{ cloudStatus: CloudStatus | null }>({
+  const queryClient = useQueryClient();
+  const configQuery = useQuery<{ config: AppConfig }>({
+    queryKey: ["config"],
+    queryFn: () => fetchJson<{ config: AppConfig }>("/api/config"),
+  });
+  const system = useQuery<SystemInfo>({
+    queryKey: ["system"],
+    queryFn: () => fetchJson<SystemInfo>("/api/system"),
+    staleTime: 30_000,
+  });
+  const storage = useQuery<StorageInfo>({
+    queryKey: ["storage"],
+    queryFn: () => fetchJson<StorageInfo>("/api/storage"),
+    staleTime: 30_000,
+  });
+  const cloud = useQuery<{ cloudStatus: CloudStatus | null }>({
     queryKey: ["cloud"],
     queryFn: () => fetchJson<{ cloudStatus: CloudStatus | null }>("/api/cloud"),
+    staleTime: 60_000,
   });
-  const remote = isLoading ? "Loading…" : isError ? "Unavailable" : data?.cloudStatus?.remote ?? "Not configured";
-  const rows = [
-    { Icon: Cloud, label: "Remote", value: remote },
-    { Icon: KeyRound, label: "Key", value: "managed" },
-    { Icon: Database, label: "Decrypt", value: "server" },
-    { Icon: Layers3, label: "Capture", value: "cli + archive" },
-    { Icon: Trash2, label: "Legacy", value: "removed" },
-  ];
+  const [form, setForm] = useState<AppConfig>(defaults);
+  const formRef = useRef(form);
+  formRef.current = form;
+  const loadedConfig = useRef<AppConfig | null>(null);
+  const [credentialForm, setCredentialForm] = useState({ profile: "default", accessKeyId: "", secretAccessKey: "", sessionToken: "" });
+  useEffect(() => {
+    const incoming = configQuery.data?.config;
+    if (!incoming) return;
+    const loaded = loadedConfig.current;
+    const edited = loaded
+      ? JSON.stringify(formRef.current) !== JSON.stringify(loaded)
+      : JSON.stringify(formRef.current) !== JSON.stringify(defaults);
+    if (!edited) {
+      setForm(incoming);
+      loadedConfig.current = incoming;
+    }
+  }, [configQuery.data]);
+  const dirty = configQuery.data ? JSON.stringify(form) !== JSON.stringify(configQuery.data.config) : false;
+  const selectedProfile = credentialForm.profile.trim() || "default";
+  const credentials = useQuery<{ profile: string; configured: boolean }>({
+    queryKey: ["cloud-credentials", selectedProfile],
+    queryFn: () => fetchJson<{ profile: string; configured: boolean }>(`/api/cloud/credentials?profile=${encodeURIComponent(selectedProfile)}`),
+  });
+  const effectiveProfile = system.data?.cloudSettings.credentialProfile ?? null;
+  const effectiveCredentials = useQuery<{ profile: string; configured: boolean }>({
+    queryKey: ["cloud-credentials", effectiveProfile ?? "none"],
+    queryFn: () => effectiveProfile
+      ? fetchJson<{ profile: string; configured: boolean }>(`/api/cloud/credentials?profile=${encodeURIComponent(effectiveProfile)}`)
+      : Promise.resolve({ profile: "none", configured: false }),
+    enabled: Boolean(effectiveProfile),
+  });
+  const status = cloud.data?.cloudStatus ?? null;
+  const remote = status?.remote ?? "";
+  const s3Remote = remote.startsWith("s3://");
+  const s3Parts = s3Remote ? remote.slice(5).split("/") : [];
+  const bucket = s3Parts[0] ?? "";
+  const prefix = s3Parts.slice(1).join("/");
+  const credentialSource = s3Remote
+    ? effectiveProfile
+      ? effectiveCredentials.isLoading ? "checking…" : effectiveCredentials.data?.configured ? "OS keychain" : "profile missing"
+      : system.data?.s3.hasAccessKey && system.data?.s3.hasSecretKey ? "environment" : "not configured"
+    : "not required";
+
+  const save = useMutation({
+    mutationFn: (submitted: AppConfig) => fetchJson<{ config: AppConfig }>("/api/config", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ config: submitted }),
+    }),
+    onSuccess: (data, submitted) => {
+      loadedConfig.current = data.config;
+      if (JSON.stringify(formRef.current) === JSON.stringify(submitted)) setForm(data.config);
+      toast.success("Settings saved");
+      queryClient.invalidateQueries({ queryKey: ["config"] });
+    },
+    onError: (error) => toast.error(error instanceof Error ? error.message : "Save failed"),
+  });
+  const sync = useMutation({
+    mutationFn: () => fetchJson<Record<string, unknown>>("/api/sync", { method: "POST" }),
+    onSuccess: () => {
+      toast.success("Sync complete");
+      queryClient.invalidateQueries({ queryKey: ["cloud"] });
+      queryClient.invalidateQueries({ queryKey: ["system"] });
+      queryClient.invalidateQueries({ queryKey: ["storage"] });
+    },
+    onError: (error) => toast.error(error instanceof Error ? error.message : "Sync failed"),
+  });
+  const saveCredentials = useMutation({
+    mutationFn: (submitted: typeof credentialForm) => fetchJson<{ profile: string; configured: boolean }>("/api/cloud/credentials", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(submitted),
+    }),
+    onSuccess: (_data, submitted) => {
+      toast.success("S3 credentials stored in the OS keychain");
+      setCredentialForm((current) =>
+        current.profile === submitted.profile
+          && current.accessKeyId === submitted.accessKeyId
+          && current.secretAccessKey === submitted.secretAccessKey
+          && current.sessionToken === submitted.sessionToken
+          ? { ...current, accessKeyId: "", secretAccessKey: "", sessionToken: "" }
+          : current,
+      );
+      queryClient.invalidateQueries({ queryKey: ["cloud-credentials"] });
+    },
+    onError: (error) => toast.error(error instanceof Error ? error.message : "Could not save credentials"),
+  });
+  const deleteCredentials = useMutation({
+    mutationFn: () => fetchJson<{ profile: string; configured: boolean }>("/api/cloud/credentials", {
+      method: "DELETE",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ profile: credentialForm.profile }),
+    }),
+    onSuccess: () => {
+      toast.success("S3 credentials removed");
+      queryClient.invalidateQueries({ queryKey: ["cloud-credentials"] });
+    },
+    onError: (error) => toast.error(error instanceof Error ? error.message : "Could not delete credentials"),
+  });
+  const storageAction = useMutation({
+    mutationFn: (action: "vacuum" | "prune-cache") => fetchJson<{ output: string }>("/api/storage", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action }),
+    }),
+    onSuccess: () => {
+      toast.success("Storage action complete");
+      queryClient.invalidateQueries({ queryKey: ["system"] });
+      queryClient.invalidateQueries({ queryKey: ["storage"] });
+    },
+    onError: (error) => toast.error(error instanceof Error ? error.message : "Storage action failed"),
+  });
+
+  const update = <K extends keyof AppConfig>(section: K, value: AppConfig[K]) => setForm((current) => ({ ...current, [section]: value }));
+  const numberFromInput = (raw: string, fallback: number, minimum = 0) => {
+    if (!raw.trim()) return fallback;
+    const value = Number(raw);
+    return Number.isSafeInteger(value) && value >= minimum ? value : fallback;
+  };
 
   return (
-    <div className="max-w-3xl border border-rule bg-card">
-      <div className="flex h-11 items-center border-b border-rule px-3"><Layers3 className="h-4 w-4 text-muted" /></div>
-      <div className="divide-y divide-rule">
-        {rows.map(({ Icon, label, value }) => (
-          <div key={label} className="grid grid-cols-[28px_72px_minmax(0,1fr)] items-center gap-2 px-3 py-2.5 sm:grid-cols-[28px_120px_minmax(0,1fr)]">
-            <Icon className="h-3.5 w-3.5 text-muted" />
-            <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">{label}</span>
-            <span className="break-all font-mono text-[11px] text-ink">{value}</span>
-          </div>
-        ))}
+    <div className="max-w-4xl space-y-3">
+      <div className="flex items-center justify-between">
+        <span className="font-mono text-[10px] text-muted">{configQuery.isError && !configQuery.data ? "Configuration could not load" : configQuery.isLoading ? "Loading configuration…" : dirty ? "Unsaved changes" : "Configuration loaded"}</span>
+        <div className="flex items-center gap-2">
+          {configQuery.isError && !configQuery.data ? <Button size="sm" variant="outline" onClick={() => void configQuery.refetch()}>Retry</Button> : null}
+          <Button size="sm" variant="primary" disabled={!dirty || save.isPending} onClick={() => save.mutate(form)}>{save.isPending ? "Saving…" : "Save settings"}</Button>
+        </div>
       </div>
+
+      <section className="border border-rule bg-card">
+        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><Cloud className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Cloud</h2></div>
+        <div className="divide-y divide-rule">
+          <Detail Icon={Cloud} label="Remote" value={cloud.isLoading ? "checking…" : cloud.isError ? "unavailable" : status?.remote ?? "not configured"} />
+          <Detail Icon={Layers3} label="Generation" value={status ? `#${status.generation}` : "—"} />
+          <Detail Icon={KeyRound} label="Device" value={status?.deviceId ?? "—"} />
+          <Detail Icon={Database} label="Config" value={system.data?.cloudConfigPath ?? "—"} />
+        </div>
+        <div className="flex gap-2 border-t border-rule p-3">
+          <Button size="sm" variant="outline" disabled={sync.isPending || !status} onClick={() => sync.mutate()}><RefreshCw className={`h-3.5 w-3.5 ${sync.isPending ? "animate-spin" : ""}`} /> Sync now</Button>
+          <Button size="sm" variant="outline" asChild><Link href="/cloud">Open cloud</Link></Button>
+        </div>
+      </section>
+
+      <section className="border border-rule bg-card">
+        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><Cloud className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Storage backend</h2></div>
+        <div className="divide-y divide-rule">
+          <Detail Icon={Cloud} label="Backend" value={s3Remote ? "S3-compatible" : remote ? "Local folder" : "not configured"} />
+          <Detail Icon={Layers3} label="Bucket" value={s3Remote ? bucket : "—"} />
+          <Detail Icon={FolderGit2} label="Prefix" value={s3Remote ? (prefix || "—") : "—"} />
+          <Detail Icon={Cloud} label="Region" value={s3Remote ? (system.data?.s3.region ?? "auto") : "not required"} />
+          <Detail Icon={Cloud} label="Endpoint" value={s3Remote ? (system.data?.s3.endpoint ?? "AWS default") : "not required"} />
+          <Detail Icon={KeyRound} label="Credentials" value={credentialSource} />
+        </div>
+        {s3Remote ? <p className="border-t border-rule px-3 py-2 font-mono text-[10px] text-muted">Credentials are read from the OS keychain or the server environment. Secrets are never returned to this page.</p> : null}
+      </section>
+
+      <section className="border border-rule bg-card">
+        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><KeyRound className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">S3 credentials</h2></div>
+        <Field label="Profile"><Input value={credentialForm.profile} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, profile: event.target.value })} className="h-8 w-40 text-xs" /></Field>
+        <Field label="Access key"><Input value={credentialForm.accessKeyId} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, accessKeyId: event.target.value })} autoComplete="off" className="h-8 text-xs" /></Field>
+        <Field label="Secret key"><Input type="password" value={credentialForm.secretAccessKey} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, secretAccessKey: event.target.value })} autoComplete="new-password" className="h-8 text-xs" /></Field>
+        <Field label="Session token"><Input value={credentialForm.sessionToken} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, sessionToken: event.target.value })} autoComplete="off" placeholder="optional" className="h-8 text-xs" /></Field>
+        <div className="flex items-center gap-2 border-t border-rule p-3">
+          <Button size="sm" variant="outline" disabled={saveCredentials.isPending || !credentialForm.accessKeyId.trim() || !credentialForm.secretAccessKey.trim()} onClick={() => saveCredentials.mutate(credentialForm)}>{saveCredentials.isPending ? "Saving…" : "Save credentials"}</Button>
+          <Button size="sm" variant="outline" disabled={deleteCredentials.isPending || !credentials.data?.configured} onClick={() => deleteCredentials.mutate()}><Trash2 className="h-3.5 w-3.5" /> Remove</Button>
+          <span className="font-mono text-[10px] text-muted">{credentials.data?.configured ? "configured in OS keychain" : "not configured"}</span>
+        </div>
+      </section>
+
+      <section className="border border-rule bg-card">
+        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><Layers3 className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Capture & sync</h2></div>
+        <Field label="Capture"><input type="checkbox" checked={form.ptyProxy.enabled} onChange={(event) => update("ptyProxy", { enabled: event.target.checked })} className="h-4 w-4 accent-current" /></Field>
+        <Field label="Max age"><Input type="number" min={0} value={form.sync.maxAgeSecs} onChange={(event) => update("sync", { maxAgeSecs: numberFromInput(event.target.value, defaults.sync.maxAgeSecs) })} className="h-8 w-28" /></Field>
+      </section>
+
+      <section className="border border-rule bg-card">
+        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><HardDrive className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Editor & hotkey</h2></div>
+        <Field label="Editor"><Input value={form.editor.command} onChange={(event) => update("editor", { command: event.target.value })} placeholder="auto-detect" className="h-8 text-xs" /></Field>
+        <Field label="Hotkey"><Input value={form.hotkey.chord} onChange={(event) => update("hotkey", { chord: event.target.value })} className="h-8 w-48 text-xs" /></Field>
+        <Field label="TUI theme"><select value={form.theme.mode} onChange={(event) => update("theme", { mode: event.target.value as AppConfig["theme"]["mode"] })} className="h-8 w-32 rounded-md border border-rule bg-card px-2 font-mono text-xs"><option value="auto">auto</option><option value="dark">dark</option><option value="light">light</option></select></Field>
+      </section>
+
+      <section className="border border-rule bg-card">
+        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><KeyRound className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">MCP & embedding</h2></div>
+        <Field label="MCP idle"><Input type="number" min={0} value={form.mcp.idleExitSecs} onChange={(event) => update("mcp", { idleExitSecs: numberFromInput(event.target.value, defaults.mcp.idleExitSecs) })} className="h-8 w-28" /></Field>
+        <Field label="Endpoint"><Input value={form.embedding.endpoint} onChange={(event) => update("embedding", { ...form.embedding, endpoint: event.target.value })} placeholder="OpenAI-compatible /embeddings endpoint" className="h-8 text-xs" /></Field>
+        <Field label="Model"><Input value={form.embedding.model} onChange={(event) => update("embedding", { ...form.embedding, model: event.target.value })} className="h-8 text-xs" /></Field>
+        <Field label="Key env"><Input value={form.embedding.apiKeyEnv} onChange={(event) => update("embedding", { ...form.embedding, apiKeyEnv: event.target.value })} className="h-8 text-xs" /></Field>
+        <Field label="Batch"><Input type="number" min={1} value={form.embedding.batchSize} onChange={(event) => update("embedding", { ...form.embedding, batchSize: numberFromInput(event.target.value, defaults.embedding.batchSize, 1) })} className="h-8 w-28" /></Field>
+      </section>
+
+      <section className="border border-rule bg-card">
+        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><Database className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Storage & diagnostics</h2></div>
+        {system.isLoading ? <div className="space-y-2 p-3"><Skeleton className="h-3 w-full" /><Skeleton className="h-3 w-full" /></div> : (
+          <div className="divide-y divide-rule">
+            <Detail Icon={Database} label="Archive" value={system.data?.archiveDb ?? "—"} />
+            <Detail Icon={HardDrive} label="Size" value={system.data ? formatBytes(system.data.archiveBytes) : "—"} />
+            <Detail Icon={FileStack} label="Records" value={system.data ? String(system.data.stats.records) : "—"} />
+            <Detail Icon={FolderGit2} label="Workspaces" value={system.data ? String(system.data.stats.workspaces) : "—"} />
+            <Detail Icon={ShieldCheck} label="Reclaimable" value={storage.data ? formatBytes(storage.data.storage.reclaimable_bytes) : "—"} />
+          </div>
+        )}
+        <div className="flex flex-wrap gap-2 border-t border-rule p-3">
+          <Button size="sm" variant="outline" disabled={storageAction.isPending} onClick={() => { if (window.confirm("Vacuum the archive database?")) storageAction.mutate("vacuum"); }}>Vacuum archive</Button>
+          <Button size="sm" variant="outline" disabled={storageAction.isPending} onClick={() => { if (window.confirm("Delete legacy and BM25 cache files?")) storageAction.mutate("prune-cache"); }}><Trash2 className="h-3.5 w-3.5" /> Prune caches</Button>
+          <span className="self-center font-mono text-[10px] text-muted">{system.data?.home ?? ""}</span>
+        </div>
+      </section>
     </div>
   );
 }

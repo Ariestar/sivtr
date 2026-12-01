@@ -69,6 +69,7 @@ export type Capability = {
   createdAt: string;
   expiresAt: string | null;
   status: "active" | "expiring" | "revoked";
+  direction?: "incoming" | "outgoing";
 };
 
 export type ProviderStat = {
@@ -109,6 +110,8 @@ export type CloudStatus = {
   missing: string[];
   changed: string[];
   remote: string | null;
+  deviceId: string | null;
+  createdAt: string | null;
 };
 
 export type CloudEnrichment = {
