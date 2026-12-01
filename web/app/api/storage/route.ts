@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { mutationRejection, readJsonObject } from "@/lib/api-request";
 import { storageAction, storageStatus } from "@/lib/sivtr";
 
 export async function GET() {
@@ -10,13 +11,10 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json({ error: "Expected JSON" }, { status: 400 });
-  }
-  const action = body && typeof body === "object" ? (body as { action?: unknown }).action : null;
+  const rejection = mutationRejection(request);
+  if (rejection) return rejection;
+  const body = await readJsonObject(request);
+  const action = body?.action;
   if (action !== "vacuum" && action !== "prune-cache") {
     return NextResponse.json({ error: "Unsupported storage action" }, { status: 400 });
   }

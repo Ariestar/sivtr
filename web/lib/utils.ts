@@ -25,7 +25,7 @@ const compactNumber = new Intl.NumberFormat("en", { notation: "compact", maximum
 export function workspaceLabel(value: string) {
   const parts = value.replace(/\\/g, "/").split("/").filter(Boolean);
   if (parts.length === 0) return value || "—";
-  return parts.slice(-2).join("/");
+  return parts.join("/");
 }
 
 export function tokenLabel(total: number) {

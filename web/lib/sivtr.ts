@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { readdir, readFile, writeFile } from "node:fs/promises";
+import { readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -365,11 +365,17 @@ function targetText(target: unknown): string {
 }
 
 const PART_TEXT_LIMIT = 16_384;
+const RECORD_TEXT_BUDGET = 64 * 1024;
+const TITLE_LIMIT = 512;
+const TRUNCATION_MARKER = "\n\n[truncated in web view]";
 
-function clipPartText(value: string) {
-  return value.length > PART_TEXT_LIMIT
-    ? `${value.slice(0, PART_TEXT_LIMIT)}\n\n[truncated in web view]`
-    : value;
+function takeText(value: string, limit: number) {
+  if (value.length <= limit) return { text: value, used: value.length };
+  return { text: `${value.slice(0, limit)}${TRUNCATION_MARKER}`, used: limit };
+}
+
+function clipTitle(value: string) {
+  return takeText(value, TITLE_LIMIT).text;
 }
 
 function decodeSessionRecord(
@@ -380,26 +386,57 @@ function decodeSessionRecord(
 ): SessionRecord {
   try {
     const record = decode(new Uint8Array(blob)) as DecodedRecord;
-    const parts = (record.parts ?? []).map((part) => ({
-      seq: part.seq ?? 0,
-      at: displayTime(part.occurred_at ?? record.time?.started_at),
-      kind: part.kind === "message" ? "message" as const : "action" as const,
-      category: partCategory(part),
-      role: part.role ?? (part.kind === "message" ? "message" : part.actor ?? "agent"),
-      actor: part.actor ?? "—",
-      target: part.kind === "message" ? "message" : targetText(part.target),
-      title: part.title ?? "",
-      input: clipPartText(valueText(part.content ?? part.input)),
-      output: clipPartText(valueText(part.output)),
-      status: typeof part.status === "string" ? part.status : part.status ? JSON.stringify(part.status) : "—",
-      exitCode: part.exit_code ?? null,
-    } satisfies ConversationPart));
+    const sourceParts = record.parts ?? [];
+    const parts: ConversationPart[] = [];
+    let remaining = RECORD_TEXT_BUDGET;
+    let omitted = 0;
+    for (let index = 0; index < sourceParts.length; index += 1) {
+      if (remaining <= 0) {
+        omitted = sourceParts.length - index;
+        break;
+      }
+      const part = sourceParts[index];
+      const input = takeText(valueText(part.content ?? part.input), Math.min(PART_TEXT_LIMIT, remaining));
+      remaining -= input.used;
+      const output = takeText(valueText(part.output), Math.min(PART_TEXT_LIMIT, remaining));
+      remaining -= output.used;
+      parts.push({
+        seq: part.seq ?? 0,
+        at: displayTime(part.occurred_at ?? record.time?.started_at),
+        kind: part.kind === "message" ? "message" as const : "action" as const,
+        category: partCategory(part),
+        role: part.role ?? (part.kind === "message" ? "message" : part.actor ?? "agent"),
+        actor: part.actor ?? "—",
+        target: part.kind === "message" ? "message" : targetText(part.target),
+        title: part.title ?? "",
+        input: input.text,
+        output: output.text,
+        status: typeof part.status === "string" ? part.status : part.status ? JSON.stringify(part.status) : "—",
+        exitCode: part.exit_code ?? null,
+      } satisfies ConversationPart);
+    }
+    if (omitted > 0) {
+      parts.push({
+        seq: parts.length,
+        at: "",
+        kind: "action",
+        category: "tool-output",
+        role: "system",
+        actor: "system",
+        target: "web",
+        title: `${omitted} parts omitted in web view`,
+        input: TRUNCATION_MARKER.trim(),
+        output: "",
+        status: "done",
+        exitCode: null,
+      });
+    }
     const status = typeof record.status === "string" ? record.status : record.status?.outcome ?? "unknown";
     const exitCode = typeof record.status === "string" ? null : record.status?.exit_code ?? null;
     return {
       idx,
       workRef: record.work_ref ?? `${provider}/${sessionId}/${idx}`,
-      title: record.title || parts[0]?.title || `Record ${idx + 1}`,
+      title: clipTitle(record.title || parts[0]?.title || `Record ${idx + 1}`),
       at: displayTime(record.time?.started_at ?? record.time?.ended_at),
       outcome: status,
       exitCode,
@@ -423,14 +460,14 @@ export async function getSessionRecordPage(
   sessionId: string,
   offset: number,
   limit: number,
-): Promise<{ total: number; records: SessionRecord[] }> {
+): Promise<{ total: number; records: SessionRecord[] } | null> {
   const dbPath = join(sivtrHome(), "cache", "archive.db");
-  if (!existsSync(dbPath)) return { total: 0, records: [] };
+  if (!existsSync(dbPath)) return null;
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
     const session = db.prepare("SELECT id FROM sessions WHERE provider = ? AND session_id = ?")
       .get(provider, sessionId) as { id?: number } | undefined;
-    if (!session?.id) return { total: 0, records: [] };
+    if (!session?.id) return null;
     const total = Number((db.prepare("SELECT COUNT(*) AS n FROM records WHERE session_row = ?")
       .get(session.id) as { n: number }).n ?? 0);
     const rows = db.prepare(`
@@ -482,13 +519,26 @@ async function readOutgoingCapabilities(): Promise<Capability[]> {
 }
 
 async function writeOutgoingCapabilities(capabilities: Capability[]) {
-  await writeFile(outgoingCapabilitiesPath(), JSON.stringify(capabilities, null, 2), "utf8");
+  const path = outgoingCapabilitiesPath();
+  const temporary = `${path}.tmp`;
+  await writeFile(temporary, JSON.stringify(capabilities, null, 2), "utf8");
+  await rename(temporary, path);
+}
+
+let outgoingCapabilitiesQueue: Promise<unknown> = Promise.resolve();
+
+function updateOutgoingCapabilities<T>(operation: () => Promise<T>): Promise<T> {
+  const next = outgoingCapabilitiesQueue.then(operation, operation);
+  outgoingCapabilitiesQueue = next.catch(() => undefined);
+  return next;
 }
 
 async function recordOutgoingCapability(capability: Capability) {
-  const current = await readOutgoingCapabilities();
-  if (current.some((item) => item.id === capability.id)) return;
-  await writeOutgoingCapabilities([...current, { ...capability, direction: "outgoing" }]);
+  await updateOutgoingCapabilities(async () => {
+    const current = await readOutgoingCapabilities();
+    if (current.some((item) => item.id === capability.id)) return;
+    await writeOutgoingCapabilities([...current, { ...capability, direction: "outgoing" }]);
+  });
 }
 
 export async function getCapabilities(): Promise<Capability[]> {
@@ -524,25 +574,35 @@ export async function createCapability(scope: string, recipient: string) {
   const output = await runSivtr(["share", "create", "--scope", scope, "--to", recipient, "--json"]);
   const result = parseJson<{ capability_id?: string }>(output);
   if (result.capability_id) {
-    await recordOutgoingCapability({
-      id: result.capability_id,
-      scope,
-      recipient,
-      permission: "read",
-      createdAt: new Date().toISOString(),
-      expiresAt: null,
-      status: "active",
-      direction: "outgoing",
-    });
+    try {
+      await recordOutgoingCapability({
+        id: result.capability_id,
+        scope,
+        recipient,
+        permission: "read",
+        createdAt: new Date().toISOString(),
+        expiresAt: null,
+        status: "active",
+        direction: "outgoing",
+      });
+    } catch (error) {
+      console.error("Could not record outgoing capability", error);
+    }
   }
   return result;
 }
 
 export async function revokeCapability(id: string) {
   await runSivtr(["share", "revoke", id, "--json"]);
-  const outgoing = await readOutgoingCapabilities();
-  if (outgoing.some((capability) => capability.id === id)) {
-    await writeOutgoingCapabilities(outgoing.filter((capability) => capability.id !== id));
+  try {
+    await updateOutgoingCapabilities(async () => {
+      const outgoing = await readOutgoingCapabilities();
+      if (outgoing.some((capability) => capability.id === id)) {
+        await writeOutgoingCapabilities(outgoing.filter((capability) => capability.id !== id));
+      }
+    });
+  } catch (error) {
+    console.error("Could not update outgoing capability bookkeeping", error);
   }
 }
 

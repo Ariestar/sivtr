@@ -26,18 +26,28 @@ function configPath() {
   return join(process.env.SIVTR_HOME || join(homedir(), ".sivtr"), "config.toml");
 }
 
+function sectionRange(text: string, name: string) {
+  const header = new RegExp(`^[ \\t]*\\[${name}\\][ \\t]*$`, "m").exec(text);
+  if (!header) return null;
+  const start = header.index + header[0].length;
+  const rest = text.slice(start);
+  const next = /\n[ \t]*\[[^\]]+\][ \t]*$/m.exec(rest);
+  return { start, end: next ? start + next.index : text.length };
+}
+
 function section(text: string, name: string) {
-  const marker = `[${name}]`;
-  const start = text.indexOf(marker);
-  if (start < 0) return "";
-  const body = text.slice(start + marker.length);
-  const next = body.search(/\n\s*\[/);
-  return next < 0 ? body : body.slice(0, next);
+  const range = sectionRange(text, name);
+  return range ? text.slice(range.start, range.end) : "";
 }
 
 function stringValue(body: string, key: string, fallback: string) {
-  const match = new RegExp(`^\\s*${key}\\s*=\\s*"([^"]*)"`, "m").exec(body);
-  return match?.[1] ?? fallback;
+  const match = new RegExp(`^\\s*${key}\\s*=\\s*("(?:[^"\\\\]|\\\\.)*")`, "m").exec(body);
+  if (!match) return fallback;
+  try {
+    return JSON.parse(match[1]) as string;
+  } catch {
+    return fallback;
+  }
 }
 
 function numberValue(body: string, key: string, fallback: number) {
@@ -84,34 +94,43 @@ function tomlString(value: string) {
   return JSON.stringify(value);
 }
 
+type SectionValue = [key: string, value: string];
+
+function replaceSection(text: string, name: string, values: SectionValue[]) {
+  const range = sectionRange(text, name);
+  if (!range) {
+    const separator = text.length === 0 ? "" : text.endsWith("\n") ? "\n" : "\n\n";
+    return `${text}${separator}[${name}]\n${values.map(([key, value]) => `${key} = ${value}`).join("\n")}\n`;
+  }
+  let body = text.slice(range.start, range.end);
+  for (const [key, value] of values) {
+    const line = new RegExp(`^(\\s*${key}\\s*=\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|[^\\n#]*?)(\\s*(?:#.*)?)$`, "m");
+    if (line.test(body)) body = body.replace(line, `$1${value}$2`);
+    else body = `${body}${body.endsWith("\n") || body.length === 0 ? "" : "\n"}${key} = ${value}\n`;
+  }
+  return text.slice(0, range.start) + body + text.slice(range.end);
+}
+
 export async function writeAppConfig(config: AppConfig) {
-  const text = [
-    "[editor]",
-    `command = ${tomlString(config.editor.command)}`,
-    "",
-    "[sync]",
-    `max_age_secs = ${Math.max(0, Math.floor(config.sync.maxAgeSecs))}`,
-    "",
-    "[hotkey]",
-    `chord = ${tomlString(config.hotkey.chord)}`,
-    "",
-    "[theme]",
-    `mode = ${tomlString(config.theme.mode)}`,
-    "",
-    "[mcp]",
-    `idle_exit_secs = ${Math.max(0, Math.floor(config.mcp.idleExitSecs))}`,
-    "",
-    "[embedding]",
-    `endpoint = ${tomlString(config.embedding.endpoint)}`,
-    `model = ${tomlString(config.embedding.model)}`,
-    `api_key_env = ${tomlString(config.embedding.apiKeyEnv)}`,
-    `batch_size = ${Math.max(1, Math.floor(config.embedding.batchSize))}`,
-    "",
-    "[pty_proxy]",
-    `enabled = ${config.ptyProxy.enabled}`,
-    "",
-  ].join("\n");
   const path = configPath();
+  let text = "";
+  try {
+    text = await readFile(path, "utf8");
+  } catch {
+    // The first save creates the configuration file.
+  }
+  text = replaceSection(text, "editor", [["command", tomlString(config.editor.command)]]);
+  text = replaceSection(text, "sync", [["max_age_secs", String(Math.max(0, Math.floor(config.sync.maxAgeSecs)))]]);
+  text = replaceSection(text, "hotkey", [["chord", tomlString(config.hotkey.chord)]]);
+  text = replaceSection(text, "theme", [["mode", tomlString(config.theme.mode)]]);
+  text = replaceSection(text, "mcp", [["idle_exit_secs", String(Math.max(0, Math.floor(config.mcp.idleExitSecs)))]]);
+  text = replaceSection(text, "embedding", [
+    ["endpoint", tomlString(config.embedding.endpoint)],
+    ["model", tomlString(config.embedding.model)],
+    ["api_key_env", tomlString(config.embedding.apiKeyEnv)],
+    ["batch_size", String(Math.max(1, Math.floor(config.embedding.batchSize)))],
+  ]);
+  text = replaceSection(text, "pty_proxy", [["enabled", String(config.ptyProxy.enabled)]]);
   await mkdir(dirname(path), { recursive: true });
   const temporary = `${path}.web.tmp`;
   await writeFile(temporary, text, "utf8");

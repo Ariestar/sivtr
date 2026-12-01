@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { mutationRejection, readJsonObject } from "@/lib/api-request";
 import { readAppConfig, writeAppConfig, type AppConfig } from "@/lib/app-config";
 
 type JsonObject = Record<string, unknown>;
@@ -54,13 +55,10 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json({ error: "Expected JSON" }, { status: 400 });
-  }
-  const config = parseConfig(object(body)?.config);
+  const rejection = mutationRejection(request);
+  if (rejection) return rejection;
+  const body = await readJsonObject(request);
+  const config = parseConfig(body?.config);
   if (!config) return NextResponse.json({ error: "Invalid configuration" }, { status: 400 });
   try {
     await writeAppConfig(config);

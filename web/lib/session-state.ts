@@ -18,7 +18,8 @@ export function cloudStateIndex(enrichment?: CloudEnrichment): CloudStateIndex {
 }
 
 export function sessionCloudState(id: string, index: CloudStateIndex): SessionState {
-  if (!index.available || !index.hasStatus) return "unavailable";
+  if (!index.available) return "unavailable";
+  if (!index.hasStatus) return "local";
   if (index.changed.has(id)) return "changed";
   if (index.missing.has(id)) return "local";
   return "synced";

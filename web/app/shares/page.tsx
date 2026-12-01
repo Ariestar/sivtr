@@ -55,7 +55,7 @@ export default function SharesPage() {
           {data?.capabilities.map((capability) => (
             <div key={capability.id} className="grid grid-cols-[24px_minmax(0,1fr)_36px] items-center gap-2 border-b border-rule/70 px-3 py-2.5 last:border-b-0 md:grid-cols-[24px_1fr_1.2fr_1fr_.7fr_.8fr_36px] md:gap-3">
               <ShieldCheck className="h-3.5 w-3.5 text-verified" />
-              <span className="min-w-0 font-mono text-[10px]"><span className="block truncate">{capability.id}</span><span className="mt-0.5 block truncate text-muted md:hidden">{capability.scope}</span></span>
+              <span className="min-w-0 font-mono text-[10px]"><span className="block truncate">{capability.id}</span><span className="mt-0.5 block truncate text-muted md:hidden">{capability.scope} · {capability.direction === "outgoing" ? "out" : "in"}</span></span>
               <span className="hidden truncate font-mono text-[10px] text-muted md:block">{capability.scope}</span>
               <span className="hidden truncate text-[11px] md:block">{capability.recipient}</span>
               <span className="hidden text-[11px] md:block">{capability.permission} · {capability.direction === "outgoing" ? "out" : "in"}</span>

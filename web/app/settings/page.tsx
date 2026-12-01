@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -85,8 +85,18 @@ export default function SettingsPage() {
     staleTime: 60_000,
   });
   const [form, setForm] = useState<AppConfig>(defaults);
+  const formRef = useRef(form);
+  formRef.current = form;
+  const loadedConfig = useRef<AppConfig | null>(null);
   useEffect(() => {
-    if (configQuery.data) setForm(configQuery.data.config);
+    const incoming = configQuery.data?.config;
+    if (!incoming) return;
+    const loaded = loadedConfig.current;
+    const edited = loaded ? JSON.stringify(formRef.current) !== JSON.stringify(loaded) : false;
+    if (!edited) {
+      setForm(incoming);
+      loadedConfig.current = incoming;
+    }
   }, [configQuery.data]);
   const dirty = configQuery.data ? JSON.stringify(form) !== JSON.stringify(configQuery.data.config) : false;
   const status = cloud.data?.cloudStatus ?? null;
@@ -102,7 +112,9 @@ export default function SettingsPage() {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ config: form }),
     }),
-    onSuccess: () => {
+    onSuccess: (data) => {
+      setForm(data.config);
+      loadedConfig.current = data.config;
       toast.success("Settings saved");
       queryClient.invalidateQueries({ queryKey: ["config"] });
     },
@@ -133,6 +145,11 @@ export default function SettingsPage() {
   });
 
   const update = <K extends keyof AppConfig>(section: K, value: AppConfig[K]) => setForm((current) => ({ ...current, [section]: value }));
+  const numberFromInput = (raw: string, fallback: number, minimum = 0) => {
+    if (!raw.trim()) return fallback;
+    const value = Number(raw);
+    return Number.isFinite(value) ? Math.max(minimum, Math.floor(value)) : fallback;
+  };
 
   return (
     <div className="max-w-4xl space-y-3">
@@ -171,7 +188,7 @@ export default function SettingsPage() {
       <section className="border border-rule bg-card">
         <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><Layers3 className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Capture & sync</h2></div>
         <Field label="Capture"><input type="checkbox" checked={form.ptyProxy.enabled} onChange={(event) => update("ptyProxy", { enabled: event.target.checked })} className="h-4 w-4 accent-current" /></Field>
-        <Field label="Max age"><Input type="number" min={0} value={form.sync.maxAgeSecs} onChange={(event) => update("sync", { maxAgeSecs: Number(event.target.value) })} className="h-8 w-28" /></Field>
+        <Field label="Max age"><Input type="number" min={0} value={form.sync.maxAgeSecs} onChange={(event) => update("sync", { maxAgeSecs: numberFromInput(event.target.value, defaults.sync.maxAgeSecs) })} className="h-8 w-28" /></Field>
       </section>
 
       <section className="border border-rule bg-card">
@@ -183,11 +200,11 @@ export default function SettingsPage() {
 
       <section className="border border-rule bg-card">
         <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><KeyRound className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">MCP & embedding</h2></div>
-        <Field label="MCP idle"><Input type="number" min={0} value={form.mcp.idleExitSecs} onChange={(event) => update("mcp", { idleExitSecs: Number(event.target.value) })} className="h-8 w-28" /></Field>
+        <Field label="MCP idle"><Input type="number" min={0} value={form.mcp.idleExitSecs} onChange={(event) => update("mcp", { idleExitSecs: numberFromInput(event.target.value, defaults.mcp.idleExitSecs) })} className="h-8 w-28" /></Field>
         <Field label="Endpoint"><Input value={form.embedding.endpoint} onChange={(event) => update("embedding", { ...form.embedding, endpoint: event.target.value })} placeholder="OpenAI-compatible /embeddings endpoint" className="h-8 text-xs" /></Field>
         <Field label="Model"><Input value={form.embedding.model} onChange={(event) => update("embedding", { ...form.embedding, model: event.target.value })} className="h-8 text-xs" /></Field>
         <Field label="Key env"><Input value={form.embedding.apiKeyEnv} onChange={(event) => update("embedding", { ...form.embedding, apiKeyEnv: event.target.value })} className="h-8 text-xs" /></Field>
-        <Field label="Batch"><Input type="number" min={1} value={form.embedding.batchSize} onChange={(event) => update("embedding", { ...form.embedding, batchSize: Number(event.target.value) })} className="h-8 w-28" /></Field>
+        <Field label="Batch"><Input type="number" min={1} value={form.embedding.batchSize} onChange={(event) => update("embedding", { ...form.embedding, batchSize: numberFromInput(event.target.value, defaults.embedding.batchSize, 1) })} className="h-8 w-28" /></Field>
       </section>
 
       <section className="border border-rule bg-card">

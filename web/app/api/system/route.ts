@@ -4,12 +4,20 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { getLibraryStats } from "@/lib/sivtr";
 
+function fileSize(path: string) {
+  try {
+    return statSync(path).size;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    throw error;
+  }
+}
+
 export async function GET() {
   const home = process.env.SIVTR_HOME || join(homedir(), ".sivtr");
   const archiveDb = join(home, "cache", "archive.db");
   const archiveBytes = [archiveDb, `${archiveDb}-wal`, `${archiveDb}-shm`]
-    .filter((path) => existsSync(path))
-    .reduce((total, path) => total + statSync(path).size, 0);
+    .reduce((total, path) => total + fileSize(path), 0);
   const stats = await getLibraryStats();
   return NextResponse.json({
     home,
