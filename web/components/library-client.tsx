@@ -4,12 +4,15 @@ import { useMemo, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
 import { Bot, FileStack, FolderGit2, Search } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { SessionTable } from "@/components/session-table";
 import { cloudStateIndex, sessionCloudState } from "@/lib/session-state";
-import { fetchJson } from "@/lib/utils";
+import { fetchJson, workspaceLabel } from "@/lib/utils";
 import type { CloudEnrichment, CloudStatus, Session } from "@/lib/types";
+
+const PAGE_SIZE = 50;
 
 export function LibraryClient() {
   const params = useSearchParams();
@@ -17,6 +20,8 @@ export function LibraryClient() {
   const [query, setQuery] = useState(params.get("q") ?? "");
   const [workspace, setWorkspace] = useState("all");
   const [provider, setProvider] = useState("all");
+  const [workspaceFilter, setWorkspaceFilter] = useState("");
+  const [page, setPage] = useState(0);
 
   const all = useQuery<{ sessions: Session[] }>({
     queryKey: ["library-sessions"],
@@ -58,33 +63,54 @@ export function LibraryClient() {
       (provider === "all" || session.provider === provider),
     )
     .map((session) => ({ ...session, state: sessionCloudState(session.id, stateIndex) })), [base, workspace, provider, stateIndex]);
+  const visibleWorkspaces = useMemo(() => {
+    const needle = workspaceFilter.trim().toLowerCase();
+    return needle
+      ? workspaces.filter((item) => item.key.toLowerCase().includes(needle))
+      : workspaces;
+  }, [workspaces, workspaceFilter]);
+  const pageCount = Math.max(1, Math.ceil(sessions.length / PAGE_SIZE));
+  const currentPage = Math.min(page, pageCount - 1);
+  const visibleSessions = sessions.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE);
 
   return (
     <div className="grid grid-cols-1 border border-rule bg-card xl:grid-cols-[200px_minmax(0,1fr)]">
       <aside className="hidden min-h-0 flex-col border-r border-rule xl:flex">
         <div className="flex h-10 items-center justify-between border-b border-rule px-3"><FolderGit2 className="h-3.5 w-3.5 text-muted" /><span className="font-mono text-[9px] text-muted">{workspaces.length}</span></div>
+        <div className="border-b border-rule p-2"><Input value={workspaceFilter} onChange={(event) => setWorkspaceFilter(event.target.value)} placeholder="Filter workspaces" aria-label="Filter workspaces" className="h-7 text-[11px]" /></div>
         <div className="scroll-pane flex-1 overflow-y-auto p-2">
-          <button onClick={() => setWorkspace("all")} className={`flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[11px] ${workspace === "all" ? "bg-surface text-ink" : "text-muted hover:bg-surface hover:text-ink"}`}><FileStack className="h-3.5 w-3.5" /><span className="truncate">All</span><span className="ml-auto font-mono text-[10px]">{all.data?.sessions.length ?? 0}</span></button>
-          {workspaces.map((item) => (
-            <button key={item.key} onClick={() => setWorkspace(item.key)} className={`flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[11px] ${workspace === item.key ? "bg-surface text-ink" : "text-muted hover:bg-surface hover:text-ink"}`}><FolderGit2 className="h-3.5 w-3.5" /><span className="truncate">{item.key.split(/[\\/]/).filter(Boolean).slice(-1)[0] || item.key}</span><span className="ml-auto font-mono text-[10px]">{item.count}</span></button>
+          <button onClick={() => { setWorkspace("all"); setPage(0); }} className={`flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[11px] ${workspace === "all" ? "bg-surface text-ink" : "text-muted hover:bg-surface hover:text-ink"}`}><FileStack className="h-3.5 w-3.5" /><span className="truncate">All</span><span className="ml-auto font-mono text-[10px]">{all.data?.sessions.length ?? 0}</span></button>
+          {visibleWorkspaces.map((item) => (
+            <button key={item.key} title={item.key} onClick={() => { setWorkspace(item.key); setPage(0); }} className={`flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[11px] ${workspace === item.key ? "bg-surface text-ink" : "text-muted hover:bg-surface hover:text-ink"}`}><FolderGit2 className="h-3.5 w-3.5" /><span className="truncate">{workspaceLabel(item.key)}</span><span className="ml-auto font-mono text-[10px]">{item.count}</span></button>
           ))}
         </div>
       </aside>
 
       <section className="min-w-0">
         <div className="flex flex-wrap items-center gap-2 border-b border-rule px-3 py-2">
-          <form className="flex w-full min-w-0 items-center gap-1 sm:w-auto sm:flex-1" onSubmit={(event) => { event.preventDefault(); setQuery(draft); }}>
-            <div className="relative min-w-0 flex-1"><Search className="pointer-events-none absolute left-2 top-2 h-3.5 w-3.5 text-muted" /><Input value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="Search all sessions" className="h-8 pl-8 text-xs" /></div>
+          <form className="flex w-full min-w-0 items-center gap-1 sm:w-auto sm:flex-1" onSubmit={(event) => { event.preventDefault(); setPage(0); setQuery(draft); }}>
+            <div className="relative min-w-0 flex-1"><Search className="pointer-events-none absolute left-2 top-2 h-3.5 w-3.5 text-muted" /><Input value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="Search titles and workspaces" aria-label="Search titles and workspaces" className="h-8 pl-8 text-xs" /></div>
             <button type="submit" className="grid h-8 w-8 place-items-center rounded-md bg-accent text-accent-ink" aria-label="Search"><Search className="h-3.5 w-3.5" /></button>
           </form>
-          <select value={provider} onChange={(event) => setProvider(event.target.value)} aria-label="Provider" className="h-8 w-24 rounded-md border border-rule bg-card px-2 font-mono text-[10px]"><option value="all">ALL SOURCES</option>{[...new Set((all.data?.sessions ?? []).map((session) => session.provider))].sort().map((name) => <option key={name} value={name}>{name}</option>)}</select>
-          <select value={workspace} onChange={(event) => setWorkspace(event.target.value)} aria-label="Workspace" className="h-8 w-28 rounded-md border border-rule bg-card px-2 font-mono text-[10px] xl:hidden"><option value="all">ALL WORKSPACES</option>{workspaces.map((item) => <option key={item.key} value={item.key}>{item.key.split(/[\\/]/).filter(Boolean).slice(-1)[0] || item.key}</option>)}</select>
+          <select value={provider} onChange={(event) => { setProvider(event.target.value); setPage(0); }} aria-label="Provider" className="h-8 w-28 rounded-md border border-rule bg-card px-2 font-mono text-[10px]"><option value="all">ALL SOURCES</option>{[...new Set((all.data?.sessions ?? []).map((session) => session.provider))].sort().map((name) => <option key={name} value={name}>{name}</option>)}</select>
+          <select value={workspace} onChange={(event) => { setWorkspace(event.target.value); setPage(0); }} aria-label="Workspace" className="h-8 w-40 rounded-md border border-rule bg-card px-2 font-mono text-[10px] xl:hidden"><option value="all">ALL WORKSPACES</option>{workspaces.map((item) => <option key={item.key} value={item.key}>{workspaceLabel(item.key)}</option>)}</select>
           <span className="ml-auto flex items-center gap-1 font-mono text-[10px] text-muted"><Bot className="h-3 w-3" />{sessions.length}</span>
         </div>
         {all.isLoading || (query && search.isLoading) ? <Skeleton className="m-3 h-96" /> : all.isError || search.isError ? (
           <div className="p-6 text-xs text-muted">Could not load sessions.</div>
         ) : (
-          <SessionTable sessions={sessions} empty={query ? "No matching sessions" : "No sessions"} />
+          <>
+            <SessionTable sessions={visibleSessions} empty={query ? "No matching sessions" : "No sessions"} />
+            {sessions.length > PAGE_SIZE ? (
+              <div className="flex items-center justify-between border-t border-rule px-3 py-2">
+                <span className="font-mono text-[10px] text-muted">{currentPage + 1} / {pageCount} · {sessions.length} sessions</span>
+                <div className="flex gap-1">
+                  <Button size="sm" variant="outline" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>Previous</Button>
+                  <Button size="sm" variant="outline" disabled={currentPage >= pageCount - 1} onClick={() => setPage(currentPage + 1)}>Next</Button>
+                </div>
+              </div>
+            ) : null}
+          </>
         )}
       </section>
     </div>

@@ -58,7 +58,7 @@ export default function SharesPage() {
               <span className="min-w-0 font-mono text-[10px]"><span className="block truncate">{capability.id}</span><span className="mt-0.5 block truncate text-muted md:hidden">{capability.scope}</span></span>
               <span className="hidden truncate font-mono text-[10px] text-muted md:block">{capability.scope}</span>
               <span className="hidden truncate text-[11px] md:block">{capability.recipient}</span>
-              <span className="hidden text-[11px] md:block">{capability.permission}</span>
+              <span className="hidden text-[11px] md:block">{capability.permission} · {capability.direction === "outgoing" ? "out" : "in"}</span>
               <span className="hidden font-mono text-[10px] md:block">{capability.expiresAt ?? "—"}</span>
               <Button size="icon" variant="outline" aria-label="Revoke" disabled={capability.status === "revoked"} onClick={() => revoke.mutate(capability.id)}><Trash2 className="h-3.5 w-3.5" /></Button>
             </div>

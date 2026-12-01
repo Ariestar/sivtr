@@ -20,6 +20,18 @@ export async function fetchJson<T>(input: RequestInfo | URL, init?: RequestInit)
   return response.json() as Promise<T>;
 }
 
+const compactNumber = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+
+export function workspaceLabel(value: string) {
+  const parts = value.replace(/\\/g, "/").split("/").filter(Boolean);
+  if (parts.length === 0) return value || "—";
+  return parts.slice(-2).join("/");
+}
+
+export function tokenLabel(total: number) {
+  return total > 0 ? compactNumber.format(total) : "—";
+}
+
 export function formatBytes(bytes: number) {
   const units = ["B", "KB", "MB", "GB"];
   let value = bytes;

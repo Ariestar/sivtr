@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ArrowLeft, Database, KeyRound } from "lucide-react";
-import { ConversationView } from "@/components/conversation-view";
+import { SessionConversation } from "@/components/session-conversation";
 import { SessionFacts } from "@/components/session-facts";
 import { ShareActions } from "@/components/share-actions";
 import { SessionStatus } from "@/components/session-status";
@@ -27,7 +27,7 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
         <SessionFacts session={session} />
         <div className="p-3">
           <div className="mb-2 flex items-center gap-2 text-xs font-semibold"><Database className="h-3.5 w-3.5 text-muted" /> Conversation</div>
-          <ConversationView records={session.recordEntries} />
+          <SessionConversation id={session.id} />
         </div>
       </section>
 
