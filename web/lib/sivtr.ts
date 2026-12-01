@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { decode } from "@msgpack/msgpack";
@@ -624,4 +625,32 @@ export async function storageAction(action: "vacuum" | "prune-cache") {
   return action === "vacuum"
     ? runSivtr(["storage", "vacuum"])
     : runSivtr(["storage", "prune-cache", "--apply", "--include-bm25", "--json"]);
+}
+
+export async function credentialStatus(profile = "default") {
+  return parseJson<{ profile: string; configured: boolean }>(
+    await runSivtr(["sync", "credentials", "status", "--profile", profile, "--json"]),
+  );
+}
+
+export async function saveCloudCredentials(profile: string, accessKeyId: string, secretAccessKey: string, sessionToken?: string) {
+  const path = join(tmpdir(), `sivtr-credentials-${randomUUID()}.json`);
+  try {
+    await writeFile(path, JSON.stringify({
+      access_key_id: accessKeyId,
+      secret_access_key: secretAccessKey,
+      session_token: sessionToken?.trim() || null,
+    }), { encoding: "utf8", mode: 0o600 });
+    return parseJson<{ profile: string; configured: boolean }>(
+      await runSivtr(["sync", "credentials", "set", "--profile", profile, "--from-file", path, "--json"]),
+    );
+  } finally {
+    await unlink(path).catch(() => undefined);
+  }
+}
+
+export async function deleteCloudCredentials(profile = "default") {
+  return parseJson<{ profile: string; configured: boolean }>(
+    await runSivtr(["sync", "credentials", "delete", "--profile", profile, "--json"]),
+  );
 }

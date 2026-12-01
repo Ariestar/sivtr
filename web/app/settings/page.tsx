@@ -27,6 +27,11 @@ type SystemInfo = {
     hasSecretKey: boolean;
     hasSessionToken: boolean;
   };
+  cloudSettings: {
+    credentialProfile: string | null;
+    s3Region: string | null;
+    s3Endpoint: string | null;
+  };
   stats: LibraryStats;
 };
 
@@ -88,6 +93,7 @@ export default function SettingsPage() {
   const formRef = useRef(form);
   formRef.current = form;
   const loadedConfig = useRef<AppConfig | null>(null);
+  const [credentialForm, setCredentialForm] = useState({ profile: "default", accessKeyId: "", secretAccessKey: "", sessionToken: "" });
   useEffect(() => {
     const incoming = configQuery.data?.config;
     if (!incoming) return;
@@ -101,12 +107,30 @@ export default function SettingsPage() {
     }
   }, [configQuery.data]);
   const dirty = configQuery.data ? JSON.stringify(form) !== JSON.stringify(configQuery.data.config) : false;
+  const selectedProfile = credentialForm.profile.trim() || "default";
+  const credentials = useQuery<{ profile: string; configured: boolean }>({
+    queryKey: ["cloud-credentials", selectedProfile],
+    queryFn: () => fetchJson<{ profile: string; configured: boolean }>(`/api/cloud/credentials?profile=${encodeURIComponent(selectedProfile)}`),
+  });
+  const effectiveProfile = system.data?.cloudSettings.credentialProfile ?? null;
+  const effectiveCredentials = useQuery<{ profile: string; configured: boolean }>({
+    queryKey: ["cloud-credentials", effectiveProfile ?? "none"],
+    queryFn: () => effectiveProfile
+      ? fetchJson<{ profile: string; configured: boolean }>(`/api/cloud/credentials?profile=${encodeURIComponent(effectiveProfile)}`)
+      : Promise.resolve({ profile: "none", configured: false }),
+    enabled: Boolean(effectiveProfile),
+  });
   const status = cloud.data?.cloudStatus ?? null;
   const remote = status?.remote ?? "";
   const s3Remote = remote.startsWith("s3://");
   const s3Parts = s3Remote ? remote.slice(5).split("/") : [];
   const bucket = s3Parts[0] ?? "";
   const prefix = s3Parts.slice(1).join("/");
+  const credentialSource = s3Remote
+    ? effectiveProfile
+      ? effectiveCredentials.isLoading ? "checking…" : effectiveCredentials.data?.configured ? "OS keychain" : "profile missing"
+      : system.data?.s3.hasAccessKey && system.data?.s3.hasSecretKey ? "environment" : "not configured"
+    : "not required";
 
   const save = useMutation({
     mutationFn: (submitted: AppConfig) => fetchJson<{ config: AppConfig }>("/api/config", {
@@ -131,6 +155,38 @@ export default function SettingsPage() {
       queryClient.invalidateQueries({ queryKey: ["storage"] });
     },
     onError: (error) => toast.error(error instanceof Error ? error.message : "Sync failed"),
+  });
+  const saveCredentials = useMutation({
+    mutationFn: (submitted: typeof credentialForm) => fetchJson<{ profile: string; configured: boolean }>("/api/cloud/credentials", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(submitted),
+    }),
+    onSuccess: (_data, submitted) => {
+      toast.success("S3 credentials stored in the OS keychain");
+      setCredentialForm((current) =>
+        current.profile === submitted.profile
+          && current.accessKeyId === submitted.accessKeyId
+          && current.secretAccessKey === submitted.secretAccessKey
+          && current.sessionToken === submitted.sessionToken
+          ? { ...current, accessKeyId: "", secretAccessKey: "", sessionToken: "" }
+          : current,
+      );
+      queryClient.invalidateQueries({ queryKey: ["cloud-credentials"] });
+    },
+    onError: (error) => toast.error(error instanceof Error ? error.message : "Could not save credentials"),
+  });
+  const deleteCredentials = useMutation({
+    mutationFn: () => fetchJson<{ profile: string; configured: boolean }>("/api/cloud/credentials", {
+      method: "DELETE",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ profile: credentialForm.profile }),
+    }),
+    onSuccess: () => {
+      toast.success("S3 credentials removed");
+      queryClient.invalidateQueries({ queryKey: ["cloud-credentials"] });
+    },
+    onError: (error) => toast.error(error instanceof Error ? error.message : "Could not delete credentials"),
   });
   const storageAction = useMutation({
     mutationFn: (action: "vacuum" | "prune-cache") => fetchJson<{ output: string }>("/api/storage", {
@@ -185,9 +241,22 @@ export default function SettingsPage() {
           <Detail Icon={FolderGit2} label="Prefix" value={s3Remote ? (prefix || "—") : "—"} />
           <Detail Icon={Cloud} label="Region" value={s3Remote ? (system.data?.s3.region ?? "auto") : "not required"} />
           <Detail Icon={Cloud} label="Endpoint" value={s3Remote ? (system.data?.s3.endpoint ?? "AWS default") : "not required"} />
-          <Detail Icon={KeyRound} label="Credentials" value={s3Remote ? (system.data?.s3.hasAccessKey && system.data?.s3.hasSecretKey ? "environment" : "missing") : "not required"} />
+          <Detail Icon={KeyRound} label="Credentials" value={credentialSource} />
         </div>
-        {s3Remote ? <p className="border-t border-rule px-3 py-2 font-mono text-[10px] text-muted">Credentials are read from the server environment; restart the web process after changing them.</p> : null}
+        {s3Remote ? <p className="border-t border-rule px-3 py-2 font-mono text-[10px] text-muted">Credentials are read from the OS keychain or the server environment. Secrets are never returned to this page.</p> : null}
+      </section>
+
+      <section className="border border-rule bg-card">
+        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><KeyRound className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">S3 credentials</h2></div>
+        <Field label="Profile"><Input value={credentialForm.profile} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, profile: event.target.value })} className="h-8 w-40 text-xs" /></Field>
+        <Field label="Access key"><Input value={credentialForm.accessKeyId} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, accessKeyId: event.target.value })} autoComplete="off" className="h-8 text-xs" /></Field>
+        <Field label="Secret key"><Input type="password" value={credentialForm.secretAccessKey} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, secretAccessKey: event.target.value })} autoComplete="new-password" className="h-8 text-xs" /></Field>
+        <Field label="Session token"><Input value={credentialForm.sessionToken} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, sessionToken: event.target.value })} autoComplete="off" placeholder="optional" className="h-8 text-xs" /></Field>
+        <div className="flex items-center gap-2 border-t border-rule p-3">
+          <Button size="sm" variant="outline" disabled={saveCredentials.isPending || !credentialForm.accessKeyId.trim() || !credentialForm.secretAccessKey.trim()} onClick={() => saveCredentials.mutate(credentialForm)}>{saveCredentials.isPending ? "Saving…" : "Save credentials"}</Button>
+          <Button size="sm" variant="outline" disabled={deleteCredentials.isPending || !credentials.data?.configured} onClick={() => deleteCredentials.mutate()}><Trash2 className="h-3.5 w-3.5" /> Remove</Button>
+          <span className="font-mono text-[10px] text-muted">{credentials.data?.configured ? "configured in OS keychain" : "not configured"}</span>
+        </div>
       </section>
 
       <section className="border border-rule bg-card">
