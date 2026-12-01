@@ -14,7 +14,9 @@ function text(value: unknown, fallback: string) {
 
 function integer(value: unknown, fallback: number, minimum = 0) {
   const number = typeof value === "number" ? value : Number(value);
-  return Number.isFinite(number) ? Math.max(minimum, Math.floor(number)) : fallback;
+  if (!Number.isFinite(number)) return fallback;
+  const integer = Math.floor(number);
+  return Number.isSafeInteger(integer) && integer >= minimum ? integer : fallback;
 }
 
 function parseConfig(value: unknown): AppConfig | null {

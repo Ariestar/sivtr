@@ -468,11 +468,13 @@ export async function getSessionRecordPage(
     const session = db.prepare("SELECT id FROM sessions WHERE provider = ? AND session_id = ?")
       .get(provider, sessionId) as { id?: number } | undefined;
     if (!session?.id) return null;
+    db.exec("BEGIN");
     const total = Number((db.prepare("SELECT COUNT(*) AS n FROM records WHERE session_row = ?")
       .get(session.id) as { n: number }).n ?? 0);
     const rows = db.prepare(`
       SELECT idx, blob FROM records WHERE session_row = ? ORDER BY idx LIMIT ? OFFSET ?
     `).all(session.id, limit, offset) as Array<{ idx: number; blob: Uint8Array }>;
+    db.exec("COMMIT");
     return {
       total,
       records: rows.map((row) => decodeSessionRecord(provider, sessionId, row.idx, row.blob)),
@@ -506,16 +508,19 @@ export async function searchSessions(query: string): Promise<Session[]> {
 const outgoingCapabilitiesPath = () => join(sivtrHome(), "web-shares.json");
 
 async function readOutgoingCapabilities(): Promise<Capability[]> {
+  let raw: string;
   try {
-    const parsed: unknown = JSON.parse(await readFile(outgoingCapabilitiesPath(), "utf8"));
-    return Array.isArray(parsed)
-      ? parsed.filter((value): value is Capability =>
-          Boolean(value) && typeof value === "object" && typeof (value as Capability).id === "string",
-        ).map((value) => ({ ...value, direction: "outgoing" as const }))
-      : [];
-  } catch {
-    return [];
+    raw = await readFile(outgoingCapabilitiesPath(), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
   }
+  const parsed: unknown = JSON.parse(raw);
+  return Array.isArray(parsed)
+    ? parsed.filter((value): value is Capability =>
+        Boolean(value) && typeof value === "object" && typeof (value as Capability).id === "string",
+      ).map((value) => ({ ...value, direction: "outgoing" as const }))
+    : [];
 }
 
 async function writeOutgoingCapabilities(capabilities: Capability[]) {

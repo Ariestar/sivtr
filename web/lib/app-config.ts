@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -27,11 +28,11 @@ function configPath() {
 }
 
 function sectionRange(text: string, name: string) {
-  const header = new RegExp(`^[ \\t]*\\[${name}\\][ \\t]*$`, "m").exec(text);
+  const header = new RegExp(`^[ \\t]*\\[${name}\\][ \\t]*(?:#.*)?$`, "m").exec(text);
   if (!header) return null;
   const start = header.index + header[0].length;
   const rest = text.slice(start);
-  const next = /\n[ \t]*\[[^\]]+\][ \t]*$/m.exec(rest);
+  const next = /\n[ \t]*\[[^\]]+\][ \t]*(?:#.*)?$/m.exec(rest);
   return { start, end: next ? start + next.index : text.length };
 }
 
@@ -41,18 +42,20 @@ function section(text: string, name: string) {
 }
 
 function stringValue(body: string, key: string, fallback: string) {
-  const match = new RegExp(`^\\s*${key}\\s*=\\s*("(?:[^"\\\\]|\\\\.)*")`, "m").exec(body);
+  const match = new RegExp(`^\\s*${key}\\s*=\\s*("(?:[^"\\\\]|\\\\.)*"|'[^']*')`, "m").exec(body);
   if (!match) return fallback;
+  const token = match[1];
+  if (token.startsWith("'")) return token.slice(1, -1);
   try {
-    return JSON.parse(match[1]) as string;
+    return JSON.parse(token) as string;
   } catch {
     return fallback;
   }
 }
 
 function numberValue(body: string, key: string, fallback: number) {
-  const match = new RegExp(`^\\s*${key}\\s*=\\s*(\\d+)`, "m").exec(body);
-  return match ? Number(match[1]) : fallback;
+  const match = new RegExp(`^\\s*${key}\\s*=\\s*(\\d[\\d_]*)`, "m").exec(body);
+  return match ? Number(match[1].replaceAll("_", "")) : fallback;
 }
 
 function boolValue(body: string, key: string, fallback: boolean) {
@@ -94,6 +97,11 @@ function tomlString(value: string) {
   return JSON.stringify(value);
 }
 
+function integerText(value: number, fallback: number, minimum = 0) {
+  const integer = Math.floor(value);
+  return String(Number.isSafeInteger(integer) && integer >= minimum ? integer : fallback);
+}
+
 type SectionValue = [key: string, value: string];
 
 function replaceSection(text: string, name: string, values: SectionValue[]) {
@@ -105,8 +113,8 @@ function replaceSection(text: string, name: string, values: SectionValue[]) {
   let body = text.slice(range.start, range.end);
   for (const [key, value] of values) {
     const line = new RegExp(`^(\\s*${key}\\s*=\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|[^\\n#]*?)(\\s*(?:#.*)?)$`, "m");
-    if (line.test(body)) body = body.replace(line, `$1${value}$2`);
-    else body = `${body}${body.endsWith("\n") || body.length === 0 ? "" : "\n"}${key} = ${value}\n`;
+    if (line.test(body)) body = body.replace(line, (_match, prefix, suffix) => `${prefix}${value}${suffix}`);
+    else body = `${body}${body.length === 0 ? "\n" : body.endsWith("\n") ? "" : "\n"}${key} = ${value}\n`;
   }
   return text.slice(0, range.start) + body + text.slice(range.end);
 }
@@ -120,19 +128,19 @@ export async function writeAppConfig(config: AppConfig) {
     // The first save creates the configuration file.
   }
   text = replaceSection(text, "editor", [["command", tomlString(config.editor.command)]]);
-  text = replaceSection(text, "sync", [["max_age_secs", String(Math.max(0, Math.floor(config.sync.maxAgeSecs)))]]);
+  text = replaceSection(text, "sync", [["max_age_secs", integerText(config.sync.maxAgeSecs, defaultAppConfig.sync.maxAgeSecs)]]);
   text = replaceSection(text, "hotkey", [["chord", tomlString(config.hotkey.chord)]]);
   text = replaceSection(text, "theme", [["mode", tomlString(config.theme.mode)]]);
-  text = replaceSection(text, "mcp", [["idle_exit_secs", String(Math.max(0, Math.floor(config.mcp.idleExitSecs)))]]);
+  text = replaceSection(text, "mcp", [["idle_exit_secs", integerText(config.mcp.idleExitSecs, defaultAppConfig.mcp.idleExitSecs)]]);
   text = replaceSection(text, "embedding", [
     ["endpoint", tomlString(config.embedding.endpoint)],
     ["model", tomlString(config.embedding.model)],
     ["api_key_env", tomlString(config.embedding.apiKeyEnv)],
-    ["batch_size", String(Math.max(1, Math.floor(config.embedding.batchSize)))],
+    ["batch_size", integerText(config.embedding.batchSize, defaultAppConfig.embedding.batchSize, 1)],
   ]);
   text = replaceSection(text, "pty_proxy", [["enabled", String(config.ptyProxy.enabled)]]);
   await mkdir(dirname(path), { recursive: true });
-  const temporary = `${path}.web.tmp`;
+  const temporary = `${path}.${randomUUID()}.web.tmp`;
   await writeFile(temporary, text, "utf8");
   await rename(temporary, path);
 }

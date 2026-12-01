@@ -92,7 +92,9 @@ export default function SettingsPage() {
     const incoming = configQuery.data?.config;
     if (!incoming) return;
     const loaded = loadedConfig.current;
-    const edited = loaded ? JSON.stringify(formRef.current) !== JSON.stringify(loaded) : false;
+    const edited = loaded
+      ? JSON.stringify(formRef.current) !== JSON.stringify(loaded)
+      : JSON.stringify(formRef.current) !== JSON.stringify(defaults);
     if (!edited) {
       setForm(incoming);
       loadedConfig.current = incoming;
@@ -107,14 +109,14 @@ export default function SettingsPage() {
   const prefix = s3Parts.slice(1).join("/");
 
   const save = useMutation({
-    mutationFn: () => fetchJson<{ config: AppConfig }>("/api/config", {
+    mutationFn: (submitted: AppConfig) => fetchJson<{ config: AppConfig }>("/api/config", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ config: form }),
+      body: JSON.stringify({ config: submitted }),
     }),
-    onSuccess: (data) => {
-      setForm(data.config);
+    onSuccess: (data, submitted) => {
       loadedConfig.current = data.config;
+      if (JSON.stringify(formRef.current) === JSON.stringify(submitted)) setForm(data.config);
       toast.success("Settings saved");
       queryClient.invalidateQueries({ queryKey: ["config"] });
     },
@@ -148,14 +150,17 @@ export default function SettingsPage() {
   const numberFromInput = (raw: string, fallback: number, minimum = 0) => {
     if (!raw.trim()) return fallback;
     const value = Number(raw);
-    return Number.isFinite(value) ? Math.max(minimum, Math.floor(value)) : fallback;
+    return Number.isSafeInteger(value) && value >= minimum ? value : fallback;
   };
 
   return (
     <div className="max-w-4xl space-y-3">
       <div className="flex items-center justify-between">
-        <span className="font-mono text-[10px] text-muted">{configQuery.isLoading ? "Loading configuration…" : dirty ? "Unsaved changes" : "Configuration loaded"}</span>
-        <Button size="sm" variant="primary" disabled={!dirty || save.isPending} onClick={() => save.mutate()}>{save.isPending ? "Saving…" : "Save settings"}</Button>
+        <span className="font-mono text-[10px] text-muted">{configQuery.isError && !configQuery.data ? "Configuration could not load" : configQuery.isLoading ? "Loading configuration…" : dirty ? "Unsaved changes" : "Configuration loaded"}</span>
+        <div className="flex items-center gap-2">
+          {configQuery.isError && !configQuery.data ? <Button size="sm" variant="outline" onClick={() => void configQuery.refetch()}>Retry</Button> : null}
+          <Button size="sm" variant="primary" disabled={!dirty || save.isPending} onClick={() => save.mutate(form)}>{save.isPending ? "Saving…" : "Save settings"}</Button>
+        </div>
       </div>
 
       <section className="border border-rule bg-card">
