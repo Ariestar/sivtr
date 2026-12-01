@@ -1,9 +1,15 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
-import { Cloud, Database, FileStack, FolderGit2, HardDrive, KeyRound, Layers3, ShieldCheck } from "lucide-react";
-import { fetchJson, formatBytes } from "@/lib/utils";
+import { useEffect, useState, type ReactNode } from "react";
+import Link from "next/link";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
+import { Cloud, Database, FileStack, FolderGit2, HardDrive, KeyRound, Layers3, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
+import { fetchJson, formatBytes } from "@/lib/utils";
+import type { AppConfig } from "@/lib/app-config";
 import type { CloudStatus, LibraryStats } from "@/lib/types";
 
 type SystemInfo = {
@@ -17,6 +23,25 @@ type SystemInfo = {
   stats: LibraryStats;
 };
 
+type StorageInfo = {
+  storage: {
+    total_bytes: number;
+    reclaimable_bytes: number;
+    archive: { database_bytes: number; reclaimable_bytes: number };
+    cache: { legacy_bytes: number; bm25_bytes: number; listing_bytes: number };
+  };
+};
+
+const defaults: AppConfig = {
+  editor: { command: "" },
+  sync: { maxAgeSecs: 15 },
+  hotkey: { chord: "alt+y" },
+  theme: { mode: "auto" },
+  mcp: { idleExitSecs: 60 },
+  embedding: { endpoint: "", model: "text-embedding-3-small", apiKeyEnv: "OPENAI_API_KEY", batchSize: 64 },
+  ptyProxy: { enabled: true },
+};
+
 function Detail({ Icon, label, value }: { Icon: typeof Cloud; label: string; value: string }) {
   return (
     <div className="grid grid-cols-[24px_88px_minmax(0,1fr)] items-start gap-2 px-3 py-2.5">
@@ -27,55 +52,134 @@ function Detail({ Icon, label, value }: { Icon: typeof Cloud; label: string; val
   );
 }
 
+function Field({ label, children }: { label: string; children: ReactNode }) {
+  return <label className="grid grid-cols-[120px_minmax(0,1fr)] items-center gap-2 px-3 py-2"><span className="font-mono text-[9px] uppercase tracking-[0.08em] text-muted">{label}</span>{children}</label>;
+}
+
 export default function SettingsPage() {
+  const queryClient = useQueryClient();
+  const configQuery = useQuery<{ config: AppConfig }>({
+    queryKey: ["config"],
+    queryFn: () => fetchJson<{ config: AppConfig }>("/api/config"),
+  });
   const system = useQuery<SystemInfo>({
     queryKey: ["system"],
     queryFn: () => fetchJson<SystemInfo>("/api/system"),
-    staleTime: 60_000,
+    staleTime: 30_000,
+  });
+  const storage = useQuery<StorageInfo>({
+    queryKey: ["storage"],
+    queryFn: () => fetchJson<StorageInfo>("/api/storage"),
+    staleTime: 30_000,
   });
   const cloud = useQuery<{ cloudStatus: CloudStatus | null }>({
     queryKey: ["cloud"],
     queryFn: () => fetchJson<{ cloudStatus: CloudStatus | null }>("/api/cloud"),
     staleTime: 60_000,
   });
-  const info = system.data;
+  const [form, setForm] = useState<AppConfig>(defaults);
+  useEffect(() => {
+    if (configQuery.data) setForm(configQuery.data.config);
+  }, [configQuery.data]);
+  const dirty = configQuery.data ? JSON.stringify(form) !== JSON.stringify(configQuery.data.config) : false;
   const status = cloud.data?.cloudStatus ?? null;
-  const remote = cloud.isLoading ? "checking…" : cloud.isError ? "unavailable" : status?.remote ?? "not configured";
-  const stats = info?.stats;
+
+  const save = useMutation({
+    mutationFn: () => fetchJson<{ config: AppConfig }>("/api/config", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ config: form }),
+    }),
+    onSuccess: () => {
+      toast.success("Settings saved");
+      queryClient.invalidateQueries({ queryKey: ["config"] });
+    },
+    onError: (error) => toast.error(error instanceof Error ? error.message : "Save failed"),
+  });
+  const sync = useMutation({
+    mutationFn: () => fetchJson<Record<string, unknown>>("/api/sync", { method: "POST" }),
+    onSuccess: () => {
+      toast.success("Sync complete");
+      queryClient.invalidateQueries({ queryKey: ["cloud"] });
+      queryClient.invalidateQueries({ queryKey: ["system"] });
+      queryClient.invalidateQueries({ queryKey: ["storage"] });
+    },
+    onError: (error) => toast.error(error instanceof Error ? error.message : "Sync failed"),
+  });
+  const storageAction = useMutation({
+    mutationFn: (action: "vacuum" | "prune-cache") => fetchJson<{ output: string }>("/api/storage", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action }),
+    }),
+    onSuccess: () => {
+      toast.success("Storage action complete");
+      queryClient.invalidateQueries({ queryKey: ["system"] });
+      queryClient.invalidateQueries({ queryKey: ["storage"] });
+    },
+    onError: (error) => toast.error(error instanceof Error ? error.message : "Storage action failed"),
+  });
+
+  const update = <K extends keyof AppConfig>(section: K, value: AppConfig[K]) => setForm((current) => ({ ...current, [section]: value }));
 
   return (
     <div className="max-w-4xl space-y-3">
-      <section className="border border-rule bg-card">
-        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><HardDrive className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Storage</h2></div>
-        {system.isLoading ? <div className="space-y-2 p-3"><Skeleton className="h-3 w-full" /><Skeleton className="h-3 w-full" /></div> : (
-          <div className="divide-y divide-rule">
-            <Detail Icon={Database} label="Archive" value={info?.archiveDb ?? "—"} />
-            <Detail Icon={HardDrive} label="Size" value={info ? formatBytes(info.archiveBytes) : "—"} />
-            <Detail Icon={FileStack} label="Records" value={stats ? String(stats.records) : "—"} />
-            <Detail Icon={FolderGit2} label="Workspaces" value={stats ? String(stats.workspaces) : "—"} />
-            <Detail Icon={Layers3} label="Providers" value={stats ? String(stats.providers.length) : "—"} />
-          </div>
-        )}
-        {system.isError ? <div className="border-t border-rule px-3 py-2 text-xs text-muted">Storage information unavailable.</div> : null}
-      </section>
-
-      <section className="border border-rule bg-card">
-        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><KeyRound className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Runtime</h2></div>
-        <div className="divide-y divide-rule">
-          <Detail Icon={HardDrive} label="Home" value={info?.home ?? "—"} />
-          <Detail Icon={Database} label="Config" value={info?.hasConfig ? info.configPath : "not created"} />
-          <Detail Icon={ShieldCheck} label="Decrypt" value="server" />
-          <Detail Icon={KeyRound} label="Key" value="managed" />
-        </div>
-      </section>
+      <div className="flex items-center justify-between">
+        <span className="font-mono text-[10px] text-muted">{configQuery.isLoading ? "Loading configuration…" : dirty ? "Unsaved changes" : "Configuration loaded"}</span>
+        <Button size="sm" variant="primary" disabled={!dirty || save.isPending} onClick={() => save.mutate()}>{save.isPending ? "Saving…" : "Save settings"}</Button>
+      </div>
 
       <section className="border border-rule bg-card">
         <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><Cloud className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Cloud</h2></div>
         <div className="divide-y divide-rule">
-          <Detail Icon={Cloud} label="Remote" value={remote} />
-          <Detail Icon={Database} label="Config" value={info?.hasCloud ? info.cloudConfigPath : "not created"} />
+          <Detail Icon={Cloud} label="Remote" value={cloud.isLoading ? "checking…" : cloud.isError ? "unavailable" : status?.remote ?? "not configured"} />
           <Detail Icon={Layers3} label="Generation" value={status ? `#${status.generation}` : "—"} />
           <Detail Icon={KeyRound} label="Device" value={status?.deviceId ?? "—"} />
+          <Detail Icon={Database} label="Config" value={system.data?.cloudConfigPath ?? "—"} />
+        </div>
+        <div className="flex gap-2 border-t border-rule p-3">
+          <Button size="sm" variant="outline" disabled={sync.isPending || !status} onClick={() => sync.mutate()}><RefreshCw className={`h-3.5 w-3.5 ${sync.isPending ? "animate-spin" : ""}`} /> Sync now</Button>
+          <Button size="sm" variant="outline" asChild><Link href="/cloud">Open cloud</Link></Button>
+        </div>
+      </section>
+
+      <section className="border border-rule bg-card">
+        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><Layers3 className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Capture & sync</h2></div>
+        <Field label="Capture"><input type="checkbox" checked={form.ptyProxy.enabled} onChange={(event) => update("ptyProxy", { enabled: event.target.checked })} className="h-4 w-4 accent-current" /></Field>
+        <Field label="Max age"><Input type="number" min={0} value={form.sync.maxAgeSecs} onChange={(event) => update("sync", { maxAgeSecs: Number(event.target.value) })} className="h-8 w-28" /></Field>
+      </section>
+
+      <section className="border border-rule bg-card">
+        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><HardDrive className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Editor & hotkey</h2></div>
+        <Field label="Editor"><Input value={form.editor.command} onChange={(event) => update("editor", { command: event.target.value })} placeholder="auto-detect" className="h-8 text-xs" /></Field>
+        <Field label="Hotkey"><Input value={form.hotkey.chord} onChange={(event) => update("hotkey", { chord: event.target.value })} className="h-8 w-48 text-xs" /></Field>
+        <Field label="TUI theme"><select value={form.theme.mode} onChange={(event) => update("theme", { mode: event.target.value as AppConfig["theme"]["mode"] })} className="h-8 w-32 rounded-md border border-rule bg-card px-2 font-mono text-xs"><option value="auto">auto</option><option value="dark">dark</option><option value="light">light</option></select></Field>
+      </section>
+
+      <section className="border border-rule bg-card">
+        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><KeyRound className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">MCP & embedding</h2></div>
+        <Field label="MCP idle"><Input type="number" min={0} value={form.mcp.idleExitSecs} onChange={(event) => update("mcp", { idleExitSecs: Number(event.target.value) })} className="h-8 w-28" /></Field>
+        <Field label="Endpoint"><Input value={form.embedding.endpoint} onChange={(event) => update("embedding", { ...form.embedding, endpoint: event.target.value })} placeholder="OpenAI-compatible /embeddings endpoint" className="h-8 text-xs" /></Field>
+        <Field label="Model"><Input value={form.embedding.model} onChange={(event) => update("embedding", { ...form.embedding, model: event.target.value })} className="h-8 text-xs" /></Field>
+        <Field label="Key env"><Input value={form.embedding.apiKeyEnv} onChange={(event) => update("embedding", { ...form.embedding, apiKeyEnv: event.target.value })} className="h-8 text-xs" /></Field>
+        <Field label="Batch"><Input type="number" min={1} value={form.embedding.batchSize} onChange={(event) => update("embedding", { ...form.embedding, batchSize: Number(event.target.value) })} className="h-8 w-28" /></Field>
+      </section>
+
+      <section className="border border-rule bg-card">
+        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><Database className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Storage & diagnostics</h2></div>
+        {system.isLoading ? <div className="space-y-2 p-3"><Skeleton className="h-3 w-full" /><Skeleton className="h-3 w-full" /></div> : (
+          <div className="divide-y divide-rule">
+            <Detail Icon={Database} label="Archive" value={system.data?.archiveDb ?? "—"} />
+            <Detail Icon={HardDrive} label="Size" value={system.data ? formatBytes(system.data.archiveBytes) : "—"} />
+            <Detail Icon={FileStack} label="Records" value={system.data ? String(system.data.stats.records) : "—"} />
+            <Detail Icon={FolderGit2} label="Workspaces" value={system.data ? String(system.data.stats.workspaces) : "—"} />
+            <Detail Icon={ShieldCheck} label="Reclaimable" value={storage.data ? formatBytes(storage.data.storage.reclaimable_bytes) : "—"} />
+          </div>
+        )}
+        <div className="flex flex-wrap gap-2 border-t border-rule p-3">
+          <Button size="sm" variant="outline" disabled={storageAction.isPending} onClick={() => { if (window.confirm("Vacuum the archive database?")) storageAction.mutate("vacuum"); }}>Vacuum archive</Button>
+          <Button size="sm" variant="outline" disabled={storageAction.isPending} onClick={() => { if (window.confirm("Delete legacy and BM25 cache files?")) storageAction.mutate("prune-cache"); }}><Trash2 className="h-3.5 w-3.5" /> Prune caches</Button>
+          <span className="self-center font-mono text-[10px] text-muted">{system.data?.home ?? ""}</span>
         </div>
       </section>
     </div>

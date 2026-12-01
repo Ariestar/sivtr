@@ -550,3 +550,13 @@ export async function syncNow() {
   const output = await runSivtr(["sync", "now", "--json"]);
   return parseJson<Record<string, unknown>>(output);
 }
+
+export async function storageStatus() {
+  return parseJson<Record<string, unknown>>(await runSivtr(["storage", "status", "--json"]));
+}
+
+export async function storageAction(action: "vacuum" | "prune-cache") {
+  return action === "vacuum"
+    ? runSivtr(["storage", "vacuum"])
+    : runSivtr(["storage", "prune-cache", "--apply", "--include-bm25", "--json"]);
+}
