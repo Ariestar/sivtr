@@ -74,17 +74,17 @@ pub fn upsert_session_versioned(
     upsert_session_versioned_impl(conn, up, false)
 }
 
-/// Cloud materialization commits the archive row and its restored marker in
+/// Cloud materialization commits the session and its cloud-backed marker in
 /// one transaction so a failed marker write cannot expose a row to source
 /// reconciliation.
-pub fn upsert_cloud_restored(conn: &Connection, up: &SessionUpsert) -> Result<(bool, SessionRow)> {
+pub fn upsert_cloud_backed(conn: &Connection, up: &SessionUpsert) -> Result<(bool, SessionRow)> {
     upsert_session_versioned_impl(conn, up, true)
 }
 
 fn upsert_session_versioned_impl(
     conn: &Connection,
     up: &SessionUpsert,
-    cloud_restored: bool,
+    cloud_backed: bool,
 ) -> Result<(bool, SessionRow)> {
     let (started_at, ended_at) = session_time_bounds(up.records);
     let cwd_norm = up
@@ -96,21 +96,37 @@ fn upsert_session_versioned_impl(
     let tx = conn
         .unchecked_transaction()
         .context("Failed to begin the archive upsert transaction")?;
-    let id_row: Option<(i64, i64, i64)> = tx
+    let id_row: Option<(i64, String, i64, i64, i64)> = tx
         .query_row(
-            "SELECT id, content_revision, starred
+            "SELECT id, session_id, content_revision, starred, cloud_backed
              FROM sessions WHERE provider = ?1 AND session_id = ?2",
             params![up.provider, up.session_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()
         .context("Failed to look up archived session by id")?;
-    let path_row: Option<(i64, i64, i64)> = tx
+    let path_row: Option<(i64, String, i64, i64, i64)> = tx
         .query_row(
-            "SELECT id, content_revision, starred
+            "SELECT id, session_id, content_revision, starred, cloud_backed
              FROM sessions WHERE provider = ?1 AND source_path = ?2",
             params![up.provider, up.source_path.to_string_lossy()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()
         .context("Failed to look up archived session by path")?;
@@ -120,16 +136,28 @@ fn upsert_session_versioned_impl(
     // belongs to a different file loses that claim: the current file wins
     // the id, keeping one row per source file.
     let existing_row = match (id_row, path_row) {
-        (Some((id, _, _)), Some((path, revision, starred))) if id != path => {
+        (
+            Some((id, _, _, _, id_backed)),
+            Some((path, path_session_id, revision, starred, path_backed)),
+        ) if id != path => {
             tx.execute("DELETE FROM sessions WHERE id = ?1", [id])
                 .context("Failed to release a session id claimed by another file")?;
-            Some((path, revision, starred))
+            let backed = id_backed != 0 || (path_session_id == up.session_id && path_backed != 0);
+            Some((path, revision, starred, backed))
         }
-        (Some(row), _) | (_, Some(row)) => Some(row),
+        (Some((row, _, revision, starred, backed)), _) => {
+            Some((row, revision, starred, backed != 0))
+        }
+        (_, Some((row, session_id, revision, starred, backed))) => Some((
+            row,
+            revision,
+            starred,
+            session_id == up.session_id && backed != 0,
+        )),
         (None, None) => None,
     };
-    let (session_row, content_revision, starred) = match existing_row {
-        Some((row, revision, starred)) => {
+    let (session_row, content_revision, starred, persisted_cloud_backed) = match existing_row {
+        Some((row, revision, starred, persisted_cloud_backed)) => {
             let next_revision = revision.saturating_add(1);
             tx.execute(
                 "UPDATE sessions SET session_id = ?2, source_path = ?3, cwd = ?4, cwd_norm = ?5,
@@ -158,7 +186,7 @@ fn upsert_session_versioned_impl(
                 ],
             )
             .with_context(|| format!("Failed to update archived session {}", up.session_id))?;
-            (row, next_revision, starred != 0)
+            (row, next_revision, starred != 0, persisted_cloud_backed)
         }
         None => {
             tx.execute(
@@ -187,9 +215,10 @@ fn upsert_session_versioned_impl(
                 ],
             )
             .with_context(|| format!("Failed to insert archived session {}", up.session_id))?;
-            (tx.last_insert_rowid(), 1, false)
+            (tx.last_insert_rowid(), 1, false, false)
         }
     };
+    let cloud_backed = cloud_backed || persisted_cloud_backed;
     let inserted = existing_row.is_none();
 
     replace_records(&tx, session_row, up.records)?;
@@ -201,17 +230,10 @@ fn upsert_session_versioned_impl(
     )
     .context("Failed to invalidate cached cloud hash")?;
     tx.execute(
-        "DELETE FROM cloud_restored_sessions WHERE session_row = ?1",
-        [session_row],
+        "UPDATE sessions SET cloud_backed = ?2 WHERE id = ?1",
+        params![session_row, cloud_backed as i64],
     )
-    .context("Failed to clear cloud restored marker")?;
-    if cloud_restored {
-        tx.execute(
-            "INSERT OR IGNORE INTO cloud_restored_sessions (session_row) VALUES (?1)",
-            [session_row],
-        )
-        .context("Failed to mark session as cloud restored")?;
-    }
+    .context("Failed to persist the cloud-backed marker")?;
     tx.commit().context("Failed to commit archived session")?;
 
     Ok((
@@ -234,6 +256,7 @@ fn upsert_session_versioned_impl(
             size: up.stamp.2 as i64,
             files_fingerprint: up.fingerprint as i64,
             content_revision,
+            cloud_backed,
         },
     ))
 }
@@ -623,11 +646,12 @@ pub struct SessionRow {
     pub size: i64,
     pub files_fingerprint: i64,
     pub content_revision: i64,
+    pub cloud_backed: bool,
 }
 
 const SESSION_ROW_COLUMNS: &str = "id, provider, session_id, source_path, cwd, workspace_key,
     title, project, starred, started_at, ended_at, record_count, mtime_secs, mtime_nanos,
-    size, files_fingerprint, content_revision";
+    size, files_fingerprint, content_revision, cloud_backed";
 
 fn session_row_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
     Ok(SessionRow {
@@ -648,6 +672,7 @@ fn session_row_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         size: row.get(14)?,
         files_fingerprint: row.get(15)?,
         content_revision: row.get(16)?,
+        cloud_backed: row.get::<_, i64>(17)? != 0,
     })
 }
 
@@ -806,6 +831,34 @@ pub fn store_cloud_hashes(conn: &Connection, entries: &[(SessionRow, String)]) -
     Ok(())
 }
 
+pub fn mark_cloud_backed(conn: &Connection, keys: &[(String, String, i64)]) -> Result<usize> {
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let transaction = conn
+        .unchecked_transaction()
+        .context("Failed to begin cloud-backed marker transaction")?;
+    let mut updated = 0usize;
+    {
+        let mut statement = transaction
+            .prepare(
+                "UPDATE sessions SET cloud_backed = 1
+                 WHERE provider = ?1 AND session_id = ?2 AND content_revision = ?3
+                   AND cloud_backed = 0",
+            )
+            .context("Failed to prepare cloud-backed marker updates")?;
+        for (provider, session_id, content_revision) in keys {
+            updated += statement
+                .execute(params![provider, session_id, content_revision])
+                .context("Failed to mark session as cloud backed")?;
+        }
+    }
+    transaction
+        .commit()
+        .context("Failed to commit cloud-backed markers")?;
+    Ok(updated)
+}
+
 pub fn remove_missing_sessions(
     conn: &Connection,
     provider: &str,
@@ -815,7 +868,7 @@ pub fn remove_missing_sessions(
         return Ok(conn.execute(
             "DELETE FROM sessions
              WHERE provider = ?1 AND source_path NOT LIKE ?2
-               AND id NOT IN (SELECT session_row FROM cloud_restored_sessions)",
+               AND cloud_backed = 0",
             params![provider, format!("{CAPTURE_SOURCE_PREFIX}%")],
         )?);
     }
@@ -826,7 +879,7 @@ pub fn remove_missing_sessions(
         "DELETE FROM sessions
          WHERE provider = ?1 AND source_path NOT LIKE ?2
            AND source_path NOT IN ({placeholders})
-           AND id NOT IN (SELECT session_row FROM cloud_restored_sessions)"
+           AND cloud_backed = 0"
     );
     let capture_prefix = format!("{CAPTURE_SOURCE_PREFIX}%");
     let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(source_paths.len() + 2);
@@ -1172,6 +1225,25 @@ mod tests {
         }
     }
 
+    fn named_upsert<'a>(
+        session_id: &'a str,
+        source_path: &'a Path,
+        records: &'a [WorkRecord],
+    ) -> SessionUpsert<'a> {
+        SessionUpsert {
+            provider: "terminal",
+            session_id,
+            source_path,
+            cwd: Some("/repo"),
+            workspace_key: "repo-key",
+            title: None,
+            stamp: (100, 0, 42),
+            fingerprint: 0,
+            records,
+            usage_events: &[],
+        }
+    }
+
     #[test]
     fn upsert_then_load_round_trips_records() {
         let _guard = crate::test_env_lock();
@@ -1258,14 +1330,14 @@ mod tests {
     }
 
     #[test]
-    fn cloud_restored_session_survives_source_reconciliation() {
+    fn cloud_backed_session_survives_source_reconciliation() {
         let _guard = crate::test_env_lock();
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("SIVTR_HOME", dir.path());
         let conn = crate::archive::open().unwrap();
-        let records = vec![terminal_record("cloud_restored", 1, "cloud")];
+        let records = vec![terminal_record("cloud-backed", 1, "cloud")];
         let up = sample_upsert(&records);
-        upsert_cloud_restored(&conn, &up).unwrap();
+        upsert_cloud_backed(&conn, &up).unwrap();
         assert_eq!(remove_missing_sessions(&conn, "terminal", &[]).unwrap(), 0);
         assert!(
             load_records_by_key(&conn, "terminal", "session_1", BlobMode::Full)
@@ -1273,10 +1345,72 @@ mod tests {
                 .is_some()
         );
 
-        // A real source upsert clears the marker and returns the session to
-        // normal source reconciliation.
-        upsert_session(&conn, &up).unwrap();
-        assert_eq!(remove_missing_sessions(&conn, "terminal", &[]).unwrap(), 1);
+        // A local source upsert preserves cloud backing; only reclaiming the
+        // session from the cloud removes the cache row.
+        let (inserted, row) = upsert_session_versioned(&conn, &up).unwrap();
+        assert!(!inserted);
+        assert!(row.cloud_backed, "upsert reports the persisted cloud flag");
+        assert_eq!(remove_missing_sessions(&conn, "terminal", &[]).unwrap(), 0);
+        std::env::remove_var("SIVTR_HOME");
+    }
+
+    #[test]
+    fn cloud_backed_id_collision_keeps_backing() {
+        let _guard = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("SIVTR_HOME", dir.path());
+        let conn = crate::archive::open().unwrap();
+        let backed = vec![terminal_record("session_1", 1, "backed")];
+        upsert_cloud_backed(
+            &conn,
+            &named_upsert("session_1", Path::new("/repo/a.jsonl"), &backed),
+        )
+        .unwrap();
+        let other = vec![terminal_record("session_2", 1, "other")];
+        upsert_session(
+            &conn,
+            &named_upsert("session_2", Path::new("/repo/b.jsonl"), &other),
+        )
+        .unwrap();
+
+        let incoming = vec![terminal_record("session_1", 1, "incoming")];
+        let (_, row) = upsert_session_versioned(
+            &conn,
+            &named_upsert("session_1", Path::new("/repo/b.jsonl"), &incoming),
+        )
+        .unwrap();
+        assert!(row.cloud_backed);
+        let rows = list_session_rows(&conn, Some("terminal"), None, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_id, "session_1");
+        assert!(rows[0].cloud_backed);
+        std::env::remove_var("SIVTR_HOME");
+    }
+
+    #[test]
+    fn cloud_backed_path_reparse_with_new_id_drops_backing() {
+        let _guard = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("SIVTR_HOME", dir.path());
+        let conn = crate::archive::open().unwrap();
+        let backed = vec![terminal_record("session_1", 1, "backed")];
+        upsert_cloud_backed(
+            &conn,
+            &named_upsert("session_1", Path::new("/repo/a.jsonl"), &backed),
+        )
+        .unwrap();
+
+        let reparsed = vec![terminal_record("session_2", 1, "reparsed")];
+        let (_, row) = upsert_session_versioned(
+            &conn,
+            &named_upsert("session_2", Path::new("/repo/a.jsonl"), &reparsed),
+        )
+        .unwrap();
+        assert!(!row.cloud_backed);
+        let rows = list_session_rows(&conn, Some("terminal"), None, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_id, "session_2");
+        assert!(!rows[0].cloud_backed);
         std::env::remove_var("SIVTR_HOME");
     }
 
