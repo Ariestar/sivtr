@@ -48,12 +48,14 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     ensure_column(conn, "starred", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(conn, "files_fingerprint", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(conn, "content_revision", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "cloud_backed", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_table_column(
         conn,
         "cloud_session_cache",
         "content_revision",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
+    migrate_cloud_backed_markers(conn)?;
     let stored: Option<i64> = conn
         .query_row(
             "SELECT value FROM archive_meta WHERE key = 'schema_version'",
@@ -123,6 +125,24 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn migrate_cloud_backed_markers(conn: &Connection) -> Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cloud_restored_sessions')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE sessions SET cloud_backed = 1
+         WHERE id IN (SELECT session_row FROM cloud_restored_sessions)",
+        [],
+    )?;
+    conn.execute("DROP TABLE cloud_restored_sessions", [])?;
+    Ok(())
+}
+
 fn ensure_column(conn: &Connection, name: &str, definition: &str) -> Result<()> {
     ensure_table_column(conn, "sessions", name, definition)
 }
@@ -167,6 +187,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     starred       INTEGER NOT NULL DEFAULT 0,
     files_fingerprint INTEGER NOT NULL DEFAULT 0,
     content_revision INTEGER NOT NULL DEFAULT 0,
+    cloud_backed  INTEGER NOT NULL DEFAULT 0,
     mtime_secs    INTEGER NOT NULL DEFAULT 0,
     mtime_nanos   INTEGER NOT NULL DEFAULT 0,
     size          INTEGER NOT NULL DEFAULT 0,
@@ -183,12 +204,6 @@ CREATE INDEX IF NOT EXISTS idx_sessions_mtime
 -- Cloud content hashes are expensive (full record decode + canonical JSONL +
 -- SHA-256). Cache them keyed by the session row and the source stamp that
 -- produced the records; upserts invalidate the row.
--- Sessions materialized from the cloud have no local source file. Keep them
--- out of source reconciliation until a real source upserts a matching row.
-CREATE TABLE IF NOT EXISTS cloud_restored_sessions (
-    session_row INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE
-);
-
 CREATE TABLE IF NOT EXISTS cloud_session_cache (
     session_row       INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
     mtime_secs        INTEGER NOT NULL,

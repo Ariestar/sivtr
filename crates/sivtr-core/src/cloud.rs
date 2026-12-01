@@ -689,6 +689,20 @@ fn session_metadata_equal(old: &SessionEntry, row: &store::SessionRow) -> bool {
         && usize::try_from(row.record_count).is_ok_and(|count| old.record_count == count)
 }
 
+fn mark_local_cloud_backed(conn: &Connection, sessions: &[SessionEntry]) -> Result<()> {
+    let remote: HashSet<(String, String)> = sessions
+        .iter()
+        .map(|entry| (entry.provider.clone(), entry.session_id.clone()))
+        .collect();
+    let keys = store::list_session_rows(conn, None, None, None)?
+        .into_iter()
+        .filter(|row| remote.contains(&(row.provider.clone(), row.session_id.clone())))
+        .map(|row| (row.provider, row.session_id))
+        .collect::<Vec<_>>();
+    store::mark_cloud_backed(conn, &keys)?;
+    Ok(())
+}
+
 fn reconcile_paths(
     entries: &mut BTreeMap<(String, String), SessionEntry>,
     local_keys: &HashSet<(String, String)>,
@@ -821,6 +835,7 @@ pub fn sync_push_excluding(
     cache_cloud_hashes(conn, &cache_updates);
 
     if previous.generation > 0 && sessions_written == 0 && removed_keys.is_empty() {
+        mark_local_cloud_backed(conn, &previous.sessions)?;
         return Ok(SyncPushReport {
             generation: previous.generation,
             sessions_total: previous.sessions.len(),
@@ -868,6 +883,7 @@ pub fn sync_push_excluding(
         compress(&serde_json::to_vec(&manifest).context("Failed to serialize cloud catalog")?)?;
     let envelope = encrypt(&plaintext, key, &manifest_aad())?;
     backend.put(CATALOG_KEY, &envelope)?;
+    mark_local_cloud_backed(conn, &manifest.sessions)?;
 
     Ok(SyncPushReport {
         generation,
@@ -970,7 +986,7 @@ pub fn sync_pull_scope(
             entry.session_id
         );
         let workspace_key = entry.workspace_key.clone();
-        let (_, row) = store::upsert_cloud_restored(
+        let (_, row) = store::upsert_cloud_backed(
             conn,
             &SessionUpsert {
                 provider: &entry.provider,
@@ -1089,7 +1105,7 @@ pub fn sync_pull_capability(
             entry.session_id
         );
         let workspace_key = entry.workspace_key.clone();
-        let (_, row) = store::upsert_cloud_restored(
+        let (_, row) = store::upsert_cloud_backed(
             conn,
             &SessionUpsert {
                 provider: &entry.provider,
@@ -2138,6 +2154,40 @@ mod tests {
         assert_eq!(
             cache.values().next().expect("row").content_hash.as_str(),
             "fresh"
+        );
+    }
+
+    #[test]
+    fn push_marks_local_sessions_as_cloud_backed() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        let records = vec![terminal_record("backed", 1, "backed", "payload")];
+        store::upsert_session(
+            &conn,
+            &SessionUpsert {
+                provider: "terminal",
+                session_id: "backed",
+                source_path: Path::new("memory://backed"),
+                cwd: None,
+                workspace_key: "",
+                title: None,
+                stamp: (1, 0, 7),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("insert session");
+        let backend = MemoryBackend::new();
+        let key = [57_u8; 32];
+        sync_push(&conn, &backend, &key, "device").expect("push");
+        let row = store::session_row_by_key(&conn, "terminal", "backed")
+            .expect("row")
+            .expect("session");
+        assert!(row.cloud_backed);
+        assert_eq!(
+            store::remove_missing_sessions(&conn, "terminal", &[]).expect("cleanup"),
+            0
         );
     }
 

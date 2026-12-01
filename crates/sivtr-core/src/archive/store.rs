@@ -74,17 +74,17 @@ pub fn upsert_session_versioned(
     upsert_session_versioned_impl(conn, up, false)
 }
 
-/// Cloud materialization commits the archive row and its restored marker in
+/// Cloud materialization commits the session and its cloud-backed marker in
 /// one transaction so a failed marker write cannot expose a row to source
 /// reconciliation.
-pub fn upsert_cloud_restored(conn: &Connection, up: &SessionUpsert) -> Result<(bool, SessionRow)> {
+pub fn upsert_cloud_backed(conn: &Connection, up: &SessionUpsert) -> Result<(bool, SessionRow)> {
     upsert_session_versioned_impl(conn, up, true)
 }
 
 fn upsert_session_versioned_impl(
     conn: &Connection,
     up: &SessionUpsert,
-    cloud_restored: bool,
+    cloud_backed: bool,
 ) -> Result<(bool, SessionRow)> {
     let (started_at, ended_at) = session_time_bounds(up.records);
     let cwd_norm = up
@@ -200,17 +200,12 @@ fn upsert_session_versioned_impl(
         [session_row],
     )
     .context("Failed to invalidate cached cloud hash")?;
-    tx.execute(
-        "DELETE FROM cloud_restored_sessions WHERE session_row = ?1",
-        [session_row],
-    )
-    .context("Failed to clear cloud restored marker")?;
-    if cloud_restored {
+    if cloud_backed {
         tx.execute(
-            "INSERT OR IGNORE INTO cloud_restored_sessions (session_row) VALUES (?1)",
+            "UPDATE sessions SET cloud_backed = 1 WHERE id = ?1",
             [session_row],
         )
-        .context("Failed to mark session as cloud restored")?;
+        .context("Failed to mark session as cloud backed")?;
     }
     tx.commit().context("Failed to commit archived session")?;
 
@@ -234,6 +229,7 @@ fn upsert_session_versioned_impl(
             size: up.stamp.2 as i64,
             files_fingerprint: up.fingerprint as i64,
             content_revision,
+            cloud_backed,
         },
     ))
 }
@@ -623,11 +619,12 @@ pub struct SessionRow {
     pub size: i64,
     pub files_fingerprint: i64,
     pub content_revision: i64,
+    pub cloud_backed: bool,
 }
 
 const SESSION_ROW_COLUMNS: &str = "id, provider, session_id, source_path, cwd, workspace_key,
     title, project, starred, started_at, ended_at, record_count, mtime_secs, mtime_nanos,
-    size, files_fingerprint, content_revision";
+    size, files_fingerprint, content_revision, cloud_backed";
 
 fn session_row_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
     Ok(SessionRow {
@@ -648,6 +645,7 @@ fn session_row_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         size: row.get(14)?,
         files_fingerprint: row.get(15)?,
         content_revision: row.get(16)?,
+        cloud_backed: row.get::<_, i64>(17)? != 0,
     })
 }
 
@@ -806,6 +804,33 @@ pub fn store_cloud_hashes(conn: &Connection, entries: &[(SessionRow, String)]) -
     Ok(())
 }
 
+pub fn mark_cloud_backed(conn: &Connection, keys: &[(String, String)]) -> Result<usize> {
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let transaction = conn
+        .unchecked_transaction()
+        .context("Failed to begin cloud-backed marker transaction")?;
+    let mut updated = 0usize;
+    {
+        let mut statement = transaction
+            .prepare(
+                "UPDATE sessions SET cloud_backed = 1
+                 WHERE provider = ?1 AND session_id = ?2 AND cloud_backed = 0",
+            )
+            .context("Failed to prepare cloud-backed marker updates")?;
+        for (provider, session_id) in keys {
+            updated += statement
+                .execute(params![provider, session_id])
+                .context("Failed to mark session as cloud backed")?;
+        }
+    }
+    transaction
+        .commit()
+        .context("Failed to commit cloud-backed markers")?;
+    Ok(updated)
+}
+
 pub fn remove_missing_sessions(
     conn: &Connection,
     provider: &str,
@@ -815,7 +840,7 @@ pub fn remove_missing_sessions(
         return Ok(conn.execute(
             "DELETE FROM sessions
              WHERE provider = ?1 AND source_path NOT LIKE ?2
-               AND id NOT IN (SELECT session_row FROM cloud_restored_sessions)",
+               AND cloud_backed = 0",
             params![provider, format!("{CAPTURE_SOURCE_PREFIX}%")],
         )?);
     }
@@ -826,7 +851,7 @@ pub fn remove_missing_sessions(
         "DELETE FROM sessions
          WHERE provider = ?1 AND source_path NOT LIKE ?2
            AND source_path NOT IN ({placeholders})
-           AND id NOT IN (SELECT session_row FROM cloud_restored_sessions)"
+           AND cloud_backed = 0"
     );
     let capture_prefix = format!("{CAPTURE_SOURCE_PREFIX}%");
     let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(source_paths.len() + 2);
@@ -1258,14 +1283,14 @@ mod tests {
     }
 
     #[test]
-    fn cloud_restored_session_survives_source_reconciliation() {
+    fn cloud_backed_session_survives_source_reconciliation() {
         let _guard = crate::test_env_lock();
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("SIVTR_HOME", dir.path());
         let conn = crate::archive::open().unwrap();
-        let records = vec![terminal_record("cloud_restored", 1, "cloud")];
+        let records = vec![terminal_record("cloud-backed", 1, "cloud")];
         let up = sample_upsert(&records);
-        upsert_cloud_restored(&conn, &up).unwrap();
+        upsert_cloud_backed(&conn, &up).unwrap();
         assert_eq!(remove_missing_sessions(&conn, "terminal", &[]).unwrap(), 0);
         assert!(
             load_records_by_key(&conn, "terminal", "session_1", BlobMode::Full)
@@ -1273,10 +1298,10 @@ mod tests {
                 .is_some()
         );
 
-        // A real source upsert clears the marker and returns the session to
-        // normal source reconciliation.
+        // A local source upsert preserves cloud backing; only reclaiming the
+        // session from the cloud removes the cache row.
         upsert_session(&conn, &up).unwrap();
-        assert_eq!(remove_missing_sessions(&conn, "terminal", &[]).unwrap(), 1);
+        assert_eq!(remove_missing_sessions(&conn, "terminal", &[]).unwrap(), 0);
         std::env::remove_var("SIVTR_HOME");
     }
 
