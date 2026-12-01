@@ -8,8 +8,9 @@ use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use keyring::Entry;
 use object_store::{
-    aws::AmazonS3Builder, path::Path as ObjectPath, ObjectStore, ObjectStoreExt, PutMode,
-    PutOptions,
+    aws::{AmazonS3Builder, AmazonS3ConfigKey},
+    path::Path as ObjectPath,
+    ObjectStore, ObjectStoreExt, PutMode, PutOptions,
 };
 use serde::{Deserialize, Serialize};
 use sivtr_core::archive;
@@ -613,9 +614,13 @@ fn backend_for_remote(
             .or_else(|| env::var("SIVTR_S3_REGION").ok())
             .or_else(|| env::var("AWS_REGION").ok())
             .unwrap_or_else(|| "auto".to_string());
-        let mut builder = AmazonS3Builder::from_env()
-            .with_bucket_name(bucket)
-            .with_region(region);
+        let mut builder = if credential_profile.is_some() {
+            AmazonS3Builder::new()
+        } else {
+            AmazonS3Builder::from_env()
+        }
+        .with_bucket_name(bucket)
+        .with_region(region);
         if let Some(profile) = credential_profile {
             let credentials = load_credentials(profile)?.with_context(|| {
                 format!("credential profile `{profile}` is not configured; run `sivtr sync credentials set`")
@@ -632,7 +637,9 @@ fn backend_for_remote(
             .or_else(|| env::var("SIVTR_S3_ENDPOINT").ok())
             .or_else(|| env::var("AWS_ENDPOINT_URL").ok())
         {
-            builder = builder.with_endpoint(endpoint).with_allow_http(true);
+            builder = builder
+                .with_config(AmazonS3ConfigKey::S3Endpoint, endpoint)
+                .with_allow_http(true);
         }
         let store = builder
             .build()

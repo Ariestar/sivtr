@@ -18,6 +18,10 @@ export function stringField(body: JsonObject | null, key: string) {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
+export function profileField(body: JsonObject | null, fallback = "default") {
+  if (body?.profile === undefined) return fallback;
+  return stringField(body, "profile");
+}
 export function mutationRejection(request: Request) {
   const mediaType = request.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
   if (mediaType !== "application/json") {

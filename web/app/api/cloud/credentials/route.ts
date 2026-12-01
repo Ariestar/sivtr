@@ -1,14 +1,11 @@
 import { NextResponse } from "next/server";
+import { profileField, mutationRejection, readJsonObject, stringField } from "@/lib/api-request";
 import { credentialStatus, deleteCloudCredentials, saveCloudCredentials } from "@/lib/sivtr";
 
-type Body = { profile?: unknown; accessKeyId?: unknown; secretAccessKey?: unknown; sessionToken?: unknown };
-
-function profile(value: unknown) {
-  return typeof value === "string" && value.trim() ? value.trim() : "default";
-}
-
 export async function GET(request: Request) {
-  const name = profile(new URL(request.url).searchParams.get("profile"));
+  const profile = new URL(request.url).searchParams.get("profile");
+  const name = profile === null ? "default" : profile.trim();
+  if (!name) return NextResponse.json({ error: "A profile is required" }, { status: 400 });
   try {
     return NextResponse.json(await credentialStatus(name));
   } catch (error) {
@@ -17,37 +14,32 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
-  let body: Body;
-  try {
-    body = await request.json() as Body;
-  } catch {
-    return NextResponse.json({ error: "Expected JSON" }, { status: 400 });
+  const rejection = mutationRejection(request);
+  if (rejection) return rejection;
+  const body = await readJsonObject(request);
+  const profile = profileField(body);
+  const accessKeyId = stringField(body, "accessKeyId");
+  const secretAccessKey = stringField(body, "secretAccessKey");
+  const sessionToken = body?.sessionToken;
+  if (!profile || !accessKeyId || !secretAccessKey
+    || (sessionToken !== undefined && typeof sessionToken !== "string")) {
+    return NextResponse.json({ error: "profile, accessKeyId and secretAccessKey are required" }, { status: 400 });
   }
-  if (typeof body.accessKeyId !== "string" || !body.accessKeyId.trim()
-    || typeof body.secretAccessKey !== "string" || !body.secretAccessKey.trim()) {
-    return NextResponse.json({ error: "accessKeyId and secretAccessKey are required" }, { status: 400 });
-  }
   try {
-    return NextResponse.json(await saveCloudCredentials(
-      profile(body.profile),
-      body.accessKeyId.trim(),
-      body.secretAccessKey.trim(),
-      typeof body.sessionToken === "string" ? body.sessionToken : undefined,
-    ));
+    return NextResponse.json(await saveCloudCredentials(profile, accessKeyId, secretAccessKey, sessionToken));
   } catch (error) {
     return NextResponse.json({ error: (error as Error).message }, { status: 500 });
   }
 }
 
 export async function DELETE(request: Request) {
-  let body: Body;
+  const rejection = mutationRejection(request);
+  if (rejection) return rejection;
+  const body = await readJsonObject(request);
+  const profile = stringField(body, "profile");
+  if (!profile) return NextResponse.json({ error: "A profile is required" }, { status: 400 });
   try {
-    body = await request.json() as Body;
-  } catch {
-    return NextResponse.json({ error: "Expected JSON" }, { status: 400 });
-  }
-  try {
-    return NextResponse.json(await deleteCloudCredentials(profile(body.profile)));
+    return NextResponse.json(await deleteCloudCredentials(profile));
   } catch (error) {
     return NextResponse.json({ error: (error as Error).message }, { status: 500 });
   }
