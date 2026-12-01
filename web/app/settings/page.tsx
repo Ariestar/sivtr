@@ -20,6 +20,13 @@ type SystemInfo = {
   cloudConfigPath: string;
   hasConfig: boolean;
   hasCloud: boolean;
+  s3: {
+    region: string | null;
+    endpoint: string | null;
+    hasAccessKey: boolean;
+    hasSecretKey: boolean;
+    hasSessionToken: boolean;
+  };
   stats: LibraryStats;
 };
 
@@ -83,6 +90,11 @@ export default function SettingsPage() {
   }, [configQuery.data]);
   const dirty = configQuery.data ? JSON.stringify(form) !== JSON.stringify(configQuery.data.config) : false;
   const status = cloud.data?.cloudStatus ?? null;
+  const remote = status?.remote ?? "";
+  const s3Remote = remote.startsWith("s3://");
+  const s3Parts = s3Remote ? remote.slice(5).split("/") : [];
+  const bucket = s3Parts[0] ?? "";
+  const prefix = s3Parts.slice(1).join("/");
 
   const save = useMutation({
     mutationFn: () => fetchJson<{ config: AppConfig }>("/api/config", {
@@ -141,6 +153,19 @@ export default function SettingsPage() {
           <Button size="sm" variant="outline" disabled={sync.isPending || !status} onClick={() => sync.mutate()}><RefreshCw className={`h-3.5 w-3.5 ${sync.isPending ? "animate-spin" : ""}`} /> Sync now</Button>
           <Button size="sm" variant="outline" asChild><Link href="/cloud">Open cloud</Link></Button>
         </div>
+      </section>
+
+      <section className="border border-rule bg-card">
+        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><Cloud className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Storage backend</h2></div>
+        <div className="divide-y divide-rule">
+          <Detail Icon={Cloud} label="Backend" value={s3Remote ? "S3-compatible" : remote ? "Local folder" : "not configured"} />
+          <Detail Icon={Layers3} label="Bucket" value={s3Remote ? bucket : "—"} />
+          <Detail Icon={FolderGit2} label="Prefix" value={s3Remote ? (prefix || "—") : "—"} />
+          <Detail Icon={Cloud} label="Region" value={s3Remote ? (system.data?.s3.region ?? "auto") : "not required"} />
+          <Detail Icon={Cloud} label="Endpoint" value={s3Remote ? (system.data?.s3.endpoint ?? "AWS default") : "not required"} />
+          <Detail Icon={KeyRound} label="Credentials" value={s3Remote ? (system.data?.s3.hasAccessKey && system.data?.s3.hasSecretKey ? "environment" : "missing") : "not required"} />
+        </div>
+        {s3Remote ? <p className="border-t border-rule px-3 py-2 font-mono text-[10px] text-muted">Credentials are read from the server environment; restart the web process after changing them.</p> : null}
       </section>
 
       <section className="border border-rule bg-card">

@@ -19,6 +19,13 @@ export async function GET() {
     cloudConfigPath: join(home, "cloud.toml"),
     hasConfig: existsSync(join(home, "config.toml")),
     hasCloud: existsSync(join(home, "cloud.toml")),
+    s3: {
+      region: process.env.SIVTR_S3_REGION || process.env.AWS_REGION || null,
+      endpoint: process.env.SIVTR_S3_ENDPOINT || process.env.AWS_ENDPOINT_URL || null,
+      hasAccessKey: Boolean(process.env.AWS_ACCESS_KEY_ID),
+      hasSecretKey: Boolean(process.env.AWS_SECRET_ACCESS_KEY),
+      hasSessionToken: Boolean(process.env.AWS_SESSION_TOKEN),
+    },
     stats,
   });
 }
