@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/Ariestar/sivtr/compare/v0.10.0...v0.11.0) - 2026-12-01
+
+### Added
+
+- *(cloud)* store S3 credentials in OS keychain ([#612](https://github.com/Ariestar/sivtr/pull/612))
+- *(web)* refine workspace and cloud console ([#611](https://github.com/Ariestar/sivtr/pull/611))
+- *(cloud)* garbage collect orphaned remote objects ([#607](https://github.com/Ariestar/sivtr/pull/607))
+- *(web)* add unified session history console ([#604](https://github.com/Ariestar/sivtr/pull/604))
+- *(cloud)* pin capability chunks for garbage collection ([#608](https://github.com/Ariestar/sivtr/pull/608))
+
+### Fixed
+
+- *(deps)* update rust crate rusqlite to 0.43 ([#597](https://github.com/Ariestar/sivtr/pull/597))
+- *(deps)* update rust crate notify to v9 ([#598](https://github.com/Ariestar/sivtr/pull/598))
+- *(renovate)* batch initial digest pins ([#601](https://github.com/Ariestar/sivtr/pull/601))
+- *(cloud)* retain all cloud-backed sessions ([#614](https://github.com/Ariestar/sivtr/pull/614))
+- *(cloud)* retain restored sessions across source sync ([#610](https://github.com/Ariestar/sivtr/pull/610))
+
+### Other
+
+- *(cloud)* cache session content hashes ([#606](https://github.com/Ariestar/sivtr/pull/606))
+- *(brand)* use shared logo ([#605](https://github.com/Ariestar/sivtr/pull/605))
+- reduce PR gate wall time ([#603](https://github.com/Ariestar/sivtr/pull/603))
+- *(deps)* update rust crate rmcp to v3.12.0 ([#596](https://github.com/Ariestar/sivtr/pull/596))
+- *(renovate)* batch routine dependency updates ([#599](https://github.com/Ariestar/sivtr/pull/599))
+
 ## [0.10.0](https://github.com/Ariestar/sivtr/compare/v0.9.0...v0.10.0) - 2026-11-27
 
 ### Added
