@@ -96,21 +96,21 @@ fn upsert_session_versioned_impl(
     let tx = conn
         .unchecked_transaction()
         .context("Failed to begin the archive upsert transaction")?;
-    let id_row: Option<(i64, i64, i64)> = tx
+    let id_row: Option<(i64, i64, i64, i64)> = tx
         .query_row(
-            "SELECT id, content_revision, starred
+            "SELECT id, content_revision, starred, cloud_backed
              FROM sessions WHERE provider = ?1 AND session_id = ?2",
             params![up.provider, up.session_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .context("Failed to look up archived session by id")?;
-    let path_row: Option<(i64, i64, i64)> = tx
+    let path_row: Option<(i64, i64, i64, i64)> = tx
         .query_row(
-            "SELECT id, content_revision, starred
+            "SELECT id, content_revision, starred, cloud_backed
              FROM sessions WHERE provider = ?1 AND source_path = ?2",
             params![up.provider, up.source_path.to_string_lossy()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .context("Failed to look up archived session by path")?;
@@ -120,16 +120,16 @@ fn upsert_session_versioned_impl(
     // belongs to a different file loses that claim: the current file wins
     // the id, keeping one row per source file.
     let existing_row = match (id_row, path_row) {
-        (Some((id, _, _)), Some((path, revision, starred))) if id != path => {
+        (Some((id, _, _, _)), Some((path, revision, starred, cloud_backed))) if id != path => {
             tx.execute("DELETE FROM sessions WHERE id = ?1", [id])
                 .context("Failed to release a session id claimed by another file")?;
-            Some((path, revision, starred))
+            Some((path, revision, starred, cloud_backed))
         }
         (Some(row), _) | (_, Some(row)) => Some(row),
         (None, None) => None,
     };
-    let (session_row, content_revision, starred) = match existing_row {
-        Some((row, revision, starred)) => {
+    let (session_row, content_revision, starred, persisted_cloud_backed) = match existing_row {
+        Some((row, revision, starred, cloud_backed)) => {
             let next_revision = revision.saturating_add(1);
             tx.execute(
                 "UPDATE sessions SET session_id = ?2, source_path = ?3, cwd = ?4, cwd_norm = ?5,
@@ -158,7 +158,7 @@ fn upsert_session_versioned_impl(
                 ],
             )
             .with_context(|| format!("Failed to update archived session {}", up.session_id))?;
-            (row, next_revision, starred != 0)
+            (row, next_revision, starred != 0, cloud_backed != 0)
         }
         None => {
             tx.execute(
@@ -187,9 +187,10 @@ fn upsert_session_versioned_impl(
                 ],
             )
             .with_context(|| format!("Failed to insert archived session {}", up.session_id))?;
-            (tx.last_insert_rowid(), 1, false)
+            (tx.last_insert_rowid(), 1, false, false)
         }
     };
+    let cloud_backed = cloud_backed || persisted_cloud_backed;
     let inserted = existing_row.is_none();
 
     replace_records(&tx, session_row, up.records)?;
@@ -1300,7 +1301,9 @@ mod tests {
 
         // A local source upsert preserves cloud backing; only reclaiming the
         // session from the cloud removes the cache row.
-        upsert_session(&conn, &up).unwrap();
+        let (inserted, row) = upsert_session_versioned(&conn, &up).unwrap();
+        assert!(!inserted);
+        assert!(row.cloud_backed, "upsert reports the persisted cloud flag");
         assert_eq!(remove_missing_sessions(&conn, "terminal", &[]).unwrap(), 0);
         std::env::remove_var("SIVTR_HOME");
     }

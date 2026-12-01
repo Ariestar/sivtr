@@ -939,6 +939,7 @@ pub fn sync_pull_scope(
         .collect();
     let cache = store::cloud_hash_map(conn)?;
     let mut cache_updates = Vec::new();
+    let mut backed = Vec::new();
 
     for entry in &entries {
         let map_key = (entry.provider.clone(), entry.session_id.clone());
@@ -953,6 +954,7 @@ pub fn sync_pull_scope(
             };
             if local_hash == entry.content_hash {
                 unchanged += 1;
+                backed.push((entry.provider.clone(), entry.session_id.clone()));
             } else {
                 conflicts.push(format!(
                     "{}/{} differs locally",
@@ -1024,6 +1026,7 @@ pub fn sync_pull_scope(
         added += 1;
         records_added += records.len();
     }
+    store::mark_cloud_backed(conn, &backed)?;
     cache_cloud_hashes(conn, &cache_updates);
 
     Ok(SyncPullReport {
@@ -1061,6 +1064,7 @@ pub fn sync_pull_capability(
         .collect();
     let cache = store::cloud_hash_map(conn)?;
     let mut cache_updates = Vec::new();
+    let mut backed = Vec::new();
 
     for scoped in &payload.sessions {
         let entry = &scoped.entry;
@@ -1076,6 +1080,7 @@ pub fn sync_pull_capability(
             };
             if local_hash == entry.content_hash {
                 unchanged += 1;
+                backed.push((entry.provider.clone(), entry.session_id.clone()));
             } else {
                 conflicts.push(format!(
                     "{}/{} differs locally",
@@ -1143,6 +1148,7 @@ pub fn sync_pull_capability(
         added += 1;
         records_added += records.len();
     }
+    store::mark_cloud_backed(conn, &backed)?;
     cache_cloud_hashes(conn, &cache_updates);
 
     Ok(SyncPullReport {
@@ -1971,6 +1977,18 @@ mod tests {
         assert_eq!(verified.generation, 1);
         assert_eq!(verified.sessions, 1);
         assert!(verified.chunks_checked > 0);
+
+        conn.execute("UPDATE sessions SET cloud_backed = 0", [])
+            .expect("clear cloud-backed flag");
+        let pulled_identical = sync_pull(&conn, &backend, &key).expect("pull identical");
+        assert_eq!(pulled_identical.sessions_added, 0);
+        assert_eq!(pulled_identical.sessions_unchanged, 1);
+        let row = store::list_session_rows(&conn, Some("terminal"), Some("session-1"), None)
+            .expect("list sessions")
+            .into_iter()
+            .next()
+            .expect("local session");
+        assert!(row.cloud_backed, "identical pull marks the local row");
 
         conn.execute_batch("DELETE FROM records; DELETE FROM sessions;")
             .expect("clear archive");
