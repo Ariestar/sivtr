@@ -71,6 +71,21 @@ pub fn upsert_session_versioned(
     conn: &Connection,
     up: &SessionUpsert,
 ) -> Result<(bool, SessionRow)> {
+    upsert_session_versioned_impl(conn, up, false)
+}
+
+/// Cloud materialization commits the archive row and its restored marker in
+/// one transaction so a failed marker write cannot expose a row to source
+/// reconciliation.
+pub fn upsert_cloud_restored(conn: &Connection, up: &SessionUpsert) -> Result<(bool, SessionRow)> {
+    upsert_session_versioned_impl(conn, up, true)
+}
+
+fn upsert_session_versioned_impl(
+    conn: &Connection,
+    up: &SessionUpsert,
+    cloud_restored: bool,
+) -> Result<(bool, SessionRow)> {
     let (started_at, ended_at) = session_time_bounds(up.records);
     let cwd_norm = up
         .cwd
@@ -190,6 +205,13 @@ pub fn upsert_session_versioned(
         [session_row],
     )
     .context("Failed to clear cloud restored marker")?;
+    if cloud_restored {
+        tx.execute(
+            "INSERT OR IGNORE INTO cloud_restored_sessions (session_row) VALUES (?1)",
+            [session_row],
+        )
+        .context("Failed to mark session as cloud restored")?;
+    }
     tx.commit().context("Failed to commit archived session")?;
 
     Ok((
@@ -784,15 +806,6 @@ pub fn store_cloud_hashes(conn: &Connection, entries: &[(SessionRow, String)]) -
     Ok(())
 }
 
-pub fn mark_cloud_restored(conn: &Connection, session_row: i64) -> Result<()> {
-    conn.execute(
-        "INSERT OR IGNORE INTO cloud_restored_sessions (session_row) VALUES (?1)",
-        [session_row],
-    )
-    .context("Failed to mark session as cloud restored")?;
-    Ok(())
-}
-
 pub fn remove_missing_sessions(
     conn: &Connection,
     provider: &str,
@@ -1252,11 +1265,7 @@ mod tests {
         let conn = crate::archive::open().unwrap();
         let records = vec![terminal_record("cloud_restored", 1, "cloud")];
         let up = sample_upsert(&records);
-        upsert_session(&conn, &up).unwrap();
-        let row = session_row_by_key(&conn, "terminal", "session_1")
-            .unwrap()
-            .expect("session row");
-        mark_cloud_restored(&conn, row.row_id).unwrap();
+        upsert_cloud_restored(&conn, &up).unwrap();
         assert_eq!(remove_missing_sessions(&conn, "terminal", &[]).unwrap(), 0);
         assert!(
             load_records_by_key(&conn, "terminal", "session_1", BlobMode::Full)

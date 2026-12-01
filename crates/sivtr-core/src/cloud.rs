@@ -970,7 +970,7 @@ pub fn sync_pull_scope(
             entry.session_id
         );
         let workspace_key = entry.workspace_key.clone();
-        let (_, row) = store::upsert_session_versioned(
+        let (_, row) = store::upsert_cloud_restored(
             conn,
             &SessionUpsert {
                 provider: &entry.provider,
@@ -994,7 +994,6 @@ pub fn sync_pull_scope(
         if entry.starred {
             store::set_session_starred(conn, &entry.provider, &entry.session_id, true)?;
         }
-        store::mark_cloud_restored(conn, row.row_id)?;
         cache_updates.push((row.clone(), entry.content_hash.clone()));
         local_rows.insert(map_key, row);
         if !entry.source_path.is_empty() {
@@ -1090,7 +1089,7 @@ pub fn sync_pull_capability(
             entry.session_id
         );
         let workspace_key = entry.workspace_key.clone();
-        let (_, row) = store::upsert_session_versioned(
+        let (_, row) = store::upsert_cloud_restored(
             conn,
             &SessionUpsert {
                 provider: &entry.provider,
@@ -1114,7 +1113,6 @@ pub fn sync_pull_capability(
         if entry.starred {
             store::set_session_starred(conn, &entry.provider, &entry.session_id, true)?;
         }
-        store::mark_cloud_restored(conn, row.row_id)?;
         cache_updates.push((row.clone(), entry.content_hash.clone()));
         local_rows.insert(map_key, row);
         if !entry.source_path.is_empty() {
