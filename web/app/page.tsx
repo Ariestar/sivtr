@@ -4,6 +4,7 @@ import { Activity, ArrowUpRight, Bot, CalendarClock, Database, FileStack, Folder
 import { OverviewSessions } from "@/components/overview-sessions";
 import { SyncPanel, SyncPanelFallback } from "@/components/sync-panel";
 import { getLibraryStats, getSessions } from "@/lib/sivtr";
+import { workspaceLabel } from "@/lib/utils";
 
 export const dynamic = "force-dynamic";
 
@@ -75,7 +76,7 @@ export default async function HomePage() {
           <div className="divide-y divide-rule">
             {workspaces.slice(0, 7).map(([workspace, value]) => (
               <div key={workspace} className="grid grid-cols-[minmax(0,1fr)_56px] items-center gap-2 px-3 py-2 text-[11px]">
-                <span className="truncate font-mono">{workspace.split(/[\\/]/).filter(Boolean).slice(-1)[0] || "—"}</span><span className="text-right font-mono tabular">{compact.format(value.sessions)}</span>
+                <span className="truncate font-mono" title={workspace}>{workspaceLabel(workspace)}</span><span className="text-right font-mono tabular">{compact.format(value.sessions)}</span>
               </div>
             ))}
           </div>

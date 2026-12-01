@@ -1,12 +1,12 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { decode } from "@msgpack/msgpack";
-import type { Capability, CloudEnrichment, CloudStatus, ConversationPart, LibraryStats, Session, SessionRecord, Turn } from "./types";
+import type { Capability, CloudEnrichment, CloudStatus, ConversationPart, LibraryStats, Session, SessionRecord } from "./types";
 
 const execFileAsync = promisify(execFile);
 
@@ -28,27 +28,12 @@ type RawSession = {
   models?: string | null;
 };
 
-type RawWorkRecord = {
-  work_ref?: string;
-  title?: string | null;
-  session?: { id?: string; cwd?: string | null };
-  time?: { started_at?: string | null; ended_at?: string | null };
-  parts?: Array<{
-    kind?: string;
-    actor?: string;
-    input?: unknown;
-    output?: unknown;
-    text?: string;
-  }>;
-};
-
-type RawWorkSet = { records?: RawWorkRecord[] };
-
 function cliBinary() {
   if (process.env.SIVTR_BIN) return process.env.SIVTR_BIN;
   const root = resolve(process.cwd(), "..");
   const binary = process.platform === "win32" ? "sivtr.exe" : "sivtr";
-  return join(root, "target", "debug", binary);
+  const local = join(root, "target", "debug", binary);
+  return existsSync(local) ? local : binary;
 }
 
 async function runSivtr(args: string[]) {
@@ -102,29 +87,17 @@ function displayTime(value?: string | null) {
   return date.toLocaleTimeString("en-GB", { hour12: false, hour: "2-digit", minute: "2-digit" });
 }
 
-type RawPart = { text?: string; input?: unknown; output?: unknown; kind?: string; actor?: string };
-
-function partText(part: RawPart | undefined) {
-  if (!part) return "";
-  const record = part as { text?: string; input?: unknown; output?: unknown };
-  if (typeof record.text === "string") return record.text;
-  const value = record.input ?? record.output;
-  if (typeof value === "string") return value;
-  if (value && typeof value === "object" && "Text" in value) {
-    const inner = (value as { Text?: { content?: string } }).Text;
-    if (typeof inner?.content === "string") return inner.content;
-  }
-  return "";
-}
-
-function turnsFromRecords(records: RawWorkRecord[]): Turn[] {
-  return records.flatMap((record) =>
-    (record.parts ?? []).map((part) => ({
-      role: (part.kind === "action" || part.actor === "user" ? "action" : part.kind === "prompt" ? "user" : "assistant") as Turn["role"],
-      at: displayTime(record.time?.started_at),
-      text: partText(part).slice(0, 400) || record.title || "",
-    })),
-  ).filter((turn) => turn.text).slice(0, 20);
+function displayWhen(value?: string | null) {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "—";
+  const today = new Date();
+  const sameDay = date.getFullYear() === today.getFullYear()
+    && date.getMonth() === today.getMonth()
+    && date.getDate() === today.getDate();
+  return sameDay
+    ? displayTime(value)
+    : `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")} ${displayTime(value)}`;
 }
 
 async function configuredRemote() {
@@ -171,6 +144,8 @@ async function loadCloudStatus(): Promise<CloudStatus | null> {
       remote_sessions?: number;
       missing?: string[];
       changed?: string[];
+      device_id?: string;
+      created_at?: string;
     }>(output);
     return {
       generation: raw.generation ?? 0,
@@ -179,6 +154,8 @@ async function loadCloudStatus(): Promise<CloudStatus | null> {
       missing: raw.missing ?? [],
       changed: raw.changed ?? [],
       remote,
+      deviceId: raw.device_id ?? null,
+      createdAt: raw.created_at ?? null,
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -302,7 +279,7 @@ export async function getSessions(): Promise<Session[]> {
       revision: null,
       source: "local archive",
       cloudGeneration: null,
-      updatedAt: displayTime(row.ended_at || row.started_at),
+      updatedAt: displayWhen(row.ended_at || row.started_at),
       startedAt: row.started_at ?? null,
       endedAt: row.ended_at ?? null,
       starred: row.starred ?? false,
@@ -387,49 +364,121 @@ function targetText(target: unknown): string {
   return Object.keys(record)[0] ?? "action";
 }
 
-function getSessionRecords(provider: string, sessionId: string): SessionRecord[] {
+const PART_TEXT_LIMIT = 16_384;
+const RECORD_TEXT_BUDGET = 64 * 1024;
+const TITLE_LIMIT = 512;
+const TRUNCATION_MARKER = "\n\n[truncated in web view]";
+
+function takeText(value: string, limit: number) {
+  if (value.length <= limit) return { text: value, used: value.length };
+  return { text: `${value.slice(0, limit)}${TRUNCATION_MARKER}`, used: limit };
+}
+
+function clipTitle(value: string) {
+  return takeText(value, TITLE_LIMIT).text;
+}
+
+function decodeSessionRecord(
+  provider: string,
+  sessionId: string,
+  idx: number,
+  blob: Uint8Array,
+): SessionRecord {
+  try {
+    const record = decode(new Uint8Array(blob)) as DecodedRecord;
+    const sourceParts = record.parts ?? [];
+    const parts: ConversationPart[] = [];
+    let remaining = RECORD_TEXT_BUDGET;
+    let omitted = 0;
+    for (let index = 0; index < sourceParts.length; index += 1) {
+      if (remaining <= 0) {
+        omitted = sourceParts.length - index;
+        break;
+      }
+      const part = sourceParts[index];
+      const input = takeText(valueText(part.content ?? part.input), Math.min(PART_TEXT_LIMIT, remaining));
+      remaining -= input.used;
+      const output = takeText(valueText(part.output), Math.min(PART_TEXT_LIMIT, remaining));
+      remaining -= output.used;
+      parts.push({
+        seq: part.seq ?? 0,
+        at: displayTime(part.occurred_at ?? record.time?.started_at),
+        kind: part.kind === "message" ? "message" as const : "action" as const,
+        category: partCategory(part),
+        role: part.role ?? (part.kind === "message" ? "message" : part.actor ?? "agent"),
+        actor: part.actor ?? "—",
+        target: part.kind === "message" ? "message" : targetText(part.target),
+        title: part.title ?? "",
+        input: input.text,
+        output: output.text,
+        status: typeof part.status === "string" ? part.status : part.status ? JSON.stringify(part.status) : "—",
+        exitCode: part.exit_code ?? null,
+      } satisfies ConversationPart);
+    }
+    if (omitted > 0) {
+      parts.push({
+        seq: parts.length,
+        at: "",
+        kind: "action",
+        category: "tool-output",
+        role: "system",
+        actor: "system",
+        target: "web",
+        title: `${omitted} parts omitted in web view`,
+        input: TRUNCATION_MARKER.trim(),
+        output: "",
+        status: "done",
+        exitCode: null,
+      });
+    }
+    const status = typeof record.status === "string" ? record.status : record.status?.outcome ?? "unknown";
+    const exitCode = typeof record.status === "string" ? null : record.status?.exit_code ?? null;
+    return {
+      idx,
+      workRef: record.work_ref ?? `${provider}/${sessionId}/${idx}`,
+      title: clipTitle(record.title || parts[0]?.title || `Record ${idx + 1}`),
+      at: displayTime(record.time?.started_at ?? record.time?.ended_at),
+      outcome: status,
+      exitCode,
+      parts,
+    };
+  } catch {
+    return {
+      idx,
+      workRef: `${provider}/${sessionId}/${idx}`,
+      title: `Record ${idx + 1} could not be decoded`,
+      at: "—",
+      outcome: "decode-error",
+      exitCode: null,
+      parts: [],
+    };
+  }
+}
+
+export async function getSessionRecordPage(
+  provider: string,
+  sessionId: string,
+  offset: number,
+  limit: number,
+): Promise<{ total: number; records: SessionRecord[] } | null> {
   const dbPath = join(sivtrHome(), "cache", "archive.db");
-  if (!existsSync(dbPath)) return [];
+  if (!existsSync(dbPath)) return null;
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
     const session = db.prepare("SELECT id FROM sessions WHERE provider = ? AND session_id = ?")
       .get(provider, sessionId) as { id?: number } | undefined;
-    if (!session?.id) return [];
+    if (!session?.id) return null;
+    db.exec("BEGIN");
+    const total = Number((db.prepare("SELECT COUNT(*) AS n FROM records WHERE session_row = ?")
+      .get(session.id) as { n: number }).n ?? 0);
     const rows = db.prepare(`
-      SELECT idx, blob FROM records WHERE session_row = ? ORDER BY idx
-    `).all(session.id) as Array<{ idx: number; blob: Uint8Array }>;
-    return rows.flatMap((row) => {
-      try {
-        const record = decode(new Uint8Array(row.blob)) as DecodedRecord;
-        const parts = (record.parts ?? []).map((part) => ({
-          seq: part.seq ?? 0,
-          at: displayTime(part.occurred_at ?? record.time?.started_at),
-          kind: part.kind === "message" ? "message" as const : "action" as const,
-          category: partCategory(part),
-          role: part.role ?? (part.kind === "message" ? "message" : part.actor ?? "agent"),
-          actor: part.actor ?? "—",
-          target: part.kind === "message" ? "message" : targetText(part.target),
-          title: part.title ?? "",
-          input: valueText(part.content ?? part.input),
-          output: valueText(part.output),
-          status: typeof part.status === "string" ? part.status : part.status ? JSON.stringify(part.status) : "—",
-          exitCode: part.exit_code ?? null,
-        } satisfies ConversationPart));
-        const status = typeof record.status === "string" ? record.status : record.status?.outcome ?? "unknown";
-        const exitCode = typeof record.status === "string" ? null : record.status?.exit_code ?? null;
-        return [{
-          idx: row.idx,
-          workRef: record.work_ref ?? `${provider}/${sessionId}/${row.idx}`,
-          title: record.title || parts[0]?.title || `Record ${row.idx + 1}`,
-          at: displayTime(record.time?.started_at ?? record.time?.ended_at),
-          outcome: status,
-          exitCode,
-          parts,
-        } satisfies SessionRecord];
-      } catch {
-        return [];
-      }
-    });
+      SELECT idx, blob FROM records WHERE session_row = ? ORDER BY idx LIMIT ? OFFSET ?
+    `).all(session.id, limit, offset) as Array<{ idx: number; blob: Uint8Array }>;
+    db.exec("COMMIT");
+    return {
+      total,
+      records: rows.map((row) => decodeSessionRecord(provider, sessionId, row.idx, row.blob)),
+    };
   } finally {
     db.close();
   }
@@ -439,74 +488,74 @@ export async function getSession(id: string): Promise<Session | null> {
   const sessions = await getSessions();
   const session = sessions.find((item) => item.id === id);
   if (!session) return null;
-  const separator = id.indexOf("/");
-  const provider = id.slice(0, separator);
-  const sessionId = id.slice(separator + 1);
-  session.recordEntries = getSessionRecords(provider, sessionId);
-  session.turns = session.recordEntries.map((record) => ({
-    role: "record",
-    at: record.at,
-    text: record.title,
-  }));
+  session.recordEntries = [];
+  session.turns = [];
   return session;
 }
 
 export async function searchSessions(query: string): Promise<Session[]> {
-  const args = ["search", "all:agent"];
-  if (query.trim()) args.push(query.trim());
-  args.push("--json", "--latest", "20");
-  const output = await runSivtr(args);
-  const workset = parseJson<RawWorkSet>(output);
-  const byId = new Map<string, Session>();
-  for (const record of workset.records ?? []) {
-    const provider = record.work_ref?.split("/")[0] || "agent";
-    const sessionId = record.session?.id || "unknown";
-    const id = `${provider}/${sessionId}`;
-    const existing = byId.get(id);
-    if (existing) {
-      existing.turns.push(...turnsFromRecords([record]));
-      continue;
-    }
-    byId.set(id, {
-      id,
-      callNumber: callNumber(sessionId),
-      title: record.title || record.session?.id || "Untitled session",
-      provider,
-      workspace: record.session?.cwd || "—",
-      project: "—",
-      sourcePath: "—",
-      records: 1,
-      duration: durationBetween(record.time?.started_at, record.time?.ended_at),
-      state: "local",
-      revision: null,
-      source: "search result",
-      cloudGeneration: null,
-      updatedAt: displayTime(record.time?.started_at),
-      startedAt: record.time?.started_at ?? null,
-      endedAt: record.time?.ended_at ?? null,
-      starred: false,
-      sizeBytes: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-      cacheReadTokens: 0,
-      models: [],
-      preview: partText(record.parts?.[0]).slice(0, 180) || record.title || "",
-      turns: turnsFromRecords([record]),
-      recordEntries: [],
-    });
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [];
+  const sessions = await getSessions();
+  return sessions
+    .filter((session) =>
+      [session.title, session.workspace, session.project, session.provider, session.callNumber, session.id]
+        .some((value) => value.toLowerCase().includes(needle)),
+    )
+    .slice(0, 100);
+}
+
+const outgoingCapabilitiesPath = () => join(sivtrHome(), "web-shares.json");
+
+async function readOutgoingCapabilities(): Promise<Capability[]> {
+  let raw: string;
+  try {
+    raw = await readFile(outgoingCapabilitiesPath(), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
   }
-  return [...byId.values()];
+  const parsed: unknown = JSON.parse(raw);
+  return Array.isArray(parsed)
+    ? parsed.filter((value): value is Capability =>
+        Boolean(value) && typeof value === "object" && typeof (value as Capability).id === "string",
+      ).map((value) => ({ ...value, direction: "outgoing" as const }))
+    : [];
+}
+
+async function writeOutgoingCapabilities(capabilities: Capability[]) {
+  const path = outgoingCapabilitiesPath();
+  const temporary = `${path}.tmp`;
+  await writeFile(temporary, JSON.stringify(capabilities, null, 2), "utf8");
+  await rename(temporary, path);
+}
+
+let outgoingCapabilitiesQueue: Promise<unknown> = Promise.resolve();
+
+function updateOutgoingCapabilities<T>(operation: () => Promise<T>): Promise<T> {
+  const next = outgoingCapabilitiesQueue.then(operation, operation);
+  outgoingCapabilitiesQueue = next.catch(() => undefined);
+  return next;
+}
+
+async function recordOutgoingCapability(capability: Capability) {
+  await updateOutgoingCapabilities(async () => {
+    const current = await readOutgoingCapabilities();
+    if (current.some((item) => item.id === capability.id)) return;
+    await writeOutgoingCapabilities([...current, { ...capability, direction: "outgoing" }]);
+  });
 }
 
 export async function getCapabilities(): Promise<Capability[]> {
+  const outgoing = await readOutgoingCapabilities();
   const capsDir = join(sivtrHome(), "caps");
-  let files: string[];
+  let files: string[] = [];
   try {
     files = (await readdir(capsDir)).filter((name) => name.endsWith(".toml"));
   } catch {
-    return [];
+    // The caps directory appears after the first attached capability.
   }
-  return Promise.all(
+  const incoming = await Promise.all(
     files.map(async (file) => {
       const text = await readFile(join(capsDir, file), "utf8");
       const value = (key: string) => new RegExp(`${key}\\s*=\\s*"([^"]*)"`).exec(text)?.[1] ?? "";
@@ -519,21 +568,60 @@ export async function getCapabilities(): Promise<Capability[]> {
         createdAt: value("created_at") || "—",
         expiresAt: value("expires_at") || null,
         status: "active" as const,
+        direction: "incoming" as const,
       };
     }),
   );
+  return [...outgoing, ...incoming];
 }
 
 export async function createCapability(scope: string, recipient: string) {
   const output = await runSivtr(["share", "create", "--scope", scope, "--to", recipient, "--json"]);
-  return parseJson<{ capability_id?: string }>(output);
+  const result = parseJson<{ capability_id?: string }>(output);
+  if (result.capability_id) {
+    try {
+      await recordOutgoingCapability({
+        id: result.capability_id,
+        scope,
+        recipient,
+        permission: "read",
+        createdAt: new Date().toISOString(),
+        expiresAt: null,
+        status: "active",
+        direction: "outgoing",
+      });
+    } catch (error) {
+      console.error("Could not record outgoing capability", error);
+    }
+  }
+  return result;
 }
 
 export async function revokeCapability(id: string) {
   await runSivtr(["share", "revoke", id, "--json"]);
+  try {
+    await updateOutgoingCapabilities(async () => {
+      const outgoing = await readOutgoingCapabilities();
+      if (outgoing.some((capability) => capability.id === id)) {
+        await writeOutgoingCapabilities(outgoing.filter((capability) => capability.id !== id));
+      }
+    });
+  } catch (error) {
+    console.error("Could not update outgoing capability bookkeeping", error);
+  }
 }
 
 export async function syncNow() {
   const output = await runSivtr(["sync", "now", "--json"]);
   return parseJson<Record<string, unknown>>(output);
+}
+
+export async function storageStatus() {
+  return parseJson<Record<string, unknown>>(await runSivtr(["storage", "status", "--json"]));
+}
+
+export async function storageAction(action: "vacuum" | "prune-cache") {
+  return action === "vacuum"
+    ? runSivtr(["storage", "vacuum"])
+    : runSivtr(["storage", "prune-cache", "--apply", "--include-bm25", "--json"]);
 }
