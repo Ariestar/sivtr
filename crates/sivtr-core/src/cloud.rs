@@ -696,15 +696,29 @@ fn session_metadata_equal(old: &SessionEntry, row: &store::SessionRow) -> bool {
 }
 
 fn mark_local_cloud_backed(conn: &Connection, sessions: &[SessionEntry]) -> Result<()> {
-    let remote: HashSet<(String, String)> = sessions
+    let remote: HashMap<(String, String), &str> = sessions
         .iter()
-        .map(|entry| (entry.provider.clone(), entry.session_id.clone()))
+        .map(|entry| {
+            (
+                (entry.provider.clone(), entry.session_id.clone()),
+                entry.content_hash.as_str(),
+            )
+        })
         .collect();
-    let keys = store::list_session_rows(conn, None, None, None)?
-        .into_iter()
-        .filter(|row| remote.contains(&(row.provider.clone(), row.session_id.clone())))
-        .map(|row| (row.provider, row.session_id))
-        .collect::<Vec<_>>();
+    let cache = store::cloud_hash_map(conn)?;
+    let mut keys = Vec::new();
+    for row in store::list_session_rows(conn, None, None, None)? {
+        let Some(remote_hash) = remote.get(&(row.provider.clone(), row.session_id.clone())) else {
+            continue;
+        };
+        let local_hash = match store::cached_cloud_hash(&cache, &row) {
+            Some(hash) => hash.to_owned(),
+            None => session_hash_for_row(conn, &row)?,
+        };
+        if local_hash == *remote_hash {
+            keys.push((row.provider, row.session_id));
+        }
+    }
     store::mark_cloud_backed(conn, &keys)?;
     Ok(())
 }
@@ -2316,6 +2330,44 @@ mod tests {
         let catalog = read_catalog(&backend, &key).expect("catalog");
         assert_eq!(catalog.sessions.len(), 1);
         assert_eq!(catalog.sessions[0].session_id, "remote-owner");
+    }
+
+    #[test]
+    fn excluded_conflicting_session_is_not_marked_cloud_backed() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        let upsert = |text: &str| {
+            let records = vec![terminal_record("attached", 1, text, "payload")];
+            store::upsert_session(
+                &conn,
+                &SessionUpsert {
+                    provider: "terminal",
+                    session_id: "attached",
+                    source_path: Path::new("memory://attached"),
+                    cwd: None,
+                    workspace_key: "",
+                    title: None,
+                    stamp: (1, 0, 7),
+                    fingerprint: 0,
+                    records: &records,
+                    usage_events: &[],
+                },
+            )
+            .expect("upsert session");
+        };
+        upsert("old");
+        let backend = MemoryBackend::new();
+        let key = [56_u8; 32];
+        sync_push(&conn, &backend, &key, "device").expect("initial push");
+        conn.execute("UPDATE sessions SET cloud_backed = 0", [])
+            .expect("clear marker");
+        upsert("new");
+
+        let excluded = BTreeSet::from([("terminal".to_string(), "attached".to_string())]);
+        sync_push_excluding(&conn, &backend, &key, "device", &excluded).expect("excluded push");
+        let rows = store::list_session_rows(&conn, Some("terminal"), Some("attached"), None)
+            .expect("list sessions");
+        assert!(!rows[0].cloud_backed);
     }
 
     #[test]
