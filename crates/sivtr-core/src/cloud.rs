@@ -716,7 +716,7 @@ fn mark_local_cloud_backed(conn: &Connection, sessions: &[SessionEntry]) -> Resu
             None => session_hash_for_row(conn, &row)?,
         };
         if local_hash == *remote_hash {
-            keys.push((row.provider, row.session_id));
+            keys.push((row.provider, row.session_id, row.content_revision));
         }
     }
     store::mark_cloud_backed(conn, &keys)?;
@@ -968,7 +968,11 @@ pub fn sync_pull_scope(
             };
             if local_hash == entry.content_hash {
                 unchanged += 1;
-                backed.push((entry.provider.clone(), entry.session_id.clone()));
+                backed.push((
+                    entry.provider.clone(),
+                    entry.session_id.clone(),
+                    row.content_revision,
+                ));
             } else {
                 conflicts.push(format!(
                     "{}/{} differs locally",
@@ -1094,7 +1098,11 @@ pub fn sync_pull_capability(
             };
             if local_hash == entry.content_hash {
                 unchanged += 1;
-                backed.push((entry.provider.clone(), entry.session_id.clone()));
+                backed.push((
+                    entry.provider.clone(),
+                    entry.session_id.clone(),
+                    row.content_revision,
+                ));
             } else {
                 conflicts.push(format!(
                     "{}/{} differs locally",

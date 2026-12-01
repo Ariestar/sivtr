@@ -831,7 +831,7 @@ pub fn store_cloud_hashes(conn: &Connection, entries: &[(SessionRow, String)]) -
     Ok(())
 }
 
-pub fn mark_cloud_backed(conn: &Connection, keys: &[(String, String)]) -> Result<usize> {
+pub fn mark_cloud_backed(conn: &Connection, keys: &[(String, String, i64)]) -> Result<usize> {
     if keys.is_empty() {
         return Ok(0);
     }
@@ -843,12 +843,13 @@ pub fn mark_cloud_backed(conn: &Connection, keys: &[(String, String)]) -> Result
         let mut statement = transaction
             .prepare(
                 "UPDATE sessions SET cloud_backed = 1
-                 WHERE provider = ?1 AND session_id = ?2 AND cloud_backed = 0",
+                 WHERE provider = ?1 AND session_id = ?2 AND content_revision = ?3
+                   AND cloud_backed = 0",
             )
             .context("Failed to prepare cloud-backed marker updates")?;
-        for (provider, session_id) in keys {
+        for (provider, session_id, content_revision) in keys {
             updated += statement
-                .execute(params![provider, session_id])
+                .execute(params![provider, session_id, content_revision])
                 .context("Failed to mark session as cloud backed")?;
         }
     }
