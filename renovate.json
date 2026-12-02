@@ -12,7 +12,7 @@
   "prConcurrentLimit": 5,
   "prHourlyLimit": 2,
   "separateMajorMinor": true,
-  "separateMultipleMajor": true,
+  "separateMultipleMajor": false,
   "rebaseWhen": "behind-base-branch",
   "vulnerabilityAlerts": {
     "enabled": true,
@@ -35,9 +35,11 @@
       "automerge": false
     },
     {
-      "description": "Keep major upgrades isolated and reviewable.",
+      "description": "Batch major upgrades into one weekly window.",
       "matchUpdateTypes": ["major"],
+      "schedule": ["* 22-23 * * 0"],
       "groupName": "major dependency updates",
+      "groupSlug": "major-deps",
       "automerge": false
     },
     {
