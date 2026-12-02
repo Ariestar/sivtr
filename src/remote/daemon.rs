@@ -286,6 +286,39 @@ async fn process_local(
             })
             .await?,
         ),
+        LocalRequest::WebSessionStar {
+            provider,
+            session_id,
+            starred,
+        } => LocalResponse::WebJson(
+            blocking(move || {
+                crate::remote::system_ops::session_star(&provider, &session_id, starred)
+            })
+            .await?,
+        ),
+        LocalRequest::WebSessionList { starred } => LocalResponse::WebJson(
+            blocking(move || crate::remote::system_ops::session_list(starred)).await?,
+        ),
+        LocalRequest::WebQualitySecrets => {
+            LocalResponse::WebJson(blocking(crate::remote::system_ops::quality_secrets).await?)
+        }
+        LocalRequest::WebExportSessions {
+            provider,
+            session_id,
+            starred,
+        } => LocalResponse::WebJson(
+            blocking(move || {
+                crate::remote::system_ops::export_sessions(
+                    provider.as_deref(),
+                    session_id.as_deref(),
+                    starred,
+                )
+            })
+            .await?,
+        ),
+        LocalRequest::WebImportSessions { provider, path } => LocalResponse::WebJson(
+            blocking(move || crate::remote::system_ops::import_sessions(&provider, &path)).await?,
+        ),
         LocalRequest::WebSyncInit {
             remote,
             key_file,

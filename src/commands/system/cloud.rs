@@ -12,7 +12,6 @@ use object_store::{
     ObjectStore, ObjectStoreExt, PutMode, PutOptions,
 };
 use serde::{Deserialize, Serialize};
-use sivtr_core::archive;
 use sivtr_core::cloud::{self, CapabilityScope, CloudBackend, CloudSettings, LocalDirBackend};
 use sivtr_core::workspace;
 
@@ -284,7 +283,7 @@ pub(crate) fn web_sync_now(
     }
     let backend = backend_for_settings(&settings)?;
     let key = cloud::load_library_key(&settings.key_file)?;
-    let mut conn = archive::open()?;
+    let mut conn = crate::remote::state_access::open_archive()?;
     let attached = load_attached_sessions()?;
     let pushed =
         cloud::sync_push_excluding(&conn, backend.as_ref(), &key, &device_id()?, &attached)?;
@@ -484,7 +483,7 @@ pub(crate) fn web_share_attach(
         })
         .collect();
     record_attached_sessions(&attached_session_ids)?;
-    let conn = archive::open()?;
+    let conn = crate::remote::state_access::open_archive()?;
     let report = cloud::sync_pull_capability(&conn, backend.as_ref(), capability_id, &payload)?;
     let attached = AttachedCapability {
         remote: settings.remote.clone(),
