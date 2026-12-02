@@ -644,9 +644,14 @@ fn backend_for_remote(
         let store = builder
             .build()
             .context("Failed to configure S3-compatible cloud backend")?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("Failed to create the S3 runtime")?;
         return Ok(Box::new(S3Backend {
             store,
             prefix: prefix.trim_matches('/').to_string(),
+            runtime,
         }));
     }
     bail!("unsupported cloud remote `{remote}`; use file:// or s3://");
@@ -655,6 +660,7 @@ fn backend_for_remote(
 struct S3Backend {
     store: object_store::aws::AmazonS3,
     prefix: String,
+    runtime: tokio::runtime::Runtime,
 }
 
 impl S3Backend {
@@ -665,42 +671,53 @@ impl S3Backend {
             ObjectPath::from(format!("{}/{}", self.prefix, key))
         }
     }
+
+    fn put_with_retry(&self, key: &str, bytes: &[u8], mode: PutMode) -> Result<bool> {
+        const ATTEMPTS: usize = 3;
+        self.runtime.block_on(async {
+            let path = self.path(key);
+            let mut prior_error = None;
+            // R2 can accept a PUT and still drop the connection before the response.
+            for attempt in 0..ATTEMPTS {
+                let options = PutOptions {
+                    mode: mode.clone(),
+                    ..Default::default()
+                };
+                match self
+                    .store
+                    .put_opts(&path, bytes.to_vec().into(), options)
+                    .await
+                {
+                    Ok(_) => return Ok(true),
+                    Err(object_store::Error::AlreadyExists { .. }) => {
+                        // A later create may find the object written by an
+                        // earlier attempt that lost its response.
+                        return prior_error.map_or(Ok(false), Err);
+                    }
+                    Err(error) if attempt + 1 == ATTEMPTS => return Err(error.into()),
+                    Err(error) => {
+                        prior_error = Some(error.into());
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
+                }
+            }
+            unreachable!("retry loop returns on every path")
+        })
+    }
 }
 
 impl CloudBackend for S3Backend {
     fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        let runtime = tokio::runtime::Runtime::new()?;
-        runtime.block_on(async {
-            self.store
-                .put(&self.path(key), bytes.to_vec().into())
-                .await
-                .map(|_| ())
-                .map_err(anyhow::Error::from)
-        })
+        self.put_with_retry(key, bytes, PutMode::Overwrite)
+            .map(|_| ())
     }
 
     fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<bool> {
-        let runtime = tokio::runtime::Runtime::new()?;
-        runtime.block_on(async {
-            let options = PutOptions {
-                mode: PutMode::Create,
-                ..Default::default()
-            };
-            match self
-                .store
-                .put_opts(&self.path(key), bytes.to_vec().into(), options)
-                .await
-            {
-                Ok(_) => Ok(true),
-                Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
-                Err(error) => Err(anyhow::Error::from(error)),
-            }
-        })
+        self.put_with_retry(key, bytes, PutMode::Create)
     }
 
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        let runtime = tokio::runtime::Runtime::new()?;
-        runtime.block_on(async {
+        self.runtime.block_on(async {
             match self.store.get(&self.path(key)).await {
                 Ok(result) => Ok(Some(result.bytes().await?.as_ref().to_vec())),
                 Err(object_store::Error::NotFound { .. }) => Ok(None),
@@ -710,8 +727,7 @@ impl CloudBackend for S3Backend {
     }
 
     fn delete(&self, key: &str) -> Result<()> {
-        let runtime = tokio::runtime::Runtime::new()?;
-        runtime.block_on(async {
+        self.runtime.block_on(async {
             self.store
                 .delete(&self.path(key))
                 .await
