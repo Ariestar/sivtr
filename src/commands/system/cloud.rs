@@ -484,28 +484,13 @@ fn share_attach(args: &ShareAttachArgs) -> Result<()> {
 }
 
 fn share_revoke(args: &ShareRevokeArgs) -> Result<()> {
-    let remote = if let Some(remote) = args.remote.as_deref() {
-        remote.to_string()
-    } else if attached_state_path(&args.capability_id).exists() {
-        load_attached_capability(&args.capability_id)?.remote
-    } else {
-        cloud::load_settings()?
-            .context("cloud sync is not initialized and no attachment record exists")?
-            .remote
-    };
-    let mut settings = cloud::load_settings()?.unwrap_or(CloudSettings {
-        remote: String::new(),
-        key_file: PathBuf::new(),
-        credential_profile: None,
-        s3_region: None,
-        s3_endpoint: None,
-    });
-    settings.remote = remote;
-    let backend = backend_for_settings(&settings)?;
-    cloud::revoke_capability(backend.as_ref(), &args.capability_id)?;
-    let _ = std::fs::remove_file(attached_state_path(&args.capability_id));
+    let value =
+        crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCapabilityRevoke {
+            id: args.capability_id.clone(),
+            remote: args.remote.clone(),
+        })?;
     if args.json {
-        print_json(&serde_json::json!({ "revoked": args.capability_id }))
+        print_json(&value)
     } else {
         println!("revoked capability: {}", args.capability_id);
         Ok(())
@@ -525,6 +510,18 @@ fn recipient_key_path(override_path: Option<&Path>) -> PathBuf {
     override_path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| workspace::home_dir().join("recipient.key"))
+}
+
+pub(crate) fn web_attached_remote(id: &str) -> Result<Option<String>> {
+    if attached_state_path(id).exists() {
+        Ok(Some(load_attached_capability(id)?.remote))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn web_forget_attached(id: &str) {
+    let _ = std::fs::remove_file(attached_state_path(id));
 }
 
 fn attached_state_path(id: &str) -> PathBuf {

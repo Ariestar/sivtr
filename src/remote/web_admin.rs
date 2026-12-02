@@ -242,12 +242,29 @@ pub fn capability_create(scope: &str, recipient: &str, id: Option<&str>) -> Resu
 }
 
 pub fn capability_revoke(id: &str, remote_override: Option<&str>) -> Result<Value> {
-    let mut settings = cloud::load_settings(None)?;
-    if let Some(remote) = remote_override {
-        settings.remote = remote.to_string();
-    }
+    let remote = match remote_override {
+        Some(remote) => remote.to_string(),
+        None => cloud::web_attached_remote(id)?.unwrap_or_else(|| {
+            sivtr_core::cloud::load_settings()
+                .ok()
+                .flatten()
+                .map(|settings| settings.remote)
+                .unwrap_or_default()
+        }),
+    };
+    anyhow::ensure!(!remote.is_empty(), "cloud sync is not initialized");
+    let mut settings =
+        sivtr_core::cloud::load_settings()?.unwrap_or_else(|| sivtr_core::cloud::CloudSettings {
+            remote: String::new(),
+            key_file: PathBuf::new(),
+            credential_profile: None,
+            s3_region: None,
+            s3_endpoint: None,
+        });
+    settings.remote = remote;
     let backend = cloud::backend_for_settings(&settings)?;
     sivtr_core::cloud::revoke_capability(backend.as_ref(), id)?;
+    cloud::web_forget_attached(id);
     let outgoing: Vec<Value> = std::fs::read_to_string(web_shares_path())
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
