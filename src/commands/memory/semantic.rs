@@ -50,7 +50,7 @@ pub fn run(args: &SearchArgs) -> Result<WorkSet> {
     let query_vector = query_vectors
         .pop()
         .context("embedding service returned no query vector")?;
-    let conn = sivtr_core::archive::open()?;
+    let conn = crate::remote::state_access::open_archive()?;
     embedding_store::ensure_index(&conn, &client.model, query_vector.len())?;
     let mut embeddings = embedding_store::load_embeddings(&conn)?;
 
