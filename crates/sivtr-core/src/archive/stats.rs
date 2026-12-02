@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StatsQuery {
@@ -23,21 +23,21 @@ impl StatsQuery {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatsBucket {
     pub key: String,
     pub sessions: u64,
     pub records: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutcomeStats {
     pub success: u64,
     pub failure: u64,
     pub unknown: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatsSummary {
     pub sessions: u64,
     pub records: u64,

@@ -135,7 +135,7 @@ impl UsageQuery {
 }
 
 /// Totals over a set of usage events.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct UsageTotals {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -216,7 +216,7 @@ impl UsageTotals {
 }
 
 /// One deterministic daily/provider/model usage bucket.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageGroup {
     /// UTC day of the call (`YYYY-MM-DD`), or `unknown` when no valid
     /// timestamp was present in the source event.
@@ -235,7 +235,7 @@ pub struct UsageGroup {
 }
 
 /// Complete usage result returned by every interface.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageSummary {
     pub totals: UsageTotals,
     pub groups: Vec<UsageGroup>,
@@ -244,14 +244,14 @@ pub struct UsageSummary {
 /// A source that could not be refreshed before a usage query. Keeping this
 /// alongside the result prevents an apparently complete report from hiding
 /// missing transcript data.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageWarning {
     pub provider: String,
     pub path: String,
     pub error: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageResult {
     pub summary: UsageSummary,
     pub warnings: Vec<UsageWarning>,
