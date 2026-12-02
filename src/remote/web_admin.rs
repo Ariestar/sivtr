@@ -147,6 +147,27 @@ pub fn cloud_sync(
     cloud::web_sync_now(remote_override, key_file, prune)
 }
 
+pub fn cloud_gc(
+    remote_override: Option<&str>,
+    key_file: Option<&str>,
+    grace_hours: u64,
+    dry_run: bool,
+) -> Result<Value> {
+    let mut settings = cloud::load_settings(remote_override)?;
+    if let Some(key_file) = key_file {
+        settings.key_file = PathBuf::from(key_file);
+    }
+    let backend = cloud::backend_for_settings(&settings)?;
+    let key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
+    let report = sivtr_core::cloud::garbage_collect(
+        backend.as_ref(),
+        &key,
+        std::time::Duration::from_secs(grace_hours.saturating_mul(3600)),
+        dry_run,
+    )?;
+    Ok(serde_json::to_value(report)?)
+}
+
 pub fn credentials_status(profile: &str) -> Result<Value> {
     Ok(json!({
         "profile": profile,

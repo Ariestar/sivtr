@@ -255,6 +255,17 @@ async fn process_local(
             blocking(move || web_admin::cloud_sync(remote.as_deref(), key_file.as_deref(), prune))
                 .await?,
         ),
+        LocalRequest::WebCloudGc {
+            remote,
+            key_file,
+            grace_hours,
+            dry_run,
+        } => LocalResponse::WebJson(
+            blocking(move || {
+                web_admin::cloud_gc(remote.as_deref(), key_file.as_deref(), grace_hours, dry_run)
+            })
+            .await?,
+        ),
         LocalRequest::WebCredentialsStatus { profile } => {
             LocalResponse::WebJson(blocking(move || web_admin::credentials_status(&profile)).await?)
         }

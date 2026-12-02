@@ -2,7 +2,6 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -324,34 +323,37 @@ fn sync_status(args: &SyncRemoteArgs) -> Result<()> {
 }
 
 fn sync_gc(args: &SyncGcArgs) -> Result<()> {
-    let mut settings = load_settings(args.remote.as_deref())?;
-    if let Some(key_file) = args.key_file.as_deref() {
-        settings.key_file = key_file.to_path_buf();
-    }
-    let backend = backend_for_settings(&settings)?;
-    let key = cloud::load_library_key(&settings.key_file)?;
-    let report = cloud::garbage_collect(
-        backend.as_ref(),
-        &key,
-        Duration::from_secs(args.grace_hours.saturating_mul(3600)),
-        args.dry_run,
-    )?;
+    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCloudGc {
+        remote: args.remote.clone(),
+        key_file: args
+            .key_file
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        grace_hours: args.grace_hours,
+        dry_run: args.dry_run,
+    })?;
     if args.json {
-        print_json(&report)
+        print_json(&value)
     } else {
         println!(
             "generation {}: {} scanned, {} referenced, {} orphaned, {} retained",
-            report.generation, report.scanned, report.referenced, report.orphaned, report.retained
+            value["generation"].as_u64().unwrap_or(0),
+            value["scanned"].as_u64().unwrap_or(0),
+            value["referenced"].as_u64().unwrap_or(0),
+            value["orphaned"].as_u64().unwrap_or(0),
+            value["retained"].as_u64().unwrap_or(0)
         );
-        if report.dry_run {
+        if args.dry_run {
             println!(
                 "eligible for deletion: {} objects, {} bytes",
-                report.deleted, report.bytes_deleted
+                value["deleted"].as_u64().unwrap_or(0),
+                value["bytes_deleted"].as_u64().unwrap_or(0)
             );
         } else {
             println!(
                 "deleted: {} objects, {} bytes",
-                report.deleted, report.bytes_deleted
+                value["deleted"].as_u64().unwrap_or(0),
+                value["bytes_deleted"].as_u64().unwrap_or(0)
             );
         }
         Ok(())

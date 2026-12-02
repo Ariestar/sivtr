@@ -333,6 +333,12 @@ pub enum LocalRequest {
         key_file: Option<String>,
         prune: bool,
     },
+    WebCloudGc {
+        remote: Option<String>,
+        key_file: Option<String>,
+        grace_hours: u64,
+        dry_run: bool,
+    },
     WebCredentialsStatus {
         profile: String,
     },
