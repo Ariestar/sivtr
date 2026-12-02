@@ -21,11 +21,12 @@ pub fn execute(command: &StorageCommand) -> Result<()> {
 }
 
 fn status(args: &StorageStatusArgs) -> Result<()> {
-    let report = storage::report(&home_dir())?;
+    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebStorage)?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(());
     }
+    let report: StorageReport = serde_json::from_value(value)?;
     print_report(&report);
     Ok(())
 }

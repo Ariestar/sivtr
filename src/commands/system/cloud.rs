@@ -224,9 +224,46 @@ fn sync_init(args: &SyncInitArgs) -> Result<()> {
 }
 
 fn sync_now(args: &SyncRemoteArgs) -> Result<()> {
-    let mut settings = load_settings(args.remote.as_deref())?;
-    if let Some(key_file) = args.key_file.as_deref() {
-        settings.key_file = key_file.to_path_buf();
+    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCloudSync {
+        remote: args.remote.clone(),
+        key_file: args
+            .key_file
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        prune: args.prune,
+    })?;
+    if args.json {
+        print_json(&value)?;
+        return Ok(());
+    }
+    let pushed = &value["pushed"];
+    let pulled = &value["pulled"];
+    println!(
+        "sync generation {}: {} pushed, {} removed, {} added, {} unchanged",
+        pushed["generation"].as_u64().unwrap_or(0),
+        pushed["sessions_written"].as_u64().unwrap_or(0),
+        pushed["sessions_removed"].as_u64().unwrap_or(0),
+        pulled["sessions_added"].as_u64().unwrap_or(0),
+        pulled["sessions_unchanged"].as_u64().unwrap_or(0)
+    );
+    if let Some(conflicts) = pulled["conflicts"].as_array() {
+        for conflict in conflicts {
+            if let Some(conflict) = conflict.as_str() {
+                println!("conflict: {conflict}");
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn web_sync_now(
+    remote_override: Option<&str>,
+    key_file: Option<&str>,
+    prune: bool,
+) -> Result<serde_json::Value> {
+    let mut settings = load_settings(remote_override)?;
+    if let Some(key_file) = key_file {
+        settings.key_file = PathBuf::from(key_file);
     }
     let backend = backend_for_settings(&settings)?;
     let key = cloud::load_library_key(&settings.key_file)?;
@@ -235,7 +272,7 @@ fn sync_now(args: &SyncRemoteArgs) -> Result<()> {
     let pushed =
         cloud::sync_push_excluding(&conn, backend.as_ref(), &key, &device_id()?, &attached)?;
     let pulled = cloud::sync_pull(&conn, backend.as_ref(), &key)?;
-    let reclaimed = if args.prune {
+    let reclaimed = if prune {
         Some(cloud::reclaim_cache(
             &mut conn,
             backend.as_ref(),
@@ -245,72 +282,44 @@ fn sync_now(args: &SyncRemoteArgs) -> Result<()> {
     } else {
         None
     };
-    if args.json {
-        print_json(&serde_json::json!({
-            "pushed": pushed,
-            "pulled": pulled,
-            "reclaimed": reclaimed,
-        }))
-    } else {
-        println!(
-            "sync generation {}: {} pushed, {} removed, {} added, {} unchanged",
-            pushed.generation,
-            pushed.sessions_written,
-            pushed.sessions_removed,
-            pulled.sessions_added,
-            pulled.sessions_unchanged
-        );
-        if let Some(count) = reclaimed {
-            println!("cache reclaimed: {count} sessions");
-        }
-        for conflict in &pulled.conflicts {
-            println!("conflict: {conflict}");
-        }
-        Ok(())
-    }
-}
-
-pub(crate) fn web_sync_now() -> Result<serde_json::Value> {
-    let settings = load_settings(None)?;
-    let backend = backend_for_settings(&settings)?;
-    let key = cloud::load_library_key(&settings.key_file)?;
-    let conn = archive::open()?;
-    let attached = load_attached_sessions()?;
-    let pushed =
-        cloud::sync_push_excluding(&conn, backend.as_ref(), &key, &device_id()?, &attached)?;
-    let pulled = cloud::sync_pull(&conn, backend.as_ref(), &key)?;
     Ok(serde_json::json!({
         "pushed": pushed,
         "pulled": pulled,
-        "reclaimed": serde_json::Value::Null,
+        "reclaimed": reclaimed,
     }))
 }
 
 fn sync_status(args: &SyncRemoteArgs) -> Result<()> {
-    let mut settings = load_settings(args.remote.as_deref())?;
-    if let Some(key_file) = args.key_file.as_deref() {
-        settings.key_file = key_file.to_path_buf();
+    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCloudStatus {
+        remote: args.remote.clone(),
+    })?;
+    if value.is_null() {
+        bail!("cloud sync is not initialized; run `sivtr sync init`");
     }
-    let backend = backend_for_settings(&settings)?;
-    let key = cloud::load_library_key(&settings.key_file)?;
-    let conn = archive::open()?;
-    let report = cloud::sync_status(&conn, backend.as_ref(), &key)?;
     if args.json {
-        print_json(&report)
-    } else {
-        println!("remote generation: {}", report.generation);
-        println!(
-            "sessions: {} local, {} remote",
-            report.local_sessions, report.remote_sessions
-        );
-        for missing in &report.missing {
+        print_json(&value)?;
+        return Ok(());
+    }
+    println!(
+        "remote generation: {}",
+        value["generation"].as_u64().unwrap_or(0)
+    );
+    println!(
+        "sessions: {} local, {} remote",
+        value["local_sessions"].as_u64().unwrap_or(0),
+        value["remote_sessions"].as_u64().unwrap_or(0)
+    );
+    for missing in value["missing"].as_array().into_iter().flatten() {
+        if let Some(missing) = missing.as_str() {
             println!("missing: {missing}");
         }
-        for changed in &report.changed {
+    }
+    for changed in value["changed"].as_array().into_iter().flatten() {
+        if let Some(changed) = changed.as_str() {
             println!("changed: {changed}");
         }
-        Ok(())
     }
+    Ok(())
 }
 
 fn sync_gc(args: &SyncGcArgs) -> Result<()> {

@@ -11,10 +11,10 @@ pub fn execute(cmd: ConfigCommand) -> Result<()> {
             println!("Config file: {}", path.display());
             println!();
 
-            if path.exists() {
-                let content = std::fs::read_to_string(&path)?;
-                println!("{content}");
-            } else {
+            let value =
+                crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebConfigRead)?;
+            let content = value["text"].as_str().unwrap_or_default();
+            if content.is_empty() {
                 println!("(file does not exist - using defaults)");
                 println!();
                 let config = SivtrConfig::default();
@@ -22,6 +22,8 @@ pub fn execute(cmd: ConfigCommand) -> Result<()> {
                 println!("{content}");
                 println!();
                 println!("Run `sivtr config init` to create the config file.");
+            } else {
+                println!("{content}");
             }
         }
         Some(ConfigAction::Init) => {

@@ -97,7 +97,9 @@ export function getCloudStatus(): Promise<CloudStatus | null> {
 }
 
 async function loadCloudStatus(): Promise<CloudStatus | null> {
-  const raw = await daemonRequest<RawCloudStatus | null>("WebCloudStatus");
+  const raw = await daemonRequest<RawCloudStatus | null>({
+    WebCloudStatus: { remote: null },
+  });
   if (!raw) return null;
   return {
     generation: raw.generation ?? 0,
@@ -374,7 +376,9 @@ export async function revokeCapability(id: string) {
 }
 
 export async function syncNow() {
-  return daemonRequest<Record<string, unknown>>("WebCloudSync");
+  return daemonRequest<Record<string, unknown>>({
+    WebCloudSync: { remote: null, key_file: null, prune: false },
+  });
 }
 
 export async function storageStatus() {

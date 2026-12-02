@@ -238,12 +238,17 @@ async fn process_local(
         LocalRequest::WebStorageAction { action } => {
             LocalResponse::WebJson(blocking(move || web_admin::storage_action(&action)).await?)
         }
-        LocalRequest::WebCloudStatus => {
-            LocalResponse::WebJson(blocking(web_admin::cloud_status).await?)
-        }
-        LocalRequest::WebCloudSync => {
-            LocalResponse::WebJson(blocking(web_admin::cloud_sync).await?)
-        }
+        LocalRequest::WebCloudStatus { remote } => LocalResponse::WebJson(
+            blocking(move || web_admin::cloud_status(remote.as_deref())).await?,
+        ),
+        LocalRequest::WebCloudSync {
+            remote,
+            key_file,
+            prune,
+        } => LocalResponse::WebJson(
+            blocking(move || web_admin::cloud_sync(remote.as_deref(), key_file.as_deref(), prune))
+                .await?,
+        ),
         LocalRequest::WebCredentialsStatus { profile } => {
             LocalResponse::WebJson(blocking(move || web_admin::credentials_status(&profile)).await?)
         }

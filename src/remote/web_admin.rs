@@ -113,10 +113,13 @@ pub fn storage_action(action: &str) -> Result<Value> {
     }
 }
 
-pub fn cloud_status() -> Result<Value> {
-    let Some(settings) = sivtr_core::cloud::load_settings()? else {
+pub fn cloud_status(remote_override: Option<&str>) -> Result<Value> {
+    let Some(mut settings) = sivtr_core::cloud::load_settings()? else {
         return Ok(Value::Null);
     };
+    if let Some(remote) = remote_override {
+        settings.remote = remote.to_string();
+    }
     let backend = cloud::backend_for_settings(&settings)?;
     let key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
     let connection = sivtr_core::archive::open()?;
@@ -133,8 +136,12 @@ pub fn cloud_status() -> Result<Value> {
     }))
 }
 
-pub fn cloud_sync() -> Result<Value> {
-    cloud::web_sync_now()
+pub fn cloud_sync(
+    remote_override: Option<&str>,
+    key_file: Option<&str>,
+    prune: bool,
+) -> Result<Value> {
+    cloud::web_sync_now(remote_override, key_file, prune)
 }
 
 pub fn credentials_status(profile: &str) -> Result<Value> {

@@ -322,8 +322,14 @@ pub enum LocalRequest {
     WebStorageAction {
         action: String,
     },
-    WebCloudStatus,
-    WebCloudSync,
+    WebCloudStatus {
+        remote: Option<String>,
+    },
+    WebCloudSync {
+        remote: Option<String>,
+        key_file: Option<String>,
+        prune: bool,
+    },
     WebCredentialsStatus {
         profile: String,
     },
