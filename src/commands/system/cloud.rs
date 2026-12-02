@@ -85,54 +85,55 @@ fn credentials_set(args: &SyncCredentialsSetArgs) -> Result<()> {
     })?;
     let credentials: StoredCredentials =
         serde_json::from_slice(&bytes).context("Credential file must contain JSON")?;
-    ensure!(
-        !credentials.access_key_id.trim().is_empty(),
-        "access_key_id is required"
-    );
-    ensure!(
-        !credentials.secret_access_key.trim().is_empty(),
-        "secret_access_key is required"
-    );
-    credential_entry(&args.profile)?
-        .set_password(&serde_json::to_string(&credentials)?)
-        .with_context(|| format!("Failed to store keychain profile `{}`", args.profile))?;
+    let value =
+        crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCredentialsSet {
+            profile: args.profile.clone(),
+            access_key_id: credentials.access_key_id,
+            secret_access_key: credentials.secret_access_key,
+            session_token: credentials.session_token,
+        })?;
     if args.json {
-        print_json(&serde_json::json!({ "profile": args.profile, "configured": true }))
+        print_json(&value)?;
     } else {
         println!("credentials stored in OS keychain: {}", args.profile);
-        Ok(())
     }
+    Ok(())
 }
 
 fn credentials_status(args: &SyncCredentialsStatusArgs) -> Result<()> {
-    let configured = load_credentials(&args.profile)?.is_some();
+    let value = crate::remote::ipc::web(
+        crate::remote::protocol::LocalRequest::WebCredentialsStatus {
+            profile: args.profile.clone(),
+        },
+    )?;
     if args.json {
-        print_json(&serde_json::json!({ "profile": args.profile, "configured": configured }))
+        print_json(&value)?;
     } else {
         println!(
             "{}: {}",
             args.profile,
-            if configured {
+            if value["configured"].as_bool().unwrap_or(false) {
                 "configured"
             } else {
                 "not configured"
             }
         );
-        Ok(())
     }
+    Ok(())
 }
 
 fn credentials_delete(args: &SyncCredentialsDeleteArgs) -> Result<()> {
-    match credential_entry(&args.profile)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => {}
-        Err(error) => return Err(error).context("Failed to delete keychain profile"),
-    }
+    let value = crate::remote::ipc::web(
+        crate::remote::protocol::LocalRequest::WebCredentialsDelete {
+            profile: args.profile.clone(),
+        },
+    )?;
     if args.json {
-        print_json(&serde_json::json!({ "profile": args.profile, "configured": false }))
+        print_json(&value)?;
     } else {
         println!("credentials deleted from OS keychain: {}", args.profile);
-        Ok(())
     }
+    Ok(())
 }
 
 pub(crate) fn web_credentials_status(profile: &str) -> Result<bool> {

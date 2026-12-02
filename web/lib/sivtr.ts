@@ -386,7 +386,14 @@ export async function storageStatus() {
 }
 
 export async function storageAction(action: "vacuum" | "prune-cache") {
-  const result = await daemonRequest<Record<string, unknown>>({ WebStorageAction: { action } });
+  const result = await daemonRequest<Record<string, unknown>>({
+    WebStorageAction: {
+      action,
+      dry_run: false,
+      include_bm25: action === "prune-cache",
+      apply: action === "prune-cache",
+    },
+  });
   return JSON.stringify(result);
 }
 

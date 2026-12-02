@@ -321,6 +321,9 @@ pub enum LocalRequest {
     WebStorage,
     WebStorageAction {
         action: String,
+        dry_run: bool,
+        include_bm25: bool,
+        apply: bool,
     },
     WebCloudStatus {
         remote: Option<String>,

@@ -3,8 +3,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use sivtr_core::archive::db_path;
-use sivtr_core::storage::{self, CacheEntry, StorageReport, VacuumReport};
+use sivtr_core::storage::{CacheEntry, StorageReport, VacuumReport};
 use sivtr_core::workspace::home_dir;
 
 use crate::cli::{
@@ -104,7 +103,13 @@ fn print_size(label: &str, bytes: u64, note: Option<&str>) {
 }
 
 fn vacuum(args: &StorageVacuumArgs) -> Result<()> {
-    let report = storage::vacuum(&db_path(), args.dry_run)?;
+    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebStorageAction {
+        action: "vacuum".to_string(),
+        dry_run: args.dry_run,
+        include_bm25: false,
+        apply: true,
+    })?;
+    let report: VacuumReport = serde_json::from_value(value)?;
     if !report.exists {
         output::info("archive database does not exist; nothing to compact");
         return Ok(());
@@ -138,7 +143,13 @@ fn print_vacuum(report: &VacuumReport) {
 
 fn prune_cache(args: &StoragePruneCacheArgs) -> Result<()> {
     let cache_dir = home_dir().join("cache");
-    let mut entries = storage::prune_cache_files(&cache_dir, args.include_bm25)?;
+    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebStorageAction {
+        action: "prune-cache".to_string(),
+        dry_run: false,
+        include_bm25: args.include_bm25,
+        apply: args.apply,
+    })?;
+    let mut entries: Vec<CacheEntry> = serde_json::from_value(value["entries"].clone())?;
     entries.sort_by(|left, right| {
         right
             .bytes
@@ -146,14 +157,10 @@ fn prune_cache(args: &StoragePruneCacheArgs) -> Result<()> {
             .then_with(|| left.name.cmp(&right.name))
     });
     let total_bytes: u64 = entries.iter().map(|entry| entry.bytes).sum();
-    let removed = if args.apply {
-        Some(storage::remove_cache_files(&cache_dir, &entries)?)
-    } else {
-        None
-    };
+    let removed_files = value["removed"].as_u64().unwrap_or(0);
+    let freed_bytes = value["freed_bytes"].as_u64().unwrap_or(0);
 
     if args.json {
-        let (removed_files, freed_bytes) = removed.unwrap_or((0, 0));
         let report = serde_json::json!({
             "directory": cache_dir.display().to_string(),
             "include_bm25": args.include_bm25,
@@ -168,14 +175,15 @@ fn prune_cache(args: &StoragePruneCacheArgs) -> Result<()> {
         print_cache(&cache_dir, &entries, total_bytes);
     }
 
-    match removed {
-        Some((0, _)) => {}
-        Some((removed, freed)) => output::success(format!(
-            "removed {removed} cache files ({})",
-            format_bytes(freed)
-        )),
-        None if !entries.is_empty() => output::hint("re-run with --apply to delete these files"),
-        None => {}
+    if removed_files > 0 {
+        output::success(format!(
+            "removed {removed_files} cache files ({})",
+            format_bytes(freed_bytes)
+        ));
+    } else if args.apply {
+        // Nothing to delete.
+    } else if !entries.is_empty() {
+        output::hint("re-run with --apply to delete these files");
     }
     Ok(())
 }

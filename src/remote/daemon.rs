@@ -235,9 +235,15 @@ async fn process_local(
         LocalRequest::WebStorage => {
             LocalResponse::WebJson(blocking(web_admin::storage_report).await?)
         }
-        LocalRequest::WebStorageAction { action } => {
-            LocalResponse::WebJson(blocking(move || web_admin::storage_action(&action)).await?)
-        }
+        LocalRequest::WebStorageAction {
+            action,
+            dry_run,
+            include_bm25,
+            apply,
+        } => LocalResponse::WebJson(
+            blocking(move || web_admin::storage_action(&action, dry_run, include_bm25, apply))
+                .await?,
+        ),
         LocalRequest::WebCloudStatus { remote } => LocalResponse::WebJson(
             blocking(move || web_admin::cloud_status(remote.as_deref())).await?,
         ),

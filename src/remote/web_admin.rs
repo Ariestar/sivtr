@@ -91,23 +91,26 @@ pub fn storage_report() -> Result<Value> {
     serde_json::to_value(storage::report(&home_dir())?).context("Failed to encode storage report")
 }
 
-pub fn storage_action(action: &str) -> Result<Value> {
+pub fn storage_action(
+    action: &str,
+    dry_run: bool,
+    include_bm25: bool,
+    apply: bool,
+) -> Result<Value> {
     match action {
         "vacuum" => {
-            let report = storage::vacuum(&db_path(), false)?;
-            Ok(json!({
-                "exists": report.exists,
-                "before_bytes": report.before_bytes,
-                "after_bytes": report.after_bytes,
-                "reclaimable_bytes": report.reclaimable_bytes,
-                "stats_available": report.stats_available,
-            }))
+            let report = storage::vacuum(&db_path(), dry_run)?;
+            Ok(serde_json::to_value(report)?)
         }
         "prune-cache" => {
             let cache_dir = home_dir().join("cache");
-            let entries = storage::prune_cache_files(&cache_dir, true)?;
-            let (removed, freed) = storage::remove_cache_files(&cache_dir, &entries)?;
-            Ok(json!({ "removed": removed, "freed_bytes": freed }))
+            let entries = storage::prune_cache_files(&cache_dir, include_bm25)?;
+            if apply {
+                let (removed, freed) = storage::remove_cache_files(&cache_dir, &entries)?;
+                Ok(json!({ "removed": removed, "freed_bytes": freed, "entries": entries }))
+            } else {
+                Ok(json!({ "removed": 0, "freed_bytes": 0, "entries": entries }))
+            }
         }
         other => anyhow::bail!("Unsupported storage action `{other}`"),
     }
