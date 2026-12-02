@@ -168,6 +168,20 @@ pub fn cloud_gc(
     Ok(serde_json::to_value(report)?)
 }
 
+pub fn share_register(remote: Option<&str>, device: &str, key_file: Option<&str>) -> Result<Value> {
+    cloud::web_share_register(remote, device, key_file)
+}
+
+pub fn sync_init(
+    remote: &str,
+    key_file: Option<&str>,
+    credential_profile: Option<&str>,
+    s3_region: Option<&str>,
+    s3_endpoint: Option<&str>,
+) -> Result<Value> {
+    cloud::web_sync_init(remote, key_file, credential_profile, s3_region, s3_endpoint)
+}
+
 pub fn credentials_status(profile: &str) -> Result<Value> {
     Ok(json!({
         "profile": profile,

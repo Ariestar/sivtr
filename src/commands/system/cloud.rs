@@ -183,23 +183,26 @@ pub fn execute_share(command: &ShareCommand) -> Result<()> {
     }
 }
 
-fn sync_init(args: &SyncInitArgs) -> Result<()> {
+pub(crate) fn web_sync_init(
+    remote: &str,
+    key_file: Option<&str>,
+    credential_profile: Option<&str>,
+    s3_region: Option<&str>,
+    s3_endpoint: Option<&str>,
+) -> Result<serde_json::Value> {
     ensure!(
         cloud::load_settings()?.is_none(),
         "cloud sync is already initialized; remove {}",
         cloud::settings_path().display()
     );
-    let remote = normalize_remote(&args.remote)?;
-    let key_file = args
-        .key_file
-        .clone()
-        .unwrap_or_else(|| workspace::home_dir().join("cloud.key"));
     let settings = CloudSettings {
-        remote,
-        key_file,
-        credential_profile: args.credential_profile.clone(),
-        s3_region: args.s3_region.clone(),
-        s3_endpoint: args.s3_endpoint.clone(),
+        remote: normalize_remote(remote)?,
+        key_file: key_file
+            .map(PathBuf::from)
+            .unwrap_or_else(|| workspace::home_dir().join("cloud.key")),
+        credential_profile: credential_profile.map(str::to_string),
+        s3_region: s3_region.map(str::to_string),
+        s3_endpoint: s3_endpoint.map(str::to_string),
     };
     let backend = backend_for_settings(&settings)?;
     cloud::create_library_key(&settings.key_file)?;
@@ -213,12 +216,26 @@ fn sync_init(args: &SyncInitArgs) -> Result<()> {
         &cloud::recipient_public_key(&cloud::load_recipient_key(&recipient_key)?),
     )?;
     cloud::save_settings(&settings)?;
+    Ok(serde_json::to_value(settings)?)
+}
+
+fn sync_init(args: &SyncInitArgs) -> Result<()> {
+    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebSyncInit {
+        remote: args.remote.clone(),
+        key_file: args
+            .key_file
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        credential_profile: args.credential_profile.clone(),
+        s3_region: args.s3_region.clone(),
+        s3_endpoint: args.s3_endpoint.clone(),
+    })?;
     if args.json {
-        print_json(&settings)
+        print_json(&value)
     } else {
         println!("cloud sync initialized");
-        println!("remote: {}", settings.remote);
-        println!("key file: {}", settings.key_file.display());
+        println!("remote: {}", value["remote"].as_str().unwrap_or(""));
+        println!("key file: {}", value["key_file"].as_str().unwrap_or(""));
         Ok(())
     }
 }
@@ -378,13 +395,17 @@ fn resolve_share_settings(
     Ok(settings)
 }
 
-fn share_register(args: &ShareRegisterArgs) -> Result<()> {
+pub(crate) fn web_share_register(
+    remote: Option<&str>,
+    device: &str,
+    key_file: Option<&str>,
+) -> Result<serde_json::Value> {
     let settings = resolve_share_settings(
-        args.remote.as_deref(),
+        remote,
         "fresh home requires --remote when registering a device",
     )?;
     let backend = backend_for_settings(&settings)?;
-    let path = recipient_key_path(args.key_file.as_deref());
+    let path = recipient_key_path(key_file.map(Path::new));
     let secret = if path.exists() {
         cloud::load_recipient_key(&path)?
     } else {
@@ -392,11 +413,23 @@ fn share_register(args: &ShareRegisterArgs) -> Result<()> {
     };
     cloud::register_public_key(
         backend.as_ref(),
-        &args.device,
+        device,
         &cloud::recipient_public_key(&secret),
     )?;
+    Ok(serde_json::json!({ "device": device }))
+}
+
+fn share_register(args: &ShareRegisterArgs) -> Result<()> {
+    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebShareRegister {
+        remote: args.remote.clone(),
+        device: args.device.clone(),
+        key_file: args
+            .key_file
+            .as_ref()
+            .map(|path| path.display().to_string()),
+    })?;
     if args.json {
-        print_json(&serde_json::json!({ "device": args.device }))
+        print_json(&value)
     } else {
         println!("registered device: {}", args.device);
         Ok(())

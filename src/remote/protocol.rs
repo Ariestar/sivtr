@@ -339,6 +339,18 @@ pub enum LocalRequest {
         grace_hours: u64,
         dry_run: bool,
     },
+    WebSyncInit {
+        remote: String,
+        key_file: Option<String>,
+        credential_profile: Option<String>,
+        s3_region: Option<String>,
+        s3_endpoint: Option<String>,
+    },
+    WebShareRegister {
+        remote: Option<String>,
+        device: String,
+        key_file: Option<String>,
+    },
     WebCredentialsStatus {
         profile: String,
     },

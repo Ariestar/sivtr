@@ -266,6 +266,34 @@ async fn process_local(
             })
             .await?,
         ),
+        LocalRequest::WebShareRegister {
+            remote,
+            device,
+            key_file,
+        } => LocalResponse::WebJson(
+            blocking(move || {
+                web_admin::share_register(remote.as_deref(), &device, key_file.as_deref())
+            })
+            .await?,
+        ),
+        LocalRequest::WebSyncInit {
+            remote,
+            key_file,
+            credential_profile,
+            s3_region,
+            s3_endpoint,
+        } => LocalResponse::WebJson(
+            blocking(move || {
+                web_admin::sync_init(
+                    &remote,
+                    key_file.as_deref(),
+                    credential_profile.as_deref(),
+                    s3_region.as_deref(),
+                    s3_endpoint.as_deref(),
+                )
+            })
+            .await?,
+        ),
         LocalRequest::WebCredentialsStatus { profile } => {
             LocalResponse::WebJson(blocking(move || web_admin::credentials_status(&profile)).await?)
         }
