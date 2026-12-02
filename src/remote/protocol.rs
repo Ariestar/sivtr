@@ -212,6 +212,14 @@ pub struct DaemonInfo {
     pub started_at: String,
     #[serde(default)]
     pub protocol_version: u32,
+    #[serde(default = "default_transport")]
+    pub transport: String,
+    #[serde(default)]
+    pub socket: Option<String>,
+}
+
+fn default_transport() -> String {
+    "tcp".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
