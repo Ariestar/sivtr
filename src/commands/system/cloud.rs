@@ -676,6 +676,7 @@ impl S3Backend {
         const ATTEMPTS: usize = 3;
         self.runtime.block_on(async {
             let path = self.path(key);
+            let mut prior_error = None;
             // R2 can accept a PUT and still drop the connection before the response.
             for attempt in 0..ATTEMPTS {
                 let options = PutOptions {
@@ -688,9 +689,14 @@ impl S3Backend {
                     .await
                 {
                     Ok(_) => return Ok(true),
-                    Err(object_store::Error::AlreadyExists { .. }) => return Ok(false),
+                    Err(object_store::Error::AlreadyExists { .. }) => {
+                        // A later create may find the object written by an
+                        // earlier attempt that lost its response.
+                        return prior_error.map_or(Ok(false), Err);
+                    }
                     Err(error) if attempt + 1 == ATTEMPTS => return Err(error.into()),
-                    Err(_) => {
+                    Err(error) => {
+                        prior_error = Some(error.into());
                         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     }
                 }
