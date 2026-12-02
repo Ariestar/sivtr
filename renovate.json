@@ -22,14 +22,14 @@
   },
   "lockFileMaintenance": {
     "enabled": true,
-    "schedule": ["before 5am on the first day of the month"],
+    "schedule": ["* 0-4 1 * *"],
     "automerge": false
   },
   "packageRules": [
     {
       "description": "Group routine dependency updates into one weekly window.",
       "matchUpdateTypes": ["minor", "patch", "pin", "digest", "pinDigest"],
-      "schedule": ["after 10pm every Sunday"],
+      "schedule": ["* 22-23 * * 0"],
       "groupName": "weekly dependency updates",
       "groupSlug": "weekly-deps",
       "automerge": false
