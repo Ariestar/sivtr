@@ -280,12 +280,18 @@ async fn process_local(
         LocalRequest::WebCapabilities => {
             LocalResponse::WebJson(blocking(web_admin::capabilities).await?)
         }
-        LocalRequest::WebCapabilityCreate { scope, recipient } => LocalResponse::WebJson(
-            blocking(move || web_admin::capability_create(&scope, &recipient)).await?,
+        LocalRequest::WebCapabilityCreate {
+            scope,
+            recipient,
+            id,
+        } => LocalResponse::WebJson(
+            blocking(move || web_admin::capability_create(&scope, &recipient, id.as_deref()))
+                .await?,
         ),
-        LocalRequest::WebCapabilityRevoke { id } => {
-            LocalResponse::WebJson(blocking(move || web_admin::capability_revoke(&id)).await?)
-        }
+        LocalRequest::WebCapabilityRevoke { id, remote } => LocalResponse::WebJson(
+            blocking(move || web_admin::capability_revoke(&id, remote.as_deref())).await?,
+        ),
+
         LocalRequest::ShareAdd {
             workspace_key,
             root,

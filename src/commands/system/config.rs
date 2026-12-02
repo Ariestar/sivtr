@@ -27,7 +27,11 @@ pub fn execute(cmd: ConfigCommand) -> Result<()> {
             }
         }
         Some(ConfigAction::Init) => {
-            let path = SivtrConfig::init_default()?;
+            let path = SivtrConfig::config_path()?;
+            let content = sivtr_core::config::to_toml_string(&SivtrConfig::default())?;
+            crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebConfigWrite {
+                text: content,
+            })?;
             println!("Config file created: {}", path.display());
         }
         Some(ConfigAction::Edit) => {

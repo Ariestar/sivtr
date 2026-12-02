@@ -349,9 +349,11 @@ pub enum LocalRequest {
     WebCapabilityCreate {
         scope: String,
         recipient: String,
+        id: Option<String>,
     },
     WebCapabilityRevoke {
         id: String,
+        remote: Option<String>,
     },
     ShareAdd {
         workspace_key: String,

@@ -367,12 +367,12 @@ export async function getCapabilities(): Promise<Capability[]> {
 
 export async function createCapability(scope: string, recipient: string) {
   return daemonRequest<{ capability_id?: string }>({
-    WebCapabilityCreate: { scope, recipient },
+    WebCapabilityCreate: { scope, recipient, id: null },
   });
 }
 
 export async function revokeCapability(id: string) {
-  await daemonRequest({ WebCapabilityRevoke: { id } });
+  await daemonRequest({ WebCapabilityRevoke: { id, remote: null } });
 }
 
 export async function syncNow() {

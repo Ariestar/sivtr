@@ -207,13 +207,15 @@ pub fn capabilities() -> Result<Value> {
     Ok(Value::Array(values))
 }
 
-pub fn capability_create(scope: &str, recipient: &str) -> Result<Value> {
+pub fn capability_create(scope: &str, recipient: &str, id: Option<&str>) -> Result<Value> {
     let settings = cloud::load_settings(None)?;
     let backend = cloud::backend_for_settings(&settings)?;
     let library_key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
     let parsed_scope = cloud::parse_scope(scope)?;
     let recipient_key = sivtr_core::cloud::load_public_key(backend.as_ref(), recipient)?;
-    let id = format!("cap-{}", cloud::random_token(12));
+    let id = id
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("cap-{}", cloud::random_token(12)));
     sivtr_core::cloud::create_capability(
         backend.as_ref(),
         &library_key,
@@ -239,8 +241,11 @@ pub fn capability_create(scope: &str, recipient: &str) -> Result<Value> {
     Ok(json!({ "capability_id": id }))
 }
 
-pub fn capability_revoke(id: &str) -> Result<Value> {
-    let settings = cloud::load_settings(None)?;
+pub fn capability_revoke(id: &str, remote_override: Option<&str>) -> Result<Value> {
+    let mut settings = cloud::load_settings(None)?;
+    if let Some(remote) = remote_override {
+        settings.remote = remote.to_string();
+    }
     let backend = cloud::backend_for_settings(&settings)?;
     sivtr_core::cloud::revoke_capability(backend.as_ref(), id)?;
     let outgoing: Vec<Value> = std::fs::read_to_string(web_shares_path())

@@ -402,22 +402,21 @@ fn share_register(args: &ShareRegisterArgs) -> Result<()> {
 }
 
 fn share_create(args: &ShareCreateArgs) -> Result<()> {
-    let settings = load_settings(None)?;
-    let backend = backend_for_settings(&settings)?;
-    let library_key = cloud::load_library_key(&settings.key_file)?;
-    let scope = parse_scope(&args.scope)?;
-    let recipient = cloud::load_public_key(backend.as_ref(), &args.to)?;
-    let id = args
-        .id
-        .clone()
-        .unwrap_or_else(|| format!("cap-{}", random_token(12)));
-    cloud::create_capability(backend.as_ref(), &library_key, &recipient, scope, &id)?;
+    let value =
+        crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCapabilityCreate {
+            scope: args.scope.clone(),
+            recipient: args.to.clone(),
+            id: args.id.clone(),
+        })?;
     if args.json {
-        print_json(&serde_json::json!({ "capability_id": id }))
+        print_json(&value)?;
     } else {
-        println!("capability created: {id}");
-        Ok(())
+        println!(
+            "capability created: {}",
+            value["capability_id"].as_str().unwrap_or("—")
+        );
     }
+    Ok(())
 }
 
 fn share_attach(args: &ShareAttachArgs) -> Result<()> {
