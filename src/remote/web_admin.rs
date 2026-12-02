@@ -172,6 +172,14 @@ pub fn share_register(remote: Option<&str>, device: &str, key_file: Option<&str>
     cloud::web_share_register(remote, device, key_file)
 }
 
+pub fn share_attach(
+    remote: Option<&str>,
+    capability_id: &str,
+    key_file: Option<&str>,
+) -> Result<Value> {
+    cloud::web_share_attach(remote, capability_id, key_file)
+}
+
 pub fn sync_init(
     remote: &str,
     key_file: Option<&str>,

@@ -454,15 +454,19 @@ fn share_create(args: &ShareCreateArgs) -> Result<()> {
     Ok(())
 }
 
-fn share_attach(args: &ShareAttachArgs) -> Result<()> {
+pub(crate) fn web_share_attach(
+    remote: Option<&str>,
+    capability_id: &str,
+    key_file: Option<&str>,
+) -> Result<serde_json::Value> {
     let settings = resolve_share_settings(
-        args.remote.as_deref(),
+        remote,
         "fresh home requires --remote when attaching a capability",
     )?;
     let backend = backend_for_settings(&settings)?;
-    let capability = cloud::read_capability(backend.as_ref(), &args.capability_id)?
-        .with_context(|| format!("capability `{}` is unavailable", args.capability_id))?;
-    let recipient_path = recipient_key_path(args.key_file.as_deref());
+    let capability = cloud::read_capability(backend.as_ref(), capability_id)?
+        .with_context(|| format!("capability `{capability_id}` is unavailable"))?;
+    let recipient_path = recipient_key_path(key_file.map(Path::new));
     ensure!(
         recipient_path.exists(),
         "recipient key is missing; run `sivtr share register` first"
@@ -481,8 +485,7 @@ fn share_attach(args: &ShareAttachArgs) -> Result<()> {
         .collect();
     record_attached_sessions(&attached_session_ids)?;
     let conn = archive::open()?;
-    let report =
-        cloud::sync_pull_capability(&conn, backend.as_ref(), &args.capability_id, &payload)?;
+    let report = cloud::sync_pull_capability(&conn, backend.as_ref(), capability_id, &payload)?;
     let attached = AttachedCapability {
         remote: settings.remote.clone(),
         scope: scope_label(&capability.scope),
@@ -497,22 +500,38 @@ fn share_attach(args: &ShareAttachArgs) -> Result<()> {
             })
             .collect(),
     };
-    let state_path = attached_state_path(&args.capability_id);
+    let state_path = attached_state_path(capability_id);
     if let Some(parent) = state_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create `{}`", parent.display()))?;
+        std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&state_path, toml::to_string(&attached)?)
-        .with_context(|| format!("Failed to write `{}`", state_path.display()))?;
+    std::fs::write(&state_path, toml::to_string(&attached)?)?;
+    Ok(serde_json::to_value(report)?)
+}
+
+fn share_attach(args: &ShareAttachArgs) -> Result<()> {
+    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebShareAttach {
+        remote: args.remote.clone(),
+        capability_id: args.capability_id.clone(),
+        key_file: args
+            .key_file
+            .as_ref()
+            .map(|path| path.display().to_string()),
+    })?;
     if args.json {
-        print_json(&report)
+        print_json(&value)
     } else {
         println!(
             "attached {}: {} sessions added, {} unchanged",
-            args.capability_id, report.sessions_added, report.sessions_unchanged
+            args.capability_id,
+            value["sessions_added"].as_u64().unwrap_or(0),
+            value["sessions_unchanged"].as_u64().unwrap_or(0)
         );
-        for conflict in &report.conflicts {
-            println!("conflict: {conflict}");
+        if let Some(conflicts) = value["conflicts"].as_array() {
+            for conflict in conflicts {
+                if let Some(conflict) = conflict.as_str() {
+                    println!("conflict: {conflict}");
+                }
+            }
         }
         Ok(())
     }

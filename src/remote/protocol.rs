@@ -351,6 +351,11 @@ pub enum LocalRequest {
         device: String,
         key_file: Option<String>,
     },
+    WebShareAttach {
+        remote: Option<String>,
+        capability_id: String,
+        key_file: Option<String>,
+    },
     WebCredentialsStatus {
         profile: String,
     },

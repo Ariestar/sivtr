@@ -276,6 +276,16 @@ async fn process_local(
             })
             .await?,
         ),
+        LocalRequest::WebShareAttach {
+            remote,
+            capability_id,
+            key_file,
+        } => LocalResponse::WebJson(
+            blocking(move || {
+                web_admin::share_attach(remote.as_deref(), &capability_id, key_file.as_deref())
+            })
+            .await?,
+        ),
         LocalRequest::WebSyncInit {
             remote,
             key_file,
