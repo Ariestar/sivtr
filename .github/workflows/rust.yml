@@ -8,8 +8,8 @@ name: Rust
 # The workflow runs for every PR so required checks always report. A change
 # detector skips the expensive steps on docs/config-only PRs.
 # Draft PRs run only fast checks until ready_for_review.
-# Bot PRs run the required ubuntu/windows matrix; macOS is reserved for
-# human PRs. Slow ignored tests run on the nightly schedule.
+# Bot and human PRs run the same required ubuntu/windows/macOS matrix.
+# Slow ignored tests run on the nightly schedule.
 
 on:
   pull_request:
@@ -116,7 +116,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ github.event.pull_request.user.type == 'Bot' && fromJSON('["ubuntu-latest", "windows-latest"]') || fromJSON('["windows-latest", "ubuntu-latest", "macos-latest"]') }}
+        os: ["ubuntu-latest", "windows-latest", "macos-latest"]
 
     steps:
       - name: Checkout
