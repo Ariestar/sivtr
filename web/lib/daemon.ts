@@ -30,9 +30,9 @@ async function readDaemonInfo(): Promise<DaemonInfo | null> {
 
 let starting: Promise<DaemonInfo> | null = null;
 
-async function ensureDaemon(): Promise<DaemonInfo> {
+async function ensureDaemon(force = false): Promise<DaemonInfo> {
   const current = await readDaemonInfo();
-  if (current?.protocol_version === PROTOCOL_VERSION) return current;
+  if (!force && current?.protocol_version === PROTOCOL_VERSION) return current;
   if (!starting) {
     starting = (async () => {
       await execFileAsync(cliBinary(), ["serve", "start"], {
@@ -58,14 +58,23 @@ function unwrapResponse(response: unknown): unknown {
     const error = value.Error as { message?: string } | undefined;
     throw new Error(error?.message || "sivtr daemon returned an error");
   }
-  for (const key of ["WebStats", "WebSessions", "WebSessionRecords"]) {
+  for (const key of ["WebStats", "WebSessions", "WebSessionRecords", "WebJson"]) {
     if (key in value) return value[key];
   }
   return response;
 }
 
 export async function daemonRequest<T>(request: unknown): Promise<T> {
-  const info = await ensureDaemon();
+  try {
+    return await requestOnce<T>(request);
+  } catch (error) {
+    if (!isConnectionError(error)) throw error;
+    return requestOnce<T>(request, true);
+  }
+}
+
+async function requestOnce<T>(request: unknown, restart = false): Promise<T> {
+  const info = await ensureDaemon(restart);
   return new Promise<T>((resolve, reject) => {
     const socket = connect({ host: "127.0.0.1", port: info.port });
     let buffer = "";
@@ -102,4 +111,9 @@ export async function daemonRequest<T>(request: unknown): Promise<T> {
       if (!settled) finish(new Error("sivtr daemon closed the local connection"));
     });
   });
+}
+
+function isConnectionError(error: unknown) {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ECONNREFUSED" || code === "ECONNRESET" || code === "EPIPE";
 }

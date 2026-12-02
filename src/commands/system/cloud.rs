@@ -135,6 +135,45 @@ fn credentials_delete(args: &SyncCredentialsDeleteArgs) -> Result<()> {
     }
 }
 
+pub(crate) fn web_credentials_status(profile: &str) -> Result<bool> {
+    Ok(load_credentials(profile)?.is_some())
+}
+
+pub(crate) fn web_credentials_set(
+    profile: &str,
+    access_key_id: &str,
+    secret_access_key: &str,
+    session_token: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        !access_key_id.trim().is_empty(),
+        "access_key_id is required"
+    );
+    ensure!(
+        !secret_access_key.trim().is_empty(),
+        "secret_access_key is required"
+    );
+    let credentials = StoredCredentials {
+        access_key_id: access_key_id.trim().to_string(),
+        secret_access_key: secret_access_key.trim().to_string(),
+        session_token: session_token
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+    };
+    credential_entry(profile)?
+        .set_password(&serde_json::to_string(&credentials)?)
+        .with_context(|| format!("Failed to store keychain profile `{profile}`"))?;
+    Ok(())
+}
+
+pub(crate) fn web_credentials_delete(profile: &str) -> Result<()> {
+    match credential_entry(profile)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(error).context("Failed to delete keychain profile"),
+    }
+}
+
 pub fn execute_share(command: &ShareCommand) -> Result<()> {
     match &command.action {
         ShareAction::Register(args) => share_register(args),
@@ -229,6 +268,22 @@ fn sync_now(args: &SyncRemoteArgs) -> Result<()> {
         }
         Ok(())
     }
+}
+
+pub(crate) fn web_sync_now() -> Result<serde_json::Value> {
+    let settings = load_settings(None)?;
+    let backend = backend_for_settings(&settings)?;
+    let key = cloud::load_library_key(&settings.key_file)?;
+    let conn = archive::open()?;
+    let attached = load_attached_sessions()?;
+    let pushed =
+        cloud::sync_push_excluding(&conn, backend.as_ref(), &key, &device_id()?, &attached)?;
+    let pulled = cloud::sync_pull(&conn, backend.as_ref(), &key)?;
+    Ok(serde_json::json!({
+        "pushed": pushed,
+        "pulled": pulled,
+        "reclaimed": serde_json::Value::Null,
+    }))
 }
 
 fn sync_status(args: &SyncRemoteArgs) -> Result<()> {
@@ -448,7 +503,7 @@ fn share_revoke(args: &ShareRevokeArgs) -> Result<()> {
     }
 }
 
-fn load_settings(remote_override: Option<&str>) -> Result<CloudSettings> {
+pub(crate) fn load_settings(remote_override: Option<&str>) -> Result<CloudSettings> {
     let mut settings =
         cloud::load_settings()?.context("cloud sync is not initialized; run `sivtr sync init`")?;
     if let Some(remote) = remote_override {
@@ -480,7 +535,7 @@ fn load_attached_capability(id: &str) -> Result<AttachedCapability> {
     toml::from_str(&text).context("Failed to read attached capability")
 }
 
-fn load_attached_sessions() -> Result<std::collections::BTreeSet<(String, String)>> {
+pub(crate) fn load_attached_sessions() -> Result<std::collections::BTreeSet<(String, String)>> {
     let path = attached_sessions_path();
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -506,7 +561,7 @@ fn record_attached_sessions(sessions: &[(String, String)]) -> Result<()> {
         .with_context(|| format!("Failed to write {}", path.display()))
 }
 
-fn parse_scope(value: &str) -> Result<CapabilityScope> {
+pub(crate) fn parse_scope(value: &str) -> Result<CapabilityScope> {
     match value {
         "all" => Ok(CapabilityScope::All),
         value if value.starts_with("session:") => {
@@ -535,7 +590,7 @@ fn scope_label(scope: &CapabilityScope) -> String {
     }
 }
 
-fn device_id() -> Result<String> {
+pub(crate) fn device_id() -> Result<String> {
     let name = env::var("SIVTR_DEVICE_NAME")
         .or_else(|_| env::var("COMPUTERNAME"))
         .or_else(|_| env::var("HOSTNAME"))
@@ -555,7 +610,7 @@ fn device_id() -> Result<String> {
     Ok(normalized.to_string())
 }
 
-fn random_token(bytes: usize) -> String {
+pub(crate) fn random_token(bytes: usize) -> String {
     let mut data = vec![0_u8; bytes];
     getrandom::fill(&mut data).expect("OS random source unavailable");
     URL_SAFE_NO_PAD.encode(data)
@@ -584,7 +639,7 @@ fn normalize_remote(remote: &str) -> Result<String> {
     Ok(remote.to_string())
 }
 
-fn backend_for_settings(settings: &CloudSettings) -> Result<Box<dyn CloudBackend>> {
+pub(crate) fn backend_for_settings(settings: &CloudSettings) -> Result<Box<dyn CloudBackend>> {
     backend_for_remote(
         &settings.remote,
         settings.credential_profile.as_deref(),

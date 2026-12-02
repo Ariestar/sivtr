@@ -1,7 +1,4 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { daemonRequest } from "./daemon";
 
 export type AppConfig = {
   editor: { command: string };
@@ -22,10 +19,6 @@ export const defaultAppConfig: AppConfig = {
   embedding: { endpoint: "", model: "text-embedding-3-small", apiKeyEnv: "OPENAI_API_KEY", batchSize: 64 },
   ptyProxy: { enabled: true },
 };
-
-function configPath() {
-  return join(process.env.SIVTR_HOME || join(homedir(), ".sivtr"), "config.toml");
-}
 
 function sectionRange(text: string, name: string) {
   const header = new RegExp(`^[ \\t]*\\[${name}\\][ \\t]*(?:#.*)?$`, "m").exec(text);
@@ -64,12 +57,8 @@ function boolValue(body: string, key: string, fallback: boolean) {
 }
 
 export async function readAppConfig(): Promise<AppConfig> {
-  let text = "";
-  try {
-    text = await readFile(configPath(), "utf8");
-  } catch {
-    return structuredClone(defaultAppConfig);
-  }
+  const { text } = await daemonRequest<{ text: string }>("WebConfigRead");
+  if (!text) return structuredClone(defaultAppConfig);
   const editor = section(text, "editor");
   const sync = section(text, "sync");
   const hotkey = section(text, "hotkey");
@@ -120,13 +109,8 @@ function replaceSection(text: string, name: string, values: SectionValue[]) {
 }
 
 export async function writeAppConfig(config: AppConfig) {
-  const path = configPath();
-  let text = "";
-  try {
-    text = await readFile(path, "utf8");
-  } catch {
-    // The first save creates the configuration file.
-  }
+  const { text: current } = await daemonRequest<{ text: string }>("WebConfigRead");
+  let text = current;
   text = replaceSection(text, "editor", [["command", tomlString(config.editor.command)]]);
   text = replaceSection(text, "sync", [["max_age_secs", integerText(config.sync.maxAgeSecs, defaultAppConfig.sync.maxAgeSecs)]]);
   text = replaceSection(text, "hotkey", [["chord", tomlString(config.hotkey.chord)]]);
@@ -139,8 +123,5 @@ export async function writeAppConfig(config: AppConfig) {
     ["batch_size", integerText(config.embedding.batchSize, defaultAppConfig.embedding.batchSize, 1)],
   ]);
   text = replaceSection(text, "pty_proxy", [["enabled", String(config.ptyProxy.enabled)]]);
-  await mkdir(dirname(path), { recursive: true });
-  const temporary = `${path}.${randomUUID()}.web.tmp`;
-  await writeFile(temporary, text, "utf8");
-  await rename(temporary, path);
+  await daemonRequest({ WebConfigWrite: { text } });
 }
