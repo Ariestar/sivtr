@@ -8,3 +8,4 @@ pub mod net;
 pub mod protocol;
 pub mod redact;
 pub mod state;
+pub mod web_data;

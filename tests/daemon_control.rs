@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use fs2::FileExt;
-use sivtr::remote::protocol::DaemonInfo;
+use sivtr::remote::protocol::{DaemonInfo, PROTOCOL_VERSION};
 
 /// Active daemon errors must reach the CLI without deleting its control file.
 #[test]
@@ -35,6 +35,7 @@ fn daemon_errors_preserve_control_file() {
                 node_id: node.to_string(),
                 endpoint: iroh::EndpointAddr::new(node),
                 started_at: "2026-10-29T00:00:00Z".to_string(),
+                protocol_version: PROTOCOL_VERSION,
             };
             let path = home.path().join("daemon.json");
             let original = serde_json::to_vec(&info).expect("serialize daemon info");
@@ -153,6 +154,27 @@ fn daemon_lock_guard_serializes_stale_cleanup() {
 
 /// Shutdown must wait for lock release without sending another control request.
 #[test]
+fn old_daemon_info_without_protocol_version_is_readable() {
+    let node = iroh::SecretKey::from_bytes(&[7; 32]).public();
+    let info = DaemonInfo {
+        pid: 1,
+        port: 1,
+        token: "test-token".into(),
+        node_id: node.to_string(),
+        endpoint: iroh::EndpointAddr::new(node),
+        started_at: "2026-10-29T00:00:00Z".into(),
+        protocol_version: PROTOCOL_VERSION,
+    };
+    let mut value = serde_json::to_value(info).expect("serialize daemon info");
+    value
+        .as_object_mut()
+        .expect("daemon info object")
+        .remove("protocol_version");
+    let parsed: DaemonInfo = serde_json::from_value(value).expect("read legacy daemon info");
+    assert_eq!(parsed.protocol_version, 0);
+}
+
+#[test]
 fn shutdown_waits_for_lock_release_without_another_status_request() {
     use sivtr::remote::protocol::{
         DaemonStatus, LocalEnvelope, LocalRequest, LocalResponse, PROTOCOL_VERSION,
@@ -169,6 +191,7 @@ fn shutdown_waits_for_lock_release_without_another_status_request() {
         node_id: node.to_string(),
         endpoint: iroh::EndpointAddr::new(node),
         started_at: "2026-10-29T00:00:00Z".into(),
+        protocol_version: PROTOCOL_VERSION,
     };
     std::fs::write(
         home.path().join("daemon.json"),
