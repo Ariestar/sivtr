@@ -227,9 +227,12 @@ fn sync_provider(conn: &Connection, provider: AgentProvider, full: bool) -> Sour
         ..SyncCounts::default()
     };
     let mut failures = scan.failures;
-    let mut source_paths = Vec::with_capacity(scan.sessions.len());
+    let source_paths: Vec<String> = scan
+        .present_paths
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
     for session in scan.sessions {
-        source_paths.push(session.path.to_string_lossy().into_owned());
         match sync_engine_session(conn, provider, &session) {
             Ok(was_new) => {
                 if was_new {
@@ -686,5 +689,85 @@ mod tests {
         let derived = derive_session_id(&[record], Some("listing-id"))
             .expect("derive session id from canonical records");
         assert_eq!(derived, "canonical-id");
+    }
+
+    #[test]
+    fn incremental_sync_retains_unchanged_sessions() {
+        let _env = crate::test_fixtures::EnvGuard::capture(&["CODEX_HOME", "SIVTR_HOME"]);
+        let dir = tempfile::tempdir().expect("create temporary test directory");
+        let codex_home = dir.path().join("codex");
+        let sessions = codex_home.join("sessions");
+        std::fs::create_dir_all(&sessions).expect("create CODEX_HOME sessions directory");
+        for id in ["keep-a", "keep-b"] {
+            std::fs::write(
+                sessions.join(format!("rollout-{id}.jsonl")),
+                format!(
+                    "{{\"timestamp\":\"2026-11-07T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\"}}}}\n\
+                     {{\"timestamp\":\"2026-11-07T00:00:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"text\":\"hello {id}\"}}]}}}}\n"
+                ),
+            )
+            .expect("write codex session fixture");
+        }
+        std::env::set_var("CODEX_HOME", &codex_home);
+        std::env::set_var("SIVTR_HOME", dir.path().join("sivtr"));
+
+        let conn = schema::open().expect("open test archive");
+        let first = sync_sources(&conn, false, &[AgentProvider::Codex], false)
+            .expect("first sync succeeds");
+        assert_eq!(first.sources[0].counts.added, 2);
+        assert_eq!(first.sources[0].counts.removed, 0);
+
+        let second = sync_sources(&conn, false, &[AgentProvider::Codex], false)
+            .expect("second sync succeeds");
+        assert_eq!(second.sources[0].counts.added, 0);
+        assert_eq!(second.sources[0].counts.updated, 0);
+        assert_eq!(second.sources[0].counts.unchanged, 2);
+        assert_eq!(second.sources[0].counts.removed, 0);
+
+        let archived = store::list_workspace_sessions(&conn, &["codex"], None, None)
+            .expect("list archived codex sessions");
+        assert_eq!(archived.len(), 2);
+    }
+
+    #[test]
+    fn incremental_sync_removes_deleted_session_while_retaining_unchanged() {
+        let _env = crate::test_fixtures::EnvGuard::capture(&["CODEX_HOME", "SIVTR_HOME"]);
+        let dir = tempfile::tempdir().expect("create temporary test directory");
+        let codex_home = dir.path().join("codex");
+        let sessions = codex_home.join("sessions");
+        std::fs::create_dir_all(&sessions).expect("create CODEX_HOME sessions directory");
+        let keep_path = sessions.join("rollout-keep.jsonl");
+        let drop_path = sessions.join("rollout-drop.jsonl");
+        for (id, path) in [("keep", &keep_path), ("drop", &drop_path)] {
+            std::fs::write(
+                path,
+                format!(
+                    "{{\"timestamp\":\"2026-11-07T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\"}}}}\n\
+                     {{\"timestamp\":\"2026-11-07T00:00:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"text\":\"hello {id}\"}}]}}}}\n"
+                ),
+            )
+            .expect("write codex session fixture");
+        }
+        std::env::set_var("CODEX_HOME", &codex_home);
+        std::env::set_var("SIVTR_HOME", dir.path().join("sivtr"));
+
+        let conn = schema::open().expect("open test archive");
+        let first = sync_sources(&conn, false, &[AgentProvider::Codex], false)
+            .expect("first sync succeeds");
+        assert_eq!(first.sources[0].counts.added, 2);
+
+        std::fs::remove_file(&drop_path).expect("remove deleted session fixture");
+        let second = sync_sources(&conn, false, &[AgentProvider::Codex], false)
+            .expect("second sync succeeds");
+        assert_eq!(second.sources[0].counts.unchanged, 1);
+        assert_eq!(second.sources[0].counts.removed, 1);
+
+        let archived = store::list_workspace_sessions(&conn, &["codex"], None, None)
+            .expect("list archived codex sessions");
+        assert_eq!(archived.len(), 1);
+        assert_eq!(
+            archived[0].source_path,
+            keep_path.to_string_lossy().as_ref()
+        );
     }
 }
