@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageReport {
     pub home: String,
     pub total_bytes: u64,
@@ -30,7 +30,7 @@ pub struct StorageReport {
     pub reclaimable_bytes: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchiveFootprint {
     pub database_bytes: u64,
     pub wal_bytes: u64,
@@ -48,7 +48,7 @@ impl ArchiveFootprint {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheFootprint {
     pub legacy_bytes: u64,
     pub legacy_files: usize,
@@ -63,7 +63,7 @@ impl CacheFootprint {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VacuumReport {
     pub path: String,
     pub exists: bool,
@@ -73,7 +73,7 @@ pub struct VacuumReport {
     pub stats_available: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheEntry {
     pub name: String,
     pub bytes: u64,

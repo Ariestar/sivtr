@@ -235,15 +235,75 @@ async fn process_local(
         LocalRequest::WebStorage => {
             LocalResponse::WebJson(blocking(web_admin::storage_report).await?)
         }
-        LocalRequest::WebStorageAction { action } => {
-            LocalResponse::WebJson(blocking(move || web_admin::storage_action(&action)).await?)
-        }
-        LocalRequest::WebCloudStatus => {
-            LocalResponse::WebJson(blocking(web_admin::cloud_status).await?)
-        }
-        LocalRequest::WebCloudSync => {
-            LocalResponse::WebJson(blocking(web_admin::cloud_sync).await?)
-        }
+        LocalRequest::WebStorageAction {
+            action,
+            dry_run,
+            include_bm25,
+            apply,
+        } => LocalResponse::WebJson(
+            blocking(move || web_admin::storage_action(&action, dry_run, include_bm25, apply))
+                .await?,
+        ),
+        LocalRequest::WebCloudStatus { remote } => LocalResponse::WebJson(
+            blocking(move || web_admin::cloud_status(remote.as_deref())).await?,
+        ),
+        LocalRequest::WebCloudSync {
+            remote,
+            key_file,
+            prune,
+        } => LocalResponse::WebJson(
+            blocking(move || web_admin::cloud_sync(remote.as_deref(), key_file.as_deref(), prune))
+                .await?,
+        ),
+        LocalRequest::WebCloudGc {
+            remote,
+            key_file,
+            grace_hours,
+            dry_run,
+        } => LocalResponse::WebJson(
+            blocking(move || {
+                web_admin::cloud_gc(remote.as_deref(), key_file.as_deref(), grace_hours, dry_run)
+            })
+            .await?,
+        ),
+        LocalRequest::WebShareRegister {
+            remote,
+            device,
+            key_file,
+        } => LocalResponse::WebJson(
+            blocking(move || {
+                web_admin::share_register(remote.as_deref(), &device, key_file.as_deref())
+            })
+            .await?,
+        ),
+        LocalRequest::WebShareAttach {
+            remote,
+            capability_id,
+            key_file,
+        } => LocalResponse::WebJson(
+            blocking(move || {
+                web_admin::share_attach(remote.as_deref(), &capability_id, key_file.as_deref())
+            })
+            .await?,
+        ),
+        LocalRequest::WebSyncInit {
+            remote,
+            key_file,
+            credential_profile,
+            s3_region,
+            s3_endpoint,
+        } => LocalResponse::WebJson(
+            blocking(move || {
+                web_admin::sync_init(
+                    &remote,
+                    key_file.as_deref(),
+                    credential_profile.as_deref(),
+                    s3_region.as_deref(),
+                    s3_endpoint.as_deref(),
+                )
+            })
+            .await?,
+        ),
         LocalRequest::WebCredentialsStatus { profile } => {
             LocalResponse::WebJson(blocking(move || web_admin::credentials_status(&profile)).await?)
         }
@@ -269,12 +329,18 @@ async fn process_local(
         LocalRequest::WebCapabilities => {
             LocalResponse::WebJson(blocking(web_admin::capabilities).await?)
         }
-        LocalRequest::WebCapabilityCreate { scope, recipient } => LocalResponse::WebJson(
-            blocking(move || web_admin::capability_create(&scope, &recipient)).await?,
+        LocalRequest::WebCapabilityCreate {
+            scope,
+            recipient,
+            id,
+        } => LocalResponse::WebJson(
+            blocking(move || web_admin::capability_create(&scope, &recipient, id.as_deref()))
+                .await?,
         ),
-        LocalRequest::WebCapabilityRevoke { id } => {
-            LocalResponse::WebJson(blocking(move || web_admin::capability_revoke(&id)).await?)
-        }
+        LocalRequest::WebCapabilityRevoke { id, remote } => LocalResponse::WebJson(
+            blocking(move || web_admin::capability_revoke(&id, remote.as_deref())).await?,
+        ),
+
         LocalRequest::ShareAdd {
             workspace_key,
             root,

@@ -2,7 +2,6 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -85,54 +84,55 @@ fn credentials_set(args: &SyncCredentialsSetArgs) -> Result<()> {
     })?;
     let credentials: StoredCredentials =
         serde_json::from_slice(&bytes).context("Credential file must contain JSON")?;
-    ensure!(
-        !credentials.access_key_id.trim().is_empty(),
-        "access_key_id is required"
-    );
-    ensure!(
-        !credentials.secret_access_key.trim().is_empty(),
-        "secret_access_key is required"
-    );
-    credential_entry(&args.profile)?
-        .set_password(&serde_json::to_string(&credentials)?)
-        .with_context(|| format!("Failed to store keychain profile `{}`", args.profile))?;
+    let value =
+        crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCredentialsSet {
+            profile: args.profile.clone(),
+            access_key_id: credentials.access_key_id,
+            secret_access_key: credentials.secret_access_key,
+            session_token: credentials.session_token,
+        })?;
     if args.json {
-        print_json(&serde_json::json!({ "profile": args.profile, "configured": true }))
+        print_json(&value)?;
     } else {
         println!("credentials stored in OS keychain: {}", args.profile);
-        Ok(())
     }
+    Ok(())
 }
 
 fn credentials_status(args: &SyncCredentialsStatusArgs) -> Result<()> {
-    let configured = load_credentials(&args.profile)?.is_some();
+    let value = crate::remote::ipc::web(
+        crate::remote::protocol::LocalRequest::WebCredentialsStatus {
+            profile: args.profile.clone(),
+        },
+    )?;
     if args.json {
-        print_json(&serde_json::json!({ "profile": args.profile, "configured": configured }))
+        print_json(&value)?;
     } else {
         println!(
             "{}: {}",
             args.profile,
-            if configured {
+            if value["configured"].as_bool().unwrap_or(false) {
                 "configured"
             } else {
                 "not configured"
             }
         );
-        Ok(())
     }
+    Ok(())
 }
 
 fn credentials_delete(args: &SyncCredentialsDeleteArgs) -> Result<()> {
-    match credential_entry(&args.profile)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => {}
-        Err(error) => return Err(error).context("Failed to delete keychain profile"),
-    }
+    let value = crate::remote::ipc::web(
+        crate::remote::protocol::LocalRequest::WebCredentialsDelete {
+            profile: args.profile.clone(),
+        },
+    )?;
     if args.json {
-        print_json(&serde_json::json!({ "profile": args.profile, "configured": false }))
+        print_json(&value)?;
     } else {
         println!("credentials deleted from OS keychain: {}", args.profile);
-        Ok(())
     }
+    Ok(())
 }
 
 pub(crate) fn web_credentials_status(profile: &str) -> Result<bool> {
@@ -183,23 +183,26 @@ pub fn execute_share(command: &ShareCommand) -> Result<()> {
     }
 }
 
-fn sync_init(args: &SyncInitArgs) -> Result<()> {
+pub(crate) fn web_sync_init(
+    remote: &str,
+    key_file: Option<&str>,
+    credential_profile: Option<&str>,
+    s3_region: Option<&str>,
+    s3_endpoint: Option<&str>,
+) -> Result<serde_json::Value> {
     ensure!(
         cloud::load_settings()?.is_none(),
         "cloud sync is already initialized; remove {}",
         cloud::settings_path().display()
     );
-    let remote = normalize_remote(&args.remote)?;
-    let key_file = args
-        .key_file
-        .clone()
-        .unwrap_or_else(|| workspace::home_dir().join("cloud.key"));
     let settings = CloudSettings {
-        remote,
-        key_file,
-        credential_profile: args.credential_profile.clone(),
-        s3_region: args.s3_region.clone(),
-        s3_endpoint: args.s3_endpoint.clone(),
+        remote: normalize_remote(remote)?,
+        key_file: key_file
+            .map(PathBuf::from)
+            .unwrap_or_else(|| workspace::home_dir().join("cloud.key")),
+        credential_profile: credential_profile.map(str::to_string),
+        s3_region: s3_region.map(str::to_string),
+        s3_endpoint: s3_endpoint.map(str::to_string),
     };
     let backend = backend_for_settings(&settings)?;
     cloud::create_library_key(&settings.key_file)?;
@@ -213,20 +216,71 @@ fn sync_init(args: &SyncInitArgs) -> Result<()> {
         &cloud::recipient_public_key(&cloud::load_recipient_key(&recipient_key)?),
     )?;
     cloud::save_settings(&settings)?;
+    Ok(serde_json::to_value(settings)?)
+}
+
+fn sync_init(args: &SyncInitArgs) -> Result<()> {
+    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebSyncInit {
+        remote: args.remote.clone(),
+        key_file: args
+            .key_file
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        credential_profile: args.credential_profile.clone(),
+        s3_region: args.s3_region.clone(),
+        s3_endpoint: args.s3_endpoint.clone(),
+    })?;
     if args.json {
-        print_json(&settings)
+        print_json(&value)
     } else {
         println!("cloud sync initialized");
-        println!("remote: {}", settings.remote);
-        println!("key file: {}", settings.key_file.display());
+        println!("remote: {}", value["remote"].as_str().unwrap_or(""));
+        println!("key file: {}", value["key_file"].as_str().unwrap_or(""));
         Ok(())
     }
 }
 
 fn sync_now(args: &SyncRemoteArgs) -> Result<()> {
-    let mut settings = load_settings(args.remote.as_deref())?;
-    if let Some(key_file) = args.key_file.as_deref() {
-        settings.key_file = key_file.to_path_buf();
+    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCloudSync {
+        remote: args.remote.clone(),
+        key_file: args
+            .key_file
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        prune: args.prune,
+    })?;
+    if args.json {
+        print_json(&value)?;
+        return Ok(());
+    }
+    let pushed = &value["pushed"];
+    let pulled = &value["pulled"];
+    println!(
+        "sync generation {}: {} pushed, {} removed, {} added, {} unchanged",
+        pushed["generation"].as_u64().unwrap_or(0),
+        pushed["sessions_written"].as_u64().unwrap_or(0),
+        pushed["sessions_removed"].as_u64().unwrap_or(0),
+        pulled["sessions_added"].as_u64().unwrap_or(0),
+        pulled["sessions_unchanged"].as_u64().unwrap_or(0)
+    );
+    if let Some(conflicts) = pulled["conflicts"].as_array() {
+        for conflict in conflicts {
+            if let Some(conflict) = conflict.as_str() {
+                println!("conflict: {conflict}");
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn web_sync_now(
+    remote_override: Option<&str>,
+    key_file: Option<&str>,
+    prune: bool,
+) -> Result<serde_json::Value> {
+    let mut settings = load_settings(remote_override)?;
+    if let Some(key_file) = key_file {
+        settings.key_file = PathBuf::from(key_file);
     }
     let backend = backend_for_settings(&settings)?;
     let key = cloud::load_library_key(&settings.key_file)?;
@@ -235,7 +289,7 @@ fn sync_now(args: &SyncRemoteArgs) -> Result<()> {
     let pushed =
         cloud::sync_push_excluding(&conn, backend.as_ref(), &key, &device_id()?, &attached)?;
     let pulled = cloud::sync_pull(&conn, backend.as_ref(), &key)?;
-    let reclaimed = if args.prune {
+    let reclaimed = if prune {
         Some(cloud::reclaim_cache(
             &mut conn,
             backend.as_ref(),
@@ -245,103 +299,78 @@ fn sync_now(args: &SyncRemoteArgs) -> Result<()> {
     } else {
         None
     };
-    if args.json {
-        print_json(&serde_json::json!({
-            "pushed": pushed,
-            "pulled": pulled,
-            "reclaimed": reclaimed,
-        }))
-    } else {
-        println!(
-            "sync generation {}: {} pushed, {} removed, {} added, {} unchanged",
-            pushed.generation,
-            pushed.sessions_written,
-            pushed.sessions_removed,
-            pulled.sessions_added,
-            pulled.sessions_unchanged
-        );
-        if let Some(count) = reclaimed {
-            println!("cache reclaimed: {count} sessions");
-        }
-        for conflict in &pulled.conflicts {
-            println!("conflict: {conflict}");
-        }
-        Ok(())
-    }
-}
-
-pub(crate) fn web_sync_now() -> Result<serde_json::Value> {
-    let settings = load_settings(None)?;
-    let backend = backend_for_settings(&settings)?;
-    let key = cloud::load_library_key(&settings.key_file)?;
-    let conn = archive::open()?;
-    let attached = load_attached_sessions()?;
-    let pushed =
-        cloud::sync_push_excluding(&conn, backend.as_ref(), &key, &device_id()?, &attached)?;
-    let pulled = cloud::sync_pull(&conn, backend.as_ref(), &key)?;
     Ok(serde_json::json!({
         "pushed": pushed,
         "pulled": pulled,
-        "reclaimed": serde_json::Value::Null,
+        "reclaimed": reclaimed,
     }))
 }
 
 fn sync_status(args: &SyncRemoteArgs) -> Result<()> {
-    let mut settings = load_settings(args.remote.as_deref())?;
-    if let Some(key_file) = args.key_file.as_deref() {
-        settings.key_file = key_file.to_path_buf();
+    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCloudStatus {
+        remote: args.remote.clone(),
+    })?;
+    if value.is_null() {
+        bail!("cloud sync is not initialized; run `sivtr sync init`");
     }
-    let backend = backend_for_settings(&settings)?;
-    let key = cloud::load_library_key(&settings.key_file)?;
-    let conn = archive::open()?;
-    let report = cloud::sync_status(&conn, backend.as_ref(), &key)?;
     if args.json {
-        print_json(&report)
-    } else {
-        println!("remote generation: {}", report.generation);
-        println!(
-            "sessions: {} local, {} remote",
-            report.local_sessions, report.remote_sessions
-        );
-        for missing in &report.missing {
+        print_json(&value)?;
+        return Ok(());
+    }
+    println!(
+        "remote generation: {}",
+        value["generation"].as_u64().unwrap_or(0)
+    );
+    println!(
+        "sessions: {} local, {} remote",
+        value["local_sessions"].as_u64().unwrap_or(0),
+        value["remote_sessions"].as_u64().unwrap_or(0)
+    );
+    for missing in value["missing"].as_array().into_iter().flatten() {
+        if let Some(missing) = missing.as_str() {
             println!("missing: {missing}");
         }
-        for changed in &report.changed {
+    }
+    for changed in value["changed"].as_array().into_iter().flatten() {
+        if let Some(changed) = changed.as_str() {
             println!("changed: {changed}");
         }
-        Ok(())
     }
+    Ok(())
 }
 
 fn sync_gc(args: &SyncGcArgs) -> Result<()> {
-    let mut settings = load_settings(args.remote.as_deref())?;
-    if let Some(key_file) = args.key_file.as_deref() {
-        settings.key_file = key_file.to_path_buf();
-    }
-    let backend = backend_for_settings(&settings)?;
-    let key = cloud::load_library_key(&settings.key_file)?;
-    let report = cloud::garbage_collect(
-        backend.as_ref(),
-        &key,
-        Duration::from_secs(args.grace_hours.saturating_mul(3600)),
-        args.dry_run,
-    )?;
+    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCloudGc {
+        remote: args.remote.clone(),
+        key_file: args
+            .key_file
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        grace_hours: args.grace_hours,
+        dry_run: args.dry_run,
+    })?;
     if args.json {
-        print_json(&report)
+        print_json(&value)
     } else {
         println!(
             "generation {}: {} scanned, {} referenced, {} orphaned, {} retained",
-            report.generation, report.scanned, report.referenced, report.orphaned, report.retained
+            value["generation"].as_u64().unwrap_or(0),
+            value["scanned"].as_u64().unwrap_or(0),
+            value["referenced"].as_u64().unwrap_or(0),
+            value["orphaned"].as_u64().unwrap_or(0),
+            value["retained"].as_u64().unwrap_or(0)
         );
-        if report.dry_run {
+        if args.dry_run {
             println!(
                 "eligible for deletion: {} objects, {} bytes",
-                report.deleted, report.bytes_deleted
+                value["deleted"].as_u64().unwrap_or(0),
+                value["bytes_deleted"].as_u64().unwrap_or(0)
             );
         } else {
             println!(
                 "deleted: {} objects, {} bytes",
-                report.deleted, report.bytes_deleted
+                value["deleted"].as_u64().unwrap_or(0),
+                value["bytes_deleted"].as_u64().unwrap_or(0)
             );
         }
         Ok(())
@@ -366,13 +395,17 @@ fn resolve_share_settings(
     Ok(settings)
 }
 
-fn share_register(args: &ShareRegisterArgs) -> Result<()> {
+pub(crate) fn web_share_register(
+    remote: Option<&str>,
+    device: &str,
+    key_file: Option<&str>,
+) -> Result<serde_json::Value> {
     let settings = resolve_share_settings(
-        args.remote.as_deref(),
+        remote,
         "fresh home requires --remote when registering a device",
     )?;
     let backend = backend_for_settings(&settings)?;
-    let path = recipient_key_path(args.key_file.as_deref());
+    let path = recipient_key_path(key_file.map(Path::new));
     let secret = if path.exists() {
         cloud::load_recipient_key(&path)?
     } else {
@@ -380,11 +413,23 @@ fn share_register(args: &ShareRegisterArgs) -> Result<()> {
     };
     cloud::register_public_key(
         backend.as_ref(),
-        &args.device,
+        device,
         &cloud::recipient_public_key(&secret),
     )?;
+    Ok(serde_json::json!({ "device": device }))
+}
+
+fn share_register(args: &ShareRegisterArgs) -> Result<()> {
+    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebShareRegister {
+        remote: args.remote.clone(),
+        device: args.device.clone(),
+        key_file: args
+            .key_file
+            .as_ref()
+            .map(|path| path.display().to_string()),
+    })?;
     if args.json {
-        print_json(&serde_json::json!({ "device": args.device }))
+        print_json(&value)
     } else {
         println!("registered device: {}", args.device);
         Ok(())
@@ -392,33 +437,36 @@ fn share_register(args: &ShareRegisterArgs) -> Result<()> {
 }
 
 fn share_create(args: &ShareCreateArgs) -> Result<()> {
-    let settings = load_settings(None)?;
-    let backend = backend_for_settings(&settings)?;
-    let library_key = cloud::load_library_key(&settings.key_file)?;
-    let scope = parse_scope(&args.scope)?;
-    let recipient = cloud::load_public_key(backend.as_ref(), &args.to)?;
-    let id = args
-        .id
-        .clone()
-        .unwrap_or_else(|| format!("cap-{}", random_token(12)));
-    cloud::create_capability(backend.as_ref(), &library_key, &recipient, scope, &id)?;
+    let value =
+        crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCapabilityCreate {
+            scope: args.scope.clone(),
+            recipient: args.to.clone(),
+            id: args.id.clone(),
+        })?;
     if args.json {
-        print_json(&serde_json::json!({ "capability_id": id }))
+        print_json(&value)?;
     } else {
-        println!("capability created: {id}");
-        Ok(())
+        println!(
+            "capability created: {}",
+            value["capability_id"].as_str().unwrap_or("—")
+        );
     }
+    Ok(())
 }
 
-fn share_attach(args: &ShareAttachArgs) -> Result<()> {
+pub(crate) fn web_share_attach(
+    remote: Option<&str>,
+    capability_id: &str,
+    key_file: Option<&str>,
+) -> Result<serde_json::Value> {
     let settings = resolve_share_settings(
-        args.remote.as_deref(),
+        remote,
         "fresh home requires --remote when attaching a capability",
     )?;
     let backend = backend_for_settings(&settings)?;
-    let capability = cloud::read_capability(backend.as_ref(), &args.capability_id)?
-        .with_context(|| format!("capability `{}` is unavailable", args.capability_id))?;
-    let recipient_path = recipient_key_path(args.key_file.as_deref());
+    let capability = cloud::read_capability(backend.as_ref(), capability_id)?
+        .with_context(|| format!("capability `{capability_id}` is unavailable"))?;
+    let recipient_path = recipient_key_path(key_file.map(Path::new));
     ensure!(
         recipient_path.exists(),
         "recipient key is missing; run `sivtr share register` first"
@@ -437,8 +485,7 @@ fn share_attach(args: &ShareAttachArgs) -> Result<()> {
         .collect();
     record_attached_sessions(&attached_session_ids)?;
     let conn = archive::open()?;
-    let report =
-        cloud::sync_pull_capability(&conn, backend.as_ref(), &args.capability_id, &payload)?;
+    let report = cloud::sync_pull_capability(&conn, backend.as_ref(), capability_id, &payload)?;
     let attached = AttachedCapability {
         remote: settings.remote.clone(),
         scope: scope_label(&capability.scope),
@@ -453,50 +500,51 @@ fn share_attach(args: &ShareAttachArgs) -> Result<()> {
             })
             .collect(),
     };
-    let state_path = attached_state_path(&args.capability_id);
+    let state_path = attached_state_path(capability_id);
     if let Some(parent) = state_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create `{}`", parent.display()))?;
+        std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&state_path, toml::to_string(&attached)?)
-        .with_context(|| format!("Failed to write `{}`", state_path.display()))?;
+    std::fs::write(&state_path, toml::to_string(&attached)?)?;
+    Ok(serde_json::to_value(report)?)
+}
+
+fn share_attach(args: &ShareAttachArgs) -> Result<()> {
+    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebShareAttach {
+        remote: args.remote.clone(),
+        capability_id: args.capability_id.clone(),
+        key_file: args
+            .key_file
+            .as_ref()
+            .map(|path| path.display().to_string()),
+    })?;
     if args.json {
-        print_json(&report)
+        print_json(&value)
     } else {
         println!(
             "attached {}: {} sessions added, {} unchanged",
-            args.capability_id, report.sessions_added, report.sessions_unchanged
+            args.capability_id,
+            value["sessions_added"].as_u64().unwrap_or(0),
+            value["sessions_unchanged"].as_u64().unwrap_or(0)
         );
-        for conflict in &report.conflicts {
-            println!("conflict: {conflict}");
+        if let Some(conflicts) = value["conflicts"].as_array() {
+            for conflict in conflicts {
+                if let Some(conflict) = conflict.as_str() {
+                    println!("conflict: {conflict}");
+                }
+            }
         }
         Ok(())
     }
 }
 
 fn share_revoke(args: &ShareRevokeArgs) -> Result<()> {
-    let remote = if let Some(remote) = args.remote.as_deref() {
-        remote.to_string()
-    } else if attached_state_path(&args.capability_id).exists() {
-        load_attached_capability(&args.capability_id)?.remote
-    } else {
-        cloud::load_settings()?
-            .context("cloud sync is not initialized and no attachment record exists")?
-            .remote
-    };
-    let mut settings = cloud::load_settings()?.unwrap_or(CloudSettings {
-        remote: String::new(),
-        key_file: PathBuf::new(),
-        credential_profile: None,
-        s3_region: None,
-        s3_endpoint: None,
-    });
-    settings.remote = remote;
-    let backend = backend_for_settings(&settings)?;
-    cloud::revoke_capability(backend.as_ref(), &args.capability_id)?;
-    let _ = std::fs::remove_file(attached_state_path(&args.capability_id));
+    let value =
+        crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCapabilityRevoke {
+            id: args.capability_id.clone(),
+            remote: args.remote.clone(),
+        })?;
     if args.json {
-        print_json(&serde_json::json!({ "revoked": args.capability_id }))
+        print_json(&value)
     } else {
         println!("revoked capability: {}", args.capability_id);
         Ok(())
@@ -516,6 +564,18 @@ fn recipient_key_path(override_path: Option<&Path>) -> PathBuf {
     override_path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| workspace::home_dir().join("recipient.key"))
+}
+
+pub(crate) fn web_attached_remote(id: &str) -> Result<Option<String>> {
+    if attached_state_path(id).exists() {
+        Ok(Some(load_attached_capability(id)?.remote))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn web_forget_attached(id: &str) {
+    let _ = std::fs::remove_file(attached_state_path(id));
 }
 
 fn attached_state_path(id: &str) -> PathBuf {

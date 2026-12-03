@@ -91,32 +91,38 @@ pub fn storage_report() -> Result<Value> {
     serde_json::to_value(storage::report(&home_dir())?).context("Failed to encode storage report")
 }
 
-pub fn storage_action(action: &str) -> Result<Value> {
+pub fn storage_action(
+    action: &str,
+    dry_run: bool,
+    include_bm25: bool,
+    apply: bool,
+) -> Result<Value> {
     match action {
         "vacuum" => {
-            let report = storage::vacuum(&db_path(), false)?;
-            Ok(json!({
-                "exists": report.exists,
-                "before_bytes": report.before_bytes,
-                "after_bytes": report.after_bytes,
-                "reclaimable_bytes": report.reclaimable_bytes,
-                "stats_available": report.stats_available,
-            }))
+            let report = storage::vacuum(&db_path(), dry_run)?;
+            Ok(serde_json::to_value(report)?)
         }
         "prune-cache" => {
             let cache_dir = home_dir().join("cache");
-            let entries = storage::prune_cache_files(&cache_dir, true)?;
-            let (removed, freed) = storage::remove_cache_files(&cache_dir, &entries)?;
-            Ok(json!({ "removed": removed, "freed_bytes": freed }))
+            let entries = storage::prune_cache_files(&cache_dir, include_bm25)?;
+            if apply {
+                let (removed, freed) = storage::remove_cache_files(&cache_dir, &entries)?;
+                Ok(json!({ "removed": removed, "freed_bytes": freed, "entries": entries }))
+            } else {
+                Ok(json!({ "removed": 0, "freed_bytes": 0, "entries": entries }))
+            }
         }
         other => anyhow::bail!("Unsupported storage action `{other}`"),
     }
 }
 
-pub fn cloud_status() -> Result<Value> {
-    let Some(settings) = sivtr_core::cloud::load_settings()? else {
+pub fn cloud_status(remote_override: Option<&str>) -> Result<Value> {
+    let Some(mut settings) = sivtr_core::cloud::load_settings()? else {
         return Ok(Value::Null);
     };
+    if let Some(remote) = remote_override {
+        settings.remote = remote.to_string();
+    }
     let backend = cloud::backend_for_settings(&settings)?;
     let key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
     let connection = sivtr_core::archive::open()?;
@@ -133,8 +139,55 @@ pub fn cloud_status() -> Result<Value> {
     }))
 }
 
-pub fn cloud_sync() -> Result<Value> {
-    cloud::web_sync_now()
+pub fn cloud_sync(
+    remote_override: Option<&str>,
+    key_file: Option<&str>,
+    prune: bool,
+) -> Result<Value> {
+    cloud::web_sync_now(remote_override, key_file, prune)
+}
+
+pub fn cloud_gc(
+    remote_override: Option<&str>,
+    key_file: Option<&str>,
+    grace_hours: u64,
+    dry_run: bool,
+) -> Result<Value> {
+    let mut settings = cloud::load_settings(remote_override)?;
+    if let Some(key_file) = key_file {
+        settings.key_file = PathBuf::from(key_file);
+    }
+    let backend = cloud::backend_for_settings(&settings)?;
+    let key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
+    let report = sivtr_core::cloud::garbage_collect(
+        backend.as_ref(),
+        &key,
+        std::time::Duration::from_secs(grace_hours.saturating_mul(3600)),
+        dry_run,
+    )?;
+    Ok(serde_json::to_value(report)?)
+}
+
+pub fn share_register(remote: Option<&str>, device: &str, key_file: Option<&str>) -> Result<Value> {
+    cloud::web_share_register(remote, device, key_file)
+}
+
+pub fn share_attach(
+    remote: Option<&str>,
+    capability_id: &str,
+    key_file: Option<&str>,
+) -> Result<Value> {
+    cloud::web_share_attach(remote, capability_id, key_file)
+}
+
+pub fn sync_init(
+    remote: &str,
+    key_file: Option<&str>,
+    credential_profile: Option<&str>,
+    s3_region: Option<&str>,
+    s3_endpoint: Option<&str>,
+) -> Result<Value> {
+    cloud::web_sync_init(remote, key_file, credential_profile, s3_region, s3_endpoint)
 }
 
 pub fn credentials_status(profile: &str) -> Result<Value> {
@@ -197,13 +250,15 @@ pub fn capabilities() -> Result<Value> {
     Ok(Value::Array(values))
 }
 
-pub fn capability_create(scope: &str, recipient: &str) -> Result<Value> {
+pub fn capability_create(scope: &str, recipient: &str, id: Option<&str>) -> Result<Value> {
     let settings = cloud::load_settings(None)?;
     let backend = cloud::backend_for_settings(&settings)?;
     let library_key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
     let parsed_scope = cloud::parse_scope(scope)?;
     let recipient_key = sivtr_core::cloud::load_public_key(backend.as_ref(), recipient)?;
-    let id = format!("cap-{}", cloud::random_token(12));
+    let id = id
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("cap-{}", cloud::random_token(12)));
     sivtr_core::cloud::create_capability(
         backend.as_ref(),
         &library_key,
@@ -229,10 +284,30 @@ pub fn capability_create(scope: &str, recipient: &str) -> Result<Value> {
     Ok(json!({ "capability_id": id }))
 }
 
-pub fn capability_revoke(id: &str) -> Result<Value> {
-    let settings = cloud::load_settings(None)?;
+pub fn capability_revoke(id: &str, remote_override: Option<&str>) -> Result<Value> {
+    let remote = match remote_override {
+        Some(remote) => remote.to_string(),
+        None => cloud::web_attached_remote(id)?.unwrap_or_else(|| {
+            sivtr_core::cloud::load_settings()
+                .ok()
+                .flatten()
+                .map(|settings| settings.remote)
+                .unwrap_or_default()
+        }),
+    };
+    anyhow::ensure!(!remote.is_empty(), "cloud sync is not initialized");
+    let mut settings =
+        sivtr_core::cloud::load_settings()?.unwrap_or_else(|| sivtr_core::cloud::CloudSettings {
+            remote: String::new(),
+            key_file: PathBuf::new(),
+            credential_profile: None,
+            s3_region: None,
+            s3_endpoint: None,
+        });
+    settings.remote = remote;
     let backend = cloud::backend_for_settings(&settings)?;
     sivtr_core::cloud::revoke_capability(backend.as_ref(), id)?;
+    cloud::web_forget_attached(id);
     let outgoing: Vec<Value> = std::fs::read_to_string(web_shares_path())
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())

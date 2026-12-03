@@ -97,7 +97,9 @@ export function getCloudStatus(): Promise<CloudStatus | null> {
 }
 
 async function loadCloudStatus(): Promise<CloudStatus | null> {
-  const raw = await daemonRequest<RawCloudStatus | null>("WebCloudStatus");
+  const raw = await daemonRequest<RawCloudStatus | null>({
+    WebCloudStatus: { remote: null },
+  });
   if (!raw) return null;
   return {
     generation: raw.generation ?? 0,
@@ -365,16 +367,18 @@ export async function getCapabilities(): Promise<Capability[]> {
 
 export async function createCapability(scope: string, recipient: string) {
   return daemonRequest<{ capability_id?: string }>({
-    WebCapabilityCreate: { scope, recipient },
+    WebCapabilityCreate: { scope, recipient, id: null },
   });
 }
 
 export async function revokeCapability(id: string) {
-  await daemonRequest({ WebCapabilityRevoke: { id } });
+  await daemonRequest({ WebCapabilityRevoke: { id, remote: null } });
 }
 
 export async function syncNow() {
-  return daemonRequest<Record<string, unknown>>("WebCloudSync");
+  return daemonRequest<Record<string, unknown>>({
+    WebCloudSync: { remote: null, key_file: null, prune: false },
+  });
 }
 
 export async function storageStatus() {
@@ -382,7 +386,14 @@ export async function storageStatus() {
 }
 
 export async function storageAction(action: "vacuum" | "prune-cache") {
-  const result = await daemonRequest<Record<string, unknown>>({ WebStorageAction: { action } });
+  const result = await daemonRequest<Record<string, unknown>>({
+    WebStorageAction: {
+      action,
+      dry_run: false,
+      include_bm25: action === "prune-cache",
+      apply: action === "prune-cache",
+    },
+  });
   return JSON.stringify(result);
 }
 

@@ -321,9 +321,41 @@ pub enum LocalRequest {
     WebStorage,
     WebStorageAction {
         action: String,
+        dry_run: bool,
+        include_bm25: bool,
+        apply: bool,
     },
-    WebCloudStatus,
-    WebCloudSync,
+    WebCloudStatus {
+        remote: Option<String>,
+    },
+    WebCloudSync {
+        remote: Option<String>,
+        key_file: Option<String>,
+        prune: bool,
+    },
+    WebCloudGc {
+        remote: Option<String>,
+        key_file: Option<String>,
+        grace_hours: u64,
+        dry_run: bool,
+    },
+    WebSyncInit {
+        remote: String,
+        key_file: Option<String>,
+        credential_profile: Option<String>,
+        s3_region: Option<String>,
+        s3_endpoint: Option<String>,
+    },
+    WebShareRegister {
+        remote: Option<String>,
+        device: String,
+        key_file: Option<String>,
+    },
+    WebShareAttach {
+        remote: Option<String>,
+        capability_id: String,
+        key_file: Option<String>,
+    },
     WebCredentialsStatus {
         profile: String,
     },
@@ -340,9 +372,11 @@ pub enum LocalRequest {
     WebCapabilityCreate {
         scope: String,
         recipient: String,
+        id: Option<String>,
     },
     WebCapabilityRevoke {
         id: String,
+        remote: Option<String>,
     },
     ShareAdd {
         workspace_key: String,
