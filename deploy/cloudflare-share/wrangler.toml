@@ -1,0 +1,16 @@
+name = "sivtr-share"
+main = "src/index.ts"
+compatibility_date = "2026-08-25"
+
+# The share host terminates TLS at Cloudflare and forwards to the sivtr web
+# origin that runs the read-only /s/<capability> route.
+#
+# Deploy:
+#   wrangler deploy
+#   wrangler secret put SHARE_ORIGIN   # e.g. https://origin.example.com
+#
+# Attach `share.hnnulwh.cn` as a Worker custom domain after the zone is active
+# in this Cloudflare account:
+#   wrangler domains add share.hnnulwh.cn
+[vars]
+SHARE_ORIGIN = "https://origin.invalid"
