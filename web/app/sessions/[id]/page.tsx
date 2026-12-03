@@ -35,10 +35,10 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
       <aside className="min-w-0 space-y-3">
         <section className="border border-rule bg-card">
           <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><Database className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Provenance</h2></div>
-          <dl className="divide-y divide-rule p-3 font-mono text-[10px]">
-            <div><dt className="text-muted">session</dt><dd className="mt-1 break-all text-ink">{decodeURIComponent(id)}</dd></div>
-            <div className="pt-2"><dt className="text-muted">source path</dt><dd className="mt-1 break-all text-ink">{session.sourcePath}</dd></div>
-            <div className="pt-2"><dt className="text-muted">revision</dt><dd className="mt-1 text-ink">{session.revision ?? "—"}</dd></div>
+          <dl className="divide-y divide-rule p-3 text-[10px]">
+            <div><dt className="text-muted">session</dt><dd className="mt-1 break-all font-mono text-ink">{decodeURIComponent(id)}</dd></div>
+            <div className="pt-2"><dt className="text-muted">source path</dt><dd className="mt-1 break-all font-mono text-ink">{session.sourcePath}</dd></div>
+            <div className="pt-2"><dt className="text-muted">revision</dt><dd className="mt-1 font-mono text-ink">{session.revision ?? "—"}</dd></div>
           </dl>
         </section>
         <section className="border border-rule bg-card">

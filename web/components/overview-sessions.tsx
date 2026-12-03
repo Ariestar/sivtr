@@ -7,17 +7,18 @@ import { cloudStateIndex, sessionCloudState } from "@/lib/session-state";
 import { fetchJson } from "@/lib/utils";
 import type { CloudEnrichment, CloudStatus, Session } from "@/lib/types";
 
-export function OverviewSessions({ sessions }: { sessions: Session[] }) {
+export function OverviewSessions({ sessions, initialCloud }: { sessions: Session[]; initialCloud?: CloudEnrichment }) {
   const cloud = useQuery<{ cloudStatus: CloudStatus | null }>({
     queryKey: ["cloud"],
     queryFn: () => fetchJson<{ cloudStatus: CloudStatus | null }>("/api/cloud"),
+    initialData: initialCloud?.available ? { cloudStatus: initialCloud.status } : undefined,
     staleTime: 60_000,
   });
   const enrichment = useMemo<CloudEnrichment | undefined>(() => {
     if (cloud.data) return { status: cloud.data.cloudStatus, available: true };
     if (cloud.isError) return { status: null, available: false };
-    return undefined;
-  }, [cloud.data, cloud.isError]);
+    return initialCloud;
+  }, [cloud.data, cloud.isError, initialCloud]);
   const stateIndex = useMemo(() => cloudStateIndex(enrichment), [enrichment]);
   const enriched = useMemo(
     () => sessions.map((session) => ({ ...session, state: sessionCloudState(session.id, stateIndex) })),

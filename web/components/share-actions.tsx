@@ -63,7 +63,7 @@ export function ShareActions({ session }: { session: Session }) {
   return (
     <div>
       <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 font-mono text-[9px] uppercase tracking-[0.08em] text-muted"><KeyRound className="h-3 w-3" /> access</div>
+        <div className="flex items-center gap-1.5 text-[10px] text-muted"><KeyRound className="h-3 w-3" /> access</div>
         <Dialog open={open} onOpenChange={(next) => {
           if (!next && create.isPending) return;
           setOpen(next);
@@ -78,7 +78,7 @@ export function ShareActions({ session }: { session: Session }) {
             <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); if (recipient.trim()) create.mutate(); }}>
               <div className="space-y-1.5">
                 <label className="text-xs font-medium" htmlFor="recipient">Recipient</label>
-                <Input id="recipient" value={recipient} onChange={(event) => setRecipient(event.target.value)} placeholder="device name registered on the remote" required />
+                <Input id="recipient" name="recipient" value={recipient} onChange={(event) => setRecipient(event.target.value)} placeholder="device name registered on the remote" required />
               </div>
               <p className="text-[11px] text-muted">The recipient device must already be registered on the cloud remote.</p>
               {create.isError ? <p className="text-[11px] text-danger">{create.error instanceof Error ? create.error.message : "Create failed"}</p> : null}
@@ -95,7 +95,7 @@ export function ShareActions({ session }: { session: Session }) {
           <div className="py-3 text-xs text-muted">Could not load access.</div>
         ) : relevant.slice(0, 3).map((capability) => (
           <div key={capability.id} className="flex items-center justify-between gap-2 border-b border-rule/60 py-2 text-[10px]">
-            <span className="min-w-0"><span className="block truncate font-mono">{capability.id}</span><span className="block truncate text-muted">{capability.scope} · {capability.recipient}</span></span>
+            <span className="min-w-0"><span className="block truncate font-mono">{capability.id}</span><span className="block truncate text-muted">{capability.scope}, {capability.recipient}</span></span>
             <Button size="sm" variant="outline" disabled={capability.status === "revoked"} onClick={() => revoke.mutate(capability.id)}>{capability.status === "revoked" ? "Revoked" : "Revoke"}</Button>
           </div>
         ))}

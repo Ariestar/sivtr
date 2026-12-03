@@ -42,6 +42,12 @@ function titleFor(pathname: string) {
   return "Catalog";
 }
 
+function isActive(pathname: string, href: string) {
+  if (href === "/") return pathname === "/";
+  if (href === "/library") return pathname.startsWith("/library") || pathname.startsWith("/sessions");
+  return pathname.startsWith(href);
+}
+
 export function AppShell({
   children,
   initialCollapsed = false,
@@ -68,7 +74,7 @@ export function AppShell({
       queryClient.invalidateQueries();
       router.refresh();
     },
-    onError: () => toast.error("Sync failed"),
+    onError: (error) => toast.error(error instanceof Error ? error.message : "Sync failed"),
   });
   const status = cloud.data?.cloudStatus;
   const remote = status?.remote;
@@ -89,7 +95,8 @@ export function AppShell({
 
   return (
     <div className={cn("h-screen overflow-hidden md:grid", collapsed ? "md:grid-cols-[56px_1fr]" : "md:grid-cols-[208px_1fr]")}>
-      <aside className="hidden h-full flex-col border-r border-rule bg-rail text-white md:flex">
+      <a href="#main-content" className="sr-only z-50 rounded-sm bg-accent px-3 py-2 text-xs font-medium text-accent-ink focus:not-sr-only focus:fixed focus:left-3 focus:top-3">Skip to main content</a>
+      <aside className="hidden h-full flex-col border-r border-rule bg-rail text-white md:flex" aria-label="Primary navigation">
         <div className={cn("flex h-12 items-center border-b border-white/10", collapsed ? "justify-center px-0" : "justify-between px-4")}>
           <Link href="/" className="flex items-center gap-2 text-sm font-semibold">
             <span className="grid h-5 w-5 place-items-center rounded-sm border border-white/30 font-mono text-[10px]">S</span>
@@ -108,7 +115,7 @@ export function AppShell({
             </button>
           )}
           {nav.map((item) => {
-            const active = item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
+            const active = isActive(pathname, item.href);
             const Icon = item.icon;
             return (
               <Tooltip key={item.href}>
@@ -134,15 +141,15 @@ export function AppShell({
         </nav>
         <div className={cn("flex border-t border-white/10 py-3", collapsed ? "flex-col items-center gap-1 px-0" : "items-center justify-around px-2")}>
           {[
-            { icon: KeyRound, label: "Managed key" },
-            { icon: Database, label: "Server decrypt" },
-            { icon: GitBranch, label: `Generation ${generation}` },
-          ].map(({ icon: Icon, label }) => (
+            { icon: KeyRound, label: "Managed key", href: "/settings" },
+            { icon: Database, label: "Server decrypt", href: "/settings" },
+            { icon: GitBranch, label: `Generation ${generation}`, href: "/cloud" },
+          ].map(({ icon: Icon, label, href }) => (
             <Tooltip key={label}>
               <TooltipTrigger asChild>
-                <button type="button" aria-label={label} className="rounded-sm p-1.5 text-white/45 hover:bg-white/5 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
+                <Link href={href} aria-label={label} className="rounded-sm p-1.5 text-white/45 hover:bg-white/5 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
                   <Icon className="h-3.5 w-3.5" />
-                </button>
+                </Link>
               </TooltipTrigger>
               <TooltipContent side="right">{label}</TooltipContent>
             </Tooltip>
@@ -183,7 +190,7 @@ export function AppShell({
               <RefreshCw className={cn("h-3 w-3", sync.isPending && "animate-spin")} />
             </IconButton>
             {nav.map((item) => {
-              const active = item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
+              const active = isActive(pathname, item.href);
               const Icon = item.icon;
               return (
                 <Tooltip key={item.href}>
@@ -205,7 +212,7 @@ export function AppShell({
             })}
           </nav>
         </header>
-        <main className="scroll-pane mx-auto min-h-0 w-full max-w-[1500px] flex-1 overflow-x-hidden overflow-y-auto p-3 md:p-4">{children}</main>
+        <main id="main-content" tabIndex={-1} className="scroll-pane mx-auto min-h-0 w-full max-w-[1500px] flex-1 overflow-x-hidden overflow-y-auto p-3 outline-none md:p-4">{children}</main>
       </div>
     </div>
   );
