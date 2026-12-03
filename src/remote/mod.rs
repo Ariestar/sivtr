@@ -11,5 +11,6 @@ pub mod redact;
 pub mod state;
 pub mod state_access;
 pub mod system_ops;
+pub mod transport;
 pub mod web_admin;
 pub mod web_data;

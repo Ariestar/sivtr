@@ -14,6 +14,8 @@ type DaemonInfo = {
   port: number;
   token: string;
   protocol_version?: number;
+  transport?: string;
+  socket?: string | null;
 };
 
 function sivtrHome() {
@@ -75,8 +77,10 @@ export async function daemonRequest<T>(request: unknown): Promise<T> {
 
 async function requestOnce<T>(request: unknown, restart = false): Promise<T> {
   const info = await ensureDaemon(restart);
+  const socket = info.transport === "unix" && info.socket
+    ? connect({ path: info.socket })
+    : connect({ host: "127.0.0.1", port: info.port });
   return new Promise<T>((resolve, reject) => {
-    const socket = connect({ host: "127.0.0.1", port: info.port });
     let buffer = "";
     let settled = false;
     const finish = (error: Error | null, value?: T) => {

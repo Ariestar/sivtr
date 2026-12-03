@@ -104,11 +104,35 @@ fn exchange(
     protocol_version: u32,
     read_timeout: Duration,
 ) -> Result<LocalResponse> {
-    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info.port);
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))
-        .with_context(|| "sivtr daemon is not responding; run `sivtr serve restart`")?;
-    stream.set_read_timeout(Some(read_timeout))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    trait ReadWrite: std::io::Read + std::io::Write {}
+    impl<T: std::io::Read + std::io::Write> ReadWrite for T {}
+
+    let mut stream: Box<dyn ReadWrite> = if info.transport == "unix" {
+        #[cfg(unix)]
+        {
+            use std::os::unix::net::UnixStream;
+            let path = info
+                .socket
+                .as_deref()
+                .context("daemon socket path is missing")?;
+            let stream = UnixStream::connect(path)
+                .with_context(|| "sivtr daemon is not responding; run `sivtr serve restart`")?;
+            stream.set_read_timeout(Some(read_timeout))?;
+            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+            Box::new(stream)
+        }
+        #[cfg(not(unix))]
+        {
+            bail!("unix daemon transport is not supported on this platform");
+        }
+    } else {
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info.port);
+        let stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))
+            .with_context(|| "sivtr daemon is not responding; run `sivtr serve restart`")?;
+        stream.set_read_timeout(Some(read_timeout))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        Box::new(stream)
+    };
     let envelope = LocalEnvelope {
         token: info.token.clone(),
         protocol_version,

@@ -10,7 +10,6 @@ use iroh::endpoint::presets;
 use iroh::endpoint::Connection;
 use iroh::Endpoint;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use super::context::DaemonContext;
@@ -24,6 +23,7 @@ use super::protocol::{
     PROTOCOL_VERSION, REMOTE_ALPN,
 };
 use super::state::{MountInfo, StateStore};
+use super::transport::{LocalListener, LocalStream};
 use super::web_admin;
 use super::web_data;
 
@@ -59,10 +59,7 @@ async fn run_async() -> Result<()> {
         .context("Failed to bind iroh endpoint")?;
     endpoint.online().await;
 
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .await
-        .context("Failed to bind daemon control listener")?;
-    let port = listener.local_addr()?.port();
+    let (listener, port, socket) = LocalListener::bind(&sivtr_core::workspace::home_dir()).await?;
     let token = random_token();
     let started_at = Utc::now().to_rfc3339();
     let info = DaemonInfo {
@@ -73,6 +70,8 @@ async fn run_async() -> Result<()> {
         endpoint: endpoint.addr(),
         started_at: started_at.clone(),
         protocol_version: PROTOCOL_VERSION,
+        transport: if socket.is_some() { "unix" } else { "tcp" }.to_string(),
+        socket: socket.as_ref().map(|path| path.display().to_string()),
     };
     ipc::write_daemon_info(&info)?;
     let _guard = DaemonInfoGuard;
@@ -89,7 +88,7 @@ async fn run_async() -> Result<()> {
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let (stream, _) = accepted.context("Failed to accept local control connection")?;
+                let stream = accepted.context("Failed to accept local control connection")?;
                 let context = context.clone();
                 let shutdown_tx = shutdown_tx.clone();
                 tokio::spawn(async move {
@@ -142,11 +141,11 @@ impl Drop for DaemonInfoGuard {
 }
 
 async fn handle_local(
-    stream: TcpStream,
+    stream: LocalStream,
     context: Arc<DaemonContext>,
     shutdown_tx: watch::Sender<bool>,
 ) -> Result<()> {
-    let (reader, mut writer) = stream.into_split();
+    let (reader, mut writer) = tokio::io::split(stream);
     let mut line = String::new();
     BufReader::new(reader)
         .read_line(&mut line)
