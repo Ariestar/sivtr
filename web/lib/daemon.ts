@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { cliBinary } from "./sivtr-cli";
 
 const execFileAsync = promisify(execFile);
-const PROTOCOL_VERSION = 3;
+const PROTOCOL_VERSION = 4;
 const CALL_TIMEOUT_MS = 30_000;
 
 type DaemonInfo = {
@@ -119,5 +119,5 @@ async function requestOnce<T>(request: unknown, restart = false): Promise<T> {
 
 function isConnectionError(error: unknown) {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
-  return code === "ECONNREFUSED" || code === "ECONNRESET" || code === "EPIPE";
+  return code === "ECONNREFUSED" || code === "ECONNRESET" || code === "EPIPE" || code === "ENOENT";
 }

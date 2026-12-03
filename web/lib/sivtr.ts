@@ -98,7 +98,7 @@ export function getCloudStatus(): Promise<CloudStatus | null> {
 
 async function loadCloudStatus(): Promise<CloudStatus | null> {
   const raw = await daemonRequest<RawCloudStatus | null>({
-    WebCloudStatus: { remote: null },
+    WebCloudStatus: { remote: null, key_file: null },
   });
   if (!raw) return null;
   return {

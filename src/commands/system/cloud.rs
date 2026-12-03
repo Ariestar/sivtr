@@ -220,11 +220,8 @@ pub(crate) fn web_sync_init(
 
 fn sync_init(args: &SyncInitArgs) -> Result<()> {
     let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebSyncInit {
-        remote: args.remote.clone(),
-        key_file: args
-            .key_file
-            .as_ref()
-            .map(|path| path.display().to_string()),
+        remote: normalize_remote(&args.remote)?,
+        key_file: args.key_file.as_ref().map(absolute_cli_path).transpose()?,
         credential_profile: args.credential_profile.clone(),
         s3_region: args.s3_region.clone(),
         s3_endpoint: args.s3_endpoint.clone(),
@@ -239,13 +236,14 @@ fn sync_init(args: &SyncInitArgs) -> Result<()> {
     }
 }
 
+fn absolute_cli_path(path: &PathBuf) -> Result<String> {
+    Ok(std::path::absolute(path)?.display().to_string())
+}
+
 fn sync_now(args: &SyncRemoteArgs) -> Result<()> {
     let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCloudSync {
         remote: args.remote.clone(),
-        key_file: args
-            .key_file
-            .as_ref()
-            .map(|path| path.display().to_string()),
+        key_file: args.key_file.as_ref().map(absolute_cli_path).transpose()?,
         prune: args.prune,
     })?;
     if args.json {
@@ -308,6 +306,7 @@ pub(crate) fn web_sync_now(
 fn sync_status(args: &SyncRemoteArgs) -> Result<()> {
     let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCloudStatus {
         remote: args.remote.clone(),
+        key_file: args.key_file.as_ref().map(absolute_cli_path).transpose()?,
     })?;
     if value.is_null() {
         bail!("cloud sync is not initialized; run `sivtr sync init`");
@@ -341,10 +340,7 @@ fn sync_status(args: &SyncRemoteArgs) -> Result<()> {
 fn sync_gc(args: &SyncGcArgs) -> Result<()> {
     let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCloudGc {
         remote: args.remote.clone(),
-        key_file: args
-            .key_file
-            .as_ref()
-            .map(|path| path.display().to_string()),
+        key_file: args.key_file.as_ref().map(absolute_cli_path).transpose()?,
         grace_hours: args.grace_hours,
         dry_run: args.dry_run,
     })?;
@@ -422,10 +418,7 @@ fn share_register(args: &ShareRegisterArgs) -> Result<()> {
     let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebShareRegister {
         remote: args.remote.clone(),
         device: args.device.clone(),
-        key_file: args
-            .key_file
-            .as_ref()
-            .map(|path| path.display().to_string()),
+        key_file: args.key_file.as_ref().map(absolute_cli_path).transpose()?,
     })?;
     if args.json {
         print_json(&value)
@@ -511,10 +504,7 @@ fn share_attach(args: &ShareAttachArgs) -> Result<()> {
     let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebShareAttach {
         remote: args.remote.clone(),
         capability_id: args.capability_id.clone(),
-        key_file: args
-            .key_file
-            .as_ref()
-            .map(|path| path.display().to_string()),
+        key_file: args.key_file.as_ref().map(absolute_cli_path).transpose()?,
     })?;
     if args.json {
         print_json(&value)

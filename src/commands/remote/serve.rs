@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use crate::cli::{ServeAction, ServeCommand};
 use crate::output;
 use crate::remote::ipc;
-use crate::remote::protocol::{LocalRequest, LocalResponse, PROTOCOL_VERSION};
+use crate::remote::protocol::{env_fingerprint, LocalRequest, LocalResponse, PROTOCOL_VERSION};
 
 /// Run a daemon command, preserving control errors from an active daemon.
 pub fn execute(command: &ServeCommand) -> Result<()> {
@@ -36,6 +36,11 @@ pub fn ensure_running() -> Result<()> {
 
 /// Start a daemon only after confirming that no active daemon needs its control file.
 fn start(verbose: bool) -> Result<()> {
+    if let Ok(info) = ipc::read_daemon_info() {
+        if info.env_fingerprint != env_fingerprint() && ipc::status().ok().flatten().is_some() {
+            stop()?;
+        }
+    }
     match ipc::status() {
         Ok(Some(daemon)) => {
             // Restart an older protocol before sending requests it cannot deserialize.

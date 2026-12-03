@@ -72,6 +72,7 @@ async fn run_async() -> Result<()> {
         protocol_version: PROTOCOL_VERSION,
         transport: if socket.is_some() { "unix" } else { "tcp" }.to_string(),
         socket: socket.as_ref().map(|path| path.display().to_string()),
+        env_fingerprint: crate::remote::protocol::env_fingerprint(),
     };
     ipc::write_daemon_info(&info)?;
     let _guard = DaemonInfoGuard;
@@ -230,6 +231,9 @@ async fn process_local(
         LocalRequest::WebConfigWrite { text } => {
             LocalResponse::WebJson(blocking(move || web_admin::config_write(&text)).await?)
         }
+        LocalRequest::WebConfigCreate { text } => {
+            LocalResponse::WebJson(blocking(move || web_admin::config_create(&text)).await?)
+        }
         LocalRequest::WebSystem => LocalResponse::WebJson(blocking(web_admin::system_info).await?),
         LocalRequest::WebStorage => {
             LocalResponse::WebJson(blocking(web_admin::storage_report).await?)
@@ -243,8 +247,9 @@ async fn process_local(
             blocking(move || web_admin::storage_action(&action, dry_run, include_bm25, apply))
                 .await?,
         ),
-        LocalRequest::WebCloudStatus { remote } => LocalResponse::WebJson(
-            blocking(move || web_admin::cloud_status(remote.as_deref())).await?,
+        LocalRequest::WebCloudStatus { remote, key_file } => LocalResponse::WebJson(
+            blocking(move || web_admin::cloud_status(remote.as_deref(), key_file.as_deref()))
+                .await?,
         ),
         LocalRequest::WebCloudSync {
             remote,

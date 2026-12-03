@@ -38,6 +38,7 @@ fn daemon_errors_preserve_control_file() {
                 protocol_version: PROTOCOL_VERSION,
                 transport: "tcp".to_string(),
                 socket: None,
+                env_fingerprint: "test".to_string(),
             };
             let path = home.path().join("daemon.json");
             let original = serde_json::to_vec(&info).expect("serialize daemon info");
@@ -168,6 +169,7 @@ fn old_daemon_info_without_protocol_version_is_readable() {
         protocol_version: PROTOCOL_VERSION,
         transport: "tcp".to_string(),
         socket: None,
+        env_fingerprint: "test".to_string(),
     };
     let mut value = serde_json::to_value(info).expect("serialize daemon info");
     value
@@ -198,6 +200,7 @@ fn shutdown_waits_for_lock_release_without_another_status_request() {
         protocol_version: PROTOCOL_VERSION,
         transport: "tcp".to_string(),
         socket: None,
+        env_fingerprint: "test".to_string(),
     };
     std::fs::write(
         home.path().join("daemon.json"),

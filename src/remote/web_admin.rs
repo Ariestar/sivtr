@@ -70,8 +70,18 @@ fn caps_dir() -> PathBuf {
 }
 
 pub fn config_read() -> Result<Value> {
-    let text = std::fs::read_to_string(config_path()).unwrap_or_default();
-    Ok(json!({ "text": text }))
+    let path = config_path();
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    Ok(json!({ "text": text, "exists": path.exists() }))
+}
+
+pub fn config_create(text: &str) -> Result<Value> {
+    let path = config_path();
+    if path.exists() {
+        return Ok(json!({ "created": false }));
+    }
+    config_write(text)?;
+    Ok(json!({ "created": true }))
 }
 
 pub fn config_write(text: &str) -> Result<Value> {
@@ -116,12 +126,15 @@ pub fn storage_action(
     }
 }
 
-pub fn cloud_status(remote_override: Option<&str>) -> Result<Value> {
+pub fn cloud_status(remote_override: Option<&str>, key_file: Option<&str>) -> Result<Value> {
     let Some(mut settings) = sivtr_core::cloud::load_settings()? else {
         return Ok(Value::Null);
     };
     if let Some(remote) = remote_override {
         settings.remote = remote.to_string();
+    }
+    if let Some(key_file) = key_file {
+        settings.key_file = PathBuf::from(key_file);
     }
     let backend = cloud::backend_for_settings(&settings)?;
     let key = sivtr_core::cloud::load_library_key(&settings.key_file)?;

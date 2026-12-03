@@ -65,7 +65,7 @@ pub fn call(request: LocalRequest) -> Result<LocalResponse> {
 /// Call a state operation exposed by the local daemon.
 pub fn web(request: LocalRequest) -> Result<serde_json::Value> {
     crate::commands::remote::serve::ensure_running()?;
-    match call(request)? {
+    match call_with_read_timeout(request, Duration::from_secs(1800))? {
         LocalResponse::WebJson(value) => Ok(value),
         response => bail!("Unexpected daemon response: {response:?}"),
     }
@@ -114,8 +114,15 @@ fn exchange(
             let path = info
                 .socket
                 .as_deref()
-                .context("daemon socket path is missing")?;
-            let stream = UnixStream::connect(path)
+                .context("daemon socket path is missing")?
+                .to_string();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = sender.send(UnixStream::connect(path));
+            });
+            let stream = receiver
+                .recv_timeout(Duration::from_secs(2))
+                .context("sivtr daemon is not responding; run `sivtr serve restart`")?
                 .with_context(|| "sivtr daemon is not responding; run `sivtr serve restart`")?;
             stream.set_read_timeout(Some(read_timeout))?;
             stream.set_write_timeout(Some(Duration::from_secs(5)))?;
