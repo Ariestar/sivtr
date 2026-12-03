@@ -70,8 +70,37 @@ fn caps_dir() -> PathBuf {
 }
 
 pub fn config_read() -> Result<Value> {
-    let text = std::fs::read_to_string(config_path()).unwrap_or_default();
-    Ok(json!({ "text": text }))
+    let path = config_path();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(json!({ "text": text, "exists": true })),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(json!({ "text": "", "exists": false }))
+        }
+        Err(error) => Err(error).with_context(|| format!("Failed to read {}", path.display())),
+    }
+}
+
+pub fn config_create(text: &str) -> Result<Value> {
+    use std::io::Write;
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut file) => {
+            file.write_all(text.as_bytes())
+                .with_context(|| format!("Failed to write {}", path.display()))?;
+            Ok(json!({ "created": true }))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(json!({ "created": false }))
+        }
+        Err(error) => Err(error).with_context(|| format!("Failed to create {}", path.display())),
+    }
 }
 
 pub fn config_write(text: &str) -> Result<Value> {
@@ -116,12 +145,15 @@ pub fn storage_action(
     }
 }
 
-pub fn cloud_status(remote_override: Option<&str>) -> Result<Value> {
+pub fn cloud_status(remote_override: Option<&str>, key_file: Option<&str>) -> Result<Value> {
     let Some(mut settings) = sivtr_core::cloud::load_settings()? else {
         return Ok(Value::Null);
     };
     if let Some(remote) = remote_override {
         settings.remote = remote.to_string();
+    }
+    if let Some(key_file) = key_file {
+        settings.key_file = PathBuf::from(key_file);
     }
     let backend = cloud::backend_for_settings(&settings)?;
     let key = sivtr_core::cloud::load_library_key(&settings.key_file)?;

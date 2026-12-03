@@ -16,7 +16,26 @@ pub const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 /// Wire protocol version. Every request and response travels inside a
 /// [`RemoteEnvelope`] carrying this version; a daemon rejects any envelope
 /// whose version it does not speak instead of failing on an unknown variant.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
+
+pub fn env_fingerprint() -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    for key in [
+        "SIVTR_DEVICE_NAME",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_REGION",
+        "SIVTR_S3_REGION",
+        "SIVTR_S3_ENDPOINT",
+    ] {
+        key.hash(&mut hasher);
+        std::env::var_os(key).hash(&mut hasher);
+    }
+    format!("{:x}", hasher.finish())
+}
 
 /// Wire envelope for remote requests and responses: the payload plus the
 /// protocol version, so a mixed fleet fails loudly and explicitly.
@@ -216,6 +235,8 @@ pub struct DaemonInfo {
     pub transport: String,
     #[serde(default)]
     pub socket: Option<String>,
+    #[serde(default)]
+    pub env_fingerprint: String,
 }
 
 fn default_transport() -> String {
@@ -325,6 +346,9 @@ pub enum LocalRequest {
     WebConfigWrite {
         text: String,
     },
+    WebConfigCreate {
+        text: String,
+    },
     WebSystem,
     WebStorage,
     WebStorageAction {
@@ -335,6 +359,7 @@ pub enum LocalRequest {
     },
     WebCloudStatus {
         remote: Option<String>,
+        key_file: Option<String>,
     },
     WebCloudSync {
         remote: Option<String>,
