@@ -16,7 +16,7 @@ pub const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 /// Wire protocol version. Every request and response travels inside a
 /// [`RemoteEnvelope`] carrying this version; a daemon rejects any envelope
 /// whose version it does not speak instead of failing on an unknown variant.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 pub fn env_fingerprint() -> String {
     use std::collections::hash_map::DefaultHasher;
@@ -396,6 +396,14 @@ pub enum LocalRequest {
     },
     WebSessionList {
         starred: bool,
+    },
+    WebSessionOffload {
+        provider: String,
+        session_id: String,
+    },
+    WebSessionRestore {
+        provider: String,
+        session_id: String,
     },
     WebQualitySecrets,
     WebExportSessions {

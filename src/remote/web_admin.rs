@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde_json::{json, Value};
-use sivtr_core::archive::db_path;
+use sivtr_core::archive::{db_path, store};
 use sivtr_core::storage;
 use sivtr_core::workspace::home_dir;
 
@@ -117,7 +117,12 @@ pub fn config_write(text: &str) -> Result<Value> {
 }
 
 pub fn storage_report() -> Result<Value> {
-    serde_json::to_value(storage::report(&home_dir())?).context("Failed to encode storage report")
+    let mut report = serde_json::to_value(storage::report(&home_dir())?)
+        .context("Failed to encode storage report")?;
+    let conn = sivtr_core::archive::open()?;
+    report["offloaded_sessions"] = serde_json::to_value(store::list_offloaded(&conn)?)
+        .context("Failed to encode offloaded sessions")?;
+    Ok(report)
 }
 
 pub fn storage_action(
@@ -168,6 +173,9 @@ pub fn cloud_status(remote_override: Option<&str>, key_file: Option<&str>) -> Re
         "device_id": report.device_id,
         "created_at": report.created_at,
         "remote": settings.remote,
+        "logical_bytes": report.logical_bytes,
+        "stored_bytes": report.stored_bytes,
+        "unique_chunks": report.unique_chunks,
     }))
 }
 

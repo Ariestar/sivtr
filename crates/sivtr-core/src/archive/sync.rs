@@ -227,12 +227,45 @@ fn sync_provider(conn: &Connection, provider: AgentProvider, full: bool) -> Sour
         ..SyncCounts::default()
     };
     let mut failures = scan.failures;
+    let offloaded_keys = match store::offloaded_keys(conn, Some(provider.command_name())) {
+        Ok(keys) => keys,
+        Err(error) => {
+            return report(
+                counts,
+                Some(format!(
+                    "failed to read offloaded sessions for {}: {error:#}",
+                    provider.command_name()
+                )),
+                failures,
+            )
+        }
+    };
+    let offloaded_paths = match store::offloaded_source_paths(conn, Some(provider.command_name())) {
+        Ok(paths) => paths,
+        Err(error) => {
+            return report(
+                counts,
+                Some(format!(
+                    "failed to read offloaded sessions for {}: {error:#}",
+                    provider.command_name()
+                )),
+                failures,
+            )
+        }
+    };
     let source_paths: Vec<String> = scan
         .present_paths
         .iter()
         .map(|path| path.to_string_lossy().into_owned())
         .collect();
+    let provider_name = provider.command_name().to_string();
     for session in scan.sessions {
+        let source_path = session.path.to_string_lossy().into_owned();
+        if offloaded_keys.contains(&(provider_name.clone(), session.key.clone()))
+            || offloaded_paths.contains(&source_path)
+        {
+            continue;
+        }
         match sync_engine_session(conn, provider, &session) {
             Ok(was_new) => {
                 if was_new {
@@ -269,6 +302,32 @@ fn sync_terminals(conn: &Connection, full: bool) -> SourceSyncReport {
     let mut counts = SyncCounts::default();
     let mut first_error: Option<String> = None;
     let mut failures = Vec::new();
+    let offloaded_paths = match store::offloaded_source_paths(conn, Some(TERMINAL_NAMESPACE)) {
+        Ok(paths) => paths,
+        Err(error) => {
+            return SourceSyncReport {
+                source: TERMINAL_NAMESPACE.to_string(),
+                counts,
+                error: Some(format!(
+                    "failed to read offloaded terminal sessions: {error:#}"
+                )),
+                failures,
+            };
+        }
+    };
+    let offloaded_keys = match store::offloaded_keys(conn, Some(TERMINAL_NAMESPACE)) {
+        Ok(keys) => keys,
+        Err(error) => {
+            return SourceSyncReport {
+                source: TERMINAL_NAMESPACE.to_string(),
+                counts,
+                error: Some(format!(
+                    "failed to read offloaded terminal sessions: {error:#}"
+                )),
+                failures,
+            };
+        }
+    };
 
     let workspaces = match workspace::list_workspaces() {
         Ok(workspaces) => workspaces,
@@ -307,7 +366,18 @@ fn sync_terminals(conn: &Connection, full: bool) -> SourceSyncReport {
             }
         };
         for path in logs {
-            source_paths.push(path.to_string_lossy().into_owned());
+            let source_path = path.to_string_lossy().into_owned();
+            source_paths.push(source_path.clone());
+            let session_id = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or("current")
+                .to_string();
+            if offloaded_paths.contains(&source_path)
+                || offloaded_keys.contains(&(TERMINAL_NAMESPACE.to_string(), session_id.clone()))
+            {
+                continue;
+            }
             let Some(stamp) = crate::cache::file_stamp(&path) else {
                 counts.failed += 1;
                 failures.push((path.clone(), "source disappeared before sync".to_string()));
@@ -317,11 +387,6 @@ fn sync_terminals(conn: &Connection, full: bool) -> SourceSyncReport {
                 counts.unchanged += 1;
                 continue;
             }
-            let session_id = path
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .unwrap_or("current")
-                .to_string();
             match sync_session(
                 conn,
                 &TerminalSource,
@@ -409,6 +474,9 @@ pub(crate) fn refresh_session(
     session_id: &str,
     cwd: &Path,
 ) -> Result<()> {
+    if store::is_offloaded(conn, provider.command_name(), session_id)? {
+        return Ok(());
+    }
     let Some(session) = crate::agents::engine::scan_session(provider, session_id, Some(cwd))?
     else {
         return Ok(());

@@ -303,6 +303,21 @@ async fn process_local(
         LocalRequest::WebSessionList { starred } => LocalResponse::WebJson(
             blocking(move || crate::remote::system_ops::session_list(starred)).await?,
         ),
+        LocalRequest::WebSessionOffload {
+            provider,
+            session_id,
+        } => LocalResponse::WebJson(
+            blocking(move || crate::remote::system_ops::session_offload(&provider, &session_id))
+                .await?,
+        ),
+        LocalRequest::WebSessionRestore {
+            provider,
+            session_id,
+        } => LocalResponse::WebJson(
+            blocking(move || crate::remote::system_ops::session_restore(&provider, &session_id))
+                .await?,
+        ),
+
         LocalRequest::WebQualitySecrets => {
             LocalResponse::WebJson(blocking(crate::remote::system_ops::quality_secrets).await?)
         }

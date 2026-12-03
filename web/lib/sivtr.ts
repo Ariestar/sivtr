@@ -69,6 +69,9 @@ type RawCloudStatus = {
   device_id?: string;
   created_at?: string;
   remote?: string | null;
+  logical_bytes?: number;
+  stored_bytes?: number;
+  unique_chunks?: number;
 };
 
 let cloudStatusCache: { value: Promise<CloudStatus | null>; expiresAt: number } | null = null;
@@ -110,6 +113,9 @@ async function loadCloudStatus(): Promise<CloudStatus | null> {
     remote: raw.remote ?? null,
     deviceId: raw.device_id ?? null,
     createdAt: raw.created_at ?? null,
+    logicalBytes: raw.logical_bytes ?? 0,
+    storedBytes: raw.stored_bytes ?? 0,
+    uniqueChunks: raw.unique_chunks ?? 0,
   };
 }
 
@@ -119,6 +125,18 @@ export async function getCloudEnrichment(): Promise<CloudEnrichment> {
   } catch {
     return { status: null, available: false };
   }
+}
+
+export async function offloadSession(provider: string, sessionId: string) {
+  return daemonRequest<Record<string, unknown>>({
+    WebSessionOffload: { provider, session_id: sessionId },
+  });
+}
+
+export async function restoreSession(provider: string, sessionId: string) {
+  return daemonRequest<Record<string, unknown>>({
+    WebSessionRestore: { provider, session_id: sessionId },
+  });
 }
 
 export async function getLibraryStats(): Promise<LibraryStats> {
