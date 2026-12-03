@@ -10,7 +10,7 @@ export function SessionTable({ sessions, limit, empty }: { sessions: Session[]; 
     return <div className="flex h-36 items-center justify-center gap-2 text-xs text-muted"><FileStack className="h-4 w-4" />{empty ?? ""}</div>;
   }
   return (
-    <div className="overflow-hidden">
+    <div className="overflow-clip">
       <div className="sticky top-0 z-10 hidden grid-cols-[92px_minmax(0,1fr)_minmax(120px,.6fr)_68px_44px_56px_60px_56px_76px_18px] gap-2 border-b border-rule bg-card px-3 py-2 text-[10px] text-muted lg:grid">
         <span>ID</span><span>Session</span><span>Workspace</span><span>Source</span><span>Records</span><span>Duration</span><span>Tokens</span><span title="BOTH: local and cloud. BOTH*: local changes pending. LOCAL: local only. N/A: cloud state unknown">Cloud</span><span>Updated</span><span />
       </div>

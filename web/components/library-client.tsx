@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
 import { Bot, ChevronLeft, ChevronRight, FileStack, FolderGit2, Search, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -36,6 +36,7 @@ export function LibraryClient({
   initialCloud?: CloudEnrichment;
 }) {
   const params = useSearchParams();
+  const router = useRouter();
   const [draft, setDraft] = useState(params.get("q") ?? "");
   const [query, setQuery] = useState(params.get("q") ?? "");
   const [workspace, setWorkspace] = useState(params.get("workspace") ? workspaceKey(params.get("workspace") as string) : "all");
@@ -98,7 +99,9 @@ export function LibraryClient({
       if (sort === "title") return left.title.localeCompare(right.title);
       if (sort === "records") return right.records - left.records;
       if (sort === "tokens") return tokenTotal(right) - tokenTotal(left);
-      return sessionTime(right.endedAt) - sessionTime(left.endedAt) || sessionTime(right.startedAt) - sessionTime(left.startedAt);
+      const leftTime = sessionTime(left.endedAt) || sessionTime(left.startedAt);
+      const rightTime = sessionTime(right.endedAt) || sessionTime(right.startedAt);
+      return rightTime - leftTime;
     });
   }, [base, workspace, provider, sort, stateIndex]);
   const filteredWorkspaces = useMemo(() => {
@@ -117,16 +120,28 @@ export function LibraryClient({
   const currentPage = Math.min(page, pageCount - 1);
   const visibleSessions = sessions.slice(currentPage * SESSION_PAGE_SIZE, (currentPage + 1) * SESSION_PAGE_SIZE);
   const selectedWorkspace = workspaces.find((item) => item.key === workspace);
+
+  function updateQuery(next: Record<string, string | null>) {
+    const search = new URLSearchParams(params.toString());
+    for (const [key, value] of Object.entries(next)) {
+      if (!value || value === "all") search.delete(key);
+      else search.set(key, value);
+    }
+    const queryString = search.toString();
+    router.replace(queryString ? `/library?${queryString}` : "/library", { scroll: false });
+  }
+
   const activeFilters = [
-    workspace !== "all" ? { key: "workspace", label: selectedWorkspace?.label ?? workspace, clear: () => { setWorkspace("all"); setPage(0); } } : null,
-    provider !== "all" ? { key: "provider", label: provider, clear: () => { setProvider("all"); setPage(0); } } : null,
-    query.trim() ? { key: "query", label: `“${query.trim()}”`, clear: () => { setDraft(""); setQuery(""); setPage(0); } } : null,
+    workspace !== "all" ? { key: "workspace", label: selectedWorkspace?.label ?? workspace, clear: () => { setWorkspace("all"); setPage(0); updateQuery({ workspace: null }); } } : null,
+    provider !== "all" ? { key: "provider", label: provider, clear: () => { setProvider("all"); setPage(0); updateQuery({ provider: null }); } } : null,
+    query.trim() ? { key: "query", label: `“${query.trim()}”`, clear: () => { setDraft(""); setQuery(""); setPage(0); updateQuery({ q: null }); } } : null,
   ].filter((item): item is { key: string; label: string; clear: () => void } => item !== null);
   const cloudReady = sessions.filter((session) => session.state === "synced").length;
 
   function chooseWorkspace(key: string) {
     setWorkspace(key);
     setPage(0);
+    updateQuery({ workspace: key === "all" ? null : key });
   }
 
   return (
@@ -155,11 +170,11 @@ export function LibraryClient({
 
       <section className="flex min-h-0 min-w-0 flex-col">
         <div className="flex flex-wrap items-center gap-2 border-b border-rule px-3 py-2">
-          <form className="flex w-full min-w-0 items-center gap-1 sm:w-auto sm:flex-1" onSubmit={(event) => { event.preventDefault(); setPage(0); setQuery(draft); }}>
+          <form className="flex w-full min-w-0 items-center gap-1 sm:w-auto sm:flex-1" onSubmit={(event) => { event.preventDefault(); setPage(0); setQuery(draft); updateQuery({ q: draft.trim() || null }); }}>
             <div className="relative min-w-0 flex-1"><Search className="pointer-events-none absolute left-2 top-2 h-3.5 w-3.5 text-muted" /><Input name="q" value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="Search titles and workspaces" aria-label="Search titles and workspaces" className="h-8 pl-8 text-xs" /></div>
             <button type="submit" className="grid h-8 w-8 place-items-center rounded-md bg-accent text-accent-ink" aria-label="Search"><Search className="h-3.5 w-3.5" /></button>
           </form>
-          <select name="provider" value={provider} onChange={(event) => { setProvider(event.target.value); setPage(0); }} aria-label="Provider" className="h-8 w-28 rounded-md border border-rule bg-paper px-2 text-[10px]"><option value="all">All sources</option>{providers.map((name) => <option key={name} value={name}>{name}</option>)}</select>
+          <select name="provider" value={provider} onChange={(event) => { const value = event.target.value; setProvider(value); setPage(0); updateQuery({ provider: value === "all" ? null : value }); }} aria-label="Provider" className="h-8 w-28 rounded-md border border-rule bg-paper px-2 text-[10px]"><option value="all">All sources</option>{providers.map((name) => <option key={name} value={name}>{name}</option>)}</select>
           <select name="workspace" value={workspace} onChange={(event) => { chooseWorkspace(event.target.value); }} aria-label="Workspace" className="h-8 w-40 rounded-md border border-rule bg-paper px-2 text-[10px] xl:hidden"><option value="all">All workspaces</option>{workspaces.map((item) => <option key={item.key} value={item.key}>{item.label}</option>)}</select>
           <select name="sort" value={sort} onChange={(event) => { setSort(event.target.value as SortKey); setPage(0); }} aria-label="Sort sessions" className="h-8 w-24 rounded-md border border-rule bg-paper px-2 text-[10px]">{SORTS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>
         </div>
@@ -189,7 +204,7 @@ export function LibraryClient({
               {sessions.length === 0 && activeFilters.length > 0 ? (
                 <div className="flex items-center justify-between border-t border-rule px-3 py-2 text-[11px] text-muted">
                   <span>No sessions match these filters.</span>
-                  <Button size="sm" variant="outline" onClick={() => { setWorkspace("all"); setProvider("all"); setDraft(""); setQuery(""); setPage(0); }}>Clear filters</Button>
+                  <Button size="sm" variant="outline" onClick={() => { setWorkspace("all"); setProvider("all"); setDraft(""); setQuery(""); setPage(0); updateQuery({ workspace: null, provider: null, q: null }); }}>Clear filters</Button>
                 </div>
               ) : null}
             </div>

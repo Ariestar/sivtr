@@ -30,9 +30,7 @@ export function workspaceLabel(value: string) {
 
 export function workspaceKey(value: string) {
   const normalized = value.replace(/\\/g, "/").replace(/\/+$/, "");
-  return normalized
-    .replace(/^([a-zA-Z]):/, (_, drive: string) => `${drive.toLowerCase()}:`)
-    .toLowerCase();
+  return normalized || "/";
 }
 
 export function tokenLabel(total: number) {

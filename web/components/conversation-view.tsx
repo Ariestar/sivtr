@@ -51,6 +51,9 @@ function matches(part: ConversationPart, filter: PartFilter) {
   return filter === "all" || filterOf(part.category) === filter;
 }
 
+type IndexedPart = { part: ConversationPart; index: number };
+type VisibleRecord = Omit<SessionRecord, "parts"> & { parts: IndexedPart[] };
+
 export function ConversationView({ records }: { records: SessionRecord[] }) {
   const [filter, setFilter] = useState<PartFilter>("all");
   const counts = useMemo(() => {
@@ -60,9 +63,14 @@ export function ConversationView({ records }: { records: SessionRecord[] }) {
   }, [records]);
   const totalParts = Object.values(counts).reduce((sum, value) => sum + value, 0);
   const visibleParts = filter === "all" ? totalParts : counts[filter];
-  const visibleRecords = records
-    .map((record) => ({ ...record, parts: record.parts.filter((part) => matches(part, filter)) }))
-    .filter((record) => record.parts.length > 0);
+  const visibleRecords: VisibleRecord[] = records
+    .map((record) => ({
+      ...record,
+      parts: record.parts
+        .map((part, index) => ({ part, index }))
+        .filter(({ part }) => matches(part, filter)),
+    }))
+    .filter((record) => filter === "all" || record.parts.length > 0);
 
   if (records.length === 0) {
     return <div className="flex items-center gap-2 py-6 text-xs text-muted"><MessageSquare className="h-3.5 w-3.5" /></div>;
@@ -111,7 +119,7 @@ function StatusIcon({ tone, label = true }: { tone: StatusTone; label?: boolean 
   return <>{icon}{label ? <span className="sr-only">{tone}</span> : null}</>;
 }
 
-function RecordItem({ record, defaultOpen }: { record: SessionRecord; defaultOpen: boolean }) {
+function RecordItem({ record, defaultOpen }: { record: VisibleRecord; defaultOpen: boolean }) {
   const tone = statusTone(record.outcome, record.exitCode);
   return (
     <details className="group border-b border-rule/70 py-2" open={defaultOpen}>
@@ -123,7 +131,7 @@ function RecordItem({ record, defaultOpen }: { record: SessionRecord; defaultOpe
         {record.outcome !== "unknown" ? <span className="flex shrink-0 items-center gap-1 font-mono text-[10px] text-muted"><StatusIcon tone={tone} label={false} />{record.outcome}</span> : null}
       </summary>
       <div className="ml-5 space-y-1 border-l border-rule pl-3">
-        {record.parts.map((part, index) => <PartCard key={`${record.workRef}-${part.seq}-${part.category}-${index}`} part={part} />)}
+        {record.parts.map(({ part, index }) => <PartCard key={`${record.workRef}-${part.seq}-${part.category}-${index}`} part={part} />)}
       </div>
     </details>
   );
