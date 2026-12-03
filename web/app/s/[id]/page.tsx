@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import Link from "next/link";
 import { notFound } from "next/navigation";
 import { CalendarClock, Cloud, FileStack, FolderGit2 } from "lucide-react";
 import { ConversationView } from "@/components/conversation-view";
@@ -46,10 +45,10 @@ export default async function SharedSessionPage({ params }: { params: Promise<{ 
   return (
     <div className="space-y-3">
       <header className="flex items-center justify-between border border-rule bg-card px-3 py-2">
-        <Link href="/" className="flex items-center gap-2 text-sm font-semibold text-ink">
+        <span className="flex items-center gap-2 text-sm font-semibold text-ink">
           <span className="grid h-5 w-5 place-items-center rounded-sm border border-rule font-mono text-[10px]">S</span>
           sivtr
-        </Link>
+        </span>
         <span className="font-mono text-[10px] text-muted">shared conversation · read-only</span>
       </header>
       {view.sessions.map((session) => (
