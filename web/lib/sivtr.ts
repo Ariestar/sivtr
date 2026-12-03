@@ -1,10 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
 import { decode } from "@msgpack/msgpack";
 import { daemonRequest } from "./daemon";
-import { parseJson, runSivtr } from "./sivtr-cli";
 import type { Capability, CloudEnrichment, CloudStatus, ConversationPart, LibraryStats, Session, SessionRecord } from "./types";
 
 type RawSession = {
@@ -24,10 +19,6 @@ type RawSession = {
   cache_read_tokens?: number;
   models?: string | null;
 };
-
-function sivtrHome() {
-  return process.env.SIVTR_HOME || join(homedir(), ".sivtr");
-}
 
 function leafId(sessionId: string) {
   const leaf = sessionId.split(/[\\/]/).pop() || sessionId;
@@ -69,14 +60,16 @@ function displayWhen(value?: string | null) {
     : `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")} ${displayTime(value)}`;
 }
 
-async function configuredRemote() {
-  try {
-    const text = await readFile(join(sivtrHome(), "cloud.toml"), "utf8");
-    return new RegExp('remote\\s*=\\s*"([^"]*)"').exec(text)?.[1] ?? null;
-  } catch {
-    return null;
-  }
-}
+type RawCloudStatus = {
+  generation?: number;
+  local_sessions?: number;
+  remote_sessions?: number;
+  missing?: string[];
+  changed?: string[];
+  device_id?: string;
+  created_at?: string;
+  remote?: string | null;
+};
 
 let cloudStatusCache: { value: Promise<CloudStatus | null>; expiresAt: number } | null = null;
 
@@ -104,33 +97,18 @@ export function getCloudStatus(): Promise<CloudStatus | null> {
 }
 
 async function loadCloudStatus(): Promise<CloudStatus | null> {
-  const remote = await configuredRemote();
-  try {
-    const output = await runSivtr(["sync", "status", "--json"]);
-    const raw = parseJson<{
-      generation?: number;
-      local_sessions?: number;
-      remote_sessions?: number;
-      missing?: string[];
-      changed?: string[];
-      device_id?: string;
-      created_at?: string;
-    }>(output);
-    return {
-      generation: raw.generation ?? 0,
-      localSessions: raw.local_sessions ?? 0,
-      remoteSessions: raw.remote_sessions ?? 0,
-      missing: raw.missing ?? [],
-      changed: raw.changed ?? [],
-      remote,
-      deviceId: raw.device_id ?? null,
-      createdAt: raw.created_at ?? null,
-    };
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (message.includes("not initialized")) return null;
-    throw error;
-  }
+  const raw = await daemonRequest<RawCloudStatus | null>("WebCloudStatus");
+  if (!raw) return null;
+  return {
+    generation: raw.generation ?? 0,
+    localSessions: raw.local_sessions ?? 0,
+    remoteSessions: raw.remote_sessions ?? 0,
+    missing: raw.missing ?? [],
+    changed: raw.changed ?? [],
+    remote: raw.remote ?? null,
+    deviceId: raw.device_id ?? null,
+    createdAt: raw.created_at ?? null,
+  };
 }
 
 export async function getCloudEnrichment(): Promise<CloudEnrichment> {
@@ -381,151 +359,52 @@ export async function searchSessions(query: string): Promise<Session[]> {
     .slice(0, 100);
 }
 
-const outgoingCapabilitiesPath = () => join(sivtrHome(), "web-shares.json");
-
-async function readOutgoingCapabilities(): Promise<Capability[]> {
-  let raw: string;
-  try {
-    raw = await readFile(outgoingCapabilitiesPath(), "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  }
-  const parsed: unknown = JSON.parse(raw);
-  return Array.isArray(parsed)
-    ? parsed.filter((value): value is Capability =>
-        Boolean(value) && typeof value === "object" && typeof (value as Capability).id === "string",
-      ).map((value) => ({ ...value, direction: "outgoing" as const }))
-    : [];
-}
-
-async function writeOutgoingCapabilities(capabilities: Capability[]) {
-  const path = outgoingCapabilitiesPath();
-  const temporary = `${path}.tmp`;
-  await writeFile(temporary, JSON.stringify(capabilities, null, 2), "utf8");
-  await rename(temporary, path);
-}
-
-let outgoingCapabilitiesQueue: Promise<unknown> = Promise.resolve();
-
-function updateOutgoingCapabilities<T>(operation: () => Promise<T>): Promise<T> {
-  const next = outgoingCapabilitiesQueue.then(operation, operation);
-  outgoingCapabilitiesQueue = next.catch(() => undefined);
-  return next;
-}
-
-async function recordOutgoingCapability(capability: Capability) {
-  await updateOutgoingCapabilities(async () => {
-    const current = await readOutgoingCapabilities();
-    if (current.some((item) => item.id === capability.id)) return;
-    await writeOutgoingCapabilities([...current, { ...capability, direction: "outgoing" }]);
-  });
-}
-
 export async function getCapabilities(): Promise<Capability[]> {
-  const outgoing = await readOutgoingCapabilities();
-  const capsDir = join(sivtrHome(), "caps");
-  let files: string[] = [];
-  try {
-    files = (await readdir(capsDir)).filter((name) => name.endsWith(".toml"));
-  } catch {
-    // The caps directory appears after the first attached capability.
-  }
-  const incoming = await Promise.all(
-    files.map(async (file) => {
-      const text = await readFile(join(capsDir, file), "utf8");
-      const value = (key: string) => new RegExp(`${key}\\s*=\\s*"([^"]*)"`).exec(text)?.[1] ?? "";
-      const id = file.replace(/\.toml$/, "");
-      return {
-        id,
-        scope: value("scope") || "—",
-        recipient: value("recipient") || "—",
-        permission: (value("permission") === "copy" ? "copy" : "read") as Capability["permission"],
-        createdAt: value("created_at") || "—",
-        expiresAt: value("expires_at") || null,
-        status: "active" as const,
-        direction: "incoming" as const,
-      };
-    }),
-  );
-  return [...outgoing, ...incoming];
+  return daemonRequest<Capability[]>("WebCapabilities");
 }
 
 export async function createCapability(scope: string, recipient: string) {
-  const output = await runSivtr(["share", "create", "--scope", scope, "--to", recipient, "--json"]);
-  const result = parseJson<{ capability_id?: string }>(output);
-  if (result.capability_id) {
-    try {
-      await recordOutgoingCapability({
-        id: result.capability_id,
-        scope,
-        recipient,
-        permission: "read",
-        createdAt: new Date().toISOString(),
-        expiresAt: null,
-        status: "active",
-        direction: "outgoing",
-      });
-    } catch (error) {
-      console.error("Could not record outgoing capability", error);
-    }
-  }
-  return result;
+  return daemonRequest<{ capability_id?: string }>({
+    WebCapabilityCreate: { scope, recipient },
+  });
 }
 
 export async function revokeCapability(id: string) {
-  await runSivtr(["share", "revoke", id, "--json"]);
-  try {
-    await updateOutgoingCapabilities(async () => {
-      const outgoing = await readOutgoingCapabilities();
-      if (outgoing.some((capability) => capability.id === id)) {
-        await writeOutgoingCapabilities(outgoing.filter((capability) => capability.id !== id));
-      }
-    });
-  } catch (error) {
-    console.error("Could not update outgoing capability bookkeeping", error);
-  }
+  await daemonRequest({ WebCapabilityRevoke: { id } });
 }
 
 export async function syncNow() {
-  const output = await runSivtr(["sync", "now", "--json"]);
-  return parseJson<Record<string, unknown>>(output);
+  return daemonRequest<Record<string, unknown>>("WebCloudSync");
 }
 
 export async function storageStatus() {
-  return parseJson<Record<string, unknown>>(await runSivtr(["storage", "status", "--json"]));
+  return daemonRequest<Record<string, unknown>>("WebStorage");
 }
 
 export async function storageAction(action: "vacuum" | "prune-cache") {
-  return action === "vacuum"
-    ? runSivtr(["storage", "vacuum"])
-    : runSivtr(["storage", "prune-cache", "--apply", "--include-bm25", "--json"]);
+  const result = await daemonRequest<Record<string, unknown>>({ WebStorageAction: { action } });
+  return JSON.stringify(result);
 }
 
 export async function credentialStatus(profile = "default") {
-  return parseJson<{ profile: string; configured: boolean }>(
-    await runSivtr(["sync", "credentials", "status", "--profile", profile, "--json"]),
-  );
+  return daemonRequest<{ profile: string; configured: boolean }>({
+    WebCredentialsStatus: { profile },
+  });
 }
 
 export async function saveCloudCredentials(profile: string, accessKeyId: string, secretAccessKey: string, sessionToken?: string) {
-  const path = join(tmpdir(), `sivtr-credentials-${randomUUID()}.json`);
-  try {
-    await writeFile(path, JSON.stringify({
+  return daemonRequest<{ profile: string; configured: boolean }>({
+    WebCredentialsSet: {
+      profile,
       access_key_id: accessKeyId,
       secret_access_key: secretAccessKey,
       session_token: sessionToken?.trim() || null,
-    }), { encoding: "utf8", mode: 0o600 });
-    return parseJson<{ profile: string; configured: boolean }>(
-      await runSivtr(["sync", "credentials", "set", "--profile", profile, "--from-file", path, "--json"]),
-    );
-  } finally {
-    await unlink(path).catch(() => undefined);
-  }
+    },
+  });
 }
 
 export async function deleteCloudCredentials(profile = "default") {
-  return parseJson<{ profile: string; configured: boolean }>(
-    await runSivtr(["sync", "credentials", "delete", "--profile", profile, "--json"]),
-  );
+  return daemonRequest<{ profile: string; configured: boolean }>({
+    WebCredentialsDelete: { profile },
+  });
 }

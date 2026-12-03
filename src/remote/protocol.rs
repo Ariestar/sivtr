@@ -313,6 +313,37 @@ pub enum LocalRequest {
         offset: u32,
         limit: u32,
     },
+    WebConfigRead,
+    WebConfigWrite {
+        text: String,
+    },
+    WebSystem,
+    WebStorage,
+    WebStorageAction {
+        action: String,
+    },
+    WebCloudStatus,
+    WebCloudSync,
+    WebCredentialsStatus {
+        profile: String,
+    },
+    WebCredentialsSet {
+        profile: String,
+        access_key_id: String,
+        secret_access_key: String,
+        session_token: Option<String>,
+    },
+    WebCredentialsDelete {
+        profile: String,
+    },
+    WebCapabilities,
+    WebCapabilityCreate {
+        scope: String,
+        recipient: String,
+    },
+    WebCapabilityRevoke {
+        id: String,
+    },
     ShareAdd {
         workspace_key: String,
         root: String,
@@ -432,6 +463,7 @@ pub enum LocalResponse {
     WebStats(WebLibraryStats),
     WebSessions(Vec<WebSessionRow>),
     WebSessionRecords(Option<WebSessionRecords>),
+    WebJson(serde_json::Value),
     Share(ShareInfo),
     Shares(Vec<ShareInfo>),
     Invitation {

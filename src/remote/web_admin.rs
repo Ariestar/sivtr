@@ -1,0 +1,257 @@
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use serde_json::{json, Value};
+use sivtr_core::archive::db_path;
+use sivtr_core::storage;
+use sivtr_core::workspace::home_dir;
+
+use crate::commands::system::cloud;
+
+pub fn system_info() -> Result<Value> {
+    let home = home_dir();
+    let archive = home.join("cache").join("archive.db");
+    let archive_bytes = [
+        archive.clone(),
+        PathBuf::from(format!("{}-wal", archive.display())),
+        PathBuf::from(format!("{}-shm", archive.display())),
+    ]
+    .iter()
+    .map(|path| std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0))
+    .sum::<u64>();
+    let config = home.join("config.toml");
+    let cloud = home.join("cloud.toml");
+    let cloud_table = std::fs::read_to_string(&cloud)
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+        .unwrap_or_default();
+    let setting = |key: &str| {
+        cloud_table
+            .get(key)
+            .and_then(toml::Value::as_str)
+            .map(str::to_string)
+    };
+    let env = |key: &str| std::env::var(key).ok();
+    Ok(json!({
+        "home": home,
+        "archiveDb": archive,
+        "archiveBytes": archive_bytes,
+        "configPath": config,
+        "cloudConfigPath": cloud,
+        "hasConfig": config.exists(),
+        "hasCloud": cloud.exists(),
+        "s3": {
+            "region": setting("s3_region").or_else(|| env("SIVTR_S3_REGION")).or_else(|| env("AWS_REGION")),
+            "endpoint": setting("s3_endpoint").or_else(|| env("SIVTR_S3_ENDPOINT")).or_else(|| env("AWS_ENDPOINT_URL")),
+            "hasAccessKey": env("AWS_ACCESS_KEY_ID").is_some(),
+            "hasSecretKey": env("AWS_SECRET_ACCESS_KEY").is_some(),
+            "hasSessionToken": env("AWS_SESSION_TOKEN").is_some(),
+        },
+        "cloudSettings": {
+            "credentialProfile": setting("credential_profile"),
+            "s3Region": setting("s3_region"),
+            "s3Endpoint": setting("s3_endpoint"),
+        },
+        "stats": super::web_data::stats()?,
+    }))
+}
+
+fn config_path() -> PathBuf {
+    home_dir().join("config.toml")
+}
+
+fn web_shares_path() -> PathBuf {
+    home_dir().join("web-shares.json")
+}
+
+fn caps_dir() -> PathBuf {
+    home_dir().join("caps")
+}
+
+pub fn config_read() -> Result<Value> {
+    let text = std::fs::read_to_string(config_path()).unwrap_or_default();
+    Ok(json!({ "text": text }))
+}
+
+pub fn config_write(text: &str) -> Result<Value> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create {}", parent.display()))?;
+    }
+    let temporary = format!("{}.web.tmp", path.display());
+    std::fs::write(&temporary, text).with_context(|| format!("Failed to write {}", temporary))?;
+    std::fs::rename(&temporary, &path)
+        .with_context(|| format!("Failed to replace {}", path.display()))?;
+    Ok(json!({ "saved": true }))
+}
+
+pub fn storage_report() -> Result<Value> {
+    serde_json::to_value(storage::report(&home_dir())?).context("Failed to encode storage report")
+}
+
+pub fn storage_action(action: &str) -> Result<Value> {
+    match action {
+        "vacuum" => {
+            let report = storage::vacuum(&db_path(), false)?;
+            Ok(json!({
+                "exists": report.exists,
+                "before_bytes": report.before_bytes,
+                "after_bytes": report.after_bytes,
+                "reclaimable_bytes": report.reclaimable_bytes,
+                "stats_available": report.stats_available,
+            }))
+        }
+        "prune-cache" => {
+            let cache_dir = home_dir().join("cache");
+            let entries = storage::prune_cache_files(&cache_dir, true)?;
+            let (removed, freed) = storage::remove_cache_files(&cache_dir, &entries)?;
+            Ok(json!({ "removed": removed, "freed_bytes": freed }))
+        }
+        other => anyhow::bail!("Unsupported storage action `{other}`"),
+    }
+}
+
+pub fn cloud_status() -> Result<Value> {
+    let Some(settings) = sivtr_core::cloud::load_settings()? else {
+        return Ok(Value::Null);
+    };
+    let backend = cloud::backend_for_settings(&settings)?;
+    let key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
+    let connection = sivtr_core::archive::open()?;
+    let report = sivtr_core::cloud::sync_status(&connection, backend.as_ref(), &key)?;
+    Ok(json!({
+        "generation": report.generation,
+        "local_sessions": report.local_sessions,
+        "remote_sessions": report.remote_sessions,
+        "missing": report.missing,
+        "changed": report.changed,
+        "device_id": report.device_id,
+        "created_at": report.created_at,
+        "remote": settings.remote,
+    }))
+}
+
+pub fn cloud_sync() -> Result<Value> {
+    cloud::web_sync_now()
+}
+
+pub fn credentials_status(profile: &str) -> Result<Value> {
+    Ok(json!({
+        "profile": profile,
+        "configured": cloud::web_credentials_status(profile)?,
+    }))
+}
+
+pub fn credentials_set(
+    profile: &str,
+    access_key_id: &str,
+    secret_access_key: &str,
+    session_token: Option<&str>,
+) -> Result<Value> {
+    cloud::web_credentials_set(profile, access_key_id, secret_access_key, session_token)?;
+    Ok(json!({ "profile": profile, "configured": true }))
+}
+
+pub fn credentials_delete(profile: &str) -> Result<Value> {
+    cloud::web_credentials_delete(profile)?;
+    Ok(json!({ "profile": profile, "configured": false }))
+}
+
+pub fn capabilities() -> Result<Value> {
+    let mut values: Vec<Value> = std::fs::read_to_string(web_shares_path())
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<Value>>(&text).ok())
+        .unwrap_or_default();
+    for value in &mut values {
+        if let Some(object) = value.as_object_mut() {
+            object.insert("direction".into(), json!("outgoing"));
+            object.insert("status".into(), json!("active"));
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(caps_dir()) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("toml") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            let text = std::fs::read_to_string(&path)?;
+            let table = toml::from_str::<toml::Table>(&text).unwrap_or_default();
+            let field = |key: &str| table.get(key).and_then(toml::Value::as_str);
+            values.push(json!({
+                "id": id,
+                "scope": field("scope").unwrap_or("—"),
+                "recipient": field("recipient").unwrap_or("—"),
+                "permission": if field("permission") == Some("copy") { "copy" } else { "read" },
+                "createdAt": field("created_at").unwrap_or("—"),
+                "expiresAt": field("expires_at"),
+                "status": "active",
+                "direction": "incoming",
+            }));
+        }
+    }
+    Ok(Value::Array(values))
+}
+
+pub fn capability_create(scope: &str, recipient: &str) -> Result<Value> {
+    let settings = cloud::load_settings(None)?;
+    let backend = cloud::backend_for_settings(&settings)?;
+    let library_key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
+    let parsed_scope = cloud::parse_scope(scope)?;
+    let recipient_key = sivtr_core::cloud::load_public_key(backend.as_ref(), recipient)?;
+    let id = format!("cap-{}", cloud::random_token(12));
+    sivtr_core::cloud::create_capability(
+        backend.as_ref(),
+        &library_key,
+        &recipient_key,
+        parsed_scope,
+        &id,
+    )?;
+    let mut outgoing: Vec<Value> = std::fs::read_to_string(web_shares_path())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    outgoing.push(json!({
+        "id": id,
+        "scope": scope,
+        "recipient": recipient,
+        "permission": "read",
+        "createdAt": Utc::now().to_rfc3339(),
+        "expiresAt": Value::Null,
+        "status": "active",
+        "direction": "outgoing",
+    }));
+    write_web_shares(&outgoing)?;
+    Ok(json!({ "capability_id": id }))
+}
+
+pub fn capability_revoke(id: &str) -> Result<Value> {
+    let settings = cloud::load_settings(None)?;
+    let backend = cloud::backend_for_settings(&settings)?;
+    sivtr_core::cloud::revoke_capability(backend.as_ref(), id)?;
+    let outgoing: Vec<Value> = std::fs::read_to_string(web_shares_path())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let kept: Vec<Value> = outgoing
+        .into_iter()
+        .filter(|value| value.get("id").and_then(Value::as_str) != Some(id))
+        .collect();
+    write_web_shares(&kept)?;
+    Ok(json!({ "revoked": id }))
+}
+
+fn write_web_shares(values: &[Value]) -> Result<()> {
+    let path = web_shares_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temporary = format!("{}.tmp", path.display());
+    std::fs::write(&temporary, serde_json::to_vec_pretty(values)?)?;
+    std::fs::rename(&temporary, &path)?;
+    Ok(())
+}

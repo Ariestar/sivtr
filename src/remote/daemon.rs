@@ -24,6 +24,7 @@ use super::protocol::{
     PROTOCOL_VERSION, REMOTE_ALPN,
 };
 use super::state::{MountInfo, StateStore};
+use super::web_admin;
 use super::web_data;
 
 pub fn run() -> Result<()> {
@@ -224,6 +225,56 @@ async fn process_local(
             blocking(move || web_data::session_records(&provider, &session_id, offset, limit))
                 .await?,
         ),
+        LocalRequest::WebConfigRead => {
+            LocalResponse::WebJson(blocking(web_admin::config_read).await?)
+        }
+        LocalRequest::WebConfigWrite { text } => {
+            LocalResponse::WebJson(blocking(move || web_admin::config_write(&text)).await?)
+        }
+        LocalRequest::WebSystem => LocalResponse::WebJson(blocking(web_admin::system_info).await?),
+        LocalRequest::WebStorage => {
+            LocalResponse::WebJson(blocking(web_admin::storage_report).await?)
+        }
+        LocalRequest::WebStorageAction { action } => {
+            LocalResponse::WebJson(blocking(move || web_admin::storage_action(&action)).await?)
+        }
+        LocalRequest::WebCloudStatus => {
+            LocalResponse::WebJson(blocking(web_admin::cloud_status).await?)
+        }
+        LocalRequest::WebCloudSync => {
+            LocalResponse::WebJson(blocking(web_admin::cloud_sync).await?)
+        }
+        LocalRequest::WebCredentialsStatus { profile } => {
+            LocalResponse::WebJson(blocking(move || web_admin::credentials_status(&profile)).await?)
+        }
+        LocalRequest::WebCredentialsSet {
+            profile,
+            access_key_id,
+            secret_access_key,
+            session_token,
+        } => LocalResponse::WebJson(
+            blocking(move || {
+                web_admin::credentials_set(
+                    &profile,
+                    &access_key_id,
+                    &secret_access_key,
+                    session_token.as_deref(),
+                )
+            })
+            .await?,
+        ),
+        LocalRequest::WebCredentialsDelete { profile } => {
+            LocalResponse::WebJson(blocking(move || web_admin::credentials_delete(&profile)).await?)
+        }
+        LocalRequest::WebCapabilities => {
+            LocalResponse::WebJson(blocking(web_admin::capabilities).await?)
+        }
+        LocalRequest::WebCapabilityCreate { scope, recipient } => LocalResponse::WebJson(
+            blocking(move || web_admin::capability_create(&scope, &recipient)).await?,
+        ),
+        LocalRequest::WebCapabilityRevoke { id } => {
+            LocalResponse::WebJson(blocking(move || web_admin::capability_revoke(&id)).await?)
+        }
         LocalRequest::ShareAdd {
             workspace_key,
             root,
