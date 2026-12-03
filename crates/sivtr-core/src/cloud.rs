@@ -31,6 +31,40 @@ use crate::workspace;
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MASTER_KEY_BYTES: usize = 32;
 pub const DEFAULT_CHUNK_BYTES: usize = 1024 * 1024;
+const CHUNK_MIN_BYTES: usize = DEFAULT_CHUNK_BYTES / 4;
+const CHUNK_MAX_BYTES: usize = DEFAULT_CHUNK_BYTES * 4;
+const CHUNK_MASK: u64 = (1 << 20) - 1;
+
+fn gear(byte: u8) -> u64 {
+    let mut value = byte as u64;
+    value = value.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    value ^ (value >> 29)
+}
+
+/// Content-defined cuts: a boundary is taken when the low 20 bits of the
+/// rolling gear hash are zero, bounded by min/max sizes. Insertions therefore
+/// move only the affected region instead of shifting every later fixed cut.
+fn split_chunks(jsonl: &[u8]) -> Vec<&[u8]> {
+    if jsonl.is_empty() {
+        return Vec::new();
+    }
+    let mut pieces = Vec::new();
+    let mut start = 0usize;
+    let mut hash = 0u64;
+    for (index, byte) in jsonl.iter().enumerate() {
+        hash = (hash << 1).wrapping_add(gear(*byte));
+        let size = index + 1 - start;
+        if size >= CHUNK_MAX_BYTES || (size >= CHUNK_MIN_BYTES && (hash & CHUNK_MASK) == 0) {
+            pieces.push(&jsonl[start..=index]);
+            start = index + 1;
+            hash = 0;
+        }
+    }
+    if start < jsonl.len() {
+        pieces.push(&jsonl[start..]);
+    }
+    pieces
+}
 
 const CATALOG_KEY: &str = "catalog.json.enc";
 const LOCK_KEY: &str = "sync.lock";
@@ -122,6 +156,11 @@ pub struct SyncStatus {
     pub remote_sessions: usize,
     pub missing: Vec<String>,
     pub changed: Vec<String>,
+    /// Plaintext bytes before dedupe across sessions.
+    pub logical_bytes: u64,
+    /// Unique chunk bytes the catalog references.
+    pub stored_bytes: u64,
+    pub unique_chunks: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -936,11 +975,53 @@ pub fn sync_pull_scope(
         "no cloud catalog exists at this remote"
     );
 
+    let offloaded = store::offloaded_keys(conn, None)?;
+    let entries = sessions_in_scope(&manifest, scope)
+        .into_iter()
+        .filter(|entry| !offloaded.contains(&(entry.provider.clone(), entry.session_id.clone())))
+        .collect();
+    sync_pull_entries(conn, backend, key, manifest.generation, entries)
+}
+
+/// Restore exactly one offloaded session. The cloud catalog must contain the
+/// provider/session pair; the tombstone is cleared by the caller after this
+/// returns.
+pub fn sync_pull_session(
+    conn: &Connection,
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    provider: &str,
+    session_id: &str,
+) -> Result<SyncPullReport> {
+    let manifest = read_catalog(backend, key)?;
+    ensure!(
+        manifest.generation > 0,
+        "no cloud catalog exists at this remote"
+    );
+    let entries: Vec<SessionEntry> = manifest
+        .sessions
+        .iter()
+        .filter(|entry| entry.provider == provider && entry.session_id == session_id)
+        .cloned()
+        .collect();
+    ensure!(
+        !entries.is_empty(),
+        "session {provider}/{session_id} was not found in the cloud catalog"
+    );
+    sync_pull_entries(conn, backend, key, manifest.generation, entries)
+}
+
+fn sync_pull_entries(
+    conn: &Connection,
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    generation: u64,
+    entries: Vec<SessionEntry>,
+) -> Result<SyncPullReport> {
     let mut added = 0usize;
     let mut unchanged = 0usize;
     let mut records_added = 0usize;
     let mut conflicts = Vec::new();
-    let entries = sessions_in_scope(&manifest, scope);
     let mut local_rows: HashMap<(String, String), store::SessionRow> =
         store::list_session_rows(conn, None, None, None)?
             .into_iter()
@@ -1048,7 +1129,7 @@ pub fn sync_pull_scope(
     cache_cloud_hashes(conn, &cache_updates);
 
     Ok(SyncPullReport {
-        generation: manifest.generation,
+        generation,
         sessions_added: added,
         sessions_unchanged: unchanged,
         records_added,
@@ -1223,17 +1304,32 @@ pub fn reclaim_cache(
                 entry.session_id
             );
         }
-        candidates.push(row.row_id);
+        candidates.push(row);
     }
     let transaction = conn
         .transaction()
         .context("Failed to start cache reclaim transaction")?;
-    for row_id in &candidates {
+    for row in &candidates {
         transaction
-            .execute("DELETE FROM records WHERE session_row = ?1", [row_id])
+            .execute(
+                "INSERT OR REPLACE INTO offloaded_sessions
+                 (provider, session_id, source_path, title, size_bytes)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    row.provider,
+                    row.session_id,
+                    row.source_path,
+                    row.title,
+                    row.size,
+                ],
+            )
+            .context("Failed to record the reclaimed session tombstone")?;
+        store::remove_session_embeddings(&transaction, &row.provider, &row.session_id)?;
+        transaction
+            .execute("DELETE FROM records WHERE session_row = ?1", [row.row_id])
             .context("Failed to remove cached records")?;
         transaction
-            .execute("DELETE FROM sessions WHERE id = ?1", [row_id])
+            .execute("DELETE FROM sessions WHERE id = ?1", [row.row_id])
             .context("Failed to remove cached session")?;
     }
     transaction
@@ -1326,6 +1422,23 @@ pub fn sync_status(
     }
     cache_cloud_hashes(conn, &cache_updates);
 
+    let mut logical_bytes = 0u64;
+    let mut unique = HashMap::<(&str, &str, &str), u64>::new();
+    for entry in &manifest.sessions {
+        for chunk in &entry.chunks {
+            logical_bytes = logical_bytes.saturating_add(chunk.bytes);
+            unique.insert(
+                (
+                    entry.provider.as_str(),
+                    entry.session_id.as_str(),
+                    chunk.hash.as_str(),
+                ),
+                chunk.bytes,
+            );
+        }
+    }
+    let stored_bytes = unique.values().copied().sum();
+
     Ok(SyncStatus {
         generation: manifest.generation,
         created_at: manifest.created_at,
@@ -1334,6 +1447,9 @@ pub fn sync_status(
         remote_sessions: manifest.sessions.len(),
         missing,
         changed,
+        logical_bytes,
+        stored_bytes,
+        unique_chunks: unique.len(),
     })
 }
 
@@ -1522,7 +1638,7 @@ fn upload_chunks(
         .map(|count| count.get())
         .unwrap_or(1)
         .clamp(1, 4);
-    let pieces = jsonl.chunks(DEFAULT_CHUNK_BYTES).collect::<Vec<_>>();
+    let pieces = split_chunks(jsonl);
     let mut chunks = Vec::with_capacity(pieces.len());
     for batch in pieces.chunks(workers) {
         let prepared = std::thread::scope(|threads| {
@@ -1949,6 +2065,22 @@ mod tests {
             b"payload"
         );
         assert!(decrypt(&envelope, &key, "other").is_err());
+    }
+
+    #[test]
+    fn content_defined_chunks_cover_bytes_and_stay_bounded() {
+        let data = (0..(3 * 1024 * 1024u32))
+            .map(|index| (index.wrapping_mul(31) % 251) as u8)
+            .collect::<Vec<_>>();
+        let pieces = split_chunks(&data);
+        assert!(!pieces.is_empty());
+        assert_eq!(
+            pieces.iter().map(|piece| piece.len()).sum::<usize>(),
+            data.len()
+        );
+        assert!(pieces
+            .iter()
+            .all(|piece| !piece.is_empty() && piece.len() <= CHUNK_MAX_BYTES));
     }
 
     #[test]
@@ -2929,5 +3061,73 @@ mod tests {
             "cap-ambiguous",
         )
         .is_err());
+    }
+
+    #[test]
+    fn offload_keeps_cloud_copy_and_restore_rehydrates_one_session() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        for session_id in ["keep", "offload"] {
+            let records = vec![terminal_record(
+                session_id,
+                1,
+                session_id,
+                "offload lifecycle payload",
+            )];
+            store::upsert_session(
+                &conn,
+                &SessionUpsert {
+                    provider: "terminal",
+                    session_id,
+                    source_path: Path::new(&format!("memory://{session_id}")),
+                    cwd: None,
+                    workspace_key: "",
+                    title: None,
+                    stamp: (0, 0, 0),
+                    fingerprint: 0,
+                    records: &records,
+                    usage_events: &[],
+                },
+            )
+            .expect("insert session");
+        }
+        conn.execute(
+            "INSERT INTO record_embeddings (record_ref, content_hash, vector)
+             VALUES ('terminal/offload/1', 'hash', X'00')",
+            [],
+        )
+        .expect("seed embedding");
+        let backend = MemoryBackend::new();
+        let library_key = [51_u8; 32];
+        sync_push(&conn, &backend, &library_key, "device").expect("push");
+
+        let offloaded =
+            store::offload_session(&conn, "terminal", "offload").expect("offload local row");
+        assert_eq!(offloaded.session_id, "offload");
+        assert!(store::session_row_by_key(&conn, "terminal", "offload")
+            .expect("read row")
+            .is_none());
+        assert!(store::is_offloaded(&conn, "terminal", "offload").expect("tombstone"));
+        let embeddings: i64 = conn
+            .query_row("SELECT COUNT(*) FROM record_embeddings", [], |row| {
+                row.get(0)
+            })
+            .expect("count embeddings");
+        assert_eq!(embeddings, 0, "offload removes derived vectors");
+
+        let pulled = sync_pull(&conn, &backend, &library_key).expect("pull");
+        assert_eq!(pulled.sessions_added, 0, "tombstone blocks automatic pull");
+        assert!(store::session_row_by_key(&conn, "terminal", "offload")
+            .expect("read row")
+            .is_none());
+
+        let restored = sync_pull_session(&conn, &backend, &library_key, "terminal", "offload")
+            .expect("restore one session");
+        assert_eq!(restored.sessions_added, 1);
+        store::clear_offloaded(&conn, "terminal", "offload").expect("clear tombstone");
+        assert!(store::session_row_by_key(&conn, "terminal", "offload")
+            .expect("read row")
+            .is_some());
+        assert!(!store::is_offloaded(&conn, "terminal", "offload").expect("tombstone"));
     }
 }

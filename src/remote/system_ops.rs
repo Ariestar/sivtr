@@ -11,6 +11,7 @@ use sivtr_core::agents::{
 use sivtr_core::archive::store::{self, BlobMode, SessionUpsert};
 use sivtr_core::archive::sync::ensure_fresh_with_conn;
 use sivtr_core::cache;
+use sivtr_core::cloud;
 use sivtr_core::record::WorkRecord;
 use zip::ZipArchive;
 
@@ -32,6 +33,29 @@ pub fn session_list(starred: bool) -> Result<Value> {
         }
     }
     Ok(serde_json::to_value(sessions)?)
+}
+
+pub fn session_offload(provider: &str, session_id: &str) -> Result<Value> {
+    let conn = sivtr_core::archive::open()?;
+    let offloaded = store::offload_session(&conn, provider, session_id)?;
+    Ok(serde_json::json!({ "offloaded": offloaded }))
+}
+
+pub fn session_restore(provider: &str, session_id: &str) -> Result<Value> {
+    let settings =
+        cloud::load_settings()?.context("cloud sync is not initialized; run `sivtr sync init`")?;
+    let backend = crate::commands::system::cloud::backend_for_settings(&settings)?;
+    let key = cloud::load_library_key(&settings.key_file)?;
+    let conn = sivtr_core::archive::open()?;
+    let report = cloud::sync_pull_session(&conn, backend.as_ref(), &key, provider, session_id)?;
+    let cleared = store::clear_offloaded(&conn, provider, session_id)?;
+    Ok(serde_json::json!({
+        "provider": provider,
+        "session_id": session_id,
+        "restored": report.sessions_added,
+        "unchanged": report.sessions_unchanged,
+        "tombstone_cleared": cleared,
+    }))
 }
 
 pub fn quality_secrets() -> Result<Value> {

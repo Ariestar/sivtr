@@ -297,6 +297,8 @@ export default function CloudPage() {
             <div className="border-t border-rule"><Detail Icon={KeyRound} label="Device" value={cloud.deviceId ?? "—"} /></div>
             <div className="border-t border-rule"><Detail Icon={CalendarClock} label="Created" value={dateLabel(cloud.createdAt)} /></div>
             <div className="border-t border-rule"><Detail Icon={ShieldCheck} label="Cipher" value="AES-256-GCM" /></div>
+            <div className="border-t border-rule"><Detail Icon={HardDrive} label="Content" value={formatBytes(cloud.logicalBytes ?? 0)} /></div>
+            <div className="border-t border-rule"><Detail Icon={CloudDownload} label="Chunks" value={`${formatBytes(cloud.storedBytes ?? 0)} in ${cloud.uniqueChunks ?? 0} chunks`} /></div>
           </section>
         </div>
       )}

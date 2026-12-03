@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { cliBinary } from "./sivtr-cli";
 
 const execFileAsync = promisify(execFile);
-const PROTOCOL_VERSION = 4;
+const PROTOCOL_VERSION = 5;
 const CALL_TIMEOUT_MS = 30_000;
 
 type DaemonInfo = {
