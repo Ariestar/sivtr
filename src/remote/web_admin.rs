@@ -81,12 +81,26 @@ pub fn config_read() -> Result<Value> {
 }
 
 pub fn config_create(text: &str) -> Result<Value> {
+    use std::io::Write;
     let path = config_path();
-    if path.exists() {
-        return Ok(json!({ "created": false }));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
-    config_write(text)?;
-    Ok(json!({ "created": true }))
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut file) => {
+            file.write_all(text.as_bytes())
+                .with_context(|| format!("Failed to write {}", path.display()))?;
+            Ok(json!({ "created": true }))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(json!({ "created": false }))
+        }
+        Err(error) => Err(error).with_context(|| format!("Failed to create {}", path.display())),
+    }
 }
 
 pub fn config_write(text: &str) -> Result<Value> {

@@ -246,7 +246,7 @@ fn absolute_cli_path(path: &PathBuf) -> Result<String> {
 
 fn sync_now(args: &SyncRemoteArgs) -> Result<()> {
     let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCloudSync {
-        remote: args.remote.clone(),
+        remote: args.remote.as_deref().map(normalize_remote).transpose()?,
         key_file: args.key_file.as_ref().map(absolute_cli_path).transpose()?,
         prune: args.prune,
     })?;
@@ -309,7 +309,7 @@ pub(crate) fn web_sync_now(
 
 fn sync_status(args: &SyncRemoteArgs) -> Result<()> {
     let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCloudStatus {
-        remote: args.remote.clone(),
+        remote: args.remote.as_deref().map(normalize_remote).transpose()?,
         key_file: args.key_file.as_ref().map(absolute_cli_path).transpose()?,
     })?;
     if value.is_null() {
@@ -343,7 +343,7 @@ fn sync_status(args: &SyncRemoteArgs) -> Result<()> {
 
 fn sync_gc(args: &SyncGcArgs) -> Result<()> {
     let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCloudGc {
-        remote: args.remote.clone(),
+        remote: args.remote.as_deref().map(normalize_remote).transpose()?,
         key_file: args.key_file.as_ref().map(absolute_cli_path).transpose()?,
         grace_hours: args.grace_hours,
         dry_run: args.dry_run,
@@ -420,7 +420,7 @@ pub(crate) fn web_share_register(
 
 fn share_register(args: &ShareRegisterArgs) -> Result<()> {
     let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebShareRegister {
-        remote: args.remote.clone(),
+        remote: args.remote.as_deref().map(normalize_remote).transpose()?,
         device: args.device.clone(),
         key_file: args.key_file.as_ref().map(absolute_cli_path).transpose()?,
     })?;
@@ -506,7 +506,7 @@ pub(crate) fn web_share_attach(
 
 fn share_attach(args: &ShareAttachArgs) -> Result<()> {
     let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebShareAttach {
-        remote: args.remote.clone(),
+        remote: args.remote.as_deref().map(normalize_remote).transpose()?,
         capability_id: args.capability_id.clone(),
         key_file: args.key_file.as_ref().map(absolute_cli_path).transpose()?,
     })?;
@@ -534,7 +534,7 @@ fn share_revoke(args: &ShareRevokeArgs) -> Result<()> {
     let value =
         crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCapabilityRevoke {
             id: args.capability_id.clone(),
-            remote: args.remote.clone(),
+            remote: args.remote.as_deref().map(normalize_remote).transpose()?,
         })?;
     if args.json {
         print_json(&value)
