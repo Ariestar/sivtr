@@ -71,6 +71,30 @@ pub fn call_with_read_timeout(
     read_timeout: Duration,
 ) -> Result<LocalResponse> {
     let info = read_daemon_info()?;
+    exchange(&info, request, PROTOCOL_VERSION, read_timeout)
+}
+
+/// Ask an older daemon to stop using the protocol it still speaks.
+pub fn shutdown_legacy(protocol_version: u32) -> Result<()> {
+    let info = read_daemon_info()?;
+    match exchange(
+        &info,
+        LocalRequest::Shutdown,
+        protocol_version,
+        DEFAULT_READ_TIMEOUT,
+    )? {
+        LocalResponse::Ok => Ok(()),
+        LocalResponse::Error { message } => bail!(message),
+        response => bail!("Unexpected daemon response: {response:?}"),
+    }
+}
+
+fn exchange(
+    info: &DaemonInfo,
+    request: LocalRequest,
+    protocol_version: u32,
+    read_timeout: Duration,
+) -> Result<LocalResponse> {
     let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info.port);
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))
         .with_context(|| "sivtr daemon is not responding; run `sivtr serve restart`")?;
@@ -78,7 +102,7 @@ pub fn call_with_read_timeout(
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let envelope = LocalEnvelope {
         token: info.token.clone(),
-        protocol_version: PROTOCOL_VERSION,
+        protocol_version,
         request,
     };
     serde_json::to_writer(&mut stream, &envelope)?;

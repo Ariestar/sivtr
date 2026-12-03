@@ -24,6 +24,7 @@ use super::protocol::{
     PROTOCOL_VERSION, REMOTE_ALPN,
 };
 use super::state::{MountInfo, StateStore};
+use super::web_data;
 
 pub fn run() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -70,6 +71,7 @@ async fn run_async() -> Result<()> {
         node_id: identity.id(),
         endpoint: endpoint.addr(),
         started_at: started_at.clone(),
+        protocol_version: PROTOCOL_VERSION,
     };
     ipc::write_daemon_info(&info)?;
     let _guard = DaemonInfoGuard;
@@ -184,6 +186,16 @@ async fn handle_local(
     Ok(())
 }
 
+async fn blocking<T, F>(operation: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(operation)
+        .await
+        .context("Local data task failed")?
+}
+
 async fn process_local(
     context: &Arc<DaemonContext>,
     request: LocalRequest,
@@ -199,6 +211,19 @@ async fn process_local(
             protocol_version: PROTOCOL_VERSION,
         }),
         LocalRequest::Shutdown => return Ok((LocalResponse::Ok, true)),
+        LocalRequest::WebStats => LocalResponse::WebStats(blocking(web_data::stats).await?),
+        LocalRequest::WebSessions => {
+            LocalResponse::WebSessions(blocking(web_data::sessions).await?)
+        }
+        LocalRequest::WebSessionRecords {
+            provider,
+            session_id,
+            offset,
+            limit,
+        } => LocalResponse::WebSessionRecords(
+            blocking(move || web_data::session_records(&provider, &session_id, offset, limit))
+                .await?,
+        ),
         LocalRequest::ShareAdd {
             workspace_key,
             root,

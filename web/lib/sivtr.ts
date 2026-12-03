@@ -1,15 +1,11 @@
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
 import { readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
-import { DatabaseSync } from "node:sqlite";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { promisify } from "node:util";
+import { join } from "node:path";
 import { decode } from "@msgpack/msgpack";
+import { daemonRequest } from "./daemon";
+import { parseJson, runSivtr } from "./sivtr-cli";
 import type { Capability, CloudEnrichment, CloudStatus, ConversationPart, LibraryStats, Session, SessionRecord } from "./types";
-
-const execFileAsync = promisify(execFile);
 
 type RawSession = {
   provider?: string;
@@ -28,34 +24,6 @@ type RawSession = {
   cache_read_tokens?: number;
   models?: string | null;
 };
-
-function cliBinary() {
-  if (process.env.SIVTR_BIN) return process.env.SIVTR_BIN;
-  const root = resolve(process.cwd(), "..");
-  const binary = process.platform === "win32" ? "sivtr.exe" : "sivtr";
-  const local = join(root, "target", "debug", binary);
-  return existsSync(local) ? local : binary;
-}
-
-async function runSivtr(args: string[]) {
-  try {
-    const { stdout } = await execFileAsync(cliBinary(), args, {
-      cwd: resolve(process.cwd(), ".."),
-      maxBuffer: 32 * 1024 * 1024,
-      timeout: 180_000,
-    });
-    return stdout;
-  } catch (error) {
-    const failure = error as Error & { stderr?: string };
-    throw new Error(failure.stderr?.trim() || failure.message);
-  }
-}
-
-function parseJson<T>(text: string): T {
-  const start = text.search(/[{[]/);
-  if (start < 0) throw new Error("sivtr returned no JSON payload");
-  return JSON.parse(text.slice(start)) as T;
-}
 
 function sivtrHome() {
   return process.env.SIVTR_HOME || join(homedir(), ".sivtr");
@@ -174,93 +142,11 @@ export async function getCloudEnrichment(): Promise<CloudEnrichment> {
 }
 
 export async function getLibraryStats(): Promise<LibraryStats> {
-  const dbPath = join(sivtrHome(), "cache", "archive.db");
-  if (!existsSync(dbPath)) {
-    return {
-      activeDays: 0,
-      sessions: 0,
-      records: 0,
-      workspaces: 0,
-      secretFindings: 0,
-      starredSessions: 0,
-      totalDurationMs: 0,
-      providers: [],
-      projects: [],
-      usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, requests: 0, costMicrodollars: 0 },
-    };
-  }
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  try {
-    const summary = db.prepare(`
-      SELECT COUNT(*) AS sessions,
-             COALESCE(SUM(record_count), 0) AS records,
-             COUNT(DISTINCT cwd) AS workspaces,
-             COUNT(DISTINCT provider) AS providers,
-             COUNT(DISTINCT substr(COALESCE(ended_at, started_at), 1, 10)) AS active_days,
-             COALESCE(SUM(CASE WHEN starred = 1 THEN 1 ELSE 0 END), 0) AS starred_sessions,
-             COALESCE(SUM((julianday(COALESCE(ended_at, started_at)) - julianday(started_at)) * 86400000), 0) AS total_duration_ms
-      FROM sessions
-    `).get() as Record<string, number>;
-    const secretFindings = db.prepare("SELECT COUNT(*) AS n FROM secret_findings").get() as { n?: number };
-    const usage = db.prepare(`
-      SELECT COALESCE(SUM(input_tokens), 0) AS input_tokens,
-             COALESCE(SUM(output_tokens), 0) AS output_tokens,
-             COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-             COUNT(*) AS requests
-      FROM usage_events
-    `).get() as Record<string, number>;
-    const providers = db.prepare(`
-      SELECT provider AS key, COUNT(*) AS sessions, COALESCE(SUM(record_count), 0) AS records
-      FROM sessions GROUP BY provider ORDER BY sessions DESC
-    `).all() as Array<{ key: string; sessions: number; records: number }>;
-    const projects = db.prepare(`
-      SELECT COALESCE(NULLIF(project, ''), '—') AS key, COUNT(*) AS sessions, COALESCE(SUM(record_count), 0) AS records
-      FROM sessions GROUP BY project ORDER BY sessions DESC
-    `).all() as Array<{ key: string; sessions: number; records: number }>;
-    return {
-      activeDays: Number(summary.active_days ?? 0),
-      sessions: Number(summary.sessions ?? 0),
-      records: Number(summary.records ?? 0),
-      workspaces: Number(summary.workspaces ?? 0),
-      secretFindings: Number(secretFindings.n ?? 0),
-      starredSessions: Number(summary.starred_sessions ?? 0),
-      totalDurationMs: Number(summary.total_duration_ms ?? 0),
-      providers,
-      projects,
-      usage: {
-        inputTokens: Number(usage.input_tokens ?? 0),
-        outputTokens: Number(usage.output_tokens ?? 0),
-        cacheReadTokens: Number(usage.cache_read_tokens ?? 0),
-        requests: Number(usage.requests ?? 0),
-        costMicrodollars: 0,
-      },
-    };
-  } finally {
-    db.close();
-  }
+  return daemonRequest<LibraryStats>("WebStats");
 }
 
 export async function getSessions(): Promise<Session[]> {
-  const dbPath = join(sivtrHome(), "cache", "archive.db");
-  if (!existsSync(dbPath)) return [];
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  let rows: RawSession[];
-  try {
-    rows = db.prepare(`
-      SELECT s.provider, s.session_id, s.source_path, s.title, s.cwd,
-             s.started_at, s.ended_at, s.record_count, s.project, s.starred, s.size,
-             COALESCE(SUM(u.input_tokens), 0) AS input_tokens,
-             COALESCE(SUM(u.output_tokens), 0) AS output_tokens,
-             COALESCE(SUM(u.cache_read_tokens), 0) AS cache_read_tokens,
-             GROUP_CONCAT(DISTINCT u.model) AS models
-      FROM sessions s
-      LEFT JOIN usage_events u ON u.session_row = s.id
-      GROUP BY s.id
-      ORDER BY COALESCE(s.ended_at, s.started_at, '') DESC
-    `).all() as RawSession[];
-  } finally {
-    db.close();
-  }
+  const rows = await daemonRequest<RawSession[]>("WebSessions");
   return rows.map((row) => {
     const provider = row.provider || "unknown";
     const sessionId = row.session_id || "";
@@ -462,27 +348,16 @@ export async function getSessionRecordPage(
   offset: number,
   limit: number,
 ): Promise<{ total: number; records: SessionRecord[] } | null> {
-  const dbPath = join(sivtrHome(), "cache", "archive.db");
-  if (!existsSync(dbPath)) return null;
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  try {
-    const session = db.prepare("SELECT id FROM sessions WHERE provider = ? AND session_id = ?")
-      .get(provider, sessionId) as { id?: number } | undefined;
-    if (!session?.id) return null;
-    db.exec("BEGIN");
-    const total = Number((db.prepare("SELECT COUNT(*) AS n FROM records WHERE session_row = ?")
-      .get(session.id) as { n: number }).n ?? 0);
-    const rows = db.prepare(`
-      SELECT idx, blob FROM records WHERE session_row = ? ORDER BY idx LIMIT ? OFFSET ?
-    `).all(session.id, limit, offset) as Array<{ idx: number; blob: Uint8Array }>;
-    db.exec("COMMIT");
-    return {
-      total,
-      records: rows.map((row) => decodeSessionRecord(provider, sessionId, row.idx, row.blob)),
-    };
-  } finally {
-    db.close();
-  }
+  const page = await daemonRequest<{ total: number; records: Array<{ idx: number; blob: string }> } | null>({
+    WebSessionRecords: { provider, session_id: sessionId, offset, limit },
+  });
+  if (!page) return null;
+  return {
+    total: page.total,
+    records: page.records.map((row) =>
+      decodeSessionRecord(provider, sessionId, row.idx, new Uint8Array(Buffer.from(row.blob, "base64"))),
+    ),
+  };
 }
 
 export async function getSession(id: string): Promise<Session | null> {

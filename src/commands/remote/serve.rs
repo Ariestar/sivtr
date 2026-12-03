@@ -36,16 +36,34 @@ pub fn ensure_running() -> Result<()> {
 
 /// Start a daemon only after confirming that no active daemon needs its control file.
 fn start(verbose: bool) -> Result<()> {
-    if let Some(daemon) = ipc::status()? {
-        // Restart an older protocol before sending requests it cannot deserialize.
-        if daemon.protocol_version == PROTOCOL_VERSION {
-            if verbose {
-                output::success("sivtr daemon is already running");
-                return status();
+    match ipc::status() {
+        Ok(Some(daemon)) => {
+            // Restart an older protocol before sending requests it cannot deserialize.
+            if daemon.protocol_version == PROTOCOL_VERSION {
+                if verbose {
+                    output::success("sivtr daemon is already running");
+                    return status();
+                }
+                return Ok(());
             }
-            return Ok(());
+            stop()?;
         }
-        stop()?;
+        Ok(None) => {}
+        Err(error) => {
+            let Some(info) = ipc::read_daemon_info().ok() else {
+                return Err(error);
+            };
+            if info.protocol_version == PROTOCOL_VERSION {
+                return Err(error);
+            }
+            let version = if info.protocol_version == 0 {
+                2
+            } else {
+                info.protocol_version
+            };
+            ipc::shutdown_legacy(version)?;
+            wait_for_stop()?;
+        }
     }
     // The child writes daemon.json atomically; deleting it here races a concurrent start.
     let log_path = ipc::daemon_log_path();
@@ -110,6 +128,10 @@ fn stop() -> Result<()> {
         LocalResponse::Ok => {}
         response => bail!("Unexpected daemon response: {response:?}"),
     }
+    wait_for_stop()
+}
+
+fn wait_for_stop() -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if !ipc::daemon_lock_held()? {
