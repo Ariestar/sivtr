@@ -42,6 +42,12 @@ function titleFor(pathname: string) {
   return "Catalog";
 }
 
+function isActive(pathname: string, href: string) {
+  if (href === "/") return pathname === "/";
+  if (href === "/library") return pathname.startsWith("/library") || pathname.startsWith("/sessions");
+  return pathname.startsWith(href);
+}
+
 export function AppShell({
   children,
   initialCollapsed = false,
@@ -109,7 +115,7 @@ export function AppShell({
             </button>
           )}
           {nav.map((item) => {
-            const active = item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
+            const active = isActive(pathname, item.href);
             const Icon = item.icon;
             return (
               <Tooltip key={item.href}>
@@ -184,7 +190,7 @@ export function AppShell({
               <RefreshCw className={cn("h-3 w-3", sync.isPending && "animate-spin")} />
             </IconButton>
             {nav.map((item) => {
-              const active = item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
+              const active = isActive(pathname, item.href);
               const Icon = item.icon;
               return (
                 <Tooltip key={item.href}>

@@ -58,14 +58,14 @@ function Detail({ Icon, label, value }: { Icon: typeof Cloud; label: string; val
   return (
     <div className="grid grid-cols-[24px_88px_minmax(0,1fr)] items-start gap-2 px-3 py-2.5">
       <Icon className="mt-0.5 h-3.5 w-3.5 text-muted" aria-hidden="true" />
-      <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">{label}</span>
+      <span className="text-[10px] text-muted">{label}</span>
       <span className="break-all font-mono text-[10px] text-ink">{value}</span>
     </div>
   );
 }
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
-  return <label className="grid grid-cols-[120px_minmax(0,1fr)] items-center gap-2 px-3 py-2"><span className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">{label}</span>{children}</label>;
+  return <label className="grid grid-cols-[120px_minmax(0,1fr)] items-center gap-2 px-3 py-2"><span className="text-[10px] text-muted">{label}</span>{children}</label>;
 }
 
 export default function SettingsPage() {
@@ -122,11 +122,11 @@ export default function SettingsPage() {
   });
   const status = cloud.data?.cloudStatus ?? null;
   const remote = status?.remote ?? "";
-  const s3Remote = remote.startsWith("s3://");
-  const s3Parts = s3Remote ? remote.slice(5).split("/") : [];
+  const isS3 = remote.startsWith("s3://");
+  const s3Parts = isS3 ? remote.slice(5).split("/") : [];
   const bucket = s3Parts[0] ?? "";
   const prefix = s3Parts.slice(1).join("/");
-  const credentialSource = s3Remote
+  const credentialSource = isS3
     ? effectiveProfile
       ? effectiveCredentials.isLoading ? "checking…" : effectiveCredentials.data?.configured ? "OS keychain" : "profile missing"
       : system.data?.s3.hasAccessKey && system.data?.s3.hasSecretKey ? "environment" : "not configured"
@@ -211,15 +211,28 @@ export default function SettingsPage() {
 
   return (
     <div className="max-w-4xl space-y-3">
+      <nav aria-label="Settings sections" className="scroll-pane flex gap-1 overflow-x-auto border border-rule bg-card p-1">
+        {[
+          { href: "#settings-cloud", label: "Cloud" },
+          { href: "#settings-storage", label: "Storage" },
+          { href: "#settings-credentials", label: "Credentials" },
+          { href: "#settings-capture", label: "Capture" },
+          { href: "#settings-editor", label: "Editor" },
+          { href: "#settings-mcp", label: "MCP" },
+          { href: "#settings-diagnostics", label: "Diagnostics" },
+        ].map((item) => (
+          <a key={item.href} href={item.href} className="shrink-0 rounded-sm px-2 py-1 text-[10px] text-muted hover:bg-surface hover:text-ink">{item.label}</a>
+        ))}
+      </nav>
       <div className="flex items-center justify-between">
-        <span className="font-mono text-[10px] text-muted">{configQuery.isError && !configQuery.data ? "Configuration could not load" : configQuery.isLoading ? "Loading configuration…" : dirty ? "Unsaved changes" : "Configuration loaded"}</span>
+        <span className="text-[10px] text-muted">{configQuery.isError && !configQuery.data ? "Configuration could not load" : configQuery.isLoading ? "Loading configuration…" : dirty ? "Unsaved changes" : "Configuration loaded"}</span>
         <div className="flex items-center gap-2">
           {configQuery.isError && !configQuery.data ? <Button size="sm" variant="outline" onClick={() => void configQuery.refetch()}>Retry</Button> : null}
           <Button size="sm" variant="primary" disabled={!dirty || save.isPending} onClick={() => save.mutate(form)}>{save.isPending ? "Saving…" : "Save settings"}</Button>
         </div>
       </div>
 
-      <section className="border border-rule bg-card">
+      <section id="settings-cloud" className="scroll-mt-4 border border-rule bg-card">
         <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><Cloud className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Cloud</h2></div>
         <div className="divide-y divide-rule">
           <Detail Icon={Cloud} label="Remote" value={cloud.isLoading ? "checking…" : cloud.isError ? "unavailable" : status?.remote ?? "not configured"} />
@@ -233,55 +246,57 @@ export default function SettingsPage() {
         </div>
       </section>
 
-      <section className="border border-rule bg-card">
+      <section id="settings-storage" className="scroll-mt-4 border border-rule bg-card">
         <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><Cloud className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Storage backend</h2></div>
         <div className="divide-y divide-rule">
-          <Detail Icon={Cloud} label="Backend" value={s3Remote ? "S3-compatible" : remote ? "Local folder" : "not configured"} />
-          <Detail Icon={Layers3} label="Bucket" value={s3Remote ? bucket : "—"} />
-          <Detail Icon={FolderGit2} label="Prefix" value={s3Remote ? (prefix || "—") : "—"} />
-          <Detail Icon={Cloud} label="Region" value={s3Remote ? (system.data?.s3.region ?? "auto") : "not required"} />
-          <Detail Icon={Cloud} label="Endpoint" value={s3Remote ? (system.data?.s3.endpoint ?? "AWS default") : "not required"} />
+          <Detail Icon={Cloud} label="Backend" value={isS3 ? "S3-compatible" : remote ? "Local folder" : "not configured"} />
+          <Detail Icon={Layers3} label="Bucket" value={isS3 ? bucket : "—"} />
+          <Detail Icon={FolderGit2} label="Prefix" value={isS3 ? (prefix || "—") : "—"} />
+          <Detail Icon={Cloud} label="Region" value={isS3 ? (system.data?.s3.region ?? "auto") : "not required"} />
+          <Detail Icon={Cloud} label="Endpoint" value={isS3 ? (system.data?.s3.endpoint ?? "AWS default") : "not required"} />
           <Detail Icon={KeyRound} label="Credentials" value={credentialSource} />
         </div>
-        {s3Remote ? <p className="border-t border-rule px-3 py-2 font-mono text-[10px] text-muted">Credentials are read from the OS keychain or the server environment. Secrets are never returned to this page.</p> : null}
+        {isS3 ? <p className="border-t border-rule px-3 py-2 text-[10px] text-muted">Credentials are read from the OS keychain or the server environment. Secrets are never returned to this page.</p> : null}
       </section>
 
-      <section className="border border-rule bg-card">
+      <section id="settings-credentials" className="scroll-mt-4 border border-rule bg-card">
         <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><KeyRound className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">S3 credentials</h2></div>
-        <Field label="Profile"><Input value={credentialForm.profile} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, profile: event.target.value })} className="h-8 w-40 text-xs" /></Field>
-        <Field label="Access key"><Input value={credentialForm.accessKeyId} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, accessKeyId: event.target.value })} autoComplete="off" className="h-8 text-xs" /></Field>
-        <Field label="Secret key"><Input type="password" value={credentialForm.secretAccessKey} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, secretAccessKey: event.target.value })} autoComplete="new-password" className="h-8 text-xs" /></Field>
-        <Field label="Session token"><Input value={credentialForm.sessionToken} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, sessionToken: event.target.value })} autoComplete="off" placeholder="optional" className="h-8 text-xs" /></Field>
-        <div className="flex items-center gap-2 border-t border-rule p-3">
-          <Button size="sm" variant="outline" disabled={saveCredentials.isPending || !credentialForm.accessKeyId.trim() || !credentialForm.secretAccessKey.trim()} onClick={() => saveCredentials.mutate(credentialForm)}>{saveCredentials.isPending ? "Saving…" : "Save credentials"}</Button>
-          <Button size="sm" variant="outline" disabled={deleteCredentials.isPending || !credentials.data?.configured} onClick={() => deleteCredentials.mutate()}><Trash2 className="h-3.5 w-3.5" /> Remove</Button>
-          <span className="font-mono text-[10px] text-muted">{credentials.data?.configured ? "configured in OS keychain" : "not configured"}</span>
-        </div>
+        <form onSubmit={(event) => event.preventDefault()}>
+          <Field label="Profile"><Input name="profile" value={credentialForm.profile} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, profile: event.target.value })} className="h-8 w-40 text-xs" /></Field>
+          <Field label="Access key"><Input name="accessKeyId" value={credentialForm.accessKeyId} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, accessKeyId: event.target.value })} autoComplete="off" className="h-8 text-xs" /></Field>
+          <Field label="Secret key"><Input name="secretAccessKey" type="password" value={credentialForm.secretAccessKey} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, secretAccessKey: event.target.value })} autoComplete="new-password" className="h-8 text-xs" /></Field>
+          <Field label="Session token"><Input name="sessionToken" value={credentialForm.sessionToken} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, sessionToken: event.target.value })} autoComplete="off" placeholder="optional" className="h-8 text-xs" /></Field>
+          <div className="flex items-center gap-2 border-t border-rule p-3">
+            <Button type="button" size="sm" variant="outline" disabled={saveCredentials.isPending || !credentialForm.accessKeyId.trim() || !credentialForm.secretAccessKey.trim()} onClick={() => saveCredentials.mutate(credentialForm)}>{saveCredentials.isPending ? "Saving…" : "Save credentials"}</Button>
+            <Button type="button" size="sm" variant="outline" disabled={deleteCredentials.isPending || !credentials.data?.configured} onClick={() => deleteCredentials.mutate()}><Trash2 className="h-3.5 w-3.5" /> Remove</Button>
+            <span className="font-mono text-[10px] text-muted">{credentials.data?.configured ? "configured in OS keychain" : "not configured"}</span>
+          </div>
+        </form>
       </section>
 
-      <section className="border border-rule bg-card">
+      <section id="settings-capture" className="scroll-mt-4 border border-rule bg-card">
         <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><Layers3 className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Capture & sync</h2></div>
-        <Field label="Capture"><input type="checkbox" checked={form.ptyProxy.enabled} onChange={(event) => update("ptyProxy", { enabled: event.target.checked })} className="h-4 w-4 accent-current" /></Field>
-        <Field label="Max age"><Input type="number" min={0} value={form.sync.maxAgeSecs} onChange={(event) => update("sync", { maxAgeSecs: numberFromInput(event.target.value, defaults.sync.maxAgeSecs) })} className="h-8 w-28" /></Field>
+        <Field label="Capture"><input type="checkbox" name="capture" checked={form.ptyProxy.enabled} onChange={(event) => update("ptyProxy", { enabled: event.target.checked })} className="h-4 w-4 accent-current" /></Field>
+        <Field label="Max age"><Input name="maxAgeSecs" type="number" min={0} value={form.sync.maxAgeSecs} onChange={(event) => update("sync", { maxAgeSecs: numberFromInput(event.target.value, defaults.sync.maxAgeSecs) })} className="h-8 w-28" /></Field>
       </section>
 
-      <section className="border border-rule bg-card">
+      <section id="settings-editor" className="scroll-mt-4 border border-rule bg-card">
         <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><HardDrive className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Editor & hotkey</h2></div>
-        <Field label="Editor"><Input value={form.editor.command} onChange={(event) => update("editor", { command: event.target.value })} placeholder="auto-detect" className="h-8 text-xs" /></Field>
-        <Field label="Hotkey"><Input value={form.hotkey.chord} onChange={(event) => update("hotkey", { chord: event.target.value })} className="h-8 w-48 text-xs" /></Field>
-        <Field label="TUI theme"><select value={form.theme.mode} onChange={(event) => update("theme", { mode: event.target.value as AppConfig["theme"]["mode"] })} className="h-8 w-32 rounded-md border border-rule bg-card px-2 font-mono text-xs"><option value="auto">auto</option><option value="dark">dark</option><option value="light">light</option></select></Field>
+        <Field label="Editor"><Input name="editor" value={form.editor.command} onChange={(event) => update("editor", { command: event.target.value })} placeholder="auto-detect" className="h-8 text-xs" /></Field>
+        <Field label="Hotkey"><Input name="hotkey" value={form.hotkey.chord} onChange={(event) => update("hotkey", { chord: event.target.value })} className="h-8 w-48 text-xs" /></Field>
+        <Field label="TUI theme"><select name="themeMode" value={form.theme.mode} onChange={(event) => update("theme", { mode: event.target.value as AppConfig["theme"]["mode"] })} className="h-8 w-32 rounded-md border border-rule bg-paper px-2 text-xs"><option value="auto">auto</option><option value="dark">dark</option><option value="light">light</option></select></Field>
       </section>
 
-      <section className="border border-rule bg-card">
+      <section id="settings-mcp" className="scroll-mt-4 border border-rule bg-card">
         <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><KeyRound className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">MCP & embedding</h2></div>
-        <Field label="MCP idle"><Input type="number" min={0} value={form.mcp.idleExitSecs} onChange={(event) => update("mcp", { idleExitSecs: numberFromInput(event.target.value, defaults.mcp.idleExitSecs) })} className="h-8 w-28" /></Field>
-        <Field label="Endpoint"><Input value={form.embedding.endpoint} onChange={(event) => update("embedding", { ...form.embedding, endpoint: event.target.value })} placeholder="OpenAI-compatible /embeddings endpoint" className="h-8 text-xs" /></Field>
-        <Field label="Model"><Input value={form.embedding.model} onChange={(event) => update("embedding", { ...form.embedding, model: event.target.value })} className="h-8 text-xs" /></Field>
-        <Field label="Key env"><Input value={form.embedding.apiKeyEnv} onChange={(event) => update("embedding", { ...form.embedding, apiKeyEnv: event.target.value })} className="h-8 text-xs" /></Field>
-        <Field label="Batch"><Input type="number" min={1} value={form.embedding.batchSize} onChange={(event) => update("embedding", { ...form.embedding, batchSize: numberFromInput(event.target.value, defaults.embedding.batchSize, 1) })} className="h-8 w-28" /></Field>
+        <Field label="MCP idle"><Input name="mcpIdleSecs" type="number" min={0} value={form.mcp.idleExitSecs} onChange={(event) => update("mcp", { idleExitSecs: numberFromInput(event.target.value, defaults.mcp.idleExitSecs) })} className="h-8 w-28" /></Field>
+        <Field label="Endpoint"><Input name="embeddingEndpoint" value={form.embedding.endpoint} onChange={(event) => update("embedding", { ...form.embedding, endpoint: event.target.value })} placeholder="OpenAI-compatible /embeddings endpoint" className="h-8 text-xs" /></Field>
+        <Field label="Model"><Input name="embeddingModel" value={form.embedding.model} onChange={(event) => update("embedding", { ...form.embedding, model: event.target.value })} className="h-8 text-xs" /></Field>
+        <Field label="Key env"><Input name="embeddingKeyEnv" value={form.embedding.apiKeyEnv} onChange={(event) => update("embedding", { ...form.embedding, apiKeyEnv: event.target.value })} className="h-8 text-xs" /></Field>
+        <Field label="Batch"><Input name="embeddingBatchSize" type="number" min={1} value={form.embedding.batchSize} onChange={(event) => update("embedding", { ...form.embedding, batchSize: numberFromInput(event.target.value, defaults.embedding.batchSize, 1) })} className="h-8 w-28" /></Field>
       </section>
 
-      <section className="border border-rule bg-card">
+      <section id="settings-diagnostics" className="scroll-mt-4 border border-rule bg-card">
         <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><Database className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Storage & diagnostics</h2></div>
         {system.isLoading ? <div className="space-y-2 p-3"><Skeleton className="h-3 w-full" /><Skeleton className="h-3 w-full" /></div> : (
           <div className="divide-y divide-rule">

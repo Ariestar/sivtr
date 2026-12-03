@@ -39,6 +39,26 @@ export function tokenLabel(total: number) {
   return total > 0 ? compactNumber.format(total) : "—";
 }
 
+export function durationLabel(value: string) {
+  const hoursMinutes = /^(\d+)h(\d+)m$/.exec(value);
+  if (hoursMinutes) {
+    const hours = Number(hoursMinutes[1]);
+    return hours >= 24 ? `${Math.floor(hours / 24)}d ${hours % 24}h` : `${hours}h ${hoursMinutes[2]}m`;
+  }
+  const hoursOnly = /^(\d+)h$/.exec(value);
+  if (hoursOnly) {
+    const hours = Number(hoursOnly[1]);
+    return hours >= 24 ? `${Math.floor(hours / 24)}d ${hours % 24}h` : value;
+  }
+  return value;
+}
+
+export function sessionTime(value: string | null) {
+  if (!value) return 0;
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? 0 : parsed.getTime();
+}
+
 export function formatBytes(bytes: number) {
   const units = ["B", "KB", "MB", "GB"];
   let value = bytes;

@@ -16,6 +16,7 @@
   --warn: 24 24 27;
   --danger: 185 28 28;
   --rule: 229 229 229;
+  --rail-focus: 255 255 255;
 }
 
 .dark {
@@ -39,7 +40,8 @@ body,
 #__next {
   height: 100%;
   min-height: 100%;
-  overflow: hidden;
+  overflow-x: clip;
+  overflow-y: hidden;
   background: rgb(var(--paper));
   color: rgb(var(--ink));
 }
@@ -64,7 +66,7 @@ textarea {
 }
 
 .bg-rail :focus-visible {
-  outline-color: rgb(255 255 255 / 0.9);
+  outline-color: rgb(var(--rail-focus) / 0.9);
 }
 
 * {
@@ -133,6 +135,11 @@ textarea {
 button:not(:disabled),
 [role="button"]:not([aria-disabled="true"]) {
   cursor: pointer;
+}
+
+button:not(:disabled):active,
+[role="button"]:not([aria-disabled="true"]):active {
+  transform: translateY(1px);
 }
 
 @media (prefers-reduced-motion: reduce) {

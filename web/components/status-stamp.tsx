@@ -12,7 +12,7 @@ const map: Record<SessionState, { label: string; short: string; description: str
 export function StatusStamp({ state }: { state: SessionState }) {
   const { label, short, description, Icon, className } = map[state];
   return (
-    <span title={description} className={`inline-flex shrink-0 items-center gap-1 rounded-sm border px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-[0.08em] ${className}`}>
+    <span title={description} className={`inline-flex shrink-0 items-center gap-1 rounded-sm border px-1.5 py-0.5 font-mono text-[10px] ${className}`}>
       <Icon className="h-3 w-3" aria-hidden="true" />
       <span className="hidden sm:inline" aria-hidden="true">{label}</span>
       <span className="sm:hidden" aria-hidden="true">{short}</span>
