@@ -3,7 +3,7 @@ import Link from "next/link";
 import { Activity, ArrowUpRight, Bot, CalendarClock, Database, FileStack, FolderGit2, ShieldAlert, Timer } from "lucide-react";
 import { OverviewSessions } from "@/components/overview-sessions";
 import { SyncPanel, SyncPanelFallback } from "@/components/sync-panel";
-import { getLibraryStats, getSessions } from "@/lib/sivtr";
+import { getCloudEnrichment, getLibraryStats, getSessions } from "@/lib/sivtr";
 import { workspaceLabel } from "@/lib/utils";
 
 export const dynamic = "force-dynamic";
@@ -18,7 +18,7 @@ function formatDuration(ms: number) {
 }
 
 export default async function HomePage() {
-  const [sessions, stats] = await Promise.all([getSessions(), getLibraryStats()]);
+  const [sessions, stats, cloud] = await Promise.all([getSessions(), getLibraryStats(), getCloudEnrichment()]);
   const workspaces = Object.entries(
     sessions.reduce<Record<string, { sessions: number; records: number }>>((acc, session) => {
       const key = session.workspace || "—";
@@ -42,9 +42,9 @@ export default async function HomePage() {
     <div className="space-y-3">
       <section className="grid grid-cols-2 border border-rule bg-card sm:grid-cols-4">
         {metrics.map(({ Icon, label, value }, index) => (
-          <div key={label} className={`flex min-w-0 items-center gap-2 px-3 py-2.5 ${index > 0 ? "border-l border-rule" : ""}`}>
+          <div key={label} className={`flex min-w-0 items-center gap-2 px-3 py-2.5 ${index % 2 !== 0 ? "border-l border-rule" : ""} ${index % 4 !== 0 ? "sm:border-l sm:border-rule" : ""} ${index >= 2 ? "border-t border-rule sm:border-t-0" : ""} ${index >= 4 ? "sm:border-t sm:border-rule" : ""}`}>
             <Icon className="h-3.5 w-3.5 shrink-0 text-muted" />
-            <div className="min-w-0"><div className="truncate font-mono text-xs tabular text-ink">{value}</div><div className="truncate font-mono text-[9px] text-muted">{label}</div></div>
+            <div className="min-w-0"><div className="truncate font-mono text-xs tabular text-ink">{value}</div><div className="truncate font-mono text-[10px] text-muted">{label}</div></div>
           </div>
         ))}
       </section>
@@ -88,7 +88,7 @@ export default async function HomePage() {
           <div className="flex items-center gap-2"><Database className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Recent sessions</h2></div>
           <Link href="/library" className="flex items-center gap-1 font-mono text-[10px] text-muted hover:text-ink">Open library <ArrowUpRight className="h-3 w-3" /></Link>
         </div>
-        <OverviewSessions sessions={sessions.slice(0, 7)} />
+        <OverviewSessions sessions={sessions.slice(0, 7)} initialCloud={cloud} />
       </section>
 
     </div>

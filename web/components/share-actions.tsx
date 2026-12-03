@@ -63,7 +63,7 @@ export function ShareActions({ session }: { session: Session }) {
   return (
     <div>
       <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 font-mono text-[9px] uppercase tracking-[0.08em] text-muted"><KeyRound className="h-3 w-3" /> access</div>
+        <div className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-muted"><KeyRound className="h-3 w-3" /> access</div>
         <Dialog open={open} onOpenChange={(next) => {
           if (!next && create.isPending) return;
           setOpen(next);

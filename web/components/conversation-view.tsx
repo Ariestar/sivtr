@@ -60,10 +60,10 @@ function RecordItem({ record, defaultOpen }: { record: SessionRecord; defaultOpe
     <details className="group border-b border-rule/70 py-2" open={defaultOpen}>
       <summary className="flex cursor-pointer list-none items-start gap-2 text-[11px] [&::-webkit-details-marker]:hidden">
         <ChevronRight className="mt-0.5 h-3 w-3 shrink-0 text-muted transition-transform group-open:rotate-90" />
-        <span className="w-7 shrink-0 font-mono text-[9px] text-muted">#{record.idx + 1}</span>
-        <span className="min-w-0 flex-1"><span className="clamp-2 block font-medium text-ink">{record.title}</span><span className="mt-0.5 block font-mono text-[9px] text-muted">{record.workRef}</span></span>
-        <span className="hidden font-mono text-[9px] text-muted sm:block">{record.at}</span>
-        {record.outcome !== "unknown" ? <span className="flex shrink-0 items-center gap-1 font-mono text-[9px] text-muted"><StatusIcon tone={tone} label={false} />{record.outcome}</span> : null}
+        <span className="w-7 shrink-0 font-mono text-[10px] text-muted">#{record.idx + 1}</span>
+        <span className="min-w-0 flex-1"><span className="clamp-2 block font-medium text-ink">{record.title}</span><span className="mt-0.5 block font-mono text-[10px] text-muted">{record.workRef}</span></span>
+        <span className="hidden font-mono text-[10px] text-muted sm:block">{record.at}</span>
+        {record.outcome !== "unknown" ? <span className="flex shrink-0 items-center gap-1 font-mono text-[10px] text-muted"><StatusIcon tone={tone} label={false} />{record.outcome}</span> : null}
       </summary>
       <div className="ml-5 space-y-1 border-l border-rule pl-3">
         {record.parts.map((part) => <PartCard key={`${record.workRef}-${part.seq}`} part={part} />)}
@@ -77,7 +77,7 @@ function PartCard({ part }: { part: ConversationPart }) {
   const tone = statusTone(part.status, part.exitCode);
   return (
     <details className="group/part border-b border-rule/50 py-1.5">
-      <summary className="flex cursor-pointer list-none flex-wrap items-center gap-2 font-mono text-[9px] text-muted [&::-webkit-details-marker]:hidden">
+      <summary className="flex cursor-pointer list-none flex-wrap items-center gap-2 font-mono text-[10px] text-muted [&::-webkit-details-marker]:hidden">
         <ChevronRight className="h-3 w-3 transition-transform group-open/part:rotate-90" />
         <meta.Icon className={`h-3 w-3 ${meta.className}`} />
         <span className={`uppercase ${meta.className}`}>{meta.label}</span>

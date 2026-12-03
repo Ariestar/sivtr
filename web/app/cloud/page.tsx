@@ -30,7 +30,7 @@ import { fetchJson, formatBytes } from "@/lib/utils";
 import type { CloudStatus, Session } from "@/lib/types";
 
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
-const setupCommand = "sivtr sync init --remote file://D:/sivtr-cloud";
+const setupCommand = "sivtr sync init --remote file:///path/to/sivtr-cloud";
 
 type IssueKind = "changed" | "missing";
 type Issue = { kind: IssueKind; id: string; session?: Session };
@@ -71,7 +71,7 @@ function Detail({ Icon, label, value, action }: {
     <div className="flex min-w-0 items-start gap-2 px-3 py-2.5">
       <Icon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
       <div className="min-w-0 flex-1">
-        <div className="font-mono text-[9px] uppercase tracking-[0.08em] text-muted">{label}</div>
+        <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">{label}</div>
         <div className="mt-0.5 break-all font-mono text-[10px] text-ink">{value}</div>
       </div>
       {action}
@@ -163,7 +163,7 @@ export default function CloudPage() {
             </div>
             <div className="flex items-end gap-2">
               {cloudQuery.isLoading ? <Skeleton className="h-8 w-16" /> : <span className="font-mono text-3xl font-semibold leading-none tabular text-ink">{cloud ? compact.format(cloud.remoteSessions) : "—"}</span>}
-              <span className="pb-0.5 font-mono text-[9px] uppercase tracking-[0.08em] text-muted">sessions</span>
+              <span className="pb-0.5 font-mono text-[10px] uppercase tracking-[0.08em] text-muted">sessions</span>
             </div>
           </div>
 
@@ -196,7 +196,7 @@ export default function CloudPage() {
             <div className="flex items-end justify-between gap-3">
               <div className="flex items-end gap-2">
                 {local.isLoading ? <Skeleton className="h-8 w-16" /> : <span className="font-mono text-3xl font-semibold leading-none tabular text-ink">{local.isError ? "—" : compact.format(summary.sessions)}</span>}
-                <span className="pb-0.5 font-mono text-[9px] uppercase tracking-[0.08em] text-muted">sessions</span>
+                <span className="pb-0.5 font-mono text-[10px] uppercase tracking-[0.08em] text-muted">sessions</span>
               </div>
               {local.isLoading ? <Skeleton className="mb-1 h-3 w-14" /> : <span className="pb-1 font-mono text-[10px] text-muted">{local.isError ? "—" : formatBytes(summary.bytes)}</span>}
             </div>
@@ -283,7 +283,7 @@ export default function CloudPage() {
                       <div className="truncate text-xs text-ink">{issue.session?.title ?? issue.id}</div>
                       <div className="mt-0.5 truncate font-mono text-[10px] text-muted">{issue.session?.callNumber ?? issue.id}{issue.session ? ` · ${issue.session.provider}` : ""}</div>
                     </div>
-                    <span className="font-mono text-[9px] uppercase tracking-[0.08em] text-muted">{issue.kind}</span>
+                    <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">{issue.kind}</span>
                   </div>
                 ))}
               </div>

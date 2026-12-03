@@ -43,9 +43,11 @@ export default function SharesPage() {
           <Button size="sm" variant="outline" onClick={() => refetch()}><RefreshCw className="h-3.5 w-3.5" /> Retry</Button>
         </div>
       ) : data?.capabilities.length === 0 ? (
-        <div className="flex h-48 flex-col items-center justify-center gap-3">
+        <div className="flex h-48 flex-col items-center justify-center gap-2 text-center">
           <KeyRound className="h-5 w-5 text-muted" />
-          <Button asChild size="sm"><Link href="/library">New capability</Link></Button>
+          <p className="text-xs font-medium text-ink">No capabilities yet</p>
+          <p className="max-w-xs text-[11px] leading-5 text-muted">Create a scoped capability from a session, or attach one from another device.</p>
+          <Button asChild size="sm" className="mt-1"><Link href="/library">Browse sessions</Link></Button>
         </div>
       ) : (
         <>

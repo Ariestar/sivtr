@@ -9,12 +9,18 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { SessionTable } from "@/components/session-table";
 import { cloudStateIndex, sessionCloudState } from "@/lib/session-state";
-import { fetchJson, workspaceLabel } from "@/lib/utils";
+import { fetchJson, workspaceKey, workspaceLabel } from "@/lib/utils";
 import type { CloudEnrichment, CloudStatus, Session } from "@/lib/types";
 
 const PAGE_SIZE = 50;
 
-export function LibraryClient() {
+export function LibraryClient({
+  initialSessions,
+  initialCloud,
+}: {
+  initialSessions?: Session[];
+  initialCloud?: CloudEnrichment;
+}) {
   const params = useSearchParams();
   const [draft, setDraft] = useState(params.get("q") ?? "");
   const [query, setQuery] = useState(params.get("q") ?? "");
@@ -26,6 +32,8 @@ export function LibraryClient() {
   const all = useQuery<{ sessions: Session[] }>({
     queryKey: ["library-sessions"],
     queryFn: () => fetchJson<{ sessions: Session[] }>("/api/sessions"),
+    initialData: initialSessions ? { sessions: initialSessions } : undefined,
+    staleTime: 30_000,
   });
   const search = useQuery<{ matches: Session[] }>({
     queryKey: ["library-search", query],
@@ -35,6 +43,7 @@ export function LibraryClient() {
   const cloud = useQuery<{ cloudStatus: CloudStatus | null }>({
     queryKey: ["cloud"],
     queryFn: () => fetchJson<{ cloudStatus: CloudStatus | null }>("/api/cloud"),
+    initialData: initialCloud?.available ? { cloudStatus: initialCloud.status } : undefined,
     staleTime: 60_000,
   });
 
@@ -45,21 +54,22 @@ export function LibraryClient() {
   const enrichment = useMemo<CloudEnrichment | undefined>(() => {
     if (cloud.data) return { status: cloud.data.cloudStatus, available: true };
     if (cloud.isError) return { status: null, available: false };
-    return undefined;
-  }, [cloud.data, cloud.isError]);
+    return initialCloud;
+  }, [cloud.data, cloud.isError, initialCloud]);
   const stateIndex = useMemo(() => cloudStateIndex(enrichment), [enrichment]);
   const workspaces = useMemo(() => {
-    const counts = new Map<string, number>();
+    const counts = new Map<string, { key: string; label: string; count: number }>();
     for (const session of all.data?.sessions ?? []) {
-      counts.set(session.workspace, (counts.get(session.workspace) ?? 0) + 1);
+      const key = workspaceKey(session.workspace);
+      const current = counts.get(key);
+      if (current) current.count += 1;
+      else counts.set(key, { key, label: workspaceLabel(session.workspace), count: 1 });
     }
-    return [...counts.entries()]
-      .map(([key, count]) => ({ key, count }))
-      .sort((left, right) => right.count - left.count);
+    return [...counts.values()].sort((left, right) => right.count - left.count);
   }, [all.data?.sessions]);
   const sessions = useMemo(() => base
     .filter((session) =>
-      (workspace === "all" || session.workspace === workspace) &&
+      (workspace === "all" || workspaceKey(session.workspace) === workspace) &&
       (provider === "all" || session.provider === provider),
     )
     .map((session) => ({ ...session, state: sessionCloudState(session.id, stateIndex) })), [base, workspace, provider, stateIndex]);
@@ -76,12 +86,12 @@ export function LibraryClient() {
   return (
     <div className="grid grid-cols-1 border border-rule bg-card xl:grid-cols-[200px_minmax(0,1fr)]">
       <aside className="hidden min-h-0 flex-col border-r border-rule xl:flex">
-        <div className="flex h-10 items-center justify-between border-b border-rule px-3"><FolderGit2 className="h-3.5 w-3.5 text-muted" /><span className="font-mono text-[9px] text-muted">{workspaces.length}</span></div>
+        <div className="flex h-10 items-center justify-between border-b border-rule px-3"><FolderGit2 className="h-3.5 w-3.5 text-muted" /><span className="font-mono text-[10px] text-muted">{workspaces.length}</span></div>
         <div className="border-b border-rule p-2"><Input value={workspaceFilter} onChange={(event) => setWorkspaceFilter(event.target.value)} placeholder="Filter workspaces" aria-label="Filter workspaces" className="h-7 text-[11px]" /></div>
         <div className="scroll-pane flex-1 overflow-y-auto p-2">
           <button onClick={() => { setWorkspace("all"); setPage(0); }} className={`flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[11px] ${workspace === "all" ? "bg-surface text-ink" : "text-muted hover:bg-surface hover:text-ink"}`}><FileStack className="h-3.5 w-3.5" /><span className="truncate">All</span><span className="ml-auto font-mono text-[10px]">{all.data?.sessions.length ?? 0}</span></button>
           {visibleWorkspaces.map((item) => (
-            <button key={item.key} title={item.key} onClick={() => { setWorkspace(item.key); setPage(0); }} className={`flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[11px] ${workspace === item.key ? "bg-surface text-ink" : "text-muted hover:bg-surface hover:text-ink"}`}><FolderGit2 className="h-3.5 w-3.5" /><span className="truncate">{workspaceLabel(item.key)}</span><span className="ml-auto font-mono text-[10px]">{item.count}</span></button>
+            <button key={item.key} title={item.label} onClick={() => { setWorkspace(item.key); setPage(0); }} className={`flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[11px] ${workspace === item.key ? "bg-surface text-ink" : "text-muted hover:bg-surface hover:text-ink"}`}><FolderGit2 className="h-3.5 w-3.5" /><span className="truncate">{item.label}</span><span className="ml-auto font-mono text-[10px]">{item.count}</span></button>
           ))}
         </div>
       </aside>
@@ -93,7 +103,7 @@ export function LibraryClient() {
             <button type="submit" className="grid h-8 w-8 place-items-center rounded-md bg-accent text-accent-ink" aria-label="Search"><Search className="h-3.5 w-3.5" /></button>
           </form>
           <select value={provider} onChange={(event) => { setProvider(event.target.value); setPage(0); }} aria-label="Provider" className="h-8 w-28 rounded-md border border-rule bg-card px-2 font-mono text-[10px]"><option value="all">ALL SOURCES</option>{[...new Set((all.data?.sessions ?? []).map((session) => session.provider))].sort().map((name) => <option key={name} value={name}>{name}</option>)}</select>
-          <select value={workspace} onChange={(event) => { setWorkspace(event.target.value); setPage(0); }} aria-label="Workspace" className="h-8 w-40 rounded-md border border-rule bg-card px-2 font-mono text-[10px] xl:hidden"><option value="all">ALL WORKSPACES</option>{workspaces.map((item) => <option key={item.key} value={item.key}>{workspaceLabel(item.key)}</option>)}</select>
+          <select value={workspace} onChange={(event) => { setWorkspace(event.target.value); setPage(0); }} aria-label="Workspace" className="h-8 w-40 rounded-md border border-rule bg-card px-2 font-mono text-[10px] xl:hidden"><option value="all">ALL WORKSPACES</option>{workspaces.map((item) => <option key={item.key} value={item.key}>{item.label}</option>)}</select>
           <span className="ml-auto flex items-center gap-1 font-mono text-[10px] text-muted"><Bot className="h-3 w-3" />{sessions.length}</span>
         </div>
         {all.isLoading || (query && search.isLoading) ? <Skeleton className="m-3 h-96" /> : all.isError || search.isError ? (

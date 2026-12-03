@@ -58,14 +58,14 @@ function Detail({ Icon, label, value }: { Icon: typeof Cloud; label: string; val
   return (
     <div className="grid grid-cols-[24px_88px_minmax(0,1fr)] items-start gap-2 px-3 py-2.5">
       <Icon className="mt-0.5 h-3.5 w-3.5 text-muted" aria-hidden="true" />
-      <span className="font-mono text-[9px] uppercase tracking-[0.08em] text-muted">{label}</span>
+      <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">{label}</span>
       <span className="break-all font-mono text-[10px] text-ink">{value}</span>
     </div>
   );
 }
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
-  return <label className="grid grid-cols-[120px_minmax(0,1fr)] items-center gap-2 px-3 py-2"><span className="font-mono text-[9px] uppercase tracking-[0.08em] text-muted">{label}</span>{children}</label>;
+  return <label className="grid grid-cols-[120px_minmax(0,1fr)] items-center gap-2 px-3 py-2"><span className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">{label}</span>{children}</label>;
 }
 
 export default function SettingsPage() {

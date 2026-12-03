@@ -11,7 +11,7 @@ export function SessionTable({ sessions, limit, empty }: { sessions: Session[]; 
   }
   return (
     <div className="overflow-hidden">
-      <div className="hidden grid-cols-[92px_minmax(0,1fr)_minmax(120px,.6fr)_68px_54px_64px_76px_54px_18px] gap-2 border-b border-rule px-3 py-2 font-mono text-[9px] uppercase tracking-[0.07em] text-muted lg:grid">
+      <div className="hidden grid-cols-[92px_minmax(0,1fr)_minmax(120px,.6fr)_68px_54px_64px_76px_54px_18px] gap-2 border-b border-rule px-3 py-2 font-mono text-[10px] uppercase tracking-[0.07em] text-muted lg:grid">
         <span>ID</span><span>Session</span><span>Workspace</span><span>Source</span><span>N</span><span>Tokens</span><span title="BOTH: local and cloud · BOTH*: local changes pending · LOCAL: local only · N/A: cloud state unknown">Cloud</span><span>Updated</span><span />
       </div>
       {rows.map((session) => (

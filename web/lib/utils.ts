@@ -28,6 +28,13 @@ export function workspaceLabel(value: string) {
   return parts.join("/");
 }
 
+export function workspaceKey(value: string) {
+  const normalized = value.replace(/\\/g, "/").replace(/\/+$/, "");
+  return normalized
+    .replace(/^([a-zA-Z]):/, (_, drive: string) => `${drive.toLowerCase()}:`)
+    .toLowerCase();
+}
+
 export function tokenLabel(total: number) {
   return total > 0 ? compactNumber.format(total) : "—";
 }
