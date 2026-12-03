@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/Ariestar/sivtr/compare/v0.11.1...v0.12.0) - 2026-12-03
+
+### Added
+
+- *(daemon)* add local socket transport and lifecycle hardening ([#633](https://github.com/Ariestar/sivtr/pull/633))
+- *(daemon)* route CLI and MCP state through daemon ([#632](https://github.com/Ariestar/sivtr/pull/632))
+- *(daemon)* route CLI state commands through daemon ([#630](https://github.com/Ariestar/sivtr/pull/630))
+- *(daemon)* own web config cloud and share state ([#629](https://github.com/Ariestar/sivtr/pull/629))
+- *(daemon)* serve web library reads locally ([#628](https://github.com/Ariestar/sivtr/pull/628))
+
+### Fixed
+
+- *(daemon)* address stack review findings ([#634](https://github.com/Ariestar/sivtr/pull/634))
+
 ## [0.11.1](https://github.com/Ariestar/sivtr/compare/v0.11.0...v0.11.1) - 2026-12-02
 
 ### Fixed
