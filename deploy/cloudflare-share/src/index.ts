@@ -20,6 +20,14 @@ export default {
       return new Response("SIVTR_SHARE_ORIGIN is not configured", { status: 503 });
     }
     const incoming = new URL(request.url);
+    const method = request.method.toUpperCase();
+    const isSharePage = /^\/s\/[A-Za-z0-9_-]+$/.test(incoming.pathname);
+    const isAsset = incoming.pathname.startsWith("/_next/static/")
+      || incoming.pathname === "/icon.svg"
+      || incoming.pathname === "/favicon.ico";
+    if ((method !== "GET" && method !== "HEAD") || !(isSharePage || isAsset)) {
+      return new Response("Not found", { status: 404 });
+    }
     const target = new URL(`${origin}${incoming.pathname}${incoming.search}`);
     const headers = new Headers(request.headers);
     for (const name of HOP_BY_HOP) headers.delete(name);
@@ -35,6 +43,7 @@ export default {
     for (const name of HOP_BY_HOP) out.delete(name);
     out.set("strict-transport-security", "max-age=31536000; includeSubDomains");
     out.set("x-content-type-options", "nosniff");
+    out.set("x-robots-tag", "noindex, nofollow");
     out.set("referrer-policy", "no-referrer");
     return new Response(response.body, { status: response.status, headers: out });
   },
