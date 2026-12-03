@@ -286,6 +286,39 @@ async fn process_local(
             })
             .await?,
         ),
+        LocalRequest::WebSessionStar {
+            provider,
+            session_id,
+            starred,
+        } => LocalResponse::WebJson(
+            blocking(move || {
+                crate::remote::system_ops::session_star(&provider, &session_id, starred)
+            })
+            .await?,
+        ),
+        LocalRequest::WebSessionList { starred } => LocalResponse::WebJson(
+            blocking(move || crate::remote::system_ops::session_list(starred)).await?,
+        ),
+        LocalRequest::WebQualitySecrets => {
+            LocalResponse::WebJson(blocking(crate::remote::system_ops::quality_secrets).await?)
+        }
+        LocalRequest::WebExportSessions {
+            provider,
+            session_id,
+            starred,
+        } => LocalResponse::WebJson(
+            blocking(move || {
+                crate::remote::system_ops::export_sessions(
+                    provider.as_deref(),
+                    session_id.as_deref(),
+                    starred,
+                )
+            })
+            .await?,
+        ),
+        LocalRequest::WebImportSessions { provider, path } => LocalResponse::WebJson(
+            blocking(move || crate::remote::system_ops::import_sessions(&provider, &path)).await?,
+        ),
         LocalRequest::WebSyncInit {
             remote,
             key_file,
@@ -340,7 +373,9 @@ async fn process_local(
         LocalRequest::WebCapabilityRevoke { id, remote } => LocalResponse::WebJson(
             blocking(move || web_admin::capability_revoke(&id, remote.as_deref())).await?,
         ),
-
+        LocalRequest::McpState { tool, params } => LocalResponse::WebJson(
+            blocking(move || crate::remote::mcp_state::run(&tool, params)).await?,
+        ),
         LocalRequest::ShareAdd {
             workspace_key,
             root,

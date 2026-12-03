@@ -356,6 +356,24 @@ pub enum LocalRequest {
         capability_id: String,
         key_file: Option<String>,
     },
+    WebSessionStar {
+        provider: String,
+        session_id: String,
+        starred: bool,
+    },
+    WebSessionList {
+        starred: bool,
+    },
+    WebQualitySecrets,
+    WebExportSessions {
+        provider: Option<String>,
+        session_id: Option<String>,
+        starred: bool,
+    },
+    WebImportSessions {
+        provider: String,
+        path: String,
+    },
     WebCredentialsStatus {
         profile: String,
     },
@@ -377,6 +395,10 @@ pub enum LocalRequest {
     WebCapabilityRevoke {
         id: String,
         remote: Option<String>,
+    },
+    McpState {
+        tool: String,
+        params: serde_json::Value,
     },
     ShareAdd {
         workspace_key: String,

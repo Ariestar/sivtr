@@ -3,8 +3,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::commands::memory::{filter, search, show, workset, zoom};
+use crate::commands::memory::workset;
 use crate::remote::ipc;
+use crate::remote::protocol::LocalRequest;
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::*,
@@ -15,7 +16,6 @@ use rmcp::{
 use serde::Serialize;
 
 use super::types::{
-    memory_result, show_result, to_filter_args, to_search_args, to_show_args, to_zoom_args,
     FilterParams, ProviderStatus, SearchParams, ShowParams, StatsParams, StatusParams,
     StatusResult, UsageParams, VarStatus, ZoomParams,
 };
@@ -25,6 +25,12 @@ pub struct SivtrMcp {
     // Used by #[tool_handler] macro-generated ServerHandler methods.
     #[allow(dead_code)]
     tool_router: ToolRouter<Self>,
+}
+
+impl Default for SivtrMcp {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[tool_router]
@@ -42,12 +48,7 @@ impl SivtrMcp {
         &self,
         Parameters(params): Parameters<SearchParams>,
     ) -> Result<CallToolResult, McpError> {
-        let detail = params.detail.clone();
-        let save = params.save.clone();
-        let args = to_search_args(&params).map_err(invalid_params)?;
-        let set = search::run(&args).map_err(tool_error)?;
-        let result = memory_result(&set, detail.as_deref(), save).map_err(tool_error)?;
-        ok_json(result)
+        ok_json(run_tool("search", &params)?)
     }
 
     #[tool(
@@ -57,11 +58,7 @@ impl SivtrMcp {
         &self,
         Parameters(params): Parameters<ShowParams>,
     ) -> Result<CallToolResult, McpError> {
-        let mode = params.mode.clone();
-        let args = to_show_args(&params).map_err(invalid_params)?;
-        let set = show::run(&args).map_err(tool_error)?;
-        let result = show_result(&set, mode.as_deref()).map_err(tool_error)?;
-        ok_json(result)
+        ok_json(run_tool("show", &params)?)
     }
 
     #[tool(
@@ -71,12 +68,7 @@ impl SivtrMcp {
         &self,
         Parameters(params): Parameters<ZoomParams>,
     ) -> Result<CallToolResult, McpError> {
-        let detail = params.detail.clone();
-        let save = params.save.clone();
-        let args = to_zoom_args(&params);
-        let set = zoom::run(&args).map_err(tool_error)?;
-        let result = memory_result(&set, detail.as_deref(), save).map_err(tool_error)?;
-        ok_json(result)
+        ok_json(run_tool("zoom", &params)?)
     }
 
     #[tool(
@@ -86,12 +78,7 @@ impl SivtrMcp {
         &self,
         Parameters(params): Parameters<FilterParams>,
     ) -> Result<CallToolResult, McpError> {
-        let detail = params.detail.clone();
-        let save = params.save.clone();
-        let args = to_filter_args(&params).map_err(invalid_params)?;
-        let set = filter::run(&args).map_err(tool_error)?;
-        let result = memory_result(&set, detail.as_deref(), save).map_err(tool_error)?;
-        ok_json(result)
+        ok_json(run_tool("filter", &params)?)
     }
 
     #[tool(
@@ -101,8 +88,7 @@ impl SivtrMcp {
         &self,
         Parameters(params): Parameters<StatusParams>,
     ) -> Result<CallToolResult, McpError> {
-        let result = collect_status(params.cwd.as_deref()).map_err(tool_error)?;
-        ok_json(result)
+        ok_json(run_tool("status", &params)?)
     }
 
     #[tool(
@@ -112,21 +98,7 @@ impl SivtrMcp {
         &self,
         Parameters(params): Parameters<UsageParams>,
     ) -> Result<CallToolResult, McpError> {
-        let query = sivtr_core::usage::UsageQuery {
-            provider: params.provider,
-            session_id: params.session_id,
-            since: params.since,
-            until: params.until,
-        };
-        query.validate().map_err(invalid_params)?;
-        let conn = sivtr_core::archive::open().map_err(tool_error)?;
-        let skipped =
-            sivtr_core::archive::sync::ensure_fresh_with_conn(&conn).map_err(tool_error)?;
-        let summary = sivtr_core::usage::summarize(&conn, &query).map_err(tool_error)?;
-        ok_json(sivtr_core::usage::UsageResult {
-            summary,
-            warnings: sivtr_core::usage::warnings_from_sync(&skipped),
-        })
+        ok_json(run_tool("usage", &params)?)
     }
 
     #[tool(
@@ -136,22 +108,12 @@ impl SivtrMcp {
         &self,
         Parameters(params): Parameters<StatsParams>,
     ) -> Result<CallToolResult, McpError> {
-        let query = sivtr_core::archive::stats::StatsQuery {
-            provider: params.provider,
-            since: params.since,
-            until: params.until,
-        };
-        query.validate().map_err(invalid_params)?;
-        let conn = sivtr_core::archive::open().map_err(tool_error)?;
-        let skipped =
-            sivtr_core::archive::sync::ensure_fresh_with_conn(&conn).map_err(tool_error)?;
-        let report = sivtr_core::archive::stats::compute(&conn, &query).map_err(tool_error)?;
-        ok_json(serde_json::json!({
-            "stats": report,
-            "warnings": sivtr_core::usage::warnings_from_sync(&skipped),
-        }))
+        ok_json(run_tool("stats", &params)?)
     }
 }
+
+/// Execute an MCP state tool inside the daemon. The stdio server only validates
+/// and forwards the request; this function owns all archive access.
 
 #[tool_handler]
 impl ServerHandler for SivtrMcp {
@@ -265,15 +227,20 @@ fn ok_json<T: Serialize>(value: T) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
 }
 
+fn run_tool<T: Serialize>(tool: &str, params: &T) -> Result<serde_json::Value, McpError> {
+    let params = serde_json::to_value(params).map_err(tool_error)?;
+    ipc::web(LocalRequest::McpState {
+        tool: tool.to_string(),
+        params,
+    })
+    .map_err(tool_error)
+}
+
 fn tool_error(error: impl std::fmt::Display) -> McpError {
     McpError::internal_error(error.to_string(), None)
 }
 
-fn invalid_params(error: impl std::fmt::Display) -> McpError {
-    McpError::invalid_params(error.to_string(), None)
-}
-
-fn collect_status(cwd: Option<&str>) -> anyhow::Result<StatusResult> {
+pub(crate) fn collect_status(cwd: Option<&str>) -> anyhow::Result<StatusResult> {
     let cwd = cwd.map(PathBuf::from).unwrap_or(std::env::current_dir()?);
 
     let config_path = Some(sivtr_core::workspace::home_dir().join("config.toml"));

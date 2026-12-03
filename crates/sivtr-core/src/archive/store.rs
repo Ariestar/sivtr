@@ -606,7 +606,7 @@ pub fn provider_fingerprints(
 }
 
 /// Session metadata for listings and API responses.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SessionMeta {
     pub provider: String,
     pub session_id: String,

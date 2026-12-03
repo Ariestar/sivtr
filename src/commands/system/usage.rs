@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use sivtr_core::usage::{UsageGroup, UsageQuery, UsageResult, UsageSummary};
+use sivtr_core::usage::{UsageGroup, UsageResult, UsageSummary};
 
 use crate::cli::{
     UsageAction, UsageCommand, UsageDailyArgs, UsageSessionArgs, UsageStatuslineArgs,
@@ -78,20 +78,16 @@ fn session(args: &UsageSessionArgs) -> Result<()> {
 }
 
 fn read(window: &UsageWindowArgs, session_id: Option<String>) -> Result<UsageResult> {
-    let query = UsageQuery {
-        provider: window.provider.clone(),
-        session_id,
-        since: window.since.clone(),
-        until: window.until.clone(),
-    };
-    query.validate()?;
-    let conn = sivtr_core::archive::open()?;
-    let skipped = sivtr_core::archive::sync::ensure_fresh_with_conn(&conn)?;
-    let summary = sivtr_core::usage::summarize(&conn, &query)?;
-    Ok(UsageResult {
-        summary,
-        warnings: sivtr_core::usage::warnings_from_sync(&skipped),
-    })
+    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::McpState {
+        tool: "usage".to_string(),
+        params: serde_json::json!({
+            "provider": window.provider,
+            "session_id": session_id,
+            "since": window.since,
+            "until": window.until,
+        }),
+    })?;
+    Ok(serde_json::from_value(value)?)
 }
 
 fn print_warnings(result: &UsageResult) {

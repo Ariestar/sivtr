@@ -1,34 +1,37 @@
 //! Archive activity and usage analytics.
 
 use anyhow::Result;
-use sivtr_core::archive::stats::{StatsQuery, StatsSummary};
+use sivtr_core::archive::stats::StatsSummary;
 
 use crate::cli::StatsArgs;
 use crate::output;
 
 pub fn execute(args: &StatsArgs) -> Result<()> {
-    let query = StatsQuery {
-        provider: args.window.provider.clone(),
-        since: args.window.since.clone(),
-        until: args.window.until.clone(),
-    };
-    query.validate()?;
-    let conn = sivtr_core::archive::open()?;
-    let skipped = sivtr_core::archive::sync::ensure_fresh_with_conn(&conn)?;
-    let report = sivtr_core::archive::stats::compute(&conn, &query)?;
+    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::McpState {
+        tool: "stats".to_string(),
+        params: serde_json::json!({
+            "provider": args.window.provider,
+            "since": args.window.since,
+            "until": args.window.until,
+        }),
+    })?;
     if args.json {
-        let value = serde_json::json!({
-            "stats": report,
-            "warnings": sivtr_core::usage::warnings_from_sync(&skipped),
-        });
         println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(());
     }
-    for warning in sivtr_core::usage::warnings_from_sync(&skipped) {
-        output::warning(format!(
-            "stats skipped {} {}: {}",
-            warning.provider, warning.path, warning.error
-        ));
+    let report: StatsSummary = serde_json::from_value(value["stats"].clone())?;
+    for warning in value["warnings"].as_array().into_iter().flatten() {
+        if let Some(warning) = warning.as_object() {
+            output::warning(format!(
+                "stats skipped {} {}: {}",
+                warning
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+                warning.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+                warning.get("error").and_then(|v| v.as_str()).unwrap_or(""),
+            ));
+        }
     }
     print_report(&report);
     Ok(())

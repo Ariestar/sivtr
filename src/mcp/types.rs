@@ -12,7 +12,7 @@ use sivtr_core::search::{Field, PartKind};
 use crate::commands::memory::show::{self, WorkSetOutputFormat};
 use sivtr_core::workset::WorkSet;
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct SearchParams {
     /// Source selector: terminal, agent, pi, desk:terminal, @last, or all:<src>
     /// (e.g. all:agent searches every origin — all local workspaces plus the
@@ -72,7 +72,7 @@ pub struct SearchParams {
     pub exclude_current: Option<bool>,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct FilterParams {
     /// Source; defaults to @last (MCP has no stdin pipe)
     #[serde(default)]
@@ -114,7 +114,7 @@ pub struct FilterParams {
     pub exclude_current: Option<bool>,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct ShowParams {
     /// Ref or WorkSet handle, e.g. terminal/session/3, @last, @failures[1]
     pub source: String,
@@ -125,7 +125,7 @@ pub struct ShowParams {
     pub mode: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct ZoomParams {
     /// Defaults to @last
     #[serde(default)]
@@ -144,14 +144,14 @@ pub struct ZoomParams {
     pub detail: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct StatusParams {
     /// Optional workspace directory for mount / origin resolution
     #[serde(default)]
     pub cwd: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct UsageParams {
     /// Optional provider namespace, for example `claude` or `codex`.
     #[serde(default)]
@@ -167,7 +167,7 @@ pub struct UsageParams {
     pub until: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct StatsParams {
     #[serde(default)]
     pub provider: Option<String>,
