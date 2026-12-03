@@ -806,23 +806,45 @@ pub fn is_offloaded(conn: &Connection, provider: &str, session_id: &str) -> Resu
     .context("Failed to check offloaded session")
 }
 
+pub fn offloaded_session(
+    conn: &Connection,
+    provider: &str,
+    session_id: &str,
+) -> Result<Option<OffloadedSession>> {
+    conn.query_row(
+        &format!(
+            "SELECT {OFFLOADED_COLUMNS} FROM offloaded_sessions
+             WHERE provider = ?1 AND session_id = ?2"
+        ),
+        params![provider, session_id],
+        offloaded_from,
+    )
+    .optional()
+    .context("Failed to read the offloaded session tombstone")
+}
+
 /// Remove one archive row and remember why it must not be re-imported.
 /// The row must already be marked cloud-backed; the native source file stays
-/// in place and is excluded by the tombstone on later scans.
+/// in place and is excluded by the tombstone on later scans. Repeating an
+/// offload that already committed returns the existing tombstone.
 pub fn offload_session(
     conn: &Connection,
     provider: &str,
     session_id: &str,
 ) -> Result<OffloadedSession> {
-    let row = session_row_by_key(conn, provider, session_id)?
-        .with_context(|| format!("session {provider}/{session_id} is not in the local archive"))?;
+    let tx = conn
+        .unchecked_transaction()
+        .context("Failed to begin the offload transaction")?;
+    let Some(row) = session_row_by_key(&tx, provider, session_id)? else {
+        if let Some(existing) = offloaded_session(&tx, provider, session_id)? {
+            return Ok(existing);
+        }
+        anyhow::bail!("session {provider}/{session_id} is not in the local archive");
+    };
     anyhow::ensure!(
         row.cloud_backed,
         "session {provider}/{session_id} has no verified cloud copy; run `sivtr sync now` first"
     );
-    let tx = conn
-        .unchecked_transaction()
-        .context("Failed to begin the offload transaction")?;
     tx.execute(
         "INSERT OR REPLACE INTO offloaded_sessions
          (provider, session_id, source_path, title, size_bytes)
@@ -841,17 +863,8 @@ pub fn offload_session(
         .context("Failed to remove the local archive session")?;
     tx.commit()
         .context("Failed to commit the session offload")?;
-    let offloaded = conn
-        .query_row(
-            &format!(
-                "SELECT {OFFLOADED_COLUMNS} FROM offloaded_sessions
-                 WHERE provider = ?1 AND session_id = ?2"
-            ),
-            params![provider, session_id],
-            offloaded_from,
-        )
-        .context("Failed to read the offloaded session tombstone")?;
-    Ok(offloaded)
+    offloaded_session(conn, provider, session_id)?
+        .context("Failed to read the offloaded session tombstone")
 }
 
 /// Remove vectors whose record ref belongs to one session. `record_embeddings`

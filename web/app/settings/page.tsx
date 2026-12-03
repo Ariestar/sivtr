@@ -328,7 +328,14 @@ export default function SettingsPage() {
           <div className="flex items-center gap-2"><HardDrive className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Offloaded sessions</h2></div>
           <span className="font-mono text-[10px] text-muted">{storage.data?.storage.offloaded_sessions?.length ?? 0}</span>
         </div>
-        {(storage.data?.storage.offloaded_sessions?.length ?? 0) === 0 ? (
+        {storage.isLoading ? (
+          <div className="space-y-2 p-3"><Skeleton className="h-3 w-full" /><Skeleton className="h-3 w-full" /></div>
+        ) : storage.isError ? (
+          <div className="flex items-center justify-between gap-3 p-3">
+            <span className="text-[11px] text-danger">Could not load offloaded sessions.</span>
+            <Button size="sm" variant="outline" onClick={() => void storage.refetch()}>Retry</Button>
+          </div>
+        ) : (storage.data?.storage.offloaded_sessions?.length ?? 0) === 0 ? (
           <p className="p-3 text-[11px] text-muted">No sessions are offloaded. Sessions removed from the local archive while their cloud copy stays appear here.</p>
         ) : (
           <div className="divide-y divide-rule">

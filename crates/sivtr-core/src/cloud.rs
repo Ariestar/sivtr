@@ -1011,6 +1011,44 @@ pub fn sync_pull_session(
     sync_pull_entries(conn, backend, key, manifest.generation, entries)
 }
 
+/// Refuse to offload a session unless the remote catalog holds the same
+/// content and every referenced chunk is present.
+pub fn verify_remote_session(
+    conn: &Connection,
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    provider: &str,
+    session_id: &str,
+) -> Result<()> {
+    let manifest = read_catalog(backend, key)?;
+    let entry = manifest
+        .sessions
+        .iter()
+        .find(|entry| entry.provider == provider && entry.session_id == session_id)
+        .with_context(|| {
+            format!(
+                "session {provider}/{session_id} is not in the cloud catalog; run `sivtr sync now` first"
+            )
+        })?;
+    let row = store::session_row_by_key(conn, provider, session_id)?
+        .with_context(|| format!("session {provider}/{session_id} is not in the local archive"))?;
+    ensure!(
+        session_hash_for_row(conn, &row)? == entry.content_hash,
+        "session {provider}/{session_id} has local changes not uploaded; run `sivtr sync now` first"
+    );
+    let session_key = session_key(key, provider, session_id);
+    let scope_id = chunk_scope(&session_key, session_id);
+    for chunk in &entry.chunks {
+        let object_key = chunk_key(&chunk.hash, &scope_id)?;
+        ensure!(
+            backend.get(&object_key)?.is_some(),
+            "remote chunk {} for {provider}/{session_id} is missing; refusing to offload",
+            chunk.hash
+        );
+    }
+    Ok(())
+}
+
 fn sync_pull_entries(
     conn: &Connection,
     backend: &dyn CloudBackend,
@@ -3104,6 +3142,9 @@ mod tests {
         let offloaded =
             store::offload_session(&conn, "terminal", "offload").expect("offload local row");
         assert_eq!(offloaded.session_id, "offload");
+        let repeated = store::offload_session(&conn, "terminal", "offload")
+            .expect("repeated offload returns the tombstone");
+        assert_eq!(repeated.offloaded_at, offloaded.offloaded_at);
         assert!(store::session_row_by_key(&conn, "terminal", "offload")
             .expect("read row")
             .is_none());
@@ -3129,5 +3170,69 @@ mod tests {
             .expect("read row")
             .is_some());
         assert!(!store::is_offloaded(&conn, "terminal", "offload").expect("tombstone"));
+    }
+
+    fn seed_terminal_session(conn: &Connection, session_id: &str, payload: &str) {
+        let records = vec![terminal_record(session_id, 1, session_id, payload)];
+        store::upsert_session(
+            conn,
+            &SessionUpsert {
+                provider: "terminal",
+                session_id,
+                source_path: Path::new(&format!("memory://{session_id}")),
+                cwd: None,
+                workspace_key: "",
+                title: None,
+                stamp: (0, 0, 1),
+                fingerprint: 1,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("insert session");
+    }
+
+    #[test]
+    fn verify_remote_session_rejects_missing_chunk() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        seed_terminal_session(&conn, "verified", "remote verification payload");
+        let backend = MemoryBackend::new();
+        let library_key = [52_u8; 32];
+        sync_push(&conn, &backend, &library_key, "device").expect("push");
+        verify_remote_session(&conn, &backend, &library_key, "terminal", "verified")
+            .expect("uploaded copy verifies");
+
+        let manifest = read_catalog(&backend, &library_key).expect("catalog");
+        let entry = manifest
+            .sessions
+            .iter()
+            .find(|entry| entry.session_id == "verified")
+            .expect("session entry");
+        let session_key = session_key(&library_key, &entry.provider, &entry.session_id);
+        let scope_id = chunk_scope(&session_key, &entry.session_id);
+        let object_key = chunk_key(&entry.chunks[0].hash, &scope_id).expect("chunk key");
+        backend.delete(&object_key).expect("delete remote chunk");
+
+        let error = verify_remote_session(&conn, &backend, &library_key, "terminal", "verified")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("missing"), "{error}");
+    }
+
+    #[test]
+    fn verify_remote_session_rejects_local_changes() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        seed_terminal_session(&conn, "changed", "first payload");
+        let backend = MemoryBackend::new();
+        let library_key = [53_u8; 32];
+        sync_push(&conn, &backend, &library_key, "device").expect("push");
+        seed_terminal_session(&conn, "changed", "second payload");
+
+        let error = verify_remote_session(&conn, &backend, &library_key, "terminal", "changed")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("local changes"), "{error}");
     }
 }

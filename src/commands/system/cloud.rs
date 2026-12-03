@@ -329,7 +329,7 @@ fn sync_status(args: &SyncRemoteArgs) -> Result<()> {
         value["remote_sessions"].as_u64().unwrap_or(0)
     );
     println!(
-        "storage: {} bytes stored, {} bytes logical, {} unique chunks",
+        "storage: {} bytes referenced by the catalog, {} bytes logical, {} unique chunks",
         value["stored_bytes"].as_u64().unwrap_or(0),
         value["logical_bytes"].as_u64().unwrap_or(0),
         value["unique_chunks"].as_u64().unwrap_or(0)

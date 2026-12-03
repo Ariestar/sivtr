@@ -36,7 +36,17 @@ pub fn session_list(starred: bool) -> Result<Value> {
 }
 
 pub fn session_offload(provider: &str, session_id: &str) -> Result<Value> {
+    let settings =
+        cloud::load_settings()?.context("cloud sync is not initialized; run `sivtr sync init`")?;
+    let backend = crate::commands::system::cloud::backend_for_settings(&settings)?;
+    let key = cloud::load_library_key(&settings.key_file)?;
     let conn = sivtr_core::archive::open()?;
+    if store::session_row_by_key(&conn, provider, session_id)?.is_none() {
+        if let Some(offloaded) = store::offloaded_session(&conn, provider, session_id)? {
+            return Ok(serde_json::json!({ "offloaded": offloaded }));
+        }
+    }
+    cloud::verify_remote_session(&conn, backend.as_ref(), &key, provider, session_id)?;
     let offloaded = store::offload_session(&conn, provider, session_id)?;
     Ok(serde_json::json!({ "offloaded": offloaded }))
 }
@@ -48,6 +58,12 @@ pub fn session_restore(provider: &str, session_id: &str) -> Result<Value> {
     let key = cloud::load_library_key(&settings.key_file)?;
     let conn = sivtr_core::archive::open()?;
     let report = cloud::sync_pull_session(&conn, backend.as_ref(), &key, provider, session_id)?;
+    if !report.conflicts.is_empty() {
+        bail!(
+            "session {provider}/{session_id} was not restored: {}",
+            report.conflicts.join("; ")
+        );
+    }
     let cleared = store::clear_offloaded(&conn, provider, session_id)?;
     Ok(serde_json::json!({
         "provider": provider,
