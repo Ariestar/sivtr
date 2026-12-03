@@ -34,6 +34,10 @@ session_*.log
 # CodeGraph (local code-intelligence index, not committed)
 .codegraph/
 
+# Cloudflare tooling state
+/.wrangler/
+/deploy/cloudflare-share/.wrangler/
+
 # Local Hermes dump from server (private transcripts; never commit)
 /hermes-from-server/
 

@@ -182,6 +182,16 @@ pub enum CapabilityScope {
     Provider(String),
 }
 
+impl CapabilityScope {
+    pub fn label(&self) -> String {
+        match self {
+            Self::All => "all".to_string(),
+            Self::Session(id) => format!("session:{id}"),
+            Self::Provider(provider) => format!("provider:{provider}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Capability {
     pub schema_version: u32,
@@ -419,6 +429,7 @@ pub fn create_capability(
     recipient_public: &[u8; 32],
     scope: CapabilityScope,
     id: &str,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Capability> {
     let _lock = acquire_cloud_lock(backend)?;
     ensure!(
@@ -461,7 +472,8 @@ pub fn create_capability(
         wrapped_payload,
         ephemeral_public: PublicKey::from(&ephemeral).to_bytes(),
         created_at: now_rfc3339(),
-        expires_at: None,
+        expires_at: expires_at
+            .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
     };
     write_capability_pin(backend, library_key, id, &payload)?;
     let bytes = serde_json::to_vec(&capability).context("Failed to serialize capability")?;
@@ -1009,6 +1021,87 @@ pub fn sync_pull_session(
         "session {provider}/{session_id} was not found in the cloud catalog"
     );
     sync_pull_entries(conn, backend, key, manifest.generation, entries)
+}
+
+/// Read-only browser view of one capability. The caller supplies the
+/// recipient secret held by the share service; the secret never leaves the
+/// server process.
+#[derive(Debug, Serialize)]
+pub struct SharedSessionView {
+    pub provider: String,
+    pub session_id: String,
+    pub title: String,
+    pub project: String,
+    pub cwd: Option<String>,
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    pub record_count: usize,
+    pub records: Vec<WorkRecord>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ShareViewResult {
+    Ok {
+        capability_id: String,
+        scope: String,
+        sessions: Vec<SharedSessionView>,
+    },
+    NotFound,
+    Expired,
+}
+
+pub fn resolve_share_view(
+    backend: &dyn CloudBackend,
+    capability_id: &str,
+    recipient_secret: &[u8; 32],
+) -> Result<ShareViewResult> {
+    let Some(capability) = read_capability(backend, capability_id)? else {
+        return Ok(ShareViewResult::NotFound);
+    };
+    if let Some(expires_at) = &capability.expires_at {
+        let expires_at = chrono::DateTime::parse_from_rfc3339(expires_at)
+            .context("Capability expiry is not valid RFC3339")?
+            .with_timezone(&chrono::Utc);
+        if chrono::Utc::now() > expires_at {
+            return Ok(ShareViewResult::Expired);
+        }
+    }
+    let payload = unwrap_capability(&capability, recipient_secret)?;
+    let mut sessions = Vec::with_capacity(payload.sessions.len());
+    for scoped in &payload.sessions {
+        let entry = &scoped.entry;
+        let json = download_session(backend, &scoped.session_key, entry)?;
+        let records = parse_jsonl(&json, &entry.session_id)?;
+        ensure!(
+            records.len() == entry.record_count,
+            "cloud session {}/{} declares {} records but contains {}",
+            entry.provider,
+            entry.session_id,
+            entry.record_count,
+            records.len()
+        );
+        sessions.push(SharedSessionView {
+            provider: entry.provider.clone(),
+            session_id: entry.session_id.clone(),
+            title: entry
+                .title
+                .clone()
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| entry.preview.clone()),
+            project: entry.project.clone(),
+            cwd: entry.cwd.clone(),
+            started_at: entry.started_at.clone(),
+            ended_at: entry.ended_at.clone(),
+            record_count: entry.record_count,
+            records,
+        });
+    }
+    Ok(ShareViewResult::Ok {
+        capability_id: capability.id.clone(),
+        scope: capability.scope.label(),
+        sessions,
+    })
 }
 
 /// Refuse to offload a session unless the remote catalog holds the same
@@ -2621,6 +2714,7 @@ mod tests {
             &recipient_public_key(&recipient),
             CapabilityScope::Session("published".into()),
             "published-id",
+            None,
         )
         .expect("first capability");
         assert!(create_capability(
@@ -2629,6 +2723,7 @@ mod tests {
             &recipient_public_key(&recipient),
             CapabilityScope::Provider("terminal".into()),
             "published-id",
+            None,
         )
         .is_err());
         let capability = read_capability(&backend, "published-id")
@@ -2674,6 +2769,7 @@ mod tests {
             &recipient_public_key(&recipient),
             CapabilityScope::Session("pin-session".into()),
             "cap-pin",
+            None,
         )
         .expect("create capability");
         insert("new payload");
@@ -2889,6 +2985,7 @@ mod tests {
             &fetched,
             CapabilityScope::Session("session-1".into()),
             "cap-1",
+            None,
         )
         .expect("create capability");
         let stored = read_capability(&backend, "cap-1")
@@ -3047,6 +3144,7 @@ mod tests {
             &recipient_public_key(&recipient),
             CapabilityScope::Session("target".into()),
             "cap-revoke",
+            None,
         )
         .expect("create");
         let capability = read_capability(&backend, "cap-revoke")
@@ -3097,6 +3195,7 @@ mod tests {
             &recipient_public_key(&recipient),
             CapabilityScope::Session("review".into()),
             "cap-ambiguous",
+            None,
         )
         .is_err());
     }
@@ -3234,5 +3333,72 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("local changes"), "{error}");
+    }
+
+    #[test]
+    fn share_view_resolves_scope_and_rejects_expired_and_revoked() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        seed_terminal_session(&conn, "visible", "share view payload");
+        seed_terminal_session(&conn, "hidden", "outside the capability scope");
+        let backend = MemoryBackend::new();
+        let library_key = [54_u8; 32];
+        sync_push(&conn, &backend, &library_key, "device").expect("push");
+        let recipient = [55_u8; 32];
+        let recipient_public = recipient_public_key(&recipient);
+
+        create_capability(
+            &backend,
+            &library_key,
+            &recipient_public,
+            CapabilityScope::Session("visible".into()),
+            "cap-view",
+            None,
+        )
+        .expect("create valid capability");
+        match resolve_share_view(&backend, "cap-view", &recipient).expect("resolve valid view") {
+            ShareViewResult::Ok {
+                sessions, scope, ..
+            } => {
+                assert_eq!(scope, "session:visible");
+                assert_eq!(sessions.len(), 1, "out-of-scope sessions stay hidden");
+                assert_eq!(sessions[0].session_id, "visible");
+                assert_eq!(sessions[0].records.len(), 1);
+            }
+            other => panic!("expected valid share view, got {other:?}"),
+        }
+
+        create_capability(
+            &backend,
+            &library_key,
+            &recipient_public,
+            CapabilityScope::Session("visible".into()),
+            "cap-expired",
+            Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+        )
+        .expect("create expired capability");
+        assert!(matches!(
+            resolve_share_view(&backend, "cap-expired", &recipient).expect("resolve expired"),
+            ShareViewResult::Expired
+        ));
+
+        create_capability(
+            &backend,
+            &library_key,
+            &recipient_public,
+            CapabilityScope::Session("visible".into()),
+            "cap-revoked-view",
+            None,
+        )
+        .expect("create revocable capability");
+        revoke_capability(&backend, "cap-revoked-view").expect("revoke");
+        assert!(matches!(
+            resolve_share_view(&backend, "cap-revoked-view", &recipient).expect("resolve revoked"),
+            ShareViewResult::NotFound
+        ));
+        assert!(matches!(
+            resolve_share_view(&backend, "missing", &recipient).expect("resolve unknown"),
+            ShareViewResult::NotFound
+        ));
     }
 }

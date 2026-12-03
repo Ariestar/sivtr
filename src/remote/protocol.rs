@@ -432,10 +432,15 @@ pub enum LocalRequest {
         scope: String,
         recipient: String,
         id: Option<String>,
+        expires_at: Option<String>,
     },
     WebCapabilityRevoke {
         id: String,
         remote: Option<String>,
+    },
+    WebShareView {
+        capability_id: String,
+        key_file: Option<String>,
     },
     McpState {
         tool: String,

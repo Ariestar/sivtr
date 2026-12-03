@@ -439,21 +439,43 @@ fn share_register(args: &ShareRegisterArgs) -> Result<()> {
 }
 
 fn share_create(args: &ShareCreateArgs) -> Result<()> {
+    let expires_at = args.expires.as_deref().map(expiry_from_label).transpose()?;
     let value =
         crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCapabilityCreate {
             scope: args.scope.clone(),
             recipient: args.to.clone(),
             id: args.id.clone(),
+            expires_at,
         })?;
     if args.json {
         print_json(&value)?;
     } else {
-        println!(
-            "capability created: {}",
-            value["capability_id"].as_str().unwrap_or("—")
-        );
+        let id = value["capability_id"].as_str().unwrap_or("");
+        println!("capability created: {id}");
+        println!("url: {}", share_url(id));
     }
     Ok(())
+}
+
+fn expiry_from_label(value: &str) -> Result<String> {
+    let duration = match value {
+        "2h" => chrono::Duration::hours(2),
+        "1d" => chrono::Duration::days(1),
+        "3d" => chrono::Duration::days(3),
+        "7d" => chrono::Duration::days(7),
+        "30d" => chrono::Duration::days(30),
+        _ => bail!("--expires must be one of 2h, 1d, 3d, 7d, 30d"),
+    };
+    Ok((chrono::Utc::now() + duration).to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+pub(crate) fn share_url(capability_id: &str) -> String {
+    match std::env::var("SIVTR_SHARE_BASE_URL") {
+        Ok(base) if !base.trim().is_empty() => {
+            format!("{}/s/{capability_id}", base.trim_end_matches('/'))
+        }
+        _ => format!("/s/{capability_id}"),
+    }
 }
 
 pub(crate) fn web_share_attach(
@@ -490,7 +512,7 @@ pub(crate) fn web_share_attach(
     let report = cloud::sync_pull_capability(&conn, backend.as_ref(), capability_id, &payload)?;
     let attached = AttachedCapability {
         remote: settings.remote.clone(),
-        scope: scope_label(&capability.scope),
+        scope: capability.scope.label(),
         sessions: payload
             .sessions
             .iter()
@@ -638,14 +660,6 @@ pub(crate) fn parse_scope(value: &str) -> Result<CapabilityScope> {
             Ok(CapabilityScope::Provider(provider.to_string()))
         }
         _ => bail!("scope must be all, session:<id>, or provider:<name>"),
-    }
-}
-
-fn scope_label(scope: &CapabilityScope) -> String {
-    match scope {
-        CapabilityScope::All => "all".to_string(),
-        CapabilityScope::Session(id) => format!("session:{id}"),
-        CapabilityScope::Provider(provider) => format!("provider:{provider}"),
     }
 }
 

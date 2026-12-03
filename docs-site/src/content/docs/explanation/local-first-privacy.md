@@ -33,9 +33,9 @@ Remote access is read-only. Secret redaction is on by default before records lea
 
 Full guide: [Remote Access](/usage/remote-access/).
 
-`sivtr publish` is a separate outbound boundary: an immutable snapshot from a local WorkSet, not a live mount. Whole-record WorkSets use v1 and project consecutive User/Assistant turns from one local agent session; `publish preview` without a source opens the existing TUI to select non-contiguous User, Assistant, Tool, Skill, and Thinking atoms within one session. Raw WorkSets, WorkRefs, `cwd`, session paths, and provider envelopes stay local; only the projected, redacted snapshot enters the encrypted envelope. The hosted service stores AES-256-GCM ciphertext; the viewing key stays in the URL fragment. `[publish].endpoint` defaults to `https://share.hnnulwh.cn` and can be changed in `config.toml`; there is no automatic failover between self-host and Cloudflare.
+`sivtr share create` is the browser-sharing boundary: it creates a capability with an explicit scope, optional expiry, and recipient. The capability is stored on the encrypted cloud remote; the read-only web link renders only the sessions inside that scope. The share host uses a managed key and performs server-side decryption, so links are bearer credentials until they expire or the owner runs `sivtr share revoke`. Raw WorkSets, WorkRefs, `cwd`, and session paths remain local.
 
-Guide: [Publish conversation links](/usage/publish/).
+Guide: [Share session history](/usage/remote-access/).
 
 ## Clipboard is an output boundary
 

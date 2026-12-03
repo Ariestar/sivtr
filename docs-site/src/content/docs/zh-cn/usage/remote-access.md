@@ -1,170 +1,82 @@
 ---
-title: 远程访问
-description: 以只读方式分享 workspace，并用 remote 名挂接另一台设备的记忆（类似 git remote）。
+title: 共享会话历史
+description: 通过 capability 授权他人只读访问云端会话，并生成只读网页链接。
 ---
 
-跨设备记忆让两台运行 `sivtr` 的机器像读本地 source 一样读取彼此的 workspace session。分享是显式的、只读的，并且默认脱敏。
+Sivtr 用 capability 共享云端会话。一个 capability 定义访问范围（`all`、单个 session 或单个 provider）、有效期和接收设备。网页端和 CLI 使用同一套 capability 模型。
 
-共享只返回记录目录或仓库标识明确匹配该 workspace 的会话。归属不明的会话不会返回，即使对方指定了精确引用；它们仍保留在所有者本机不限定 workspace 的会话列表中。脱敏在 workspace 过滤后执行，不会扩大可访问的会话范围。
+## 共享前准备
 
-如果想先看协作场景，见 [远程协作记忆](/zh-cn/playbooks/remote-collaboration-memory/)。本页是功能指南。
+先初始化云同步，并确保本机有 library key：
 
-## 先决定用 `publish` 还是 `share`
+```bash
+sivtr sync init --remote s3://bucket/prefix
+sivtr sync now
+```
 
-两者都叫“分享”，但授权边界不同：
+每个 remote 只需注册一次本机接收密钥：
 
-| 需求 | 使用 | 结果 |
-| --- | --- | --- |
-| 给不安装 Sivtr 的人一个浏览器链接，发布已经确定的内容 | [`sivtr publish`](/zh-cn/usage/publish/) | 不可变的加密只读快照；发布者可以离线；链接到期或可撤销 |
-| 让另一台 Sivtr 继续搜索一个 workspace 的当前记忆 | `sivtr share` + `sivtr remote` | 只读 workspace mount；需要 daemon、peer 授权；读取的是当前内容 |
+```bash
+sivtr share register --device my-laptop
+```
 
-`publish preview` 的原子选择只作用于浏览器快照，不会改变 `share` 暴露的 workspace，也不会把 remote/group 内容变成可发布输入。需要按 User、Assistant、Tool、Skill、Thinking 原子挑选时，请先阅读 [发布浏览器只读对话链接](/zh-cn/usage/publish/)；需要跨设备检索时，继续按本页的 share/invite/remote 流程操作。
+公钥会写到 remote，私钥保存在本机 `~/.sivtr/recipient.key`。
 
-## 模型
+## 创建共享
 
-| 部件 | 含义 |
-| --- | --- |
-| Device daemon | 每台机器一个。由 `sivtr serve` 启动；share/remote 需要时会自动拉起。 |
-| Share | 被显式暴露的本机 workspace（远端「仓库」）。 |
-| Invite | 单次使用、短 TTL 的邀请 key。stdout 打印 bare key（`share invite`）。 |
-| Grant | peer 兑换 invite 后获得的权限。 |
-| Remote | 当前 workspace 内给 peer+share 起的本地名，成为 `name:path` 左侧（类似 `git remote`）。 |
+```bash
+sivtr share create --scope session:<session-id> --to my-laptop --expires 7d
+```
 
-ref 统一为一种形式：
+`--scope` 支持 `all`、`session:<id>`、`provider:<name>`。`--expires` 支持 `2h`、`1d`、`3d`、`7d`、`30d`。成功后 CLI 会输出 capability id 和只读网页链接：
 
 ```text
-codex/4                 # 当前本地 workspace
-docs:codex/4            # 本机另一个 workspace 名
-desk:terminal/...       # remote add 得到的远端名
+capability created: cap-xxxxxxxxxxxx
+url: https://<share-host>/s/cap-xxxxxxxxxxxx
 ```
 
-用 `sivtr ws list` 查看本机 workspace 标签。未登记的 scope 会报错。
+CLI 需要设置 `SIVTR_SHARE_BASE_URL` 为公开共享域名；网页端默认使用请求的 origin。
 
-## 所有者设置
+链接会在 sivtr 网页外壳中渲染授权范围内的对话。查看者无需安装任何东西，也无需登录。共享服务使用托管密钥在服务端解密，因此不要把敏感内容放进共享会话。
 
-在拥有 workspace 的机器上：
+## 接收共享
+
+拿到 capability 且持有对应私钥的设备，可以把授权范围内的 session 拉取到本机归档：
 
 ```bash
-sivtr share                   # 选择 workspace（Enter = 当前）；只创建 share
-sivtr share invite <name>       # 签发单次 invite（stdout = bare key）
+sivtr share attach cap-xxxxxxxxxxxx
 ```
 
-非交互：
+附件是只读副本。拥有者撤销后，网页链接立即失效；已拉取到本机的副本仍保留在接收方归档中。
+
+## 撤销共享
 
 ```bash
-sivtr share add --name alice-desk
-sivtr share invite alice-desk --expires 10m
+sivtr share revoke cap-xxxxxxxxxxxx
 ```
 
-常用所有者命令：
+撤销会删除 remote 上的 capability 对象。未知、已撤销、已过期的 capability 只会返回拒绝页面，不渲染任何会话内容。
 
-```bash
-sivtr share list
-sivtr share grants alice-desk
-sivtr share revoke alice-desk <peer>
-sivtr share disable alice-desk
-sivtr share remove alice-desk
-sivtr serve status
-```
+## 网页端
 
-## 对端设置
+**Shares** 页面列出呼出和接入的 capability，并可撤销。每个 session 页面都有 **Create** 操作，可创建指定范围和有效期的 capability，并复制只读链接。网页与 CLI 使用相同的范围、过期和撤销规则。
 
-在要挂 remote 的 git workspace 里：
+## 安全默认值
 
-```bash
-sivtr remote add desk <invite>
-sivtr remote test desk
-sivtr remote list
-```
-
-常用对端命令：
-
-```bash
-sivtr remote rename desk bob-desk
-sivtr remote remove desk          # 只删本地名；grant 仍在，直到 owner revoke
-sivtr peer list
-sivtr peer forget <peer>
-```
-
-## 群组（group）
-
-当两台以上设备需要长期共享记忆时，与其每对都做 `share` + `remote add`，不如组成一个**群组**：一组互相共享记忆的设备。每个成员贡献 workspace，成员自动同步。
-
-```bash
-# 组主（owner）在 A 机上：
-sivtr group create <name>        # 建组并贡献当前 workspace
-sivtr group invite <name> --expires 1d --max-uses 10   # 多设备 join 链接（stdout = bare key）
-
-# 成员在 B 机上：
-sivtr group join <invite>        # 加入并贡献自己的 workspace
-sivtr group list
-sivtr group members <name>
-sivtr group sync <name>          # 强制从 owner 拉一次成员清单
-```
-
-组由 owner 管理：`rename` 改名、`remove <group> <peer>` 踢人，owner 退出（`leave`）会解散整组。成员变更自动广播给每个成员，队友的记忆会直接出现在他们的 peer 名下，无需额外设置：
-
-```bash
-sivtr s <peer>:terminal --status failure --latest 5 --refs
-sivtr s <peer>:agent -m "decision" --latest 20 --refs
-```
-
-群组访问是只读的，默认脱敏密钥，与 share 一致。群组与一次性 share 相互独立：可以只用其中一种，也可以都用。
-
-## 使用远端记忆
-
-remote 与本地 source 使用同一套 WorkSet 表面：
-
-```bash
-sivtr s desk:terminal --status failure --latest 5 --refs
-sivtr s desk:agent -m "panic|failed|decision" --latest 20 --save remote_hits --refs
-sivtr show desk:terminal/session_42/3/p1 --full
-sivtr zoom desk:agent/<session>/3 -C 2 --save remote_ctx --refs
-sivtr filter @remote_hits -m "cargo test" --save remote_tests --refs
-sivtr nav @remote_tests[1] '<[-1..+1]' --refs
-sivtr copy desk:terminal/session_42/3 --print
-```
-
-## 安全默认
-
-- 未运行 `sivtr share` / `share add` 前，什么都不会被分享。
-- 访问只读。peer 不能写 session，也不能在 owner 上跑命令。
-- 默认开启脱敏（`--no-redact` 可关）。
-- Invite 单次、短时（默认 `10m`）。
-- daemon 之间为加密 iroh 传输。
-- 本地优先：未知 scope 直接失败，不会静默扫网。
-
-## Daemon 与数据
-
-```bash
-sivtr serve start
-sivtr serve status
-sivtr serve logs
-sivtr serve stop
-```
-
-状态在统一 home 下（`SIVTR_HOME` 覆盖，否则 `~/.sivtr`）：
-
-| 文件 | 用途 |
-| --- | --- |
-| `identity.key` | 稳定设备身份 |
-| `remote-state.db` | peers / shares / grants / invites / remotes |
-| `daemon.json` / `daemon.lock` / `daemon.log` | 运行控制与日志 |
-
-见 [数据位置](/zh-cn/reference/data-locations/) 与 [本地优先与隐私](/zh-cn/explanation/local-first-privacy/)。
+- 访问只读。
+- 每个 capability 有明确范围和可选有效期。
+- 撤销后网页视图立即失效。
+- 共享服务使用托管密钥并在服务端解密；链接在过期或撤销前等同于 bearer 凭证。
+- 通过 `share attach` 拉取的本地副本不会被远端撤销同步删除。
 
 ## 命令表
 
 | 命令 | 用途 |
 | --- | --- |
-| `sivtr share` | 交互式 share（不出 invite） |
-| `sivtr share add\|list\|invite\|grants\|revoke...` | 管理 share |
-| `sivtr remote add\|list\|remove\|rename\|test` | 管理当前 workspace 的 remote |
-| `sivtr group create\|invite\|join\|list\|members\|remove\|rename\|leave\|sync` | 管理共享记忆群组 |
-| `sivtr origin rename` | 改本地 workspace 别名或远端 mount |
-| `sivtr peer list\|forget` | 管理已知 peer |
-| `sivtr serve ...` | 管理设备 daemon |
-| `sivtr ws list` | 列出本机 workspace 标签 |
+| `sivtr share register --device <name>` | 在 remote 上注册本机公钥 |
+| `sivtr share create --scope <scope> --to <device> [--expires <ttl>]` | 创建 capability 并输出只读链接 |
+| `sivtr share attach <capability-id>` | 把授权范围内的会话导入本机归档 |
+| `sivtr share revoke <capability-id>` | 删除 capability 并停止链接 |
+| `sivtr sync now` | 推送本地会话并刷新云端 catalog |
 
-精确语法：[CLI 参考](/zh-cn/reference/cli/)。
-
+完整语法见 [CLI Reference](/zh-cn/reference/cli/)。

@@ -1,0 +1,18 @@
+name = "sivtr-share"
+main = "src/index.ts"
+compatibility_date = "2026-08-25"
+
+# The share host terminates TLS at Cloudflare and forwards only GET/HEAD
+# /s/<capability> plus the static assets that page needs. Every other path and
+# method returns 404; the origin's private routes must stay unauthenticated-
+# inaccessible from the public internet.
+#
+# Deploy:
+#   wrangler deploy
+#   wrangler secret put SHARE_ORIGIN   # e.g. https://origin.example.com
+#
+# Attach `share.hnnulwh.cn` as a Worker custom domain after the zone is active
+# in this Cloudflare account.
+#
+# Set the origin at deploy time:
+#   wrangler secret put SHARE_ORIGIN
