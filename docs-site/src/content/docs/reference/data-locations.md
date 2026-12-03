@@ -10,7 +10,6 @@ description: Where sivtr stores configuration, the unified archive, session logs
   config.toml
   identity.key
   remote-state.db
-  publication-state.db
   sets/                      # named WorkSets (@last, @name)
   workspaces/                # terminal session logs
   cache/

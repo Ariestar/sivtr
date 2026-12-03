@@ -95,7 +95,7 @@ Skills make `sivtr` usable by agents as a shared memory entry point. They turn g
 - [x] Read-only MCP server and host install flow.
 - [x] Stabilize MCP tool contracts around WorkRef / WorkSet semantics and progressive disclosure.
 - [x] Add a local developer API for programmatic query, usage, stats, and export without shelling out.
-- [ ] Publish a thin SDK or client library only after CLI / MCP contracts stabilize.
+- [ ] Ship a thin SDK or client library only after CLI / MCP contracts stabilize.
 - [x] Keep every interface evidence-first: return refs, provenance, and selectable parts rather than opaque blobs.
 - [x] Prefer local, opt-in services over always-on cloud endpoints.
 
