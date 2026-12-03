@@ -19,6 +19,7 @@ export function ShareActions({ session }: { session: Session }) {
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
   const [recipient, setRecipient] = useState("");
+  const [expiresIn, setExpiresIn] = useState("7d");
   const { data, isError } = useQuery<{ capabilities: Capability[] }>({
     queryKey: ["shares"],
     queryFn: () => fetchJson<{ capabilities: Capability[] }>("/api/shares"),
@@ -39,13 +40,18 @@ export function ShareActions({ session }: { session: Session }) {
   });
   const create = useMutation({
     mutationFn: () =>
-      fetchJson<{ capability_id?: string }>("/api/shares", {
+      fetchJson<{ capability_id?: string; url?: string | null }>("/api/shares", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ scope: sessionScope(session.id), recipient: recipient.trim() }),
+        body: JSON.stringify({ scope: sessionScope(session.id), recipient: recipient.trim(), expiresIn }),
       }),
     onSuccess: (data) => {
-      toast.success(data.capability_id ? `Capability ${data.capability_id} created` : "Capability created");
+      if (data.url) {
+        void navigator.clipboard?.writeText(data.url);
+        toast.success("Read-only link copied", { description: data.url });
+      } else {
+        toast.success("Capability created");
+      }
       setOpen(false);
       setRecipient("");
       queryClient.invalidateQueries({ queryKey: ["shares"] });
@@ -80,7 +86,17 @@ export function ShareActions({ session }: { session: Session }) {
                 <label className="text-xs font-medium" htmlFor="recipient">Recipient</label>
                 <Input id="recipient" name="recipient" value={recipient} onChange={(event) => setRecipient(event.target.value)} placeholder="device name registered on the remote" required />
               </div>
-              <p className="text-[11px] text-muted">The recipient device must already be registered on the cloud remote.</p>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium" htmlFor="expiresIn">Link lifetime</label>
+                <select id="expiresIn" name="expiresIn" value={expiresIn} onChange={(event) => setExpiresIn(event.target.value)} className="h-8 w-full rounded-md border border-rule bg-paper px-2 text-xs">
+                  <option value="2h">2 hours</option>
+                  <option value="1d">1 day</option>
+                  <option value="3d">3 days</option>
+                  <option value="7d">7 days</option>
+                  <option value="30d">30 days</option>
+                </select>
+              </div>
+              <p className="text-[11px] text-muted">The recipient device must already be registered on the cloud remote. The returned link is read-only.</p>
               {create.isError ? <p className="text-[11px] text-danger">{create.error instanceof Error ? create.error.message : "Create failed"}</p> : null}
               <div className="flex justify-end gap-2">
                 <DialogClose asChild><Button type="button" variant="outline" disabled={create.isPending}>Cancel</Button></DialogClose>

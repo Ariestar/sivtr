@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sivtr_core::archive::{db_path, store};
 use sivtr_core::storage;
@@ -290,12 +290,24 @@ pub fn capabilities() -> Result<Value> {
     Ok(Value::Array(values))
 }
 
-pub fn capability_create(scope: &str, recipient: &str, id: Option<&str>) -> Result<Value> {
+pub fn capability_create(
+    scope: &str,
+    recipient: &str,
+    id: Option<&str>,
+    expires_at: Option<&str>,
+) -> Result<Value> {
     let settings = cloud::load_settings(None)?;
     let backend = cloud::backend_for_settings(&settings)?;
     let library_key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
     let parsed_scope = cloud::parse_scope(scope)?;
     let recipient_key = sivtr_core::cloud::load_public_key(backend.as_ref(), recipient)?;
+    let expires = expires_at
+        .map(|value| {
+            DateTime::parse_from_rfc3339(value)
+                .map(|value| value.with_timezone(&Utc))
+                .with_context(|| format!("invalid capability expiry `{value}`"))
+        })
+        .transpose()?;
     let id = id
         .map(str::to_string)
         .unwrap_or_else(|| format!("cap-{}", cloud::random_token(12)));
@@ -305,6 +317,7 @@ pub fn capability_create(scope: &str, recipient: &str, id: Option<&str>) -> Resu
         &recipient_key,
         parsed_scope,
         &id,
+        expires,
     )?;
     let mut outgoing: Vec<Value> = std::fs::read_to_string(web_shares_path())
         .ok()
@@ -316,12 +329,24 @@ pub fn capability_create(scope: &str, recipient: &str, id: Option<&str>) -> Resu
         "recipient": recipient,
         "permission": "read",
         "createdAt": Utc::now().to_rfc3339(),
-        "expiresAt": Value::Null,
+        "expiresAt": expires_at,
         "status": "active",
         "direction": "outgoing",
     }));
     write_web_shares(&outgoing)?;
-    Ok(json!({ "capability_id": id }))
+    Ok(json!({ "capability_id": id, "expires_at": expires_at }))
+}
+
+pub fn share_view(capability_id: &str, key_file: Option<&str>) -> Result<Value> {
+    let settings = cloud::load_settings(None)?;
+    let backend = cloud::backend_for_settings(&settings)?;
+    let key_path = key_file
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join("recipient.key"));
+    let recipient_key = sivtr_core::cloud::load_recipient_key(&key_path)?;
+    let view =
+        sivtr_core::cloud::resolve_share_view(backend.as_ref(), capability_id, &recipient_key)?;
+    Ok(serde_json::to_value(view)?)
 }
 
 pub fn capability_revoke(id: &str, remote_override: Option<&str>) -> Result<Value> {

@@ -195,7 +195,7 @@ type DecodedPart = {
   exit_code?: number | null;
 };
 
-type DecodedRecord = {
+export type DecodedRecord = {
   work_ref?: string;
   title?: string;
   time?: { started_at?: string; ended_at?: string };
@@ -263,14 +263,12 @@ function clipTitle(value: string) {
   return takeText(value, TITLE_LIMIT).text;
 }
 
-function decodeSessionRecord(
+export function sessionRecordFromDecoded(
   provider: string,
   sessionId: string,
   idx: number,
-  blob: Uint8Array,
+  record: DecodedRecord,
 ): SessionRecord {
-  try {
-    const record = decode(new Uint8Array(blob)) as DecodedRecord;
     const sourceParts = record.parts ?? [];
     const parts: ConversationPart[] = [];
     let remaining = RECORD_TEXT_BUDGET;
@@ -327,6 +325,16 @@ function decodeSessionRecord(
       exitCode,
       parts,
     };
+}
+
+function decodeSessionRecord(
+  provider: string,
+  sessionId: string,
+  idx: number,
+  blob: Uint8Array,
+): SessionRecord {
+  try {
+    return sessionRecordFromDecoded(provider, sessionId, idx, decode(new Uint8Array(blob)) as DecodedRecord);
   } catch {
     return {
       idx,
@@ -383,9 +391,9 @@ export async function getCapabilities(): Promise<Capability[]> {
   return daemonRequest<Capability[]>("WebCapabilities");
 }
 
-export async function createCapability(scope: string, recipient: string) {
-  return daemonRequest<{ capability_id?: string }>({
-    WebCapabilityCreate: { scope, recipient, id: null },
+export async function createCapability(scope: string, recipient: string, expiresAt?: string) {
+  return daemonRequest<{ capability_id?: string; expires_at?: string | null }>({
+    WebCapabilityCreate: { scope, recipient, id: null, expires_at: expiresAt ?? null },
   });
 }
 

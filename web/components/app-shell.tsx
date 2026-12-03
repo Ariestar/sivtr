@@ -58,6 +58,7 @@ export function AppShell({
   const pathname = usePathname();
   const router = useRouter();
   const queryClient = useQueryClient();
+  const isPublicShare = pathname.startsWith("/s/");
   const [collapsed, setCollapsed] = useState(initialCollapsed);
   useEffect(() => {
     document.cookie = `sivtr_sidebar_collapsed=${collapsed}; path=/; max-age=31536000; samesite=lax`;
@@ -66,6 +67,7 @@ export function AppShell({
     queryKey: ["cloud"],
     queryFn: () => fetchJson<{ cloudStatus: CloudStatus | null }>("/api/cloud"),
     staleTime: 60_000,
+    enabled: !isPublicShare,
   });
   const sync = useMutation({
     mutationFn: () => fetchJson<{ generation?: number }>("/api/sync", { method: "POST" }),
@@ -92,6 +94,15 @@ export function AppShell({
           ? `${pending} pending`
           : "in sync";
   const cloudTone = status ? (pending > 0 ? "text-warn" : "text-verified") : "text-muted";
+
+  if (isPublicShare) {
+    return (
+      <div className="min-h-screen bg-paper">
+        <a href="#main-content" className="sr-only z-50 rounded-sm bg-accent px-3 py-2 text-xs font-medium text-accent-ink focus:not-sr-only focus:fixed focus:left-3 focus:top-3">Skip to main content</a>
+        <main id="main-content" className="mx-auto w-full max-w-5xl px-3 py-4 sm:px-6">{children}</main>
+      </div>
+    );
+  }
 
   return (
     <div className={cn("h-screen overflow-hidden md:grid", collapsed ? "md:grid-cols-[56px_1fr]" : "md:grid-cols-[208px_1fr]")}>

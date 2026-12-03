@@ -191,6 +191,10 @@ pub struct ShareCreateArgs {
     #[arg(long)]
     pub id: Option<String>,
 
+    /// Read-only web link lifetime: 2h, 1d, 3d, 7d, or 30d
+    #[arg(long)]
+    pub expires: Option<String>,
+
     /// Emit the complete machine-readable report
     #[arg(long)]
     pub json: bool,
