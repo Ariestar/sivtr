@@ -201,6 +201,20 @@ CREATE INDEX IF NOT EXISTS idx_sessions_workspace
 CREATE INDEX IF NOT EXISTS idx_sessions_mtime
     ON sessions(provider, mtime_secs DESC, mtime_nanos DESC);
 
+-- Sessions whose archive rows were removed to reclaim local space while the
+-- cloud catalog keeps the encrypted copy. The tombstone survives source
+-- reconciliation so a native file that still exists is not re-imported on
+-- the next sync. `restore` clears it after the cloud copy is materialized.
+CREATE TABLE IF NOT EXISTS offloaded_sessions (
+    provider     TEXT NOT NULL,
+    session_id   TEXT NOT NULL,
+    source_path  TEXT NOT NULL DEFAULT '',
+    title        TEXT,
+    size_bytes   INTEGER NOT NULL DEFAULT 0,
+    offloaded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    PRIMARY KEY (provider, session_id)
+);
+
 -- Cloud content hashes are expensive (full record decode + canonical JSONL +
 -- SHA-256). Cache them keyed by the session row and the source stamp that
 -- produced the records; upserts invalidate the row.

@@ -1397,6 +1397,33 @@ pub enum SessionAction {
         #[arg(long)]
         json: bool,
     },
+
+    /// Remove one session from the local archive while keeping its cloud copy
+    Offload {
+        /// Session address in provider/session form
+        source: String,
+
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Restore one offloaded session from the cloud catalog
+    Restore {
+        /// Session address in provider/session form
+        source: String,
+
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List sessions removed from the local archive but kept in the cloud
+    Offloaded {
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Parser, Debug)]

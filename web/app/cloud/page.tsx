@@ -310,6 +310,8 @@ export default function CloudPage() {
               <div className="flex items-center justify-between text-[10px]"><span className="text-muted">Coverage</span><span className="font-mono tabular text-ink">{localInCloud} / {cloud.localSessions}</span></div>
               <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-surface"><div className="h-full rounded-full bg-ink/70" style={{ width: `${coverage}%` }} /></div>
             </div>
+            <div className="border-t border-rule"><Detail Icon={HardDrive} label="Content" value={formatBytes(cloud.logicalBytes ?? 0)} /></div>
+            <div className="border-t border-rule"><Detail Icon={CloudDownload} label="Chunks" value={`${formatBytes(cloud.storedBytes ?? 0)} in ${cloud.uniqueChunks ?? 0} chunks`} /></div>
           </section>
         </div>
       )}

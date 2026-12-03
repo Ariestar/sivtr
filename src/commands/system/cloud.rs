@@ -328,6 +328,12 @@ fn sync_status(args: &SyncRemoteArgs) -> Result<()> {
         value["local_sessions"].as_u64().unwrap_or(0),
         value["remote_sessions"].as_u64().unwrap_or(0)
     );
+    println!(
+        "storage: {} bytes referenced by the catalog, {} bytes logical, {} unique chunks",
+        value["stored_bytes"].as_u64().unwrap_or(0),
+        value["logical_bytes"].as_u64().unwrap_or(0),
+        value["unique_chunks"].as_u64().unwrap_or(0)
+    );
     for missing in value["missing"].as_array().into_iter().flatten() {
         if let Some(missing) = missing.as_str() {
             println!("missing: {missing}");

@@ -39,6 +39,9 @@ pub struct EngineSession {
 #[derive(Debug, Default)]
 pub struct ProviderScan {
     pub sessions: Vec<EngineSession>,
+    /// Representative source paths of every live session seen during the scan,
+    /// including unchanged sessions skipped via `known` fingerprints.
+    pub present_paths: Vec<PathBuf>,
     pub unchanged: usize,
     pub complete: bool,
     pub failures: Vec<(PathBuf, String)>,
@@ -107,6 +110,7 @@ pub fn scan_provider(
             && known.get(representative.path.to_string_lossy().as_ref())
                 == Some(&files_fingerprint(&files))
         {
+            scan.present_paths.push(representative.path);
             scan.unchanged += 1;
             continue;
         }
@@ -125,6 +129,7 @@ pub fn scan_provider(
             scan.complete = false;
             scan.failures.extend(sibling_failures);
         }
+        scan.present_paths.push(representative.path.clone());
         scan.sessions
             .push(finish_session(key, representative, session, files));
     }

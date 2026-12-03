@@ -35,12 +35,21 @@ type SystemInfo = {
   stats: LibraryStats;
 };
 
+type OffloadedSession = {
+  provider: string;
+  session_id: string;
+  title: string | null;
+  size_bytes: number;
+  offloaded_at: string;
+};
+
 type StorageInfo = {
   storage: {
     total_bytes: number;
     reclaimable_bytes: number;
     archive: { database_bytes: number; reclaimable_bytes: number };
     cache: { legacy_bytes: number; bm25_bytes: number; listing_bytes: number };
+    offloaded_sessions?: OffloadedSession[];
   };
 };
 
@@ -201,6 +210,21 @@ export default function SettingsPage() {
     },
     onError: (error) => toast.error(error instanceof Error ? error.message : "Storage action failed"),
   });
+  const restore = useMutation({
+    mutationFn: (target: OffloadedSession) => fetchJson<{ output: unknown }>("/api/session/restore", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider: target.provider, sessionId: target.session_id }),
+    }),
+    onSuccess: () => {
+      toast.success("Restored from cloud");
+      queryClient.invalidateQueries({ queryKey: ["storage"] });
+      queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      queryClient.invalidateQueries({ queryKey: ["library-sessions"] });
+      queryClient.invalidateQueries({ queryKey: ["cloud"] });
+    },
+    onError: (error) => toast.error(error instanceof Error ? error.message : "Restore failed"),
+  });
 
   const update = <K extends keyof AppConfig>(section: K, value: AppConfig[K]) => setForm((current) => ({ ...current, [section]: value }));
   const numberFromInput = (raw: string, fallback: number, minimum = 0) => {
@@ -312,6 +336,36 @@ export default function SettingsPage() {
           <Button size="sm" variant="outline" disabled={storageAction.isPending} onClick={() => { if (window.confirm("Delete legacy and BM25 cache files?")) storageAction.mutate("prune-cache"); }}><Trash2 className="h-3.5 w-3.5" /> Prune caches</Button>
           <span className="self-center font-mono text-[10px] text-muted">{system.data?.home ?? ""}</span>
         </div>
+      </section>
+
+      <section className="border border-rule bg-card">
+        <div className="flex h-10 items-center justify-between border-b border-rule px-3">
+          <div className="flex items-center gap-2"><HardDrive className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Offloaded sessions</h2></div>
+          <span className="font-mono text-[10px] text-muted">{storage.data?.storage.offloaded_sessions?.length ?? 0}</span>
+        </div>
+        {storage.isLoading ? (
+          <div className="space-y-2 p-3"><Skeleton className="h-3 w-full" /><Skeleton className="h-3 w-full" /></div>
+        ) : storage.isError ? (
+          <div className="flex items-center justify-between gap-3 p-3">
+            <span className="text-[11px] text-danger">Could not load offloaded sessions.</span>
+            <Button size="sm" variant="outline" onClick={() => void storage.refetch()}>Retry</Button>
+          </div>
+        ) : (storage.data?.storage.offloaded_sessions?.length ?? 0) === 0 ? (
+          <p className="p-3 text-[11px] text-muted">No sessions are offloaded. Sessions removed from the local archive while their cloud copy stays appear here.</p>
+        ) : (
+          <div className="divide-y divide-rule">
+            {storage.data?.storage.offloaded_sessions?.map((session) => (
+              <div key={`${session.provider}/${session.session_id}`} className="flex items-center gap-3 px-3 py-2.5">
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-xs text-ink">{session.title || "Untitled session"}</div>
+                  <div className="mt-0.5 truncate font-mono text-[10px] text-muted">{session.provider}/{session.session_id}</div>
+                </div>
+                <span className="font-mono text-[10px] tabular text-muted">{formatBytes(session.size_bytes)}</span>
+                <Button size="sm" variant="outline" disabled={restore.isPending} onClick={() => restore.mutate(session)}>Restore</Button>
+              </div>
+            ))}
+          </div>
+        )}
       </section>
     </div>
   );

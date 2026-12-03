@@ -6,7 +6,7 @@
 //! row by session id *or* source path first, keeping one row per file even
 //! when the derived session id changes between parses.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -717,6 +717,182 @@ pub fn session_row_by_key(
     )
     .optional()
     .context("Failed to read archived session row")
+}
+
+/// One archive row removed locally while its encrypted cloud copy stays in
+/// the catalog. Native source files are never touched.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct OffloadedSession {
+    pub provider: String,
+    pub session_id: String,
+    pub source_path: String,
+    pub title: Option<String>,
+    pub size_bytes: i64,
+    pub offloaded_at: String,
+}
+
+const OFFLOADED_COLUMNS: &str =
+    "provider, session_id, source_path, title, size_bytes, offloaded_at";
+
+fn offloaded_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<OffloadedSession> {
+    Ok(OffloadedSession {
+        provider: row.get(0)?,
+        session_id: row.get(1)?,
+        source_path: row.get(2)?,
+        title: row.get(3)?,
+        size_bytes: row.get(4)?,
+        offloaded_at: row.get(5)?,
+    })
+}
+
+pub fn list_offloaded(conn: &Connection) -> Result<Vec<OffloadedSession>> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {OFFLOADED_COLUMNS} FROM offloaded_sessions ORDER BY offloaded_at DESC"
+        ))
+        .context("Failed to prepare offloaded session listing")?;
+    let rows = stmt
+        .query_map([], offloaded_from)
+        .context("Failed to query offloaded sessions")?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("Failed to read offloaded session row")?;
+    Ok(rows)
+}
+
+pub fn offloaded_keys(
+    conn: &Connection,
+    provider: Option<&str>,
+) -> Result<HashSet<(String, String)>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT provider, session_id FROM offloaded_sessions
+             WHERE (?1 IS NULL OR provider = ?1)",
+        )
+        .context("Failed to prepare offloaded session keys")?;
+    let rows = stmt
+        .query_map(params![provider], |row| Ok((row.get(0)?, row.get(1)?)))
+        .context("Failed to query offloaded session keys")?
+        .collect::<std::result::Result<HashSet<_>, _>>()
+        .context("Failed to read offloaded session key")?;
+    Ok(rows)
+}
+
+pub fn offloaded_source_paths(
+    conn: &Connection,
+    provider: Option<&str>,
+) -> Result<HashSet<String>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT source_path FROM offloaded_sessions
+             WHERE (?1 IS NULL OR provider = ?1) AND source_path != ''",
+        )
+        .context("Failed to prepare offloaded source paths")?;
+    let rows = stmt
+        .query_map(params![provider], |row| row.get(0))
+        .context("Failed to query offloaded source paths")?
+        .collect::<std::result::Result<HashSet<_>, _>>()
+        .context("Failed to read offloaded source path")?;
+    Ok(rows)
+}
+
+pub fn is_offloaded(conn: &Connection, provider: &str, session_id: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM offloaded_sessions WHERE provider = ?1 AND session_id = ?2
+         )",
+        params![provider, session_id],
+        |row| row.get(0),
+    )
+    .context("Failed to check offloaded session")
+}
+
+pub fn offloaded_session(
+    conn: &Connection,
+    provider: &str,
+    session_id: &str,
+) -> Result<Option<OffloadedSession>> {
+    conn.query_row(
+        &format!(
+            "SELECT {OFFLOADED_COLUMNS} FROM offloaded_sessions
+             WHERE provider = ?1 AND session_id = ?2"
+        ),
+        params![provider, session_id],
+        offloaded_from,
+    )
+    .optional()
+    .context("Failed to read the offloaded session tombstone")
+}
+
+/// Remove one archive row and remember why it must not be re-imported.
+/// The row must already be marked cloud-backed; the native source file stays
+/// in place and is excluded by the tombstone on later scans. Repeating an
+/// offload that already committed returns the existing tombstone.
+pub fn offload_session(
+    conn: &Connection,
+    provider: &str,
+    session_id: &str,
+) -> Result<OffloadedSession> {
+    let tx = conn
+        .unchecked_transaction()
+        .context("Failed to begin the offload transaction")?;
+    let Some(row) = session_row_by_key(&tx, provider, session_id)? else {
+        if let Some(existing) = offloaded_session(&tx, provider, session_id)? {
+            return Ok(existing);
+        }
+        anyhow::bail!("session {provider}/{session_id} is not in the local archive");
+    };
+    anyhow::ensure!(
+        row.cloud_backed,
+        "session {provider}/{session_id} has no verified cloud copy; run `sivtr sync now` first"
+    );
+    tx.execute(
+        "INSERT OR REPLACE INTO offloaded_sessions
+         (provider, session_id, source_path, title, size_bytes)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            row.provider,
+            row.session_id,
+            row.source_path,
+            row.title,
+            row.size,
+        ],
+    )
+    .context("Failed to record the offloaded session tombstone")?;
+    remove_session_embeddings(&tx, provider, session_id)?;
+    tx.execute("DELETE FROM sessions WHERE id = ?1", [row.row_id])
+        .context("Failed to remove the local archive session")?;
+    tx.commit()
+        .context("Failed to commit the session offload")?;
+    offloaded_session(conn, provider, session_id)?
+        .context("Failed to read the offloaded session tombstone")
+}
+
+/// Remove vectors whose record ref belongs to one session. `record_embeddings`
+/// has no foreign key, so space-reclaiming deletion paths call this explicitly.
+pub fn remove_session_embeddings(
+    conn: &Connection,
+    provider: &str,
+    session_id: &str,
+) -> Result<usize> {
+    let prefix = format!("{provider}/{session_id}/")
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    conn.execute(
+        "DELETE FROM record_embeddings WHERE record_ref LIKE ?1 ESCAPE '\\'",
+        params![format!("{prefix}%")],
+    )
+    .context("Failed to remove session embeddings")
+}
+
+pub fn clear_offloaded(conn: &Connection, provider: &str, session_id: &str) -> Result<bool> {
+    let changed = conn
+        .execute(
+            "DELETE FROM offloaded_sessions WHERE provider = ?1 AND session_id = ?2",
+            params![provider, session_id],
+        )
+        .context("Failed to clear the offloaded session tombstone")?;
+    Ok(changed > 0)
 }
 
 #[derive(Debug, Clone)]

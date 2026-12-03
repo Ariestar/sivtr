@@ -21,7 +21,7 @@ pub(crate) fn parse_provider_session_address(source: &str) -> Result<(&str, &str
     let Some((provider, session_id)) = source.split_once('/') else {
         bail!("session address must be PROVIDER/SESSION");
     };
-    if provider.is_empty() || session_id.is_empty() || session_id.contains('/') {
+    if provider.is_empty() || session_id.is_empty() {
         bail!("session address must be PROVIDER/SESSION");
     }
     Ok((provider, session_id))

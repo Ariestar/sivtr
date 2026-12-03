@@ -1,8 +1,9 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ArrowLeft, Database, KeyRound } from "lucide-react";
+import { ArrowLeft, Database, HardDrive, KeyRound } from "lucide-react";
 import { SessionConversation } from "@/components/session-conversation";
 import { SessionFacts } from "@/components/session-facts";
+import { SessionStorageActions } from "@/components/session-storage-actions";
 import { ShareActions } from "@/components/share-actions";
 import { SessionStatus } from "@/components/session-status";
 import { Button } from "@/components/ui/button";
@@ -43,6 +44,10 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
         <section className="border border-rule bg-card">
           <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><KeyRound className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Sharing</h2></div>
           <div className="p-3"><ShareActions session={session} /></div>
+        </section>
+        <section className="border border-rule bg-card">
+          <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><HardDrive className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Local storage</h2></div>
+          <div className="p-3"><SessionStorageActions provider={session.provider} sessionId={session.id.startsWith(`${session.provider}/`) ? session.id.slice(session.provider.length + 1) : session.id} /></div>
         </section>
       </aside>
     </div>

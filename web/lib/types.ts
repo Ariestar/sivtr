@@ -112,6 +112,9 @@ export type CloudStatus = {
   remote: string | null;
   deviceId: string | null;
   createdAt: string | null;
+  logicalBytes?: number;
+  storedBytes?: number;
+  uniqueChunks?: number;
 };
 
 export type CloudEnrichment = {
