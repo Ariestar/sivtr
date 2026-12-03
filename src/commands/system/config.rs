@@ -29,10 +29,15 @@ pub fn execute(cmd: ConfigCommand) -> Result<()> {
         Some(ConfigAction::Init) => {
             let path = SivtrConfig::config_path()?;
             let content = sivtr_core::config::to_toml_string(&SivtrConfig::default())?;
-            crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebConfigCreate {
-                text: content,
-            })?;
-            println!("Config file created: {}", path.display());
+            let result =
+                crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebConfigCreate {
+                    text: content,
+                })?;
+            if result["created"].as_bool().unwrap_or(false) {
+                println!("Config file created: {}", path.display());
+            } else {
+                println!("Config file already exists: {}", path.display());
+            }
         }
         Some(ConfigAction::Edit) => {
             let path = SivtrConfig::init_default()?;

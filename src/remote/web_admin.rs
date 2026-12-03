@@ -71,8 +71,13 @@ fn caps_dir() -> PathBuf {
 
 pub fn config_read() -> Result<Value> {
     let path = config_path();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    Ok(json!({ "text": text, "exists": path.exists() }))
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(json!({ "text": text, "exists": true })),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(json!({ "text": "", "exists": false }))
+        }
+        Err(error) => Err(error).with_context(|| format!("Failed to read {}", path.display())),
+    }
 }
 
 pub fn config_create(text: &str) -> Result<Value> {

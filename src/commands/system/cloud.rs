@@ -237,7 +237,11 @@ fn sync_init(args: &SyncInitArgs) -> Result<()> {
 }
 
 fn absolute_cli_path(path: &PathBuf) -> Result<String> {
-    Ok(std::path::absolute(path)?.display().to_string())
+    let absolute = std::path::absolute(path)?;
+    absolute
+        .to_str()
+        .map(str::to_string)
+        .context("--key-file path is not valid UTF-8")
 }
 
 fn sync_now(args: &SyncRemoteArgs) -> Result<()> {
