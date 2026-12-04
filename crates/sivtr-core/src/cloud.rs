@@ -496,6 +496,10 @@ fn wrap_capability_payload(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostedChunk {
+    /// Provider owning the session. Bundles published before chunks carried a
+    /// provider leave this empty.
+    #[serde(default)]
+    pub provider: String,
     pub session_id: String,
     pub hash: String,
     pub envelope: Vec<u8>,
@@ -548,6 +552,7 @@ pub fn prepare_hosted_share(
                 bytes: prepared.bytes,
             });
             chunks.push(HostedChunk {
+                provider: row.provider.clone(),
                 session_id: row.session_id.clone(),
                 hash: prepared.hash,
                 envelope: prepared.envelope,
@@ -1162,12 +1167,16 @@ pub fn open_hosted_share(
         bundle.schema_version
     );
     let payload = unwrap_capability(&bundle.capability, recipient_secret)?;
-    let chunks: HashMap<(&str, &str), &[u8]> = bundle
+    let chunks: HashMap<(&str, &str, &str), &[u8]> = bundle
         .chunks
         .iter()
         .map(|chunk| {
             (
-                (chunk.session_id.as_str(), chunk.hash.as_str()),
+                (
+                    chunk.provider.as_str(),
+                    chunk.session_id.as_str(),
+                    chunk.hash.as_str(),
+                ),
                 chunk.envelope.as_slice(),
             )
         })
@@ -1178,7 +1187,14 @@ pub fn open_hosted_share(
         let mut jsonl = Vec::new();
         for chunk in &entry.chunks {
             let envelope = chunks
-                .get(&(entry.session_id.as_str(), chunk.hash.as_str()))
+                .get(&(
+                    entry.provider.as_str(),
+                    entry.session_id.as_str(),
+                    chunk.hash.as_str(),
+                ))
+                // Provider-less keys belong to bundles published before chunks
+                // carried provider identity.
+                .or_else(|| chunks.get(&("", entry.session_id.as_str(), chunk.hash.as_str())))
                 .with_context(|| format!("hosted chunk {} is missing", chunk.hash))?;
             let plaintext = decrypt(
                 envelope,
@@ -3479,6 +3495,48 @@ mod tests {
             &CapabilityScope::All,
             &recipient_public_key(&service_secret),
             "cap-hosted-all",
+            None,
+        )
+        .expect("prepare all bundle");
+        let sessions = open_hosted_share(&bundle, &service_secret).expect("open all bundle");
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions.iter().all(|session| session.records.len() == 1));
+    }
+
+    #[test]
+    fn hosted_bundle_keeps_identical_chunks_across_providers() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        for provider in ["alpha", "beta"] {
+            let records = vec![terminal_record(
+                "shared",
+                1,
+                "shared",
+                "identical hosted payload",
+            )];
+            store::upsert_session(
+                &conn,
+                &SessionUpsert {
+                    provider,
+                    session_id: "shared",
+                    source_path: Path::new("memory://shared"),
+                    cwd: None,
+                    workspace_key: "",
+                    title: None,
+                    stamp: (0, 0, 1),
+                    fingerprint: 1,
+                    records: &records,
+                    usage_events: &[],
+                },
+            )
+            .expect("insert session");
+        }
+        let service_secret = [58_u8; 32];
+        let bundle = prepare_hosted_share(
+            &conn,
+            &CapabilityScope::All,
+            &recipient_public_key(&service_secret),
+            "cap-hosted-providers",
             None,
         )
         .expect("prepare all bundle");
