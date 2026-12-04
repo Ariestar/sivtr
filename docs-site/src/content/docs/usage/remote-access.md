@@ -53,7 +53,7 @@ Revocation deletes the capability object from the remote. Unknown, revoked, and 
 
 ## Web UI
 
-The **Shares** page lists outgoing and incoming capabilities and lets you revoke them. Each session page has a **Create** action that creates a scoped capability and copies the read-only link. Links use the same scope, expiry, and revocation rules as the CLI.
+The **Shares** page lists outgoing and incoming capabilities and lets you revoke them. Hosted read-only links are created with `sivtr share create`; the web session **Create** action creates a device capability for the `--to` flow. Scope, expiry, and revocation are the same in both places.
 
 ## Safety defaults
 

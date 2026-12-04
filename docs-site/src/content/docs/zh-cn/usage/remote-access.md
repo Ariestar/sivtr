@@ -53,7 +53,7 @@ sivtr share revoke cap-xxxxxxxxxxxx
 
 ## 网页端
 
-**Shares** 页面列出呼出和接入的 capability，并可撤销。每个 session 页面都有 **Create** 操作，可创建指定范围和有效期的 capability，并复制只读链接。网页与 CLI 使用相同的范围、过期和撤销规则。
+**Shares** 页面列出呼出和接入的 capability，并可撤销。托管只读链接用 `sivtr share create` 创建；session 页面的 **Create** 操作走设备 `--to` 流程。两边的范围、过期和撤销规则一致。
 
 ## 安全默认值
 
