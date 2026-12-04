@@ -439,11 +439,18 @@ fn share_register(args: &ShareRegisterArgs) -> Result<()> {
 }
 
 fn share_create(args: &ShareCreateArgs) -> Result<()> {
+    if let Some(recipient) = &args.to {
+        return device_share_create(args, recipient);
+    }
+    hosted_share_create(args)
+}
+
+fn device_share_create(args: &ShareCreateArgs, recipient: &str) -> Result<()> {
     let expires_at = args.expires.as_deref().map(expiry_from_label).transpose()?;
     let value =
         crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCapabilityCreate {
             scope: args.scope.clone(),
-            recipient: args.to.clone(),
+            recipient: recipient.to_string(),
             id: args.id.clone(),
             expires_at,
         })?;
@@ -454,6 +461,110 @@ fn share_create(args: &ShareCreateArgs) -> Result<()> {
         println!("capability created: {id}");
         println!("url: {}", share_url(id));
     }
+    Ok(())
+}
+
+fn hosted_share_create(args: &ShareCreateArgs) -> Result<()> {
+    let scope = parse_scope(&args.scope)?;
+    let expires_at = args.expires.as_deref().map(expiry_datetime).transpose()?;
+    let id = args
+        .id
+        .clone()
+        .unwrap_or_else(|| format!("cap-web-{}", random_token(12)));
+    ensure!(
+        id.starts_with("cap-web-"),
+        "hosted share ids must start with `cap-web-`"
+    );
+    let conn = crate::remote::state_access::open_archive()?;
+    let service = share_service_url();
+    let service_key = fetch_share_service_key(&service)?;
+    let bundle = cloud::prepare_hosted_share(&conn, &scope, &service_key, &id, expires_at)?;
+    upload_hosted_bundle(&service, &id, &bundle)?;
+    if args.json {
+        print_json(&serde_json::json!({
+            "capability_id": id,
+            "url": share_url(&id),
+            "mode": "hosted",
+        }))?;
+    } else {
+        println!("capability created: {id}");
+        println!("url: {}", share_url(&id));
+    }
+    Ok(())
+}
+
+fn expiry_datetime(value: &str) -> Result<chrono::DateTime<chrono::Utc>> {
+    let duration = match value {
+        "2h" => chrono::Duration::hours(2),
+        "1d" => chrono::Duration::days(1),
+        "3d" => chrono::Duration::days(3),
+        "7d" => chrono::Duration::days(7),
+        "30d" => chrono::Duration::days(30),
+        _ => bail!("--expires must be one of 2h, 1d, 3d, 7d, 30d"),
+    };
+    Ok(chrono::Utc::now() + duration)
+}
+
+fn share_service_url() -> String {
+    std::env::var("SIVTR_SHARE_SERVICE_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "https://sivtr.pages.dev".to_string())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn share_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .build()
+        .new_agent()
+}
+
+fn fetch_share_service_key(service: &str) -> Result<[u8; 32]> {
+    let mut response = share_agent()
+        .get(&format!("{service}/api/key"))
+        .header("User-Agent", "sivtr-share")
+        .call()
+        .with_context(|| format!("failed to fetch the share service key from {service}"))?;
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(16 * 1024)
+        .read_to_vec()
+        .context("failed to read the share service key")?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).context("share service key response is invalid")?;
+    let encoded = value["public_key"]
+        .as_str()
+        .context("share service key response has no public_key")?;
+    let decoded = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .context("share service public key is not base64url")?;
+    decoded
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("share service public key must be 32 bytes"))
+}
+
+fn upload_hosted_bundle(service: &str, id: &str, bundle: &cloud::HostedShareBundle) -> Result<()> {
+    let body = serde_json::to_vec(&serde_json::json!({ "id": id, "bundle": bundle }))
+        .context("failed to serialize hosted share bundle")?;
+    share_agent()
+        .post(&format!("{service}/api/shares"))
+        .header("Content-Type", "application/json")
+        .header("User-Agent", "sivtr-share")
+        .send(body)
+        .with_context(|| format!("failed to upload the shared session to {service}"))?;
+    Ok(())
+}
+
+fn revoke_hosted_share(id: &str) -> Result<()> {
+    let service = share_service_url();
+    share_agent()
+        .delete(&format!("{service}/api/shares/{id}"))
+        .header("User-Agent", "sivtr-share")
+        .call()
+        .with_context(|| format!("failed to revoke hosted share {id}"))?;
     Ok(())
 }
 
@@ -474,7 +585,7 @@ pub(crate) fn share_url(capability_id: &str) -> String {
         Ok(base) if !base.trim().is_empty() => {
             format!("{}/s/{capability_id}", base.trim_end_matches('/'))
         }
-        _ => format!("/s/{capability_id}"),
+        _ => format!("https://sivtr.pages.dev/s/{capability_id}"),
     }
 }
 
@@ -483,6 +594,10 @@ pub(crate) fn web_share_attach(
     capability_id: &str,
     key_file: Option<&str>,
 ) -> Result<serde_json::Value> {
+    ensure!(
+        !capability_id.starts_with("cap-web-"),
+        "hosted web links are read-only and cannot be attached; share with `--to <device>` for device import"
+    );
     let settings = resolve_share_settings(
         remote,
         "fresh home requires --remote when attaching a capability",
@@ -559,6 +674,19 @@ fn share_attach(args: &ShareAttachArgs) -> Result<()> {
 }
 
 fn share_revoke(args: &ShareRevokeArgs) -> Result<()> {
+    if args.capability_id.starts_with("cap-web-") {
+        revoke_hosted_share(&args.capability_id)?;
+        if args.json {
+            print_json(&serde_json::json!({
+                "capability_id": args.capability_id,
+                "revoked": true,
+                "mode": "hosted",
+            }))?;
+        } else {
+            println!("revoked capability: {}", args.capability_id);
+        }
+        return Ok(());
+    }
     let value =
         crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCapabilityRevoke {
             id: args.capability_id.clone(),

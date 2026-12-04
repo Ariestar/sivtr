@@ -81,7 +81,7 @@ pub struct ShareCommand {
 pub enum ShareAction {
     /// Register this device's public key on the remote
     Register(ShareRegisterArgs),
-    /// Create a scoped capability for a device
+    /// Share scoped session history (hosted web link by default, or a device)
     Create(ShareCreateArgs),
     /// Attach a capability and hydrate its scoped sessions
     Attach(ShareAttachArgs),
@@ -183,9 +183,9 @@ pub struct ShareCreateArgs {
     #[arg(long)]
     pub scope: String,
 
-    /// Recipient device name registered on the remote
+    /// Recipient device name registered on the remote; omit for a hosted web link
     #[arg(long)]
-    pub to: String,
+    pub to: Option<String>,
 
     /// Capability id; generated when omitted
     #[arg(long)]

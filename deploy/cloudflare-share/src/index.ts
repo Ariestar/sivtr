@@ -1,50 +1,204 @@
+import { x25519 } from "@noble/curves/ed25519.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+
+interface R2ObjectLike {
+  text(): Promise<string>;
+}
+interface R2BucketLike {
+  put(key: string, value: string): Promise<unknown>;
+  get(key: string): Promise<R2ObjectLike | null>;
+  delete(key: string): Promise<unknown>;
+}
 interface Env {
-  SHARE_ORIGIN: string;
+  SHARES: R2BucketLike;
+  SHARE_RECIPIENT_KEY: string;
 }
 
-const HOP_BY_HOP = new Set([
-  "connection",
-  "keep-alive",
-  "proxy-authenticate",
-  "proxy-authorization",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-]);
+const MAGIC = new TextEncoder().encode("SIVBKP01");
+const CAPABILITY_AAD = (id: string) => `sivtr-capability-v1:${id}`;
+const CHUNK_AAD = (sessionId: string, hash: string) => `sivtr-cloud-chunk-v1:${sessionId}:${hash}`;
+const SHARE_PREFIX = "shares/";
+
+function decodeBase64Url(value: string): Uint8Array {
+  const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
+  const binary = atob(padded);
+  return Uint8Array.from(binary, (char) => char.charCodeAt(0));
+}
+
+function encodeBase64Url(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function concat(...parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((sum, part) => sum + part.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+async function decryptEnvelope(envelope: number[], key: Uint8Array, aad: string): Promise<Uint8Array> {
+  const bytes = Uint8Array.from(envelope);
+  if (bytes.length < 37) throw new Error("envelope truncated");
+  for (let index = 0; index < MAGIC.length; index += 1) {
+    if (bytes[index] !== MAGIC[index]) throw new Error("envelope header invalid");
+  }
+  if (bytes[8] !== 1) throw new Error("unsupported envelope version");
+  const iv = bytes.slice(9, 21);
+  const sealed = bytes.slice(21);
+  const cryptoKey = await crypto.subtle.importKey("raw", key, "AES-GCM", false, ["decrypt"]);
+  const plaintext = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv, additionalData: new TextEncoder().encode(aad) },
+    cryptoKey,
+    sealed,
+  );
+  return new Uint8Array(plaintext);
+}
+
+async function gunzip(bytes: Uint8Array): Promise<Uint8Array> {
+  const stream = new DecompressionStream("gzip");
+  const writer = stream.writable.getWriter();
+  void writer.write(bytes);
+  void writer.close();
+  const buffer = await new Response(stream.readable).arrayBuffer();
+  return new Uint8Array(buffer);
+}
+
+function capabilityKey(shared: Uint8Array, id: string): Uint8Array {
+  return sha256(concat(shared, new TextEncoder().encode("sivtr-capability-v1"), new TextEncoder().encode(id)));
+}
+
+async function openBundle(bundle: any, secret: Uint8Array) {
+  const capability = bundle.capability;
+  const shared = x25519.getSharedSecret(secret, Uint8Array.from(capability.ephemeral_public));
+  const payloadBytes = await decryptEnvelope(
+    capability.wrapped_payload,
+    capabilityKey(shared, capability.id),
+    CAPABILITY_AAD(capability.id),
+  );
+  const payload = JSON.parse(new TextDecoder().decode(payloadBytes));
+  const chunkMap = new Map<string, number[]>();
+  for (const chunk of bundle.chunks ?? []) chunkMap.set(chunk.hash, chunk.envelope);
+  const sessions = [] as any[];
+  for (const scoped of payload.sessions ?? []) {
+    const entry = scoped.entry;
+    const sessionKey = Uint8Array.from(scoped.session_key);
+    const jsonl: Uint8Array[] = [];
+    for (const chunk of entry.chunks ?? []) {
+      const envelope = chunkMap.get(chunk.hash);
+      if (!envelope) throw new Error(`chunk ${chunk.hash} missing`);
+      const compressed = await decryptEnvelope(envelope, sessionKey, CHUNK_AAD(entry.session_id, chunk.hash));
+      jsonl.push(await gunzip(compressed));
+    }
+    const text = new TextDecoder().decode(concat(...jsonl));
+    const records = text
+      .split("\n")
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line));
+    sessions.push({ ...entry, records });
+  }
+  return sessions;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function partText(part: any): string {
+  if (part.kind === "message") {
+    const content = part.content ?? {};
+    if (content.Text?.content) return content.Text.content;
+    return JSON.stringify(content);
+  }
+  const pieces = [part.input, part.output].filter((value) => typeof value === "string" && value.trim());
+  return pieces.join("\n");
+}
+
+function renderSession(session: any): string {
+  const records = (session.records ?? []).map((record: any, index: number) => {
+    const title = record.title || `Record ${index + 1}`;
+    const parts = (record.parts ?? [])
+      .map((part: any) => {
+        const text = partText(part).trim();
+        if (!text) return "";
+        const label = part.kind === "message" ? part.role ?? "message" : part.target ?? part.actor ?? "action";
+        return `<details class="part"><summary><span class="kind">${escapeHtml(String(label))}</span><span>${escapeHtml(part.title ?? "")}</span></summary><pre>${escapeHtml(text)}</pre></details>`;
+      })
+      .join("");
+    return `<section class="record"><h2>${escapeHtml(title)}</h2>${parts || `<pre>${escapeHtml(JSON.stringify(record))}</pre>`}</section>`;
+  });
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>${escapeHtml(session.title || "sivtr shared session")}</title><style>
+:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#0a0a0a;color:#e8e8e8;font:14px/1.55 Inter,ui-sans-serif,system-ui,sans-serif}.shell{max-width:900px;margin:0 auto;padding:24px 16px}header{display:flex;justify-content:space-between;border:1px solid #262626;background:#111;padding:12px 16px;font-weight:600}.badge{border:1px solid #3a3a3a;border-radius:4px;padding:2px 6px;font:10px ui-monospace,monospace;color:#a3a3a3}.meta{display:flex;gap:14px;color:#8a8a8a;font-size:11px;margin:8px 0 16px}.record{border:1px solid #262626;background:#111;margin:10px 0;padding:12px 14px}.record h2{font-size:13px;margin:0 0 10px;color:#f0f0f0}.part{border-top:1px solid #222;padding:8px 0}.part summary{cursor:pointer;color:#b3b3b3;font-size:12px;display:flex;gap:10px;list-style:none}.kind{font:10px ui-monospace,monospace;color:#737373;min-width:64px}.part pre{white-space:pre-wrap;word-break:break-word;background:#0a0a0a;border:1px solid #222;padding:10px;margin:8px 0 0;font:12px/1.5 ui-monospace,monospace;color:#d4d4d4;max-height:360px;overflow:auto}p.note{color:#737373;font-size:11px}
+</style></head><body><div class="shell"><header><span>sivtr</span><span class="badge">Read-only</span></header><div class="meta"><span>${escapeHtml(session.provider)}</span><span>${escapeHtml(session.project || "")}</span><span>${session.record_count} records</span></div>${records.join("")}<p class="note">Shared read-only session. The owner can revoke this link at any time.</p></div></body></html>`;
+}
+
+function secretKey(env: Env): Uint8Array {
+  const key = decodeBase64Url(env.SHARE_RECIPIENT_KEY ?? "");
+  if (key.length !== 32) throw new Error("SHARE_RECIPIENT_KEY must be a 32-byte base64url secret");
+  return key;
+}
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const origin = env.SHARE_ORIGIN?.replace(/\/+$/, "");
-    if (!origin || !origin.startsWith("http")) {
-      return new Response("SIVTR_SHARE_ORIGIN is not configured", { status: 503 });
+    const url = new URL(request.url);
+    if (url.pathname === "/api/key" && request.method === "GET") {
+      try {
+        const publicKey = x25519.getPublicKey(secretKey(env));
+        return Response.json({ public_key: encodeBase64Url(publicKey) });
+      } catch (error) {
+        return new Response(String(error), { status: 503 });
+      }
     }
-    const incoming = new URL(request.url);
-    const method = request.method.toUpperCase();
-    const isSharePage = /^\/s\/[A-Za-z0-9_-]+$/.test(incoming.pathname);
-    const isAsset = incoming.pathname.startsWith("/_next/static/")
-      || incoming.pathname === "/icon.svg"
-      || incoming.pathname === "/favicon.ico";
-    if ((method !== "GET" && method !== "HEAD") || !(isSharePage || isAsset)) {
-      return new Response("Not found", { status: 404 });
+    if (url.pathname === "/api/shares" && request.method === "POST") {
+      const size = Number(request.headers.get("content-length") ?? "0");
+      if (size > 32 * 1024 * 1024) return new Response("bundle too large", { status: 413 });
+      const body = (await request.json()) as { id?: string; bundle?: unknown };
+      const id = body.id ?? "";
+      if (!/^cap-web-[A-Za-z0-9_-]+$/.test(id) || !body.bundle) {
+        return new Response("invalid share id or bundle", { status: 400 });
+      }
+      await env.SHARES.put(`${SHARE_PREFIX}${id}.json`, JSON.stringify(body.bundle));
+      return Response.json({ id });
     }
-    const target = new URL(`${origin}${incoming.pathname}${incoming.search}`);
-    const headers = new Headers(request.headers);
-    for (const name of HOP_BY_HOP) headers.delete(name);
-    headers.set("x-forwarded-host", incoming.host);
-    headers.set("x-forwarded-proto", "https");
-    const response = await fetch(new Request(target, {
-      method: request.method,
-      headers,
-      body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
-      redirect: "manual",
-    }));
-    const out = new Headers(response.headers);
-    for (const name of HOP_BY_HOP) out.delete(name);
-    out.set("strict-transport-security", "max-age=31536000; includeSubDomains");
-    out.set("x-content-type-options", "nosniff");
-    out.set("x-robots-tag", "noindex, nofollow");
-    out.set("referrer-policy", "no-referrer");
-    return new Response(response.body, { status: response.status, headers: out });
+    const revoke = url.pathname.match(/^\/api\/shares\/(cap-web-[A-Za-z0-9_-]+)$/);
+    if (revoke && request.method === "DELETE") {
+      await env.SHARES.delete(`${SHARE_PREFIX}${revoke[1]}.json`);
+      return Response.json({ id: revoke[1], revoked: true });
+    }
+    const page = url.pathname.match(/^\/s\/(cap-web-[A-Za-z0-9_-]+)$/);
+    if (page && request.method === "GET") {
+      const object = await env.SHARES.get(`${SHARE_PREFIX}${page[1]}.json`);
+      if (!object) return new Response("Not found", { status: 404 });
+      try {
+        const bundle = JSON.parse(await object.text());
+        const expiresAt = bundle.capability?.expires_at;
+        if (expiresAt && Date.now() > Date.parse(expiresAt)) {
+          return new Response("Not found", { status: 404 });
+        }
+        const sessions = await openBundle(bundle, secretKey(env));
+        if (sessions.length === 0) return new Response("Not found", { status: 404 });
+        const html = sessions.map(renderSession).join("");
+        return new Response(html, {
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "x-robots-tag": "noindex, nofollow",
+            "cache-control": "no-store",
+          },
+        });
+      } catch {
+        return new Response("Not found", { status: 404 });
+      }
+    }
+    return new Response("Not found", { status: 404 });
   },
 };

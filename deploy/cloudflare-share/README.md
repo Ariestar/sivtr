@@ -1,30 +1,33 @@
 # Cloudflare share host
 
-`sivtr-share` terminates TLS at Cloudflare and forwards the read-only
-`/s/<capability>` route to the sivtr web origin. The public URL is served from
-`https://sivtr.pages.dev/s/<capability>` through the Pages Function in
+`sivtr-share` stores encrypted hosted share bundles in R2, decrypts them with
+the service recipient key, and renders read-only session pages. The public URL
+is `https://sivtr.pages.dev/s/<capability>` through the Pages Function in
 `docs-site/functions/s/[id].js`, which proxies to this Worker.
 
 ## Prerequisites
 
-- The web origin must be reachable over HTTPS and run the sivtr web app with
-  `SIVTR_SHARE_BASE_URL=https://sivtr.pages.dev`.
-- `sivtr.pages.dev` serves the Pages project; the `/s/*` Function proxies to
-  this Worker. No custom DNS record is required for the share host.
+- A Cloudflare R2 bucket named `sivtr-shares`.
+- A 32-byte base64url recipient secret in the Worker secret
+  `SHARE_RECIPIENT_KEY`. The matching public key is served from `/api/key` and
+  is used by `sivtr share create` for the default hosted mode.
+- Bun for installs and script execution; Wrangler runs through `bunx`.
 
 ## Deploy
 
 ```bash
 cd deploy/cloudflare-share
-wrangler deploy
-wrangler secret put SHARE_ORIGIN   # https://origin.example.com
+bun install
+bunx wrangler r2 bucket create sivtr-shares
+bunx wrangler deploy
+bunx wrangler secret put SHARE_RECIPIENT_KEY
 ```
 
 Deploy the docs site so the Pages Function ships:
 
 ```bash
 cd docs-site && bun run build
-wrangler pages deploy dist --project-name=sivtr --branch main
+bunx wrangler pages deploy dist --project-name=sivtr --branch main
 ```
 
 ## Verify

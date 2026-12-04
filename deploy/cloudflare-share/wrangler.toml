@@ -2,17 +2,14 @@ name = "sivtr-share"
 main = "src/index.ts"
 compatibility_date = "2026-08-25"
 
-# The share host terminates TLS at Cloudflare and forwards only GET/HEAD
-# /s/<capability> plus the static assets that page needs. Every other path and
-# method returns 404; the origin's private routes must stay unauthenticated-
-# inaccessible from the public internet.
+# Hosted read-only share service. The Worker stores encrypted share bundles in
+# R2, derives its recipient public key from SHARE_RECIPIENT_KEY, and renders
+# only redacted session content. The public host is `sivtr.pages.dev`; its
+# Pages Function proxies /s/* here.
 #
 # Deploy:
 #   wrangler deploy
-#   wrangler secret put SHARE_ORIGIN   # e.g. https://origin.example.com
-#
-# The public host is `sivtr.pages.dev`; its Pages Function proxies /s/* here.
-# No custom Worker domain or zone record is required.
-#
-# Set the origin at deploy time:
-#   wrangler secret put SHARE_ORIGIN
+#   wrangler secret put SHARE_RECIPIENT_KEY   # 32-byte base64url secret
+[[r2_buckets]]
+binding = "SHARES"
+bucket_name = "sivtr-shares"

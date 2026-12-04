@@ -513,7 +513,7 @@ Capability-based sharing of encrypted session history stored on the configured c
 
 ```bash
 sivtr share register --device <NAME> [--remote <URL>] [--key-file <PATH>]
-sivtr share create --scope <SCOPE> --to <DEVICE> [--id <ID>]
+sivtr share create --scope <SCOPE> [--to <DEVICE>] [--expires <TTL>] [--id <ID>]
 sivtr share attach <CAPABILITY_ID> [--remote <URL>] [--key-file <PATH>]
 sivtr share revoke <CAPABILITY_ID>
 ```
