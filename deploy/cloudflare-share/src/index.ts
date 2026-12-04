@@ -19,6 +19,8 @@ const MAGIC = new TextEncoder().encode("SIVBKP01");
 const CAPABILITY_AAD = (id: string) => `sivtr-capability-v1:${id}`;
 const CHUNK_AAD = (sessionId: string, hash: string) => `sivtr-cloud-chunk-v1:${sessionId}:${hash}`;
 const SHARE_PREFIX = "shares/";
+const MAX_CHUNK_BYTES = 8 * 1024 * 1024;
+const MAX_BUNDLE_BYTES = 48 * 1024 * 1024;
 
 function decodeBase64Url(value: string): Uint8Array {
   const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
@@ -62,7 +64,11 @@ async function decryptEnvelope(envelope: number[], key: Uint8Array, aad: string)
   return new Uint8Array(plaintext);
 }
 
-async function gunzip(bytes: Uint8Array, limit: number): Promise<Uint8Array> {
+async function gunzip(
+  bytes: Uint8Array,
+  limit: number,
+  message = "decompressed chunk too large",
+): Promise<Uint8Array> {
   const stream = new DecompressionStream("gzip");
   const writer = stream.writable.getWriter();
   void writer.write(bytes);
@@ -76,7 +82,7 @@ async function gunzip(bytes: Uint8Array, limit: number): Promise<Uint8Array> {
     total += value.length;
     if (total > limit) {
       await reader.cancel();
-      throw new Error("decompressed chunk too large");
+      throw new Error(message);
     }
     chunks.push(value);
   }
@@ -98,7 +104,7 @@ async function openBundle(bundle: any, secret: Uint8Array) {
   const payload = JSON.parse(new TextDecoder().decode(payloadBytes));
   const chunkMap = new Map<string, number[]>();
   for (const chunk of bundle.chunks ?? []) {
-    chunkMap.set(`${chunk.session_id}:${chunk.hash}`, chunk.envelope);
+    chunkMap.set(`${chunk.provider ?? ""}:${chunk.session_id}:${chunk.hash}`, chunk.envelope);
   }
   const sessions = [] as any[];
   let bundleBytes = 0;
@@ -107,12 +113,20 @@ async function openBundle(bundle: any, secret: Uint8Array) {
     const sessionKey = Uint8Array.from(scoped.session_key);
     const jsonl: Uint8Array[] = [];
     for (const chunk of entry.chunks ?? []) {
-      const envelope = chunkMap.get(`${entry.session_id}:${chunk.hash}`);
+      const envelope =
+        chunkMap.get(`${entry.provider}:${entry.session_id}:${chunk.hash}`) ??
+        // Provider-less keys belong to bundles published before chunks carried provider identity.
+        chunkMap.get(`:${entry.session_id}:${chunk.hash}`);
       if (!envelope) throw new Error(`chunk ${chunk.hash} missing`);
       const compressed = await decryptEnvelope(envelope, sessionKey, CHUNK_AAD(entry.session_id, chunk.hash));
-      const plain = await gunzip(compressed, 8 * 1024 * 1024);
+      const remaining = MAX_BUNDLE_BYTES - bundleBytes;
+      if (remaining <= 0) throw new Error("bundle too large");
+      const plain = await gunzip(
+        compressed,
+        Math.min(MAX_CHUNK_BYTES, remaining),
+        remaining < MAX_CHUNK_BYTES ? "bundle too large" : "decompressed chunk too large",
+      );
       bundleBytes += plain.length;
-      if (bundleBytes > 48 * 1024 * 1024) throw new Error("bundle too large");
       jsonl.push(plain);
     }
     const text = new TextDecoder().decode(concat(...jsonl));
