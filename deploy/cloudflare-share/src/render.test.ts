@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { renderShare, type SharedSession } from "./render";
+import { conversationHtml } from "../../../web/lib/conversation-view";
+import { sessionRecordFromDecoded } from "../../../web/lib/conversation";
 
 function message(seq: number, role: string, text: string) {
   return { seq, kind: "message", role, content: { Text: { content: text } } };
@@ -39,16 +41,16 @@ const session: SharedSession = {
 };
 
 describe("public share renderer", () => {
-  test("renders the web conversation card structure and every part label", () => {
+  test("renders the shared conversation card structure and every part label", () => {
     const html = renderShare([session], "2026-12-11T10:00:00Z");
     for (const label of ["User", "Assistant", "Thinking", "Skill", "Tool", "Result", "Shell", "Error"]) {
-      expect(html).toContain(`>${label}<`);
+      expect(html).toContain(`>${label}</span>`);
     }
     for (const category of ["user", "assistant", "thinking", "skill", "tool-call", "tool-output", "shell", "error"]) {
       expect(html).toContain(`data-category="${category}"`);
     }
-    expect(html).toContain('class="record border-b border-rule"');
-    expect(html).toContain('class="part border-b border-rule"');
+    expect(html).toContain('class="conversation-record"');
+    expect(html).toContain('class="conversation-part"');
     expect(html).toContain('data-filter="message"');
     expect(html).toContain("selected user marker");
     expect(html).toContain("selected shell marker");
@@ -56,12 +58,24 @@ describe("public share renderer", () => {
     expect(html).not.toContain("unselected marker");
   });
 
+  test("the share page embeds the same conversation html the web view renders", () => {
+    const sharing = renderShare([session]);
+    const web = conversationHtml(
+      session.records.map((record, index) =>
+        sessionRecordFromDecoded(session.provider, session.session_id, index, record),
+      ),
+      "all",
+    );
+    expect(web).toContain('class="conversation-root"');
+    expect(sharing).toContain(web);
+  });
+
   test("uses the web design tokens and light/dark surfaces", () => {
     const html = renderShare([session]);
     for (const token of ["--card:", "--surface:", "--ink:", "--muted:", "--rule:", "--danger:"]) {
       expect(html).toContain(token);
     }
-    for (const className of ["bg-card", "bg-surface", "border-rule", "text-ink", "text-muted", "font-mono", "text-danger"]) {
+    for (const className of ["bg-card", "border-rule", "text-ink", "text-muted", "font-mono", "conversation-mono"]) {
       expect(html).toContain(className);
     }
     expect(html).toContain("prefers-color-scheme:dark");

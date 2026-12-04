@@ -365,6 +365,18 @@ fn seed_records(home: &Path, session: &str, records: &[WorkRecord]) {
     .expect("seed records");
 }
 
+/// Seeds a disposable archive for a live share check.
+#[test]
+#[ignore = "seeds the archive under SIVTR_SEED_HOME for a live share check"]
+fn seed_live_share_archive() {
+    let home = std::env::var("SIVTR_SEED_HOME").expect("SIVTR_SEED_HOME");
+    seed_session(
+        Path::new(&home),
+        "live-check-session",
+        "live share check marker",
+    );
+}
+
 /// Writes a fine-grained bundle for the local Worker + browser check.
 #[test]
 #[ignore = "writes a browser-verification bundle to SIVTR_SHARE_BUNDLE_OUT"]
