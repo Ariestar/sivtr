@@ -195,7 +195,7 @@ type DecodedPart = {
   exit_code?: number | null;
 };
 
-export type DecodedRecord = {
+type DecodedRecord = {
   work_ref?: string;
   title?: string;
   time?: { started_at?: string; ended_at?: string };
@@ -263,7 +263,7 @@ function clipTitle(value: string) {
   return takeText(value, TITLE_LIMIT).text;
 }
 
-export function sessionRecordFromDecoded(
+function sessionRecordFromDecoded(
   provider: string,
   sessionId: string,
   idx: number,

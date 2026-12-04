@@ -438,10 +438,6 @@ pub enum LocalRequest {
         id: String,
         remote: Option<String>,
     },
-    WebShareView {
-        capability_id: String,
-        key_file: Option<String>,
-    },
     McpState {
         tool: String,
         params: serde_json::Value,
