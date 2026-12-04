@@ -515,81 +515,123 @@ pub struct HostedShareBundle {
     pub chunks: Vec<HostedChunk>,
 }
 
-pub fn prepare_hosted_share(
-    conn: &Connection,
-    scope: &CapabilityScope,
-    recipient_public: &[u8; 32],
-    id: &str,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
-) -> Result<HostedShareBundle> {
-    let rows: Vec<store::SessionRow> = store::list_session_rows(conn, None, None, None)?
-        .into_iter()
-        .filter(|row| match scope {
-            CapabilityScope::All => true,
-            CapabilityScope::Session(session_id) => session_row_matches(row, session_id),
-            CapabilityScope::Provider(provider) => row.provider == *provider,
-            CapabilityScope::Selection(ids) => ids.iter().any(|id| {
-                id.split_once('/').is_some_and(|(provider, session)| {
-                    row.provider == provider && session_row_matches(row, session)
-                })
-            }),
+/// One selected session with only the records/parts that should be shared.
+#[derive(Debug, Clone)]
+pub struct ShareSessionSelection {
+    pub row: store::SessionRow,
+    pub records: Vec<WorkRecord>,
+}
+
+/// Canonical record-level share selection. `scope` is capability metadata
+/// only; every entry point loads records through this same representation.
+#[derive(Debug, Clone)]
+pub struct ShareSelection {
+    pub scope: CapabilityScope,
+    pub sessions: Vec<ShareSessionSelection>,
+}
+
+impl ShareSelection {
+    /// Normalize `all` / `session:<id>` / `provider:<name>` into the same
+    /// record-level selection the TUI produces.
+    pub fn from_scope(conn: &Connection, scope: &CapabilityScope) -> Result<Self> {
+        let mut rows = rows_for_scope(conn, scope)?;
+        rows.sort_by(|left, right| {
+            left.provider
+                .cmp(&right.provider)
+                .then_with(|| left.session_id.cmp(&right.session_id))
+        });
+        if let CapabilityScope::Session(session_id) = scope {
+            ensure!(
+                rows.len() == 1,
+                "session `{session_id}` matched {} archived sessions; expected exactly one",
+                rows.len()
+            );
+        }
+        ensure!(!rows.is_empty(), "share scope matched no archived sessions");
+        let mut sessions = Vec::with_capacity(rows.len());
+        for row in rows {
+            let records = load_row_records(conn, &row)?;
+            sessions.push(ShareSessionSelection { row, records });
+        }
+        Ok(Self {
+            scope: scope.clone(),
+            sessions,
         })
-        .collect();
-    if let CapabilityScope::Session(session_id) = scope {
-        ensure!(
-            rows.len() == 1,
-            "session `{session_id}` matched {} archived sessions; expected exactly one",
-            rows.len()
-        );
     }
-    ensure!(!rows.is_empty(), "share scope matched no archived sessions");
-    let mut library_key = [0_u8; 32];
-    getrandom::fill(&mut library_key).context("OS random source unavailable")?;
-    let mut chunks = Vec::new();
-    let mut sessions = Vec::new();
-    for row in rows {
-        let content = load_session_content(conn, &row)?;
-        let key = session_key(&library_key, &row.provider, &row.session_id);
-        let mut refs = Vec::new();
-        for piece in split_chunks(&content.canonical) {
-            let prepared = prepare_chunk(&key, &row.session_id, piece)?;
-            refs.push(ChunkRef {
-                hash: prepared.hash.clone(),
-                bytes: prepared.bytes,
-            });
-            chunks.push(HostedChunk {
-                provider: row.provider.clone(),
-                session_id: row.session_id.clone(),
-                hash: prepared.hash,
-                envelope: prepared.envelope,
+
+    /// Normalize a TUI WorkSet anchor list (whole records or part subsets)
+    /// into the same record-level selection.
+    pub fn from_anchors(conn: &Connection, anchors: &[WorkRef]) -> Result<Self> {
+        ensure!(!anchors.is_empty(), "share selection is empty");
+        ensure!(
+            anchors.iter().all(|anchor| anchor.scope.is_local()),
+            "remote selections cannot be shared through the hosted web service"
+        );
+
+        let mut groups: BTreeMap<(String, String), BTreeMap<usize, RecordSelection>> =
+            BTreeMap::new();
+        for anchor in anchors {
+            let selection = groups
+                .entry((
+                    anchor.path.namespace().to_string(),
+                    anchor.session().to_string(),
+                ))
+                .or_default()
+                .entry(anchor.index())
+                .or_default();
+            match anchor.at {
+                WorkAt::Whole => selection.whole = true,
+                WorkAt::Part(seq) => {
+                    selection.parts.insert(seq);
+                }
+            }
+        }
+
+        let mut sessions = Vec::with_capacity(groups.len());
+        let mut scope_ids = Vec::with_capacity(groups.len());
+        for ((provider, session_id), selected) in groups {
+            let row = one_selected_row(conn, &provider, &session_id)?;
+            let records = load_row_records(conn, &row)?;
+            let mut selected_records = Vec::with_capacity(selected.len());
+            for (index, selection) in selected {
+                let mut record = records
+                    .iter()
+                    .find(|record| record.work_ref.index() == index)
+                    .with_context(|| {
+                        format!("selected record {provider}/{session_id}/{index} is not archived")
+                    })?
+                    .clone();
+                if !selection.whole {
+                    record
+                        .parts
+                        .retain(|part| selection.parts.contains(&part.seq));
+                    ensure!(
+                        record.parts.len() == selection.parts.len(),
+                        "selected record {index} references {} parts but {} were found",
+                        selection.parts.len(),
+                        record.parts.len()
+                    );
+                }
+                selected_records.push(record);
+            }
+            scope_ids.push(format!("{}/{}", row.provider, row.session_id));
+            sessions.push(ShareSessionSelection {
+                row,
+                records: selected_records,
             });
         }
-        let entry = session_entry(
-            &row,
-            content.content_hash,
-            content.usage_events,
-            content.preview,
-            usize::try_from(row.record_count)
-                .context("archived session record count is negative")?,
-            refs,
-        )?;
-        sessions.push(ScopedSession {
-            entry,
-            session_key: key,
-        });
+
+        Ok(Self {
+            scope: CapabilityScope::Selection(scope_ids),
+            sessions,
+        })
     }
-    let payload = CapabilityPayload { sessions };
-    Ok(HostedShareBundle {
-        schema_version: SCHEMA_VERSION,
-        capability: wrap_capability_payload(
-            &payload,
-            recipient_public,
-            scope.clone(),
-            id,
-            expires_at,
-        )?,
-        chunks,
-    })
+}
+
+#[derive(Debug, Default)]
+struct RecordSelection {
+    whole: bool,
+    parts: BTreeSet<usize>,
 }
 
 /// Match a user-facing session id against an archive row. Grok and Claude
@@ -607,95 +649,66 @@ fn session_row_matches(row: &store::SessionRow, session_id: &str) -> bool {
     })
 }
 
-#[derive(Debug, Default)]
-struct RecordSelection {
-    whole: bool,
-    parts: BTreeSet<usize>,
+fn rows_for_scope(conn: &Connection, scope: &CapabilityScope) -> Result<Vec<store::SessionRow>> {
+    Ok(store::list_session_rows(conn, None, None, None)?
+        .into_iter()
+        .filter(|row| match scope {
+            CapabilityScope::All => true,
+            CapabilityScope::Session(session_id) => session_row_matches(row, session_id),
+            CapabilityScope::Provider(provider) => row.provider == *provider,
+            CapabilityScope::Selection(ids) => ids.iter().any(|id| {
+                id.split_once('/').is_some_and(|(provider, session)| {
+                    row.provider == provider && session_row_matches(row, session)
+                })
+            }),
+        })
+        .collect())
 }
 
-/// Build a hosted bundle from explicit record/part selections. Each selected
-/// session keeps its archive metadata; only the selected records (and, for a
-/// part selection, only the selected parts) enter the encrypted payload.
-pub fn prepare_hosted_selection_share(
+fn one_selected_row(
     conn: &Connection,
-    anchors: &[WorkRef],
+    provider: &str,
+    session_id: &str,
+) -> Result<store::SessionRow> {
+    let rows: Vec<store::SessionRow> = store::list_session_rows(conn, Some(provider), None, None)?
+        .into_iter()
+        .filter(|row| session_row_matches(row, session_id))
+        .collect();
+    ensure!(
+        rows.len() == 1,
+        "selected session `{provider}/{session_id}` matched {} archived sessions; expected exactly one",
+        rows.len()
+    );
+    Ok(rows.into_iter().next().expect("one row"))
+}
+
+fn load_row_records(conn: &Connection, row: &store::SessionRow) -> Result<Vec<WorkRecord>> {
+    store::load_records_by_key(conn, &row.provider, &row.session_id, BlobMode::Full)?.with_context(
+        || {
+            format!(
+                "archived session {}/{} disappeared",
+                row.provider, row.session_id
+            )
+        },
+    )
+}
+
+/// The single hosted bundle builder. It only consumes a normalized
+/// `ShareSelection`; scope loading and anchor filtering happen at the boundary.
+pub fn prepare_hosted_share(
+    selection: &ShareSelection,
     recipient_public: &[u8; 32],
     id: &str,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<HostedShareBundle> {
-    ensure!(!anchors.is_empty(), "share selection is empty");
-    ensure!(
-        anchors.iter().all(|anchor| anchor.scope.is_local()),
-        "remote selections cannot be shared through the hosted web service"
-    );
-
-    let mut groups: BTreeMap<(String, String), BTreeMap<usize, RecordSelection>> = BTreeMap::new();
-    for anchor in anchors {
-        let selection = groups
-            .entry((
-                anchor.path.namespace().to_string(),
-                anchor.session().to_string(),
-            ))
-            .or_default()
-            .entry(anchor.index())
-            .or_default();
-        match anchor.at {
-            WorkAt::Whole => selection.whole = true,
-            WorkAt::Part(seq) => {
-                selection.parts.insert(seq);
-            }
-        }
-    }
-
+    ensure!(!selection.sessions.is_empty(), "share selection is empty");
     let mut library_key = [0_u8; 32];
     getrandom::fill(&mut library_key).context("OS random source unavailable")?;
     let mut chunks = Vec::new();
-    let mut sessions = Vec::new();
-    let mut scope_ids = Vec::new();
-    for ((provider, session_id), selected) in groups {
-        let rows: Vec<store::SessionRow> =
-            store::list_session_rows(conn, Some(&provider), None, None)?
-                .into_iter()
-                .filter(|row| session_row_matches(row, &session_id))
-                .collect();
-        ensure!(
-            rows.len() == 1,
-            "selected session `{provider}/{session_id}` matched {} archived sessions; expected exactly one",
-            rows.len()
-        );
-        let row = &rows[0];
-        let records =
-            store::load_records_by_key(conn, &row.provider, &row.session_id, BlobMode::Full)?
-                .with_context(|| {
-                    format!(
-                        "archived session {}/{} disappeared",
-                        row.provider, row.session_id
-                    )
-                })?;
-        let mut selected_records = Vec::with_capacity(selected.len());
-        for (index, selection) in selected {
-            let mut record = records
-                .iter()
-                .find(|record| record.work_ref.index() == index)
-                .with_context(|| {
-                    format!("selected record {provider}/{session_id}/{index} is not archived")
-                })?
-                .clone();
-            if !selection.whole {
-                record
-                    .parts
-                    .retain(|part| selection.parts.contains(&part.seq));
-                ensure!(
-                    record.parts.len() == selection.parts.len(),
-                    "selected record {index} references {} parts but {} were found",
-                    selection.parts.len(),
-                    record.parts.len()
-                );
-            }
-            selected_records.push(record);
-        }
-
-        let canonical = canonical_jsonl(&selected_records)?;
+    let mut sessions = Vec::with_capacity(selection.sessions.len());
+    for selected in &selection.sessions {
+        let row = &selected.row;
+        let canonical = canonical_jsonl(&selected.records)?;
         let key = session_key(&library_key, &row.provider, &row.session_id);
         let mut refs = Vec::new();
         for piece in split_chunks(&canonical) {
@@ -715,23 +728,22 @@ pub fn prepare_hosted_selection_share(
             row,
             session_hash(&canonical, b"[]"),
             Vec::new(),
-            session_preview(&selected_records),
-            selected_records.len(),
+            session_preview(&selected.records),
+            selected.records.len(),
             refs,
         )?;
-        scope_ids.push(format!("{}/{}", row.provider, row.session_id));
         sessions.push(ScopedSession {
             entry,
             session_key: key,
         });
     }
-
+    let payload = CapabilityPayload { sessions };
     Ok(HostedShareBundle {
         schema_version: SCHEMA_VERSION,
         capability: wrap_capability_payload(
-            &CapabilityPayload { sessions },
+            &payload,
             recipient_public,
-            CapabilityScope::Selection(scope_ids),
+            selection.scope.clone(),
             id,
             expires_at,
         )?,
@@ -3637,14 +3649,11 @@ mod tests {
         seed_terminal_session(&conn, "hidden", "hosted out-of-scope marker beta");
         let service_secret = [56_u8; 32];
         let service_public = recipient_public_key(&service_secret);
-        let bundle = prepare_hosted_share(
-            &conn,
-            &CapabilityScope::Session("visible".into()),
-            &service_public,
-            "cap-hosted",
-            None,
-        )
-        .expect("prepare hosted bundle");
+        let selection =
+            ShareSelection::from_scope(&conn, &CapabilityScope::Session("visible".into()))
+                .expect("normalize scope");
+        let bundle = prepare_hosted_share(&selection, &service_public, "cap-hosted", None)
+            .expect("prepare hosted bundle");
         let encoded = serde_json::to_vec(&bundle).expect("serialize bundle");
         let text = String::from_utf8_lossy(&encoded);
         assert!(!text.contains("hosted unique marker alpha"));
@@ -3654,6 +3663,100 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].session_id, "visible");
         assert_eq!(sessions[0].records.len(), 1);
+    }
+
+    #[test]
+    fn scope_and_anchor_selections_produce_the_same_payload() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        let alpha: Vec<WorkRecord> = (1..=3)
+            .map(|index| {
+                terminal_record(
+                    "alpha",
+                    index,
+                    &format!("alpha {index}"),
+                    &format!("alpha marker {index}"),
+                )
+            })
+            .collect();
+        let beta: Vec<WorkRecord> = (1..=2)
+            .map(|index| {
+                terminal_record(
+                    "beta",
+                    index,
+                    &format!("beta {index}"),
+                    &format!("beta marker {index}"),
+                )
+            })
+            .collect();
+        let outside = vec![terminal_record(
+            "outside",
+            1,
+            "outside",
+            "outside unselected marker",
+        )];
+        seed_session_records(&conn, "terminal", "alpha", &alpha);
+        seed_session_records(&conn, "terminal", "beta", &beta);
+        seed_session_records(&conn, "terminal", "outside", &outside);
+
+        let scope_selection = ShareSelection::from_scope(
+            &conn,
+            &CapabilityScope::Selection(vec!["terminal/alpha".into(), "terminal/beta".into()]),
+        )
+        .expect("normalize multi-session scope");
+        let anchors: Vec<WorkRef> = alpha
+            .iter()
+            .chain(&beta)
+            .map(|record| record.work_ref.whole())
+            .collect();
+        let anchor_selection =
+            ShareSelection::from_anchors(&conn, &anchors).expect("normalize anchors");
+
+        let service_secret = [68_u8; 32];
+        let service_public = recipient_public_key(&service_secret);
+        let scope_bundle = prepare_hosted_share(
+            &scope_selection,
+            &service_public,
+            "cap-scope-equivalence",
+            None,
+        )
+        .expect("prepare scope bundle");
+        let anchor_bundle = prepare_hosted_share(
+            &anchor_selection,
+            &service_public,
+            "cap-anchor-equivalence",
+            None,
+        )
+        .expect("prepare anchor bundle");
+
+        let scope_view =
+            open_hosted_share(&scope_bundle, &service_secret).expect("open scope bundle");
+        let anchor_view =
+            open_hosted_share(&anchor_bundle, &service_secret).expect("open anchor bundle");
+        let snapshot = |sessions: &[SharedSessionView]| {
+            sessions
+                .iter()
+                .map(|session| {
+                    (
+                        session.session_id.clone(),
+                        session.record_count,
+                        session
+                            .records
+                            .iter()
+                            .map(|record| (record.work_ref.index(), record.combined_text()))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(snapshot(&scope_view), snapshot(&anchor_view));
+        assert!(scope_view.iter().all(|session| {
+            !session
+                .records
+                .iter()
+                .any(|record| record.combined_text().contains("outside unselected marker"))
+        }));
+        assert_eq!(scope_view.len(), 2);
     }
 
     #[test]
@@ -3684,13 +3787,17 @@ mod tests {
         seed_session_records(&conn, "terminal", "beta", &beta);
 
         let service_secret = [64_u8; 32];
-        let bundle = prepare_hosted_selection_share(
+        let selection = ShareSelection::from_anchors(
             &conn,
             &[
                 alpha[1].work_ref.whole(),
                 beta[0].work_ref.whole(),
                 beta[2].work_ref.whole(),
             ],
+        )
+        .expect("normalize anchors");
+        let bundle = prepare_hosted_share(
+            &selection,
             &recipient_public_key(&service_secret),
             "cap-selection",
             None,
@@ -3760,9 +3867,10 @@ mod tests {
         seed_session_records(&conn, "terminal", "parted", &[record.clone()]);
 
         let service_secret = [65_u8; 32];
-        let bundle = prepare_hosted_selection_share(
-            &conn,
-            &[record.work_ref.with_part(2)],
+        let selection = ShareSelection::from_anchors(&conn, &[record.work_ref.with_part(2)])
+            .expect("normalize anchors");
+        let bundle = prepare_hosted_share(
+            &selection,
             &recipient_public_key(&service_secret),
             "cap-selection-parts",
             None,
@@ -3810,9 +3918,11 @@ mod tests {
         .expect("insert session");
 
         let service_secret = [59_u8; 32];
+        let selection =
+            ShareSelection::from_scope(&conn, &CapabilityScope::Session("01a24017".into()))
+                .expect("normalize scope");
         let bundle = prepare_hosted_share(
-            &conn,
-            &CapabilityScope::Session("01a24017".into()),
+            &selection,
             &recipient_public_key(&service_secret),
             "cap-hosted-prefix",
             None,
@@ -3831,9 +3941,10 @@ mod tests {
         seed_terminal_session(&conn, "first", "identical hosted payload");
         seed_terminal_session(&conn, "second", "identical hosted payload");
         let service_secret = [57_u8; 32];
+        let selection =
+            ShareSelection::from_scope(&conn, &CapabilityScope::All).expect("normalize scope");
         let bundle = prepare_hosted_share(
-            &conn,
-            &CapabilityScope::All,
+            &selection,
             &recipient_public_key(&service_secret),
             "cap-hosted-all",
             None,
@@ -3873,9 +3984,10 @@ mod tests {
             .expect("insert session");
         }
         let service_secret = [58_u8; 32];
+        let selection =
+            ShareSelection::from_scope(&conn, &CapabilityScope::All).expect("normalize scope");
         let bundle = prepare_hosted_share(
-            &conn,
-            &CapabilityScope::All,
+            &selection,
             &recipient_public_key(&service_secret),
             "cap-hosted-providers",
             None,

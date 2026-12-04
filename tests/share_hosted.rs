@@ -4,10 +4,14 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 use sivtr_core::archive::{schema, store};
-use sivtr_core::cloud::{recipient_public_key, HostedShareBundle};
+use sivtr_core::cloud::{
+    open_hosted_share, prepare_hosted_share, recipient_public_key, CapabilityScope,
+    HostedShareBundle, ShareSelection,
+};
 use sivtr_core::record::model::{
     MessageRole, WorkContent, WorkPart, WorkPartBody, WorkRecord, WorkSessionRef, WorkTime,
 };
@@ -79,10 +83,15 @@ fn seed_session_keyed(
     .expect("seed session");
 }
 
-fn serve_share_service(secret: [u8; 32], requests: usize) -> (String, std::thread::JoinHandle<()>) {
+fn serve_share_service(
+    secret: [u8; 32],
+    requests: usize,
+) -> (String, std::thread::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock service");
     let address = listener.local_addr().expect("mock address");
     let public_key = recipient_public_key(&secret);
+    let uploads = Arc::new(Mutex::new(Vec::new()));
+    let captured = uploads.clone();
     let handle = std::thread::spawn(move || {
         for _ in 0..requests {
             let (mut stream, _) = listener.accept().expect("accept");
@@ -98,8 +107,11 @@ fn serve_share_service(secret: [u8; 32], requests: usize) -> (String, std::threa
                     let headers = String::from_utf8_lossy(&buffer[..position]);
                     let length = headers
                         .lines()
-                        .find_map(|line| line.strip_prefix("Content-Length: "))
-                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
                         .unwrap_or(0);
                     let body_start = position + 4;
                     while buffer.len() < body_start + length {
@@ -113,6 +125,14 @@ fn serve_share_service(secret: [u8; 32], requests: usize) -> (String, std::threa
                 }
             }
             let request_line = String::from_utf8_lossy(&buffer);
+            if request_line.starts_with("POST /api/shares") {
+                if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                    captured
+                        .lock()
+                        .expect("uploads lock")
+                        .push(String::from_utf8_lossy(&buffer[position + 4..]).to_string());
+                }
+            }
             let body = serde_json::json!({ "public_key": base64url(&public_key) });
             let payload = if request_line.starts_with("GET /api/key") {
                 body.to_string()
@@ -129,7 +149,7 @@ fn serve_share_service(secret: [u8; 32], requests: usize) -> (String, std::threa
                 .expect("write response");
         }
     });
-    (format!("http://{address}"), handle)
+    (format!("http://{address}"), handle, uploads)
 }
 
 fn base64url(bytes: &[u8]) -> String {
@@ -151,7 +171,7 @@ fn hosted_share_defaults_without_personal_cloud() {
     let home = tempfile::tempdir().expect("temp home");
     seed_session(home.path(), "hosted-session", "hosted-unique-marker");
     let secret = [61_u8; 32];
-    let (service, handle) = serve_share_service(secret, 4);
+    let (service, handle, _uploads) = serve_share_service(secret, 4);
     let run_create = || {
         Command::new(env!("CARGO_BIN_EXE_sivtr"))
             .args([
@@ -229,7 +249,7 @@ fn hosted_share_resolves_short_display_id_to_source_path() {
         "grok path lookup marker",
     );
     let secret = [63_u8; 32];
-    let (service, handle) = serve_share_service(secret, 2);
+    let (service, handle, _uploads) = serve_share_service(secret, 2);
     let output = Command::new(env!("CARGO_BIN_EXE_sivtr"))
         .args([
             "share",
@@ -258,13 +278,88 @@ fn hosted_share_resolves_short_display_id_to_source_path() {
 }
 
 #[test]
+fn cli_scope_share_matches_the_selection_builder() {
+    let home = tempfile::tempdir().expect("temp home");
+    seed_session(home.path(), "cli-equal", "cli selection marker");
+    let secret = [69_u8; 32];
+    let (service, handle, uploads) = serve_share_service(secret, 2);
+    let output = Command::new(env!("CARGO_BIN_EXE_sivtr"))
+        .args([
+            "share",
+            "create",
+            "--scope",
+            "session:cli-equal",
+            "--expires",
+            "7d",
+        ])
+        .env("SIVTR_HOME", home.path())
+        .env("SIVTR_SHARE_SERVICE_URL", &service)
+        .env("SIVTR_SHARE_BASE_URL", "https://sivtr.pages.dev")
+        .output()
+        .expect("run share create");
+    handle.join().expect("mock service thread");
+    assert!(
+        output.status.success(),
+        "CLI share create failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let uploads = uploads.lock().expect("uploads lock");
+    assert_eq!(uploads.len(), 1, "expected one uploaded bundle");
+    let wrapper: serde_json::Value =
+        serde_json::from_str(&uploads[0]).expect("uploaded bundle JSON");
+    let uploaded: HostedShareBundle =
+        serde_json::from_value(wrapper["bundle"].clone()).expect("uploaded bundle payload");
+    let uploaded_view = open_hosted_share(&uploaded, &secret).expect("open uploaded bundle");
+
+    let conn = Connection::open(home.path().join("cache/archive.db")).expect("archive");
+    let selection =
+        ShareSelection::from_scope(&conn, &CapabilityScope::Session("cli-equal".into()))
+            .expect("normalize CLI scope");
+    let expected_bundle = prepare_hosted_share(
+        &selection,
+        &recipient_public_key(&secret),
+        "cap-cli-expected",
+        None,
+    )
+    .expect("prepare expected selection bundle");
+    let expected_view = open_hosted_share(&expected_bundle, &secret).expect("open expected bundle");
+
+    let snapshot = |sessions: &[sivtr_core::cloud::SharedSessionView]| {
+        sessions
+            .iter()
+            .map(|session| {
+                (
+                    session.session_id.clone(),
+                    session.record_count,
+                    session
+                        .records
+                        .iter()
+                        .map(|record| (record.work_ref.index(), record.combined_text()))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(snapshot(&uploaded_view), snapshot(&expected_view));
+    assert!(uploaded_view[0]
+        .records
+        .iter()
+        .any(|record| record.combined_text().contains("cli selection marker")));
+}
+
+#[test]
 fn hosted_bundle_serializes_without_plaintext() {
     let home = tempfile::tempdir().expect("temp home");
     seed_session(home.path(), "bundle-session", "bundle-unique-marker");
     let conn = Connection::open(home.path().join("cache/archive.db")).expect("archive");
-    let bundle = sivtr_core::cloud::prepare_hosted_share(
+    let selection = ShareSelection::from_scope(
         &conn,
         &sivtr_core::cloud::CapabilityScope::Session("bundle-session".into()),
+    )
+    .expect("normalize scope");
+    let bundle = sivtr_core::cloud::prepare_hosted_share(
+        &selection,
         &recipient_public_key(&[62_u8; 32]),
         "cap-web-bundle",
         None,

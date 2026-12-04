@@ -26,7 +26,7 @@ CLI 需要设置 `SIVTR_SHARE_BASE_URL` 为公开共享域名；网页端默认�
 
 ## 分享选中的对话
 
-在 TUI 中用 `Space` 标记对话或内容块（`v` 可标记区间），按 `s` 分享。标记可以跨多个 session；一条链接只包含这些记录，同一 session 中未选中的记录不会进入 payload。没有标记时，`s` 分享当前聚焦的整个 session。
+在 TUI 中用 `Space` 标记对话或内容块（`v` 可标记区间），按 `s` 分享。标记可以跨多个 session；一条链接只包含这些记录，同一 session 中未选中的记录不会进入 payload。没有标记时，`s` 分享当前聚焦的整个 session。CLI scope 和 TUI 标记会先归一化成同一套记录级选择再上传，因此等价的选择会得到相同的对话内容。
 
 公开页面按网页对话卡片分组展示记录，包含 user、assistant、thinking、skill、tool、result、shell、error 等 part 标签，并使用与网页 session 页相同的明暗 surface、rule、text 和 mono token。
 

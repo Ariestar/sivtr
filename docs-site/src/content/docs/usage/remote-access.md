@@ -26,7 +26,7 @@ The link renders the scoped conversation with the same conversation view and des
 
 ## Share selected dialogues
 
-In the TUI, mark dialogues or content blocks with `Space` (or mark a range with `v`) and press `s`. Marks can span several sessions; one link carries exactly those records, and unselected records from the same sessions stay out of the payload. Without marks, `s` shares the whole focused session.
+In the TUI, mark dialogues or content blocks with `Space` (or mark a range with `v`) and press `s`. Marks can span several sessions; one link carries exactly those records, and unselected records from the same sessions stay out of the payload. Without marks, `s` shares the whole focused session. CLI scopes and TUI marks are normalized into the same record-level selection before upload, so equivalent selections produce the same conversation.
 
 The public page groups records into the web conversation cards, with part labels for user, assistant, thinking, skill, tool, result, shell, and error, and the same light/dark surface, rule, text, and mono tokens as the session page in the web app.
 

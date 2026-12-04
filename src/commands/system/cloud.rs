@@ -498,24 +498,24 @@ fn create_hosted_share(
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
     id: Option<String>,
 ) -> Result<(String, String)> {
-    create_hosted_bundle(id, |conn, service_key, id| {
-        cloud::prepare_hosted_share(conn, scope, service_key, id, expires_at)
-    })
+    let conn = crate::remote::state_access::open_archive()?;
+    let selection = cloud::ShareSelection::from_scope(&conn, scope)?;
+    upload_hosted_selection(selection, expires_at, id)
 }
 
-fn create_hosted_bundle(
+fn upload_hosted_selection(
+    selection: cloud::ShareSelection,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
     id: Option<String>,
-    prepare: impl FnOnce(&rusqlite::Connection, &[u8; 32], &str) -> Result<cloud::HostedShareBundle>,
 ) -> Result<(String, String)> {
     let id = id.unwrap_or_else(|| format!("cap-web-{}", random_token(12)));
     ensure!(
         id.starts_with("cap-web-"),
         "hosted share ids must start with `cap-web-`"
     );
-    let conn = crate::remote::state_access::open_archive()?;
     let service = share_service_url();
     let service_key = fetch_share_service_key(&service)?;
-    let bundle = prepare(&conn, &service_key, &id)?;
+    let bundle = cloud::prepare_hosted_share(&selection, &service_key, &id, expires_at)?;
     upload_hosted_bundle(&service, &id, &bundle)?;
     let url = share_url(&id);
     Ok((id, url))
@@ -539,9 +539,9 @@ pub(crate) fn share_selection_to_web(
 ) -> Result<(String, String)> {
     ensure!(!anchors.is_empty(), "share selection is empty");
     let expires_at = Some(expiry_datetime("7d")?);
-    create_hosted_bundle(None, |conn, service_key, id| {
-        cloud::prepare_hosted_selection_share(conn, anchors, service_key, id, expires_at)
-    })
+    let conn = crate::remote::state_access::open_archive()?;
+    let selection = cloud::ShareSelection::from_anchors(&conn, anchors)?;
+    upload_hosted_selection(selection, expires_at, None)
 }
 
 fn expiry_datetime(value: &str) -> Result<chrono::DateTime<chrono::Utc>> {
