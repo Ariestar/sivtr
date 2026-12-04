@@ -823,6 +823,7 @@ pub(crate) fn run(
                     )? {
                         HelpDispatch::Continue => {}
                         HelpDispatch::Picked(picked) => return Ok(PickerResult::Picked(picked)),
+                        HelpDispatch::Share(request) => return Ok(PickerResult::Share(request)),
                         HelpDispatch::Refresh => {
                             let size = terminal.size()?;
                             let layout = workspace_layout(

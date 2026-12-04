@@ -336,3 +336,173 @@ pub(super) fn apply_selection_action(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sivtr_core::archive::{schema, store};
+    use sivtr_core::cloud::{
+        open_hosted_share, prepare_hosted_selection_share, recipient_public_key,
+    };
+    use sivtr_core::record::model::{MessageRole, WorkRecord, WorkSessionRef, WorkTime};
+    use sivtr_core::record::refs::WorkRef;
+    use std::path::Path;
+    use std::time::UNIX_EPOCH;
+
+    fn terminal_record(session: &str, index: usize, marker: &str) -> WorkRecord {
+        WorkRecord {
+            schema_version: sivtr_core::record::RECORD_SCHEMA_VERSION,
+            work_ref: WorkRef::terminal(session, index),
+            session: WorkSessionRef {
+                id: session.to_string(),
+                canonical_id: None,
+                path: None,
+            },
+            cwd: None,
+            time: WorkTime::default(),
+            status: None,
+            title: format!("{session} {index}"),
+            parts: vec![crate::test_fixtures::message_part(
+                1,
+                MessageRole::User,
+                marker,
+            )],
+        }
+    }
+
+    fn seed(conn: &rusqlite::Connection, session: &str, records: &[WorkRecord]) {
+        store::upsert_session(
+            conn,
+            &store::SessionUpsert {
+                provider: "terminal",
+                session_id: session,
+                source_path: Path::new(&format!("memory://{session}")),
+                cwd: None,
+                workspace_key: "",
+                title: Some(session),
+                stamp: (0, 0, 1),
+                fingerprint: 1,
+                records,
+                usage_events: &[],
+            },
+        )
+        .expect("seed session");
+    }
+
+    fn session(session: &str, records: &[WorkRecord]) -> WorkspaceSession {
+        WorkspaceSession {
+            source: WorkspaceSource::terminal(),
+            session_id: session.to_string(),
+            modified: UNIX_EPOCH,
+            title: session.to_string(),
+            search_title: session.to_string(),
+            records: records.to_vec(),
+            body_loaded: true,
+        }
+    }
+
+    fn dialogue(source: &WorkspaceSource, record: &WorkRecord) -> WorkspaceDialogue {
+        WorkspaceDialogue {
+            source: source.clone(),
+            work_ref: Some(record.work_ref.clone()),
+            record: Some(record.clone()),
+        }
+    }
+
+    #[test]
+    fn share_request_falls_back_to_the_focused_session_without_marks() {
+        let records = vec![terminal_record("alpha", 1, "alpha marker")];
+        let sessions = vec![session("alpha", &records)];
+        let rows = Rows::default();
+        let request = crate::commands::browse::help::share_request(
+            &rows,
+            WorkspaceFocus::Sessions,
+            &sessions,
+        )
+        .expect("share request")
+        .expect("share action");
+        match request {
+            crate::commands::browse::ShareRequest::Session(id) => assert_eq!(id, "alpha"),
+            crate::commands::browse::ShareRequest::Selection(_) => {
+                panic!("no marks must share the focused session")
+            }
+        }
+    }
+
+    #[test]
+    fn share_selection_marks_dialogues_across_sessions() {
+        let alpha: Vec<WorkRecord> = (1..=3)
+            .map(|index| terminal_record("alpha", index, &format!("alpha marker {index}")))
+            .collect();
+        let beta: Vec<WorkRecord> = (1..=3)
+            .map(|index| terminal_record("beta", index, &format!("beta marker {index}")))
+            .collect();
+        let source = WorkspaceSource::terminal();
+        let sessions = vec![session("alpha", &alpha), session("beta", &beta)];
+        let mut rows = Rows::default();
+
+        let alpha_dialogues = vec![dialogue(&source, &alpha[1])];
+        let beta_dialogues = vec![dialogue(&source, &beta[0])];
+        toggle_row_selection(
+            WorkspaceFocus::Dialogues,
+            0,
+            &mut rows,
+            &[source.clone()],
+            &sessions,
+            &[],
+            &alpha_dialogues,
+        );
+        toggle_row_selection(
+            WorkspaceFocus::Dialogues,
+            0,
+            &mut rows,
+            &[source.clone()],
+            &sessions,
+            &[],
+            &beta_dialogues,
+        );
+
+        let anchors = match crate::commands::browse::help::share_request(
+            &rows,
+            WorkspaceFocus::Dialogues,
+            &sessions,
+        )
+        .expect("share request")
+        .expect("share action")
+        {
+            crate::commands::browse::ShareRequest::Selection(anchors) => anchors,
+            crate::commands::browse::ShareRequest::Session(_) => {
+                panic!("marks must select the record-level share path")
+            }
+        };
+        assert_eq!(anchors.len(), 2);
+
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory archive");
+        schema::init_schema(&conn).expect("archive schema");
+        seed(&conn, "alpha", &alpha);
+        seed(&conn, "beta", &beta);
+        let service_secret = [66_u8; 32];
+        let bundle = prepare_hosted_selection_share(
+            &conn,
+            &anchors,
+            &recipient_public_key(&service_secret),
+            "cap-tui-selection",
+            None,
+        )
+        .expect("prepare TUI selection bundle");
+        let shared = open_hosted_share(&bundle, &service_secret).expect("open TUI bundle");
+        assert_eq!(shared.len(), 2);
+        let alpha_view = shared
+            .iter()
+            .find(|view| view.session_id == "alpha")
+            .expect("alpha view");
+        assert_eq!(alpha_view.record_count, 1);
+        assert_eq!(alpha_view.records[0].work_ref.index(), 2);
+        let beta_view = shared
+            .iter()
+            .find(|view| view.session_id == "beta")
+            .expect("beta view");
+        assert_eq!(beta_view.record_count, 1);
+        assert_eq!(beta_view.records[0].work_ref.index(), 1);
+    }
+}

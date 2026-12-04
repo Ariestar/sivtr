@@ -3,7 +3,7 @@ title: Share session history
 description: Grant scoped read access to cloud sessions through capabilities and read-only web links.
 ---
 
-Sivtr shares cloud sessions through capabilities. A capability names a scope (`all`, one session, or one provider), an expiry, and the recipient device allowed to read it. The web app and the CLI use the same capability model.
+Sivtr shares cloud sessions through capabilities. A capability names a scope (`all`, one session, one provider, or a record-level selection), an expiry, and the recipient device allowed to read it. The web app and the CLI use the same capability model.
 
 ## Create a hosted share
 
@@ -13,7 +13,7 @@ Hosted sharing reads the local archive and uploads an encrypted bundle to the si
 sivtr share create --scope session:<session-id> --expires 7d
 ```
 
-`--scope` accepts `all`, `session:<id>`, or `provider:<name>`. `--expires` accepts `2h`, `1d`, `3d`, `7d`, or `30d`. On success the CLI prints the capability id and the read-only web link:
+`--scope` accepts `all`, `session:<id>`, or `provider:<name>`. For `session:<id>`, the short display id shown in the TUI is accepted when it matches exactly one archived session. `--expires` accepts `2h`, `1d`, `3d`, `7d`, or `30d`. On success the CLI prints the capability id and the read-only web link:
 
 ```text
 capability created: cap-xxxxxxxxxxxx
@@ -22,7 +22,13 @@ url: https://sivtr.pages.dev/s/cap-web-xxxxxxxxxxxx
 
 Set `SIVTR_SHARE_BASE_URL` to the public share host when running the CLI. The web app falls back to the request origin.
 
-The link renders the scoped conversation in the sivtr web shell. Viewers install nothing and sign in nowhere. The share host decrypts the capability server-side with its managed key; do not put secrets in sessions you share.
+The link renders the scoped conversation with the same conversation view and design tokens as the web session page. Viewers install nothing and sign in nowhere. The share host decrypts the capability server-side with its managed key; do not put secrets in sessions you share.
+
+## Share selected dialogues
+
+In the TUI, mark dialogues or content blocks with `Space` (or mark a range with `v`) and press `s`. Marks can span several sessions; one link carries exactly those records, and unselected records from the same sessions stay out of the payload. Without marks, `s` shares the whole focused session.
+
+The public page groups records into the web conversation cards, with part labels for user, assistant, thinking, skill, tool, result, shell, and error, and the same light/dark surface, rule, text, and mono tokens as the session page in the web app.
 
 ## Device sharing
 
@@ -53,7 +59,7 @@ Revocation deletes the capability object from the remote. Unknown, revoked, and 
 
 ## Web UI
 
-The **Shares** page lists outgoing and incoming capabilities and lets you revoke them. Hosted read-only links are created with `sivtr share create`; the web session **Create** action creates a device capability for the `--to` flow. Scope, expiry, and revocation are the same in both places.
+The **Shares** page lists outgoing and incoming capabilities and lets you revoke them. Hosted read-only links are created with the TUI `s` shortcut or `sivtr share create`; the web session **Create** action creates a device capability for the `--to` flow. Scope, expiry, and revocation are the same in both places.
 
 ## Safety defaults
 

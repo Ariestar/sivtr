@@ -3,7 +3,7 @@ title: 共享会话历史
 description: 通过 capability 授权他人只读访问云端会话，并生成只读网页链接。
 ---
 
-Sivtr 用 capability 共享云端会话。一个 capability 定义访问范围（`all`、单个 session 或单个 provider）、有效期和接收设备。网页端和 CLI 使用同一套 capability 模型。
+Sivtr 用 capability 共享云端会话。一个 capability 定义访问范围（`all`、单个 session、单个 provider 或记录级选择集）、有效期和接收设备。网页端和 CLI 使用同一套 capability 模型。
 
 ## 创建托管共享
 
@@ -13,7 +13,7 @@ Sivtr 用 capability 共享云端会话。一个 capability 定义访问范围�
 sivtr share create --scope session:<session-id> --expires 7d
 ```
 
-`--scope` 支持 `all`、`session:<id>`、`provider:<name>`。`--expires` 支持 `2h`、`1d`、`3d`、`7d`、`30d`。成功后 CLI 会输出 capability id 和只读网页链接：
+`--scope` 支持 `all`、`session:<id>`、`provider:<name>`。`session:<id>` 也接受 TUI 中显示的短 id，前提是它只匹配一个归档会话。`--expires` 支持 `2h`、`1d`、`3d`、`7d`、`30d`。成功后 CLI 会输出 capability id 和只读网页链接：
 
 ```text
 capability created: cap-xxxxxxxxxxxx
@@ -22,7 +22,13 @@ url: https://sivtr.pages.dev/s/cap-web-xxxxxxxxxxxx
 
 CLI 需要设置 `SIVTR_SHARE_BASE_URL` 为公开共享域名；网页端默认使用请求的 origin。
 
-链接会在 sivtr 网页外壳中渲染授权范围内的对话。查看者无需安装任何东西，也无需登录。共享服务使用托管密钥在服务端解密，因此不要把敏感内容放进共享会话。
+链接使用与网页 session 页相同的对话视图和设计 token 渲染授权范围内的对话。查看者无需安装任何东西，也无需登录。共享服务使用托管密钥在服务端解密，因此不要把敏感内容放进共享会话。
+
+## 分享选中的对话
+
+在 TUI 中用 `Space` 标记对话或内容块（`v` 可标记区间），按 `s` 分享。标记可以跨多个 session；一条链接只包含这些记录，同一 session 中未选中的记录不会进入 payload。没有标记时，`s` 分享当前聚焦的整个 session。
+
+公开页面按网页对话卡片分组展示记录，包含 user、assistant、thinking、skill、tool、result、shell、error 等 part 标签，并使用与网页 session 页相同的明暗 surface、rule、text 和 mono token。
 
 ## 设备共享
 
@@ -53,7 +59,7 @@ sivtr share revoke cap-xxxxxxxxxxxx
 
 ## 网页端
 
-**Shares** 页面列出呼出和接入的 capability，并可撤销。托管只读链接用 `sivtr share create` 创建；session 页面的 **Create** 操作走设备 `--to` 流程。两边的范围、过期和撤销规则一致。
+**Shares** 页面列出呼出和接入的 capability，并可撤销。托管只读链接用 TUI 的 `s` 快捷键或 `sivtr share create` 创建；session 页面的 **Create** 操作走设备 `--to` 流程。两边的范围、过期和撤销规则一致。
 
 ## 安全默认值
 

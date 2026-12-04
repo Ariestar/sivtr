@@ -16,16 +16,17 @@ import {
   Wrench,
 } from "lucide-react";
 import type { ConversationPart, SessionRecord } from "@/lib/types";
+import { PART_LABELS, statusTone, type StatusTone } from "@/lib/conversation";
 
-const PART_META: Record<ConversationPart["category"], { label: string; Icon: typeof Bot; className: string }> = {
-  user: { label: "User", Icon: UserRound, className: "text-ink" },
-  assistant: { label: "Assistant", Icon: Bot, className: "text-ink" },
-  thinking: { label: "Thinking", Icon: Brain, className: "text-muted" },
-  skill: { label: "Skill", Icon: Sparkles, className: "text-ink" },
-  "tool-call": { label: "Tool", Icon: Wrench, className: "text-muted" },
-  "tool-output": { label: "Result", Icon: FileOutput, className: "text-muted" },
-  shell: { label: "Shell", Icon: Terminal, className: "text-ink" },
-  error: { label: "Error", Icon: CircleX, className: "text-danger" },
+const PART_META: Record<ConversationPart["category"], { Icon: typeof Bot; className: string }> = {
+  user: { Icon: UserRound, className: "text-ink" },
+  assistant: { Icon: Bot, className: "text-ink" },
+  thinking: { Icon: Brain, className: "text-muted" },
+  skill: { Icon: Sparkles, className: "text-ink" },
+  "tool-call": { Icon: Wrench, className: "text-muted" },
+  "tool-output": { Icon: FileOutput, className: "text-muted" },
+  shell: { Icon: Terminal, className: "text-ink" },
+  error: { Icon: CircleX, className: "text-danger" },
 };
 
 type PartFilter = "all" | "message" | "tool" | "thinking" | "shell" | "error";
@@ -101,16 +102,9 @@ export function ConversationView({ records }: { records: SessionRecord[] }) {
   );
 }
 
-type StatusTone = "success" | "failure" | "pending";
+type StatusToneProps = { tone: StatusTone; label?: boolean };
 
-function statusTone(status: string, exitCode: number | null): StatusTone {
-  const value = status.toLowerCase();
-  if (value.includes("fail") || value.includes("error") || value.includes("cancel") || (exitCode !== null && exitCode !== 0)) return "failure";
-  if (value.includes("complete") || value.includes("success") || value === "ok" || value === "done") return "success";
-  return "pending";
-}
-
-function StatusIcon({ tone, label = true }: { tone: StatusTone; label?: boolean }) {
+function StatusIcon({ tone, label = true }: StatusToneProps) {
   const icon = tone === "failure"
     ? <CircleX className="h-3 w-3 text-danger" aria-hidden="true" />
     : tone === "success"
@@ -145,7 +139,7 @@ function PartCard({ part }: { part: ConversationPart }) {
       <summary className="flex cursor-pointer list-none flex-wrap items-center gap-2 font-mono text-[10px] text-muted [&::-webkit-details-marker]:hidden">
         <ChevronRight className="h-3 w-3 transition-transform group-open/part:rotate-90" />
         <meta.Icon className={`h-3 w-3 ${meta.className}`} />
-        <span className={`${meta.className}`}>{meta.label}</span>
+        <span className={`${meta.className}`}>{PART_LABELS[part.category]}</span>
         <span>{part.target}</span>
         {part.title ? <span className="clamp-2 max-w-[45%] text-ink/70">{part.title}</span> : null}
         <span className="ml-auto">{part.at}</span>

@@ -41,6 +41,8 @@ pub(crate) enum WorkspaceHelpAction {
     Cancel,
     /// Refresh next level under active rows (source→sessions, session→dialogues).
     Refresh,
+    /// Create a hosted read-only web link for the focused session.
+    Share,
     /// Content half: jump scroll to top / bottom.
     ScrollContentTop,
     ScrollContentBottom,
@@ -151,6 +153,13 @@ pub(crate) fn workspace_help_entries() -> &'static [WorkspaceHelpEntry] {
             action: WorkspaceHelpAction::Refresh,
             footer_label: Some("refresh"),
             footer_panes: &[Source, Sessions, Dialogues],
+        },
+        WorkspaceHelpEntry {
+            key: "s",
+            description: "share session to web",
+            action: WorkspaceHelpAction::Share,
+            footer_label: Some("share"),
+            footer_panes: &[Sessions, Dialogues, Content],
         },
         WorkspaceHelpEntry {
             key: "v",

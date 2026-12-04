@@ -9,7 +9,8 @@ use crate::tui::content::view::ContentViewMode;
 use crate::tui::terminal::suspend;
 use crate::tui::workspace::{
     can_open_dialogue_vim, workspace_content_text, ContentIoFocus, ContentScrolls, ExpandedBlocks,
-    Rows, WorkspaceDialogue, WorkspaceFocus, WorkspaceHelpAction, WorkspaceSource,
+    Rows, WorkspaceDialogue, WorkspaceFocus, WorkspaceHelpAction, WorkspaceSession,
+    WorkspaceSource,
 };
 use sivtr_core::record::WorkAt;
 
@@ -30,6 +31,8 @@ use super::PICK_CANCELLED_MESSAGE;
 pub(super) enum HelpDispatch {
     Continue,
     Picked(PickedContent),
+    /// Share the focused session or the current selection.
+    Share(super::ShareRequest),
     /// Caller must refresh session/dialogue load (needs SessionColumn).
     Refresh,
 }
@@ -212,6 +215,11 @@ pub(super) fn apply_workspace_help_action(
                 }
             }
         }
+        WorkspaceHelpAction::Share => {
+            if let Some(request) = share_request(rows, *focus, sessions)? {
+                return Ok(HelpDispatch::Share(request));
+            }
+        }
         WorkspaceHelpAction::Copy => match *focus {
             WorkspaceFocus::Source => set_focus(focus, fullscreen, rows, WorkspaceFocus::Sessions),
             WorkspaceFocus::Sessions if dialogue_count > 0 => {
@@ -335,6 +343,39 @@ pub(super) fn apply_workspace_help_action(
     }
 
     Ok(HelpDispatch::Continue)
+}
+
+/// Resolve what the share shortcut should send. Marks win; otherwise the
+/// focused session is shared whole.
+pub(super) fn share_request(
+    rows: &Rows,
+    focus: WorkspaceFocus,
+    sessions: &[WorkspaceSession],
+) -> Result<Option<super::ShareRequest>> {
+    if !matches!(
+        focus,
+        WorkspaceFocus::Sessions | WorkspaceFocus::Dialogues | WorkspaceFocus::Content
+    ) {
+        return Ok(None);
+    }
+    let anchors = rows.selection.anchors();
+    if !anchors.is_empty() {
+        anyhow::ensure!(
+            anchors.iter().all(|anchor| anchor.scope.is_local()),
+            "mounted remote selections cannot be shared; run share on the owning device"
+        );
+        return Ok(Some(super::ShareRequest::Selection(anchors.to_vec())));
+    }
+    let session = sessions
+        .get(rows.sessions.cursor())
+        .context("no session selected")?;
+    anyhow::ensure!(
+        !session.source.is_remote(),
+        "mounted remote sessions cannot be shared; run share on the owning device"
+    );
+    Ok(Some(super::ShareRequest::Session(
+        session.session_id.clone(),
+    )))
 }
 
 pub(super) fn toggle_fullscreen(

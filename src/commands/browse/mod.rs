@@ -36,6 +36,15 @@ use crate::tui::workspace::{WorkspaceFocus, WorkspaceSource};
 
 pub(crate) enum PickerResult {
     Picked(PickedContent),
+    /// Share the focused session, or the current record/part selection.
+    Share(ShareRequest),
+}
+
+pub(crate) enum ShareRequest {
+    /// No marks: share the whole focused session.
+    Session(String),
+    /// Marked dialogues or blocks, possibly across sessions.
+    Selection(Vec<sivtr_core::record::WorkRef>),
 }
 
 struct PickerOptions {

@@ -443,7 +443,7 @@ sivtr share attach <CAPABILITY_ID> [--remote <URL>] [--key-file <PATH>]
 sivtr share revoke <CAPABILITY_ID>
 ```
 
-scope 支持 `all`、`session:<id>` 和 `provider:<name>`。不带 `--to` 时，`share create` 把加密 bundle 上传到分享服务并输出仅浏览器可读的 `https://sivtr.pages.dev/s/cap-web-...` 链接，不能 attach；带 `--to` 时在云端远端创建设备 capability，接收方 attach 后拉取到本地缓存。撤销会停止后续拉取并删除托管链接，已经下载的副本仍保留在本地。
+scope 支持 `all`、`session:<id>` 和 `provider:<name>`。TUI 的 `s` 更细：标记的对话/内容块选择（可跨 session）会按记录级 bundle 上传。不带 `--to` 时，`share create` 把加密 bundle 上传到分享服务并输出仅浏览器可读的 `https://sivtr.pages.dev/s/cap-web-...` 链接，不能 attach；带 `--to` 时在云端远端创建设备 capability，接收方 attach 后拉取到本地缓存。撤销会停止后续拉取并删除托管链接，已经下载的副本仍保留在本地。
 
 ## remote
 

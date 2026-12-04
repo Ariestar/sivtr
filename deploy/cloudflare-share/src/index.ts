@@ -1,5 +1,6 @@
 import { x25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha2.js";
+import { renderShare, type SharedSession } from "./render";
 
 interface R2ObjectLike {
   text(): Promise<string>;
@@ -113,10 +114,7 @@ async function openBundle(bundle: any, secret: Uint8Array) {
     const sessionKey = Uint8Array.from(scoped.session_key);
     const jsonl: Uint8Array[] = [];
     for (const chunk of entry.chunks ?? []) {
-      const envelope =
-        chunkMap.get(`${entry.provider}:${entry.session_id}:${chunk.hash}`) ??
-        // Provider-less keys belong to bundles published before chunks carried provider identity.
-        chunkMap.get(`:${entry.session_id}:${chunk.hash}`);
+      const envelope = chunkMap.get(`${entry.provider}:${entry.session_id}:${chunk.hash}`);
       if (!envelope) throw new Error(`chunk ${chunk.hash} missing`);
       const compressed = await decryptEnvelope(envelope, sessionKey, CHUNK_AAD(entry.session_id, chunk.hash));
       const remaining = MAX_BUNDLE_BYTES - bundleBytes;
@@ -138,43 +136,6 @@ async function openBundle(bundle: any, secret: Uint8Array) {
     sessions.push({ ...entry, records });
   }
   return sessions;
-}
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-function partText(part: any): string {
-  if (part.kind === "message") {
-    const content = part.content ?? {};
-    if (content.Text?.content) return content.Text.content;
-    return JSON.stringify(content);
-  }
-  const pieces = [part.input, part.output].filter((value) => typeof value === "string" && value.trim());
-  return pieces.join("\n");
-}
-
-function renderSession(session: any): string {
-  const recordList = Array.isArray(session.records) ? session.records : [];
-  const records = recordList.map((record: any, index: number) => {
-    const title = record.title || `Record ${index + 1}`;
-    const parts = (record.parts ?? [])
-      .map((part: any) => {
-        const text = partText(part).trim();
-        if (!text) return "";
-        const label = part.kind === "message" ? part.role ?? "message" : part.target ?? part.actor ?? "action";
-        return `<details class="part"><summary><span class="kind">${escapeHtml(String(label))}</span><span>${escapeHtml(part.title ?? "")}</span></summary><pre>${escapeHtml(text)}</pre></details>`;
-      })
-      .join("");
-    return `<section class="record"><h2>${escapeHtml(title)}</h2>${parts || `<pre>${escapeHtml(JSON.stringify(record))}</pre>`}</section>`;
-  });
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>${escapeHtml(String(session.title || "sivtr shared session"))}</title><style>
-:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#0a0a0a;color:#e8e8e8;font:14px/1.55 Inter,ui-sans-serif,system-ui,sans-serif}.shell{max-width:900px;margin:0 auto;padding:24px 16px}header{display:flex;justify-content:space-between;border:1px solid #262626;background:#111;padding:12px 16px;font-weight:600}.badge{border:1px solid #3a3a3a;border-radius:4px;padding:2px 6px;font:10px ui-monospace,monospace;color:#a3a3a3}.meta{display:flex;gap:14px;color:#8a8a8a;font-size:11px;margin:8px 0 16px}.record{border:1px solid #262626;background:#111;margin:10px 0;padding:12px 14px}.record h2{font-size:13px;margin:0 0 10px;color:#f0f0f0}.part{border-top:1px solid #222;padding:8px 0}.part summary{cursor:pointer;color:#b3b3b3;font-size:12px;display:flex;gap:10px;list-style:none}.kind{font:10px ui-monospace,monospace;color:#737373;min-width:64px}.part pre{white-space:pre-wrap;word-break:break-word;background:#0a0a0a;border:1px solid #222;padding:10px;margin:8px 0 0;font:12px/1.5 ui-monospace,monospace;color:#d4d4d4;max-height:360px;overflow:auto}p.note{color:#737373;font-size:11px}
-</style></head><body><div class="shell"><header><span>sivtr</span><span class="badge">Read-only</span></header><div class="meta"><span>${escapeHtml(String(session.provider || ""))}</span><span>${escapeHtml(String(session.project || ""))}</span><span>${recordList.length} records</span></div>${records.join("")}<p class="note">Shared read-only session. The owner can revoke this link at any time.</p></div></body></html>`;
 }
 
 function secretKey(env: Env): Uint8Array {
@@ -289,7 +250,7 @@ export default {
         if (request.method === "HEAD") {
           return new Response(null, { status: 200, headers: PAGE_HEADERS });
         }
-        return new Response(sessions.map(renderSession).join(""), {
+        return new Response(renderShare(sessions as SharedSession[], expiresAt), {
           headers: PAGE_HEADERS,
         });
       } catch {

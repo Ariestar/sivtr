@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::archive::store::{self, BlobMode, SessionUpsert};
-use crate::record::WorkRecord;
+use crate::record::{WorkAt, WorkRecord, WorkRef};
 use crate::workspace;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -180,6 +180,8 @@ pub enum CapabilityScope {
     All,
     Session(String),
     Provider(String),
+    /// Explicit record-level selection, keyed as `provider/session_id`.
+    Selection(Vec<String>),
 }
 
 impl CapabilityScope {
@@ -188,6 +190,7 @@ impl CapabilityScope {
             Self::All => "all".to_string(),
             Self::Session(id) => format!("session:{id}"),
             Self::Provider(provider) => format!("provider:{provider}"),
+            Self::Selection(ids) => format!("selection:{}", ids.join(",")),
         }
     }
 }
@@ -496,9 +499,7 @@ fn wrap_capability_payload(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostedChunk {
-    /// Provider owning the session. Bundles published before chunks carried a
-    /// provider leave this empty.
-    #[serde(default)]
+    /// Provider owning the session.
     pub provider: String,
     pub session_id: String,
     pub hash: String,
@@ -525,8 +526,13 @@ pub fn prepare_hosted_share(
         .into_iter()
         .filter(|row| match scope {
             CapabilityScope::All => true,
-            CapabilityScope::Session(session_id) => row.session_id == *session_id,
+            CapabilityScope::Session(session_id) => session_row_matches(row, session_id),
             CapabilityScope::Provider(provider) => row.provider == *provider,
+            CapabilityScope::Selection(ids) => ids.iter().any(|id| {
+                id.split_once('/').is_some_and(|(provider, session)| {
+                    row.provider == provider && session_row_matches(row, session)
+                })
+            }),
         })
         .collect();
     if let CapabilityScope::Session(session_id) = scope {
@@ -563,6 +569,8 @@ pub fn prepare_hosted_share(
             content.content_hash,
             content.usage_events,
             content.preview,
+            usize::try_from(row.record_count)
+                .context("archived session record count is negative")?,
             refs,
         )?;
         sessions.push(ScopedSession {
@@ -577,6 +585,153 @@ pub fn prepare_hosted_share(
             &payload,
             recipient_public,
             scope.clone(),
+            id,
+            expires_at,
+        )?,
+        chunks,
+    })
+}
+
+/// Match a user-facing session id against an archive row. Grok and Claude
+/// archive the source path as the row key while listings show the record's
+/// short session id, so accept the id as a path segment or segment prefix.
+fn session_row_matches(row: &store::SessionRow, session_id: &str) -> bool {
+    if row.session_id == session_id {
+        return true;
+    }
+    row.source_path.split(['\\', '/']).any(|segment| {
+        segment == session_id
+            || segment
+                .strip_prefix(session_id)
+                .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('.'))
+    })
+}
+
+#[derive(Debug, Default)]
+struct RecordSelection {
+    whole: bool,
+    parts: BTreeSet<usize>,
+}
+
+/// Build a hosted bundle from explicit record/part selections. Each selected
+/// session keeps its archive metadata; only the selected records (and, for a
+/// part selection, only the selected parts) enter the encrypted payload.
+pub fn prepare_hosted_selection_share(
+    conn: &Connection,
+    anchors: &[WorkRef],
+    recipient_public: &[u8; 32],
+    id: &str,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<HostedShareBundle> {
+    ensure!(!anchors.is_empty(), "share selection is empty");
+    ensure!(
+        anchors.iter().all(|anchor| anchor.scope.is_local()),
+        "remote selections cannot be shared through the hosted web service"
+    );
+
+    let mut groups: BTreeMap<(String, String), BTreeMap<usize, RecordSelection>> = BTreeMap::new();
+    for anchor in anchors {
+        let selection = groups
+            .entry((
+                anchor.path.namespace().to_string(),
+                anchor.session().to_string(),
+            ))
+            .or_default()
+            .entry(anchor.index())
+            .or_default();
+        match anchor.at {
+            WorkAt::Whole => selection.whole = true,
+            WorkAt::Part(seq) => {
+                selection.parts.insert(seq);
+            }
+        }
+    }
+
+    let mut library_key = [0_u8; 32];
+    getrandom::fill(&mut library_key).context("OS random source unavailable")?;
+    let mut chunks = Vec::new();
+    let mut sessions = Vec::new();
+    let mut scope_ids = Vec::new();
+    for ((provider, session_id), selected) in groups {
+        let rows: Vec<store::SessionRow> =
+            store::list_session_rows(conn, Some(&provider), None, None)?
+                .into_iter()
+                .filter(|row| session_row_matches(row, &session_id))
+                .collect();
+        ensure!(
+            rows.len() == 1,
+            "selected session `{provider}/{session_id}` matched {} archived sessions; expected exactly one",
+            rows.len()
+        );
+        let row = &rows[0];
+        let records =
+            store::load_records_by_key(conn, &row.provider, &row.session_id, BlobMode::Full)?
+                .with_context(|| {
+                    format!(
+                        "archived session {}/{} disappeared",
+                        row.provider, row.session_id
+                    )
+                })?;
+        let mut selected_records = Vec::with_capacity(selected.len());
+        for (index, selection) in selected {
+            let mut record = records
+                .iter()
+                .find(|record| record.work_ref.index() == index)
+                .with_context(|| {
+                    format!("selected record {provider}/{session_id}/{index} is not archived")
+                })?
+                .clone();
+            if !selection.whole {
+                record
+                    .parts
+                    .retain(|part| selection.parts.contains(&part.seq));
+                ensure!(
+                    record.parts.len() == selection.parts.len(),
+                    "selected record {index} references {} parts but {} were found",
+                    selection.parts.len(),
+                    record.parts.len()
+                );
+            }
+            selected_records.push(record);
+        }
+
+        let canonical = canonical_jsonl(&selected_records)?;
+        let key = session_key(&library_key, &row.provider, &row.session_id);
+        let mut refs = Vec::new();
+        for piece in split_chunks(&canonical) {
+            let prepared = prepare_chunk(&key, &row.session_id, piece)?;
+            refs.push(ChunkRef {
+                hash: prepared.hash.clone(),
+                bytes: prepared.bytes,
+            });
+            chunks.push(HostedChunk {
+                provider: row.provider.clone(),
+                session_id: row.session_id.clone(),
+                hash: prepared.hash,
+                envelope: prepared.envelope,
+            });
+        }
+        let entry = session_entry(
+            row,
+            session_hash(&canonical, b"[]"),
+            Vec::new(),
+            session_preview(&selected_records),
+            selected_records.len(),
+            refs,
+        )?;
+        scope_ids.push(format!("{}/{}", row.provider, row.session_id));
+        sessions.push(ScopedSession {
+            entry,
+            session_key: key,
+        });
+    }
+
+    Ok(HostedShareBundle {
+        schema_version: SCHEMA_VERSION,
+        capability: wrap_capability_payload(
+            &CapabilityPayload { sessions },
+            recipient_public,
+            CapabilityScope::Selection(scope_ids),
             id,
             expires_at,
         )?,
@@ -628,6 +783,9 @@ pub fn sessions_in_scope(catalog: &Catalog, scope: &CapabilityScope) -> Vec<Sess
             CapabilityScope::All => true,
             CapabilityScope::Session(session_id) => entry.session_id == *session_id,
             CapabilityScope::Provider(provider) => entry.provider == *provider,
+            CapabilityScope::Selection(ids) => ids
+                .iter()
+                .any(|id| id == &format!("{}/{}", entry.provider, entry.session_id)),
         })
         .cloned()
         .collect()
@@ -812,6 +970,7 @@ fn session_entry(
     content_hash: String,
     usage_events: Vec<crate::usage::UsageEvent>,
     preview: String,
+    record_count: usize,
     chunks: Vec<ChunkRef>,
 ) -> Result<SessionEntry> {
     Ok(SessionEntry {
@@ -827,8 +986,7 @@ fn session_entry(
         ended_at: row.ended_at.clone(),
         content_hash,
         usage_events,
-        record_count: usize::try_from(row.record_count)
-            .context("archived session record count is negative")?,
+        record_count,
         preview,
         chunks,
     })
@@ -999,7 +1157,15 @@ pub fn sync_push_excluding(
         sessions_written += 1;
         sessions_by_key.insert(
             map_key,
-            session_entry(&row, content_hash, usage_events, preview, chunks)?,
+            session_entry(
+                &row,
+                content_hash,
+                usage_events,
+                preview,
+                usize::try_from(row.record_count)
+                    .context("archived session record count is negative")?,
+                chunks,
+            )?,
         );
     }
 
@@ -1192,9 +1358,6 @@ pub fn open_hosted_share(
                     entry.session_id.as_str(),
                     chunk.hash.as_str(),
                 ))
-                // Provider-less keys belong to bundles published before chunks
-                // carried provider identity.
-                .or_else(|| chunks.get(&("", entry.session_id.as_str(), chunk.hash.as_str())))
                 .with_context(|| format!("hosted chunk {} is missing", chunk.hash))?;
             let plaintext = decrypt(
                 envelope,
@@ -2243,7 +2406,8 @@ mod tests {
     use super::*;
     use crate::archive::schema::init_schema;
     use crate::archive::store::SessionUpsert;
-    use crate::test_fixtures::terminal_record;
+    use crate::record::model::MessageRole;
+    use crate::test_fixtures::{message_part, terminal_record};
     use rusqlite::Connection;
     use std::collections::BTreeMap;
     use std::path::Path;
@@ -3392,12 +3556,16 @@ mod tests {
         assert!(!store::is_offloaded(&conn, "terminal", "offload").expect("tombstone"));
     }
 
-    fn seed_terminal_session(conn: &Connection, session_id: &str, payload: &str) {
-        let records = vec![terminal_record(session_id, 1, session_id, payload)];
+    fn seed_session_records(
+        conn: &Connection,
+        provider: &str,
+        session_id: &str,
+        records: &[WorkRecord],
+    ) {
         store::upsert_session(
             conn,
             &SessionUpsert {
-                provider: "terminal",
+                provider,
                 session_id,
                 source_path: Path::new(&format!("memory://{session_id}")),
                 cwd: None,
@@ -3405,11 +3573,16 @@ mod tests {
                 title: None,
                 stamp: (0, 0, 1),
                 fingerprint: 1,
-                records: &records,
+                records,
                 usage_events: &[],
             },
         )
         .expect("insert session");
+    }
+
+    fn seed_terminal_session(conn: &Connection, session_id: &str, payload: &str) {
+        let records = vec![terminal_record(session_id, 1, session_id, payload)];
+        seed_session_records(conn, "terminal", session_id, &records);
     }
 
     #[test]
@@ -3480,6 +3653,174 @@ mod tests {
         let sessions = open_hosted_share(&bundle, &service_secret).expect("open hosted bundle");
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].session_id, "visible");
+        assert_eq!(sessions[0].records.len(), 1);
+    }
+
+    #[test]
+    fn hosted_selection_keeps_only_selected_records() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        let alpha: Vec<WorkRecord> = (1..=3)
+            .map(|index| {
+                terminal_record(
+                    "alpha",
+                    index,
+                    &format!("alpha {index}"),
+                    &format!("alpha marker {index}"),
+                )
+            })
+            .collect();
+        let beta: Vec<WorkRecord> = (1..=3)
+            .map(|index| {
+                terminal_record(
+                    "beta",
+                    index,
+                    &format!("beta {index}"),
+                    &format!("beta marker {index}"),
+                )
+            })
+            .collect();
+        seed_session_records(&conn, "terminal", "alpha", &alpha);
+        seed_session_records(&conn, "terminal", "beta", &beta);
+
+        let service_secret = [64_u8; 32];
+        let bundle = prepare_hosted_selection_share(
+            &conn,
+            &[
+                alpha[1].work_ref.whole(),
+                beta[0].work_ref.whole(),
+                beta[2].work_ref.whole(),
+            ],
+            &recipient_public_key(&service_secret),
+            "cap-selection",
+            None,
+        )
+        .expect("prepare selection bundle");
+        let encoded = serde_json::to_string(&bundle).expect("serialize bundle");
+        for marker in ["alpha marker 1", "alpha marker 3", "beta marker 2"] {
+            assert!(!encoded.contains(marker), "unselected {marker} leaked");
+        }
+
+        let sessions = open_hosted_share(&bundle, &service_secret).expect("open selection bundle");
+        assert_eq!(sessions.len(), 2);
+        let alpha_view = sessions
+            .iter()
+            .find(|session| session.session_id == "alpha")
+            .expect("alpha session");
+        assert_eq!(alpha_view.record_count, 1);
+        assert_eq!(
+            alpha_view
+                .records
+                .iter()
+                .map(|record| record.work_ref.index())
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert!(alpha_view.records[0]
+            .combined_text()
+            .contains("alpha marker 2"));
+
+        let beta_view = sessions
+            .iter()
+            .find(|session| session.session_id == "beta")
+            .expect("beta session");
+        assert_eq!(beta_view.record_count, 2);
+        assert_eq!(
+            beta_view
+                .records
+                .iter()
+                .map(|record| record.work_ref.index())
+                .collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        assert!(beta_view
+            .records
+            .iter()
+            .all(|record| !record.combined_text().contains("beta marker 2")));
+        assert!(beta_view
+            .records
+            .iter()
+            .any(|record| record.combined_text().contains("beta marker 1")));
+        assert!(beta_view
+            .records
+            .iter()
+            .any(|record| record.combined_text().contains("beta marker 3")));
+    }
+
+    #[test]
+    fn hosted_selection_keeps_only_selected_parts() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        let mut record = terminal_record("parted", 1, "parted", "first part marker");
+        record.parts.push(message_part(
+            2,
+            MessageRole::Assistant,
+            "second part marker",
+        ));
+        seed_session_records(&conn, "terminal", "parted", &[record.clone()]);
+
+        let service_secret = [65_u8; 32];
+        let bundle = prepare_hosted_selection_share(
+            &conn,
+            &[record.work_ref.with_part(2)],
+            &recipient_public_key(&service_secret),
+            "cap-selection-parts",
+            None,
+        )
+        .expect("prepare part selection bundle");
+        let sessions = open_hosted_share(&bundle, &service_secret).expect("open part bundle");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].record_count, 1);
+        assert_eq!(sessions[0].records.len(), 1);
+        let parts = &sessions[0].records[0].parts;
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].seq, 2);
+        assert!(parts[0].text().contains("second part marker"));
+        assert!(!sessions[0].records[0]
+            .combined_text()
+            .contains("first part marker"));
+    }
+
+    #[test]
+    fn hosted_bundle_resolves_display_id_against_source_path() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        let session_path = "C:/grok/sessions/01a24017-a063-7bd1-8222-b6ced89e8137";
+        let records = vec![terminal_record(
+            "01a24017",
+            1,
+            "short id session",
+            "hosted path lookup payload",
+        )];
+        store::upsert_session(
+            &conn,
+            &SessionUpsert {
+                provider: "grok",
+                session_id: session_path,
+                source_path: Path::new(session_path),
+                cwd: None,
+                workspace_key: "",
+                title: None,
+                stamp: (0, 0, 1),
+                fingerprint: 1,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("insert session");
+
+        let service_secret = [59_u8; 32];
+        let bundle = prepare_hosted_share(
+            &conn,
+            &CapabilityScope::Session("01a24017".into()),
+            &recipient_public_key(&service_secret),
+            "cap-hosted-prefix",
+            None,
+        )
+        .expect("prepare hosted bundle");
+        let sessions = open_hosted_share(&bundle, &service_secret).expect("open hosted bundle");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, session_path);
         assert_eq!(sessions[0].records.len(), 1);
     }
 

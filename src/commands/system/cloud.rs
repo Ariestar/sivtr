@@ -479,10 +479,35 @@ fn device_share_create(args: &ShareCreateArgs, recipient: &str) -> Result<()> {
 fn hosted_share_create(args: &ShareCreateArgs) -> Result<()> {
     let scope = parse_scope(&args.scope)?;
     let expires_at = args.expires.as_deref().map(expiry_datetime).transpose()?;
-    let id = args
-        .id
-        .clone()
-        .unwrap_or_else(|| format!("cap-web-{}", random_token(12)));
+    let (id, url) = create_hosted_share(&scope, expires_at, args.id.clone())?;
+    if args.json {
+        print_json(&serde_json::json!({
+            "capability_id": id,
+            "url": url,
+            "mode": "hosted",
+        }))?;
+    } else {
+        println!("capability created: {id}");
+        println!("url: {url}");
+    }
+    Ok(())
+}
+
+fn create_hosted_share(
+    scope: &CapabilityScope,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    id: Option<String>,
+) -> Result<(String, String)> {
+    create_hosted_bundle(id, |conn, service_key, id| {
+        cloud::prepare_hosted_share(conn, scope, service_key, id, expires_at)
+    })
+}
+
+fn create_hosted_bundle(
+    id: Option<String>,
+    prepare: impl FnOnce(&rusqlite::Connection, &[u8; 32], &str) -> Result<cloud::HostedShareBundle>,
+) -> Result<(String, String)> {
+    let id = id.unwrap_or_else(|| format!("cap-web-{}", random_token(12)));
     ensure!(
         id.starts_with("cap-web-"),
         "hosted share ids must start with `cap-web-`"
@@ -490,19 +515,33 @@ fn hosted_share_create(args: &ShareCreateArgs) -> Result<()> {
     let conn = crate::remote::state_access::open_archive()?;
     let service = share_service_url();
     let service_key = fetch_share_service_key(&service)?;
-    let bundle = cloud::prepare_hosted_share(&conn, &scope, &service_key, &id, expires_at)?;
+    let bundle = prepare(&conn, &service_key, &id)?;
     upload_hosted_bundle(&service, &id, &bundle)?;
-    if args.json {
-        print_json(&serde_json::json!({
-            "capability_id": id,
-            "url": share_url(&id),
-            "mode": "hosted",
-        }))?;
-    } else {
-        println!("capability created: {id}");
-        println!("url: {}", share_url(&id));
-    }
-    Ok(())
+    let url = share_url(&id);
+    Ok((id, url))
+}
+
+/// Create a seven-day hosted read-only web link for one archived session.
+pub(crate) fn share_session_to_web(session_id: &str) -> Result<(String, String)> {
+    ensure!(!session_id.is_empty(), "session id is required");
+    let expires_at = Some(expiry_datetime("7d")?);
+    create_hosted_share(
+        &CapabilityScope::Session(session_id.to_string()),
+        expires_at,
+        None,
+    )
+}
+
+/// Create a seven-day hosted read-only web link for an explicit record/part
+/// selection.
+pub(crate) fn share_selection_to_web(
+    anchors: &[sivtr_core::record::WorkRef],
+) -> Result<(String, String)> {
+    ensure!(!anchors.is_empty(), "share selection is empty");
+    let expires_at = Some(expiry_datetime("7d")?);
+    create_hosted_bundle(None, |conn, service_key, id| {
+        cloud::prepare_hosted_selection_share(conn, anchors, service_key, id, expires_at)
+    })
 }
 
 fn expiry_datetime(value: &str) -> Result<chrono::DateTime<chrono::Utc>> {
