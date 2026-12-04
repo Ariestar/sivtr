@@ -134,10 +134,14 @@ fn hosted_share_defaults_without_personal_cloud() {
     seed_session(home.path(), "hosted-session", "hosted-unique-marker");
     let secret = [61_u8; 32];
     let (service, handle) = serve_share_service(secret);
+    let sentinel_remote = home.path().join("sentinel-remote");
     let cloud_config = home.path().join("cloud.toml");
     std::fs::write(
         &cloud_config,
-        "remote = \"file:///tmp/sivtr-sentinel-never-touched\"\n",
+        format!(
+            "remote = \"file://{}\"\n",
+            sentinel_remote.to_string_lossy().replace('\\', "/")
+        ),
     )
     .expect("sentinel cloud config");
     let before = std::fs::read(&cloud_config).expect("read config before");
@@ -173,7 +177,7 @@ fn hosted_share_defaults_without_personal_cloud() {
         "personal cloud config must stay untouched"
     );
     assert!(
-        !Path::new("D:/tmp/sivtr-sentinel-never-touched").exists(),
+        !sentinel_remote.exists(),
         "hosted share must not create the personal remote"
     );
     handle.join().expect("mock service thread");

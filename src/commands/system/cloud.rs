@@ -446,6 +446,13 @@ fn share_create(args: &ShareCreateArgs) -> Result<()> {
 }
 
 fn device_share_create(args: &ShareCreateArgs, recipient: &str) -> Result<()> {
+    ensure!(
+        !args
+            .id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("cap-web-")),
+        "the `cap-web-` prefix is reserved for hosted links"
+    );
     let expires_at = args.expires.as_deref().map(expiry_from_label).transpose()?;
     let value =
         crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCapabilityCreate {
@@ -459,7 +466,7 @@ fn device_share_create(args: &ShareCreateArgs, recipient: &str) -> Result<()> {
     } else {
         let id = value["capability_id"].as_str().unwrap_or("");
         println!("capability created: {id}");
-        println!("url: {}", share_url(id));
+        println!("attach with: sivtr share attach {id}");
     }
     Ok(())
 }
