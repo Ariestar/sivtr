@@ -1,0 +1,9 @@
+{
+  "name": "sivtr-share-worker",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@noble/curves": "^2.0.1",
+    "@noble/hashes": "^2.0.1"
+  }
+}

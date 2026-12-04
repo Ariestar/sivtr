@@ -1,0 +1,202 @@
+//! End-to-end coverage for the default hosted `share create` path.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::Command;
+
+use rusqlite::Connection;
+use sivtr_core::archive::{schema, store};
+use sivtr_core::cloud::{recipient_public_key, HostedShareBundle};
+use sivtr_core::record::model::{
+    MessageRole, WorkContent, WorkPart, WorkPartBody, WorkRecord, WorkSessionRef, WorkTime,
+};
+use sivtr_core::record::refs::WorkRef;
+
+fn seed_session(home: &Path, session_id: &str, marker: &str) {
+    let cache = home.join("cache");
+    std::fs::create_dir_all(&cache).expect("cache dir");
+    let conn = Connection::open(cache.join("archive.db")).expect("archive");
+    schema::init_schema(&conn).expect("schema");
+    let record = WorkRecord {
+        schema_version: 1,
+        work_ref: WorkRef::terminal(session_id, 1),
+        session: WorkSessionRef {
+            id: session_id.to_string(),
+            canonical_id: None,
+            path: None,
+        },
+        cwd: None,
+        time: WorkTime::from_components(Some("2026-01-01T00:00:00Z".into()), None, None),
+        status: None,
+        title: format!("share test {marker}"),
+        parts: vec![WorkPart {
+            seq: 1,
+            occurred_at: None,
+            body: WorkPartBody::Message {
+                role: MessageRole::User,
+                label: None,
+                content: WorkContent::Text {
+                    content: marker.to_string(),
+                    ansi: None,
+                },
+            },
+        }],
+    };
+    store::upsert_session(
+        &conn,
+        &store::SessionUpsert {
+            provider: "terminal",
+            session_id,
+            source_path: Path::new("memory://share-test"),
+            cwd: None,
+            workspace_key: "",
+            title: Some("share test"),
+            stamp: (1, 1, 1),
+            fingerprint: 1,
+            records: &[record],
+            usage_events: &[],
+        },
+    )
+    .expect("seed session");
+}
+
+fn serve_share_service(secret: [u8; 32]) -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock service");
+    let address = listener.local_addr().expect("mock address");
+    let public_key = recipient_public_key(&secret);
+    let handle = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buffer = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                let read = stream.read(&mut chunk).expect("read request");
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+                if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&buffer[..position]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Content-Length: "))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let body_start = position + 4;
+                    while buffer.len() < body_start + length {
+                        let read = stream.read(&mut chunk).expect("read body");
+                        if read == 0 {
+                            break;
+                        }
+                        buffer.extend_from_slice(&chunk[..read]);
+                    }
+                    break;
+                }
+            }
+            let request_line = String::from_utf8_lossy(&buffer);
+            let body = serde_json::json!({ "public_key": base64url(&public_key) });
+            let payload = if request_line.starts_with("GET /api/key") {
+                body.to_string()
+            } else {
+                "{\"id\":\"cap-web-test\",\"revoke_token\":\"test-revoke-token\"}".to_string()
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write response");
+        }
+    });
+    (format!("http://{address}"), handle)
+}
+
+fn base64url(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let value = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for index in 0..chunk.len() + 1 {
+            out.push(TABLE[((value >> (18 - index * 6)) & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+#[test]
+fn hosted_share_defaults_without_personal_cloud() {
+    let home = tempfile::tempdir().expect("temp home");
+    seed_session(home.path(), "hosted-session", "hosted-unique-marker");
+    let secret = [61_u8; 32];
+    let (service, handle) = serve_share_service(secret);
+    let sentinel_remote = home.path().join("sentinel-remote");
+    let cloud_config = home.path().join("cloud.toml");
+    std::fs::write(
+        &cloud_config,
+        format!(
+            "remote = \"file://{}\"\n",
+            sentinel_remote.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .expect("sentinel cloud config");
+    let before = std::fs::read(&cloud_config).expect("read config before");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_sivtr"))
+        .args([
+            "share",
+            "create",
+            "--scope",
+            "session:hosted-session",
+            "--expires",
+            "7d",
+        ])
+        .env("SIVTR_HOME", home.path())
+        .env("SIVTR_SHARE_SERVICE_URL", &service)
+        .env("SIVTR_SHARE_BASE_URL", "https://sivtr.pages.dev")
+        .output()
+        .expect("run share create");
+    assert!(
+        output.status.success(),
+        "share create failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("https://sivtr.pages.dev/s/cap-web-"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("capability created: cap-web-"), "{stdout}");
+    assert_eq!(
+        before,
+        std::fs::read(&cloud_config).expect("read config after"),
+        "personal cloud config must stay untouched"
+    );
+    assert!(
+        !sentinel_remote.exists(),
+        "hosted share must not create the personal remote"
+    );
+    handle.join().expect("mock service thread");
+}
+
+#[test]
+fn hosted_bundle_serializes_without_plaintext() {
+    let home = tempfile::tempdir().expect("temp home");
+    seed_session(home.path(), "bundle-session", "bundle-unique-marker");
+    let conn = Connection::open(home.path().join("cache/archive.db")).expect("archive");
+    let bundle = sivtr_core::cloud::prepare_hosted_share(
+        &conn,
+        &sivtr_core::cloud::CapabilityScope::Session("bundle-session".into()),
+        &recipient_public_key(&[62_u8; 32]),
+        "cap-web-bundle",
+        None,
+    )
+    .expect("prepare bundle");
+    let encoded = serde_json::to_string(&bundle).expect("serialize bundle");
+    assert!(!encoded.contains("bundle-unique-marker"));
+    let _: HostedShareBundle = serde_json::from_str(&encoded).expect("bundle round trip");
+}

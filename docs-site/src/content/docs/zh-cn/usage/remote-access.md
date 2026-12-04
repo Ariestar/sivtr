@@ -5,41 +5,35 @@ description: 通过 capability 授权他人只读访问云端会话，并生成�
 
 Sivtr 用 capability 共享云端会话。一个 capability 定义访问范围（`all`、单个 session 或单个 provider）、有效期和接收设备。网页端和 CLI 使用同一套 capability 模型。
 
-## 共享前准备
+## 创建托管共享
 
-先初始化云同步，并确保本机有 library key：
-
-```bash
-sivtr sync init --remote s3://bucket/prefix
-sivtr sync now
-```
-
-每个 remote 只需注册一次本机接收密钥：
+托管共享直接读取本地归档，把加密 bundle 上传到 sivtr 共享服务。不需要云同步、接收设备或自己的 R2 桶：
 
 ```bash
-sivtr share register --device my-laptop
-```
-
-公钥会写到 remote，私钥保存在本机 `~/.sivtr/recipient.key`。
-
-## 创建共享
-
-```bash
-sivtr share create --scope session:<session-id> --to my-laptop --expires 7d
+sivtr share create --scope session:<session-id> --expires 7d
 ```
 
 `--scope` 支持 `all`、`session:<id>`、`provider:<name>`。`--expires` 支持 `2h`、`1d`、`3d`、`7d`、`30d`。成功后 CLI 会输出 capability id 和只读网页链接：
 
 ```text
 capability created: cap-xxxxxxxxxxxx
-url: https://<share-host>/s/cap-xxxxxxxxxxxx
+url: https://sivtr.pages.dev/s/cap-web-xxxxxxxxxxxx
 ```
 
 CLI 需要设置 `SIVTR_SHARE_BASE_URL` 为公开共享域名；网页端默认使用请求的 origin。
 
 链接会在 sivtr 网页外壳中渲染授权范围内的对话。查看者无需安装任何东西，也无需登录。共享服务使用托管密钥在服务端解密，因此不要把敏感内容放进共享会话。
 
-## 接收共享
+## 设备共享
+
+云同步和已注册设备仍可用于设备到设备导入：
+
+```bash
+sivtr sync init --remote s3://bucket/prefix
+sivtr sync now
+sivtr share register --device my-laptop
+sivtr share create --scope session:<session-id> --to my-laptop --expires 7d
+```
 
 拿到 capability 且持有对应私钥的设备，可以把授权范围内的 session 拉取到本机归档：
 
@@ -74,7 +68,7 @@ sivtr share revoke cap-xxxxxxxxxxxx
 | 命令 | 用途 |
 | --- | --- |
 | `sivtr share register --device <name>` | 在 remote 上注册本机公钥 |
-| `sivtr share create --scope <scope> --to <device> [--expires <ttl>]` | 创建 capability 并输出只读链接 |
+| `sivtr share create --scope <scope> [--to <device>] [--expires <ttl>]` | 默认托管链接；`--to` 走设备 |
 | `sivtr share attach <capability-id>` | 把授权范围内的会话导入本机归档 |
 | `sivtr share revoke <capability-id>` | 删除 capability 并停止链接 |
 | `sivtr sync now` | 推送本地会话并刷新云端 catalog |

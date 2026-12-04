@@ -37,6 +37,7 @@ session_*.log
 # Cloudflare tooling state
 /.wrangler/
 /deploy/cloudflare-share/.wrangler/
+/deploy/cloudflare-share/node_modules/
 
 # Local Hermes dump from server (private transcripts; never commit)
 /hermes-from-server/

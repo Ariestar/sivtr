@@ -5,41 +5,35 @@ description: Grant scoped read access to cloud sessions through capabilities and
 
 Sivtr shares cloud sessions through capabilities. A capability names a scope (`all`, one session, or one provider), an expiry, and the recipient device allowed to read it. The web app and the CLI use the same capability model.
 
-## Before you share
+## Create a hosted share
 
-Cloud sync must be initialized and the library key available:
-
-```bash
-sivtr sync init --remote s3://bucket/prefix
-sivtr sync now
-```
-
-Register this device's recipient key once per remote:
+Hosted sharing reads the local archive and uploads an encrypted bundle to the sivtr share service. It does not need cloud sync, a recipient device, or a personal R2 bucket:
 
 ```bash
-sivtr share register --device my-laptop
-```
-
-The public key is stored on the remote; the private key stays in `~/.sivtr/recipient.key`.
-
-## Create a share
-
-```bash
-sivtr share create --scope session:<session-id> --to my-laptop --expires 7d
+sivtr share create --scope session:<session-id> --expires 7d
 ```
 
 `--scope` accepts `all`, `session:<id>`, or `provider:<name>`. `--expires` accepts `2h`, `1d`, `3d`, `7d`, or `30d`. On success the CLI prints the capability id and the read-only web link:
 
 ```text
 capability created: cap-xxxxxxxxxxxx
-url: https://<share-host>/s/cap-xxxxxxxxxxxx
+url: https://sivtr.pages.dev/s/cap-web-xxxxxxxxxxxx
 ```
 
 Set `SIVTR_SHARE_BASE_URL` to the public share host when running the CLI. The web app falls back to the request origin.
 
 The link renders the scoped conversation in the sivtr web shell. Viewers install nothing and sign in nowhere. The share host decrypts the capability server-side with its managed key; do not put secrets in sessions you share.
 
-## Attach a received capability
+## Device sharing
+
+Cloud sync and a registered recipient remain available for device-to-device import:
+
+```bash
+sivtr sync init --remote s3://bucket/prefix
+sivtr sync now
+sivtr share register --device my-laptop
+sivtr share create --scope session:<session-id> --to my-laptop --expires 7d
+```
 
 A recipient device with the matching private key can hydrate the scoped sessions into its own archive:
 
@@ -74,7 +68,7 @@ The **Shares** page lists outgoing and incoming capabilities and lets you revoke
 | Command | Purpose |
 | --- | --- |
 | `sivtr share register --device <name>` | Register this device's public key on the remote |
-| `sivtr share create --scope <scope> --to <device> [--expires <ttl>]` | Create a capability and print its read-only link |
+| `sivtr share create --scope <scope> [--to <device>] [--expires <ttl>]` | Hosted link by default; device capability with `--to` |
 | `sivtr share attach <capability-id>` | Import the scoped sessions into this archive |
 | `sivtr share revoke <capability-id>` | Delete the capability and stop the link |
 | `sivtr sync now` | Push local sessions and refresh the cloud catalog |

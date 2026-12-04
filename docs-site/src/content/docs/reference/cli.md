@@ -509,16 +509,16 @@ sivtr serve stop
 
 ## share
 
-Capability-based sharing of encrypted session history stored on the configured cloud remote.
+Capability-based sharing of encrypted session history.
 
 ```bash
 sivtr share register --device <NAME> [--remote <URL>] [--key-file <PATH>]
-sivtr share create --scope <SCOPE> --to <DEVICE> [--id <ID>]
+sivtr share create --scope <SCOPE> [--to <DEVICE>] [--expires <TTL>] [--id <ID>]
 sivtr share attach <CAPABILITY_ID> [--remote <URL>] [--key-file <PATH>]
 sivtr share revoke <CAPABILITY_ID>
 ```
 
-Scopes are `all`, `session:<id>`, or `provider:<name>`. A capability grants read access only; the recipient attaches it to a separate local state and fetches the scoped sessions into the local cache. Revocation removes the capability from the remote and stops further fetches. Copies already downloaded remain local.
+Scopes are `all`, `session:<id>`, or `provider:<name>`. Without `--to`, `share create` uploads an encrypted bundle to the share service and prints a browser-only `https://sivtr.pages.dev/s/cap-web-...` link; that link cannot be attached. With `--to`, it creates a device capability on the configured cloud remote, which the recipient attaches and fetches into its local cache. Revocation stops new fetches and removes hosted links; copies already downloaded remain local.
 
 ## remote
 

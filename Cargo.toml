@@ -150,3 +150,8 @@ dhat-heap = []
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# Test binaries do not need debug info; disabling it cuts peak memory and disk
+# use enough to keep the workspace suite inside Windows' commit limit.
+[profile.test]
+debug = 0

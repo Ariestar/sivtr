@@ -453,6 +453,23 @@ pub fn create_capability(
         })
         .collect();
     let payload = CapabilityPayload { sessions };
+    let capability = wrap_capability_payload(&payload, recipient_public, scope, id, expires_at)?;
+    write_capability_pin(backend, library_key, id, &payload)?;
+    let bytes = serde_json::to_vec(&capability).context("Failed to serialize capability")?;
+    if let Err(error) = backend.put(&format!("caps/{id}.enc"), &bytes) {
+        let _ = backend.delete(&capability_pin_key(id));
+        return Err(error);
+    }
+    Ok(capability)
+}
+
+fn wrap_capability_payload(
+    payload: &CapabilityPayload,
+    recipient_public: &[u8; 32],
+    scope: CapabilityScope,
+    id: &str,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Capability> {
     let mut ephemeral_bytes = [0_u8; 32];
     getrandom::fill(&mut ephemeral_bytes).context("OS random source unavailable")?;
     let ephemeral = StaticSecret::from(ephemeral_bytes);
@@ -463,9 +480,9 @@ pub fn create_capability(
     );
     let wrapping_key = capability_key(shared.as_bytes(), id);
     let plaintext =
-        serde_json::to_vec(&payload).context("Failed to serialize capability payload")?;
+        serde_json::to_vec(payload).context("Failed to serialize capability payload")?;
     let wrapped_payload = encrypt(&plaintext, &wrapping_key, &capability_aad(id))?;
-    let capability = Capability {
+    Ok(Capability {
         schema_version: SCHEMA_VERSION,
         id: id.to_string(),
         scope,
@@ -474,14 +491,92 @@ pub fn create_capability(
         created_at: now_rfc3339(),
         expires_at: expires_at
             .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
-    };
-    write_capability_pin(backend, library_key, id, &payload)?;
-    let bytes = serde_json::to_vec(&capability).context("Failed to serialize capability")?;
-    if let Err(error) = backend.put(&format!("caps/{id}.enc"), &bytes) {
-        let _ = backend.delete(&capability_pin_key(id));
-        return Err(error);
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostedChunk {
+    pub session_id: String,
+    pub hash: String,
+    pub envelope: Vec<u8>,
+}
+
+/// Encrypted payload uploaded to the hosted share service. The service holds
+/// the capability recipient key; nothing here is plaintext session data.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostedShareBundle {
+    pub schema_version: u32,
+    pub capability: Capability,
+    pub chunks: Vec<HostedChunk>,
+}
+
+pub fn prepare_hosted_share(
+    conn: &Connection,
+    scope: &CapabilityScope,
+    recipient_public: &[u8; 32],
+    id: &str,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<HostedShareBundle> {
+    let rows: Vec<store::SessionRow> = store::list_session_rows(conn, None, None, None)?
+        .into_iter()
+        .filter(|row| match scope {
+            CapabilityScope::All => true,
+            CapabilityScope::Session(session_id) => row.session_id == *session_id,
+            CapabilityScope::Provider(provider) => row.provider == *provider,
+        })
+        .collect();
+    if let CapabilityScope::Session(session_id) = scope {
+        ensure!(
+            rows.len() == 1,
+            "session `{session_id}` matched {} archived sessions; expected exactly one",
+            rows.len()
+        );
     }
-    Ok(capability)
+    ensure!(!rows.is_empty(), "share scope matched no archived sessions");
+    let mut library_key = [0_u8; 32];
+    getrandom::fill(&mut library_key).context("OS random source unavailable")?;
+    let mut chunks = Vec::new();
+    let mut sessions = Vec::new();
+    for row in rows {
+        let content = load_session_content(conn, &row)?;
+        let key = session_key(&library_key, &row.provider, &row.session_id);
+        let mut refs = Vec::new();
+        for piece in split_chunks(&content.canonical) {
+            let prepared = prepare_chunk(&key, &row.session_id, piece)?;
+            refs.push(ChunkRef {
+                hash: prepared.hash.clone(),
+                bytes: prepared.bytes,
+            });
+            chunks.push(HostedChunk {
+                session_id: row.session_id.clone(),
+                hash: prepared.hash,
+                envelope: prepared.envelope,
+            });
+        }
+        let entry = session_entry(
+            &row,
+            content.content_hash,
+            content.usage_events,
+            content.preview,
+            refs,
+        )?;
+        sessions.push(ScopedSession {
+            entry,
+            session_key: key,
+        });
+    }
+    let payload = CapabilityPayload { sessions };
+    Ok(HostedShareBundle {
+        schema_version: SCHEMA_VERSION,
+        capability: wrap_capability_payload(
+            &payload,
+            recipient_public,
+            scope.clone(),
+            id,
+            expires_at,
+        )?,
+        chunks,
+    })
 }
 
 pub fn read_capability(backend: &dyn CloudBackend, id: &str) -> Result<Option<Capability>> {
@@ -1081,27 +1176,88 @@ pub fn resolve_share_view(
             entry.record_count,
             records.len()
         );
-        sessions.push(SharedSessionView {
-            provider: entry.provider.clone(),
-            session_id: entry.session_id.clone(),
-            title: entry
-                .title
-                .clone()
-                .filter(|title| !title.is_empty())
-                .unwrap_or_else(|| entry.preview.clone()),
-            project: entry.project.clone(),
-            cwd: entry.cwd.clone(),
-            started_at: entry.started_at.clone(),
-            ended_at: entry.ended_at.clone(),
-            record_count: entry.record_count,
-            records,
-        });
+        sessions.push(shared_session_view(entry, records));
     }
     Ok(ShareViewResult::Ok {
         capability_id: capability.id.clone(),
         scope: capability.scope.label(),
         sessions,
     })
+}
+
+fn shared_session_view(entry: &SessionEntry, records: Vec<WorkRecord>) -> SharedSessionView {
+    SharedSessionView {
+        provider: entry.provider.clone(),
+        session_id: entry.session_id.clone(),
+        title: entry
+            .title
+            .clone()
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| entry.preview.clone()),
+        project: entry.project.clone(),
+        cwd: entry.cwd.clone(),
+        started_at: entry.started_at.clone(),
+        ended_at: entry.ended_at.clone(),
+        record_count: entry.record_count,
+        records,
+    }
+}
+
+pub fn open_hosted_share(
+    bundle: &HostedShareBundle,
+    recipient_secret: &[u8; 32],
+) -> Result<Vec<SharedSessionView>> {
+    ensure!(
+        bundle.schema_version == SCHEMA_VERSION,
+        "unsupported hosted share schema version {}",
+        bundle.schema_version
+    );
+    let payload = unwrap_capability(&bundle.capability, recipient_secret)?;
+    let chunks: HashMap<(&str, &str), &[u8]> = bundle
+        .chunks
+        .iter()
+        .map(|chunk| {
+            (
+                (chunk.session_id.as_str(), chunk.hash.as_str()),
+                chunk.envelope.as_slice(),
+            )
+        })
+        .collect();
+    let mut sessions = Vec::with_capacity(payload.sessions.len());
+    for scoped in &payload.sessions {
+        let entry = &scoped.entry;
+        let mut jsonl = Vec::new();
+        for chunk in &entry.chunks {
+            let envelope = chunks
+                .get(&(entry.session_id.as_str(), chunk.hash.as_str()))
+                .with_context(|| format!("hosted chunk {} is missing", chunk.hash))?;
+            let plaintext = decrypt(
+                envelope,
+                &scoped.session_key,
+                &chunk_aad(&entry.session_id, &chunk.hash),
+            )
+            .with_context(|| format!("Failed to decrypt hosted chunk {}", chunk.hash))?;
+            let bytes = decompress(&plaintext)
+                .with_context(|| format!("Failed to decompress hosted chunk {}", chunk.hash))?;
+            ensure!(
+                sha256_hex(&bytes) == chunk.hash,
+                "hosted chunk {} hash mismatch",
+                chunk.hash
+            );
+            jsonl.extend_from_slice(&bytes);
+        }
+        let records = parse_jsonl(&jsonl, &entry.session_id)?;
+        ensure!(
+            records.len() == entry.record_count,
+            "hosted session {}/{} declares {} records but contains {}",
+            entry.provider,
+            entry.session_id,
+            entry.record_count,
+            records.len()
+        );
+        sessions.push(shared_session_view(entry, records));
+    }
+    Ok(sessions)
 }
 
 /// Refuse to offload a session unless the remote catalog holds the same
@@ -3333,6 +3489,53 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("local changes"), "{error}");
+    }
+
+    #[test]
+    fn hosted_bundle_round_trips_and_hides_plaintext() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        seed_terminal_session(&conn, "visible", "hosted unique marker alpha");
+        seed_terminal_session(&conn, "hidden", "hosted out-of-scope marker beta");
+        let service_secret = [56_u8; 32];
+        let service_public = recipient_public_key(&service_secret);
+        let bundle = prepare_hosted_share(
+            &conn,
+            &CapabilityScope::Session("visible".into()),
+            &service_public,
+            "cap-hosted",
+            None,
+        )
+        .expect("prepare hosted bundle");
+        let encoded = serde_json::to_vec(&bundle).expect("serialize bundle");
+        let text = String::from_utf8_lossy(&encoded);
+        assert!(!text.contains("hosted unique marker alpha"));
+        assert!(!text.contains("hosted out-of-scope marker beta"));
+
+        let sessions = open_hosted_share(&bundle, &service_secret).expect("open hosted bundle");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, "visible");
+        assert_eq!(sessions[0].records.len(), 1);
+    }
+
+    #[test]
+    fn hosted_bundle_keeps_identical_chunks_per_session() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        seed_terminal_session(&conn, "first", "identical hosted payload");
+        seed_terminal_session(&conn, "second", "identical hosted payload");
+        let service_secret = [57_u8; 32];
+        let bundle = prepare_hosted_share(
+            &conn,
+            &CapabilityScope::All,
+            &recipient_public_key(&service_secret),
+            "cap-hosted-all",
+            None,
+        )
+        .expect("prepare all bundle");
+        let sessions = open_hosted_share(&bundle, &service_secret).expect("open all bundle");
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions.iter().all(|session| session.records.len() == 1));
     }
 
     #[test]
