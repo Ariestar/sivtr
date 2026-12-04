@@ -23,9 +23,10 @@ bunx wrangler deploy
 bunx wrangler secret put SHARE_RECIPIENT_KEY
 ```
 
-Deploy the docs site so the Pages Function ships:
+Deploy the docs site so the Pages Functions ship:
 
 ```bash
+cd ../..
 cd docs-site && bun run build
 bunx wrangler pages deploy dist --project-name=sivtr --branch main
 ```

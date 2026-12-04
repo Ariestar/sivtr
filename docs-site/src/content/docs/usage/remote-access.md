@@ -17,7 +17,7 @@ sivtr share create --scope session:<session-id> --expires 7d
 
 ```text
 capability created: cap-xxxxxxxxxxxx
-url: https://sivtr.pages.dev/s/cap-xxxxxxxxxxxx
+url: https://sivtr.pages.dev/s/cap-web-xxxxxxxxxxxx
 ```
 
 Set `SIVTR_SHARE_BASE_URL` to the public share host when running the CLI. The web app falls back to the request origin.

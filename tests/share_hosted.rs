@@ -99,7 +99,7 @@ fn serve_share_service(secret: [u8; 32]) -> (String, std::thread::JoinHandle<()>
             let payload = if request_line.starts_with("GET /api/key") {
                 body.to_string()
             } else {
-                "{\"id\":\"cap-web-test\"}".to_string()
+                "{\"id\":\"cap-web-test\",\"revoke_token\":\"test-revoke-token\"}".to_string()
             };
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

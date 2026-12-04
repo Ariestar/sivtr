@@ -546,25 +546,61 @@ fn fetch_share_service_key(service: &str) -> Result<[u8; 32]> {
         .map_err(|_| anyhow::anyhow!("share service public key must be 32 bytes"))
 }
 
+fn hosted_token_path(id: &str) -> PathBuf {
+    workspace::home_dir()
+        .join("shares")
+        .join(format!("{id}.token"))
+}
+
+fn save_hosted_token(id: &str, token: &str) -> Result<()> {
+    let path = hosted_token_path(id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    std::fs::write(&path, token)
+        .with_context(|| format!("failed to save the revoke token to {}", path.display()))
+}
+
+fn load_hosted_token(id: &str) -> Result<String> {
+    let path = hosted_token_path(id);
+    std::fs::read_to_string(&path)
+        .with_context(|| format!("revoke token missing at {}", path.display()))
+}
+
 fn upload_hosted_bundle(service: &str, id: &str, bundle: &cloud::HostedShareBundle) -> Result<()> {
     let body = serde_json::to_vec(&serde_json::json!({ "id": id, "bundle": bundle }))
         .context("failed to serialize hosted share bundle")?;
-    share_agent()
+    let mut response = share_agent()
         .post(&format!("{service}/api/shares"))
         .header("Content-Type", "application/json")
         .header("User-Agent", "sivtr-share")
         .send(body)
         .with_context(|| format!("failed to upload the shared session to {service}"))?;
-    Ok(())
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024)
+        .read_to_vec()
+        .context("failed to read the share service response")?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).context("share service response is invalid")?;
+    let token = value["revoke_token"]
+        .as_str()
+        .context("share service did not return a revoke token")?;
+    save_hosted_token(id, token)
 }
 
 fn revoke_hosted_share(id: &str) -> Result<()> {
+    let token = load_hosted_token(id)?;
     let service = share_service_url();
     share_agent()
         .delete(&format!("{service}/api/shares/{id}"))
+        .header("Authorization", format!("Bearer {token}"))
         .header("User-Agent", "sivtr-share")
         .call()
         .with_context(|| format!("failed to revoke hosted share {id}"))?;
+    let _ = std::fs::remove_file(hosted_token_path(id));
     Ok(())
 }
 

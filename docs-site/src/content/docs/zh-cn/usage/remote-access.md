@@ -17,7 +17,7 @@ sivtr share create --scope session:<session-id> --expires 7d
 
 ```text
 capability created: cap-xxxxxxxxxxxx
-url: https://sivtr.pages.dev/s/cap-xxxxxxxxxxxx
+url: https://sivtr.pages.dev/s/cap-web-xxxxxxxxxxxx
 ```
 
 CLI 需要设置 `SIVTR_SHARE_BASE_URL` 为公开共享域名；网页端默认使用请求的 origin。

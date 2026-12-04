@@ -496,6 +496,7 @@ fn wrap_capability_payload(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostedChunk {
+    pub session_id: String,
     pub hash: String,
     pub envelope: Vec<u8>,
 }
@@ -547,6 +548,7 @@ pub fn prepare_hosted_share(
                 bytes: prepared.bytes,
             });
             chunks.push(HostedChunk {
+                session_id: row.session_id.clone(),
                 hash: prepared.hash,
                 envelope: prepared.envelope,
             });
@@ -1211,10 +1213,15 @@ pub fn open_hosted_share(
         bundle.schema_version
     );
     let payload = unwrap_capability(&bundle.capability, recipient_secret)?;
-    let chunks: HashMap<&str, &[u8]> = bundle
+    let chunks: HashMap<(&str, &str), &[u8]> = bundle
         .chunks
         .iter()
-        .map(|chunk| (chunk.hash.as_str(), chunk.envelope.as_slice()))
+        .map(|chunk| {
+            (
+                (chunk.session_id.as_str(), chunk.hash.as_str()),
+                chunk.envelope.as_slice(),
+            )
+        })
         .collect();
     let mut sessions = Vec::with_capacity(payload.sessions.len());
     for scoped in &payload.sessions {
@@ -1222,7 +1229,7 @@ pub fn open_hosted_share(
         let mut jsonl = Vec::new();
         for chunk in &entry.chunks {
             let envelope = chunks
-                .get(chunk.hash.as_str())
+                .get(&(entry.session_id.as_str(), chunk.hash.as_str()))
                 .with_context(|| format!("hosted chunk {} is missing", chunk.hash))?;
             let plaintext = decrypt(
                 envelope,
@@ -3509,6 +3516,26 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].session_id, "visible");
         assert_eq!(sessions[0].records.len(), 1);
+    }
+
+    #[test]
+    fn hosted_bundle_keeps_identical_chunks_per_session() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        seed_terminal_session(&conn, "first", "identical hosted payload");
+        seed_terminal_session(&conn, "second", "identical hosted payload");
+        let service_secret = [57_u8; 32];
+        let bundle = prepare_hosted_share(
+            &conn,
+            &CapabilityScope::All,
+            &recipient_public_key(&service_secret),
+            "cap-hosted-all",
+            None,
+        )
+        .expect("prepare all bundle");
+        let sessions = open_hosted_share(&bundle, &service_secret).expect("open all bundle");
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions.iter().all(|session| session.records.len() == 1));
     }
 
     #[test]

@@ -5,7 +5,8 @@ interface R2ObjectLike {
   text(): Promise<string>;
 }
 interface R2BucketLike {
-  put(key: string, value: string): Promise<unknown>;
+  put(key: string, value: string, options?: unknown): Promise<unknown>;
+  head(key: string): Promise<unknown>;
   get(key: string): Promise<R2ObjectLike | null>;
   delete(key: string): Promise<unknown>;
 }
@@ -61,13 +62,25 @@ async function decryptEnvelope(envelope: number[], key: Uint8Array, aad: string)
   return new Uint8Array(plaintext);
 }
 
-async function gunzip(bytes: Uint8Array): Promise<Uint8Array> {
+async function gunzip(bytes: Uint8Array, limit: number): Promise<Uint8Array> {
   const stream = new DecompressionStream("gzip");
   const writer = stream.writable.getWriter();
   void writer.write(bytes);
   void writer.close();
-  const buffer = await new Response(stream.readable).arrayBuffer();
-  return new Uint8Array(buffer);
+  const reader = stream.readable.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > limit) {
+      await reader.cancel();
+      throw new Error("decompressed chunk too large");
+    }
+    chunks.push(value);
+  }
+  return concat(...chunks);
 }
 
 function capabilityKey(shared: Uint8Array, id: string): Uint8Array {
@@ -84,23 +97,30 @@ async function openBundle(bundle: any, secret: Uint8Array) {
   );
   const payload = JSON.parse(new TextDecoder().decode(payloadBytes));
   const chunkMap = new Map<string, number[]>();
-  for (const chunk of bundle.chunks ?? []) chunkMap.set(chunk.hash, chunk.envelope);
+  for (const chunk of bundle.chunks ?? []) {
+    chunkMap.set(`${chunk.session_id}:${chunk.hash}`, chunk.envelope);
+  }
   const sessions = [] as any[];
+  let bundleBytes = 0;
   for (const scoped of payload.sessions ?? []) {
     const entry = scoped.entry;
     const sessionKey = Uint8Array.from(scoped.session_key);
     const jsonl: Uint8Array[] = [];
     for (const chunk of entry.chunks ?? []) {
-      const envelope = chunkMap.get(chunk.hash);
+      const envelope = chunkMap.get(`${entry.session_id}:${chunk.hash}`);
       if (!envelope) throw new Error(`chunk ${chunk.hash} missing`);
       const compressed = await decryptEnvelope(envelope, sessionKey, CHUNK_AAD(entry.session_id, chunk.hash));
-      jsonl.push(await gunzip(compressed));
+      const plain = await gunzip(compressed, 8 * 1024 * 1024);
+      bundleBytes += plain.length;
+      if (bundleBytes > 48 * 1024 * 1024) throw new Error("bundle too large");
+      jsonl.push(plain);
     }
     const text = new TextDecoder().decode(concat(...jsonl));
     const records = text
       .split("\n")
       .filter((line) => line.trim().length > 0)
       .map((line) => JSON.parse(line));
+    if (!Array.isArray(records)) throw new Error("invalid session records");
     sessions.push({ ...entry, records });
   }
   return sessions;
@@ -125,7 +145,8 @@ function partText(part: any): string {
 }
 
 function renderSession(session: any): string {
-  const records = (session.records ?? []).map((record: any, index: number) => {
+  const recordList = Array.isArray(session.records) ? session.records : [];
+  const records = recordList.map((record: any, index: number) => {
     const title = record.title || `Record ${index + 1}`;
     const parts = (record.parts ?? [])
       .map((part: any) => {
@@ -137,16 +158,52 @@ function renderSession(session: any): string {
       .join("");
     return `<section class="record"><h2>${escapeHtml(title)}</h2>${parts || `<pre>${escapeHtml(JSON.stringify(record))}</pre>`}</section>`;
   });
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>${escapeHtml(session.title || "sivtr shared session")}</title><style>
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>${escapeHtml(String(session.title || "sivtr shared session"))}</title><style>
 :root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#0a0a0a;color:#e8e8e8;font:14px/1.55 Inter,ui-sans-serif,system-ui,sans-serif}.shell{max-width:900px;margin:0 auto;padding:24px 16px}header{display:flex;justify-content:space-between;border:1px solid #262626;background:#111;padding:12px 16px;font-weight:600}.badge{border:1px solid #3a3a3a;border-radius:4px;padding:2px 6px;font:10px ui-monospace,monospace;color:#a3a3a3}.meta{display:flex;gap:14px;color:#8a8a8a;font-size:11px;margin:8px 0 16px}.record{border:1px solid #262626;background:#111;margin:10px 0;padding:12px 14px}.record h2{font-size:13px;margin:0 0 10px;color:#f0f0f0}.part{border-top:1px solid #222;padding:8px 0}.part summary{cursor:pointer;color:#b3b3b3;font-size:12px;display:flex;gap:10px;list-style:none}.kind{font:10px ui-monospace,monospace;color:#737373;min-width:64px}.part pre{white-space:pre-wrap;word-break:break-word;background:#0a0a0a;border:1px solid #222;padding:10px;margin:8px 0 0;font:12px/1.5 ui-monospace,monospace;color:#d4d4d4;max-height:360px;overflow:auto}p.note{color:#737373;font-size:11px}
-</style></head><body><div class="shell"><header><span>sivtr</span><span class="badge">Read-only</span></header><div class="meta"><span>${escapeHtml(session.provider)}</span><span>${escapeHtml(session.project || "")}</span><span>${session.record_count} records</span></div>${records.join("")}<p class="note">Shared read-only session. The owner can revoke this link at any time.</p></div></body></html>`;
+</style></head><body><div class="shell"><header><span>sivtr</span><span class="badge">Read-only</span></header><div class="meta"><span>${escapeHtml(String(session.provider || ""))}</span><span>${escapeHtml(String(session.project || ""))}</span><span>${recordList.length} records</span></div>${records.join("")}<p class="note">Shared read-only session. The owner can revoke this link at any time.</p></div></body></html>`;
 }
 
 function secretKey(env: Env): Uint8Array {
   const key = decodeBase64Url(env.SHARE_RECIPIENT_KEY ?? "");
-  if (key.length !== 32) throw new Error("SHARE_RECIPIENT_KEY must be a 32-byte base64url secret");
+  if (key.length !== 32) throw new Error("invalid service key");
   return key;
 }
+
+async function tokenHash(token: string): Promise<string> {
+  return Array.from(sha256(new TextEncoder().encode(token)))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function randomToken(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return encodeBase64Url(bytes);
+}
+
+async function readJsonLimited(request: Request, limit: number): Promise<any> {
+  const reader = request.body?.getReader();
+  if (!reader) return {};
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > limit) {
+      await reader.cancel();
+      throw new Error("request body too large");
+    }
+    chunks.push(value);
+  }
+  return JSON.parse(new TextDecoder().decode(concat(...chunks)));
+}
+
+const PAGE_HEADERS = {
+  "content-type": "text/html; charset=utf-8",
+  "x-robots-tag": "noindex, nofollow",
+  "cache-control": "no-store",
+};
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -155,45 +212,71 @@ export default {
       try {
         const publicKey = x25519.getPublicKey(secretKey(env));
         return Response.json({ public_key: encodeBase64Url(publicKey) });
-      } catch (error) {
-        return new Response(String(error), { status: 503 });
+      } catch {
+        return new Response("Share service unavailable", { status: 503 });
       }
     }
     if (url.pathname === "/api/shares" && request.method === "POST") {
       const size = Number(request.headers.get("content-length") ?? "0");
       if (size > 32 * 1024 * 1024) return new Response("bundle too large", { status: 413 });
-      const body = (await request.json()) as { id?: string; bundle?: unknown };
+      let body: { id?: string; bundle?: unknown };
+      try {
+        body = await readJsonLimited(request, 32 * 1024 * 1024);
+      } catch {
+        return new Response("invalid or oversized body", { status: 413 });
+      }
       const id = body.id ?? "";
       if (!/^cap-web-[A-Za-z0-9_-]+$/.test(id) || !body.bundle) {
         return new Response("invalid share id or bundle", { status: 400 });
       }
-      await env.SHARES.put(`${SHARE_PREFIX}${id}.json`, JSON.stringify(body.bundle));
-      return Response.json({ id });
+      const key = `${SHARE_PREFIX}${id}.json`;
+      if (await env.SHARES.head(key)) {
+        return new Response("share id already exists", { status: 409 });
+      }
+      const revokeToken = randomToken();
+      const stored = await env.SHARES.put(
+        key,
+        JSON.stringify({ token_hash: await tokenHash(revokeToken), bundle: body.bundle }),
+        { onlyIf: { etagDoesNotMatch: "*" } },
+      );
+      if (stored === null) {
+        return new Response("share id already exists", { status: 409 });
+      }
+      return Response.json({ id, revoke_token: revokeToken });
     }
     const revoke = url.pathname.match(/^\/api\/shares\/(cap-web-[A-Za-z0-9_-]+)$/);
     if (revoke && request.method === "DELETE") {
-      await env.SHARES.delete(`${SHARE_PREFIX}${revoke[1]}.json`);
+      const key = `${SHARE_PREFIX}${revoke[1]}.json`;
+      const object = await env.SHARES.get(key);
+      if (!object) return new Response("Not found", { status: 404 });
+      const authorization = request.headers.get("authorization") ?? "";
+      const token = authorization.replace(/^Bearer\s+/i, "");
+      if (!token) return new Response("Forbidden", { status: 403 });
+      const stored = JSON.parse(await object.text());
+      if (stored.token_hash !== (await tokenHash(token))) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      await env.SHARES.delete(key);
       return Response.json({ id: revoke[1], revoked: true });
     }
     const page = url.pathname.match(/^\/s\/(cap-web-[A-Za-z0-9_-]+)$/);
-    if (page && request.method === "GET") {
+    if (page && (request.method === "GET" || request.method === "HEAD")) {
       const object = await env.SHARES.get(`${SHARE_PREFIX}${page[1]}.json`);
       if (!object) return new Response("Not found", { status: 404 });
       try {
-        const bundle = JSON.parse(await object.text());
-        const expiresAt = bundle.capability?.expires_at;
+        const stored = JSON.parse(await object.text());
+        const bundle = stored.bundle;
+        const expiresAt = bundle?.capability?.expires_at;
         if (expiresAt && Date.now() > Date.parse(expiresAt)) {
           return new Response("Not found", { status: 404 });
         }
         const sessions = await openBundle(bundle, secretKey(env));
         if (sessions.length === 0) return new Response("Not found", { status: 404 });
-        const html = sessions.map(renderSession).join("");
-        return new Response(html, {
-          headers: {
-            "content-type": "text/html; charset=utf-8",
-            "x-robots-tag": "noindex, nofollow",
-            "cache-control": "no-store",
-          },
+        if (request.method === "HEAD") {
+          return new Response(null, { status: 200, headers: PAGE_HEADERS });
+        }
+        return new Response(sessions.map(renderSession).join(""), {
+          headers: PAGE_HEADERS,
         });
       } catch {
         return new Response("Not found", { status: 404 });
