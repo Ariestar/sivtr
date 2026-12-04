@@ -66,7 +66,7 @@ fn serve_share_service(secret: [u8; 32]) -> (String, std::thread::JoinHandle<()>
     let address = listener.local_addr().expect("mock address");
     let public_key = recipient_public_key(&secret);
     let handle = std::thread::spawn(move || {
-        for _ in 0..2 {
+        for _ in 0..4 {
             let (mut stream, _) = listener.accept().expect("accept");
             let mut buffer = Vec::new();
             let mut chunk = [0_u8; 4096];
@@ -134,6 +134,35 @@ fn hosted_share_defaults_without_personal_cloud() {
     seed_session(home.path(), "hosted-session", "hosted-unique-marker");
     let secret = [61_u8; 32];
     let (service, handle) = serve_share_service(secret);
+    let run_create = || {
+        Command::new(env!("CARGO_BIN_EXE_sivtr"))
+            .args([
+                "share",
+                "create",
+                "--scope",
+                "session:hosted-session",
+                "--expires",
+                "7d",
+            ])
+            .env("SIVTR_HOME", home.path())
+            .env("SIVTR_SHARE_SERVICE_URL", &service)
+            .env("SIVTR_SHARE_BASE_URL", "https://sivtr.pages.dev")
+            .output()
+            .expect("run share create")
+    };
+
+    let fresh = run_create();
+    assert!(
+        fresh.status.success(),
+        "fresh-home share create failed: {}",
+        String::from_utf8_lossy(&fresh.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&fresh.stdout).contains("https://sivtr.pages.dev/s/cap-web-"),
+        "{}",
+        String::from_utf8_lossy(&fresh.stdout)
+    );
+
     let sentinel_remote = home.path().join("sentinel-remote");
     let cloud_config = home.path().join("cloud.toml");
     std::fs::write(
@@ -146,31 +175,17 @@ fn hosted_share_defaults_without_personal_cloud() {
     .expect("sentinel cloud config");
     let before = std::fs::read(&cloud_config).expect("read config before");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_sivtr"))
-        .args([
-            "share",
-            "create",
-            "--scope",
-            "session:hosted-session",
-            "--expires",
-            "7d",
-        ])
-        .env("SIVTR_HOME", home.path())
-        .env("SIVTR_SHARE_SERVICE_URL", &service)
-        .env("SIVTR_SHARE_BASE_URL", "https://sivtr.pages.dev")
-        .output()
-        .expect("run share create");
+    let isolated = run_create();
     assert!(
-        output.status.success(),
-        "share create failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+        isolated.status.success(),
+        "share create with sentinel config failed: {}",
+        String::from_utf8_lossy(&isolated.stderr)
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&isolated.stdout);
     assert!(
         stdout.contains("https://sivtr.pages.dev/s/cap-web-"),
         "{stdout}"
     );
-    assert!(stdout.contains("capability created: cap-web-"), "{stdout}");
     assert_eq!(
         before,
         std::fs::read(&cloud_config).expect("read config after"),

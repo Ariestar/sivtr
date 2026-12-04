@@ -337,18 +337,6 @@ pub fn capability_create(
     Ok(json!({ "capability_id": id, "expires_at": expires_at }))
 }
 
-pub fn share_view(capability_id: &str, key_file: Option<&str>) -> Result<Value> {
-    let settings = cloud::load_settings(None)?;
-    let backend = cloud::backend_for_settings(&settings)?;
-    let key_path = key_file
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join("recipient.key"));
-    let recipient_key = sivtr_core::cloud::load_recipient_key(&key_path)?;
-    let view =
-        sivtr_core::cloud::resolve_share_view(backend.as_ref(), capability_id, &recipient_key)?;
-    Ok(serde_json::to_value(view)?)
-}
-
 pub fn capability_revoke(id: &str, remote_override: Option<&str>) -> Result<Value> {
     let remote = match remote_override {
         Some(remote) => remote.to_string(),

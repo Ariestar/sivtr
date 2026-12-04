@@ -32,12 +32,7 @@ export async function POST(request: Request) {
   }
   const expiresAt = expiresIn ? new Date(Date.now() + expiryMs[expiresIn]).toISOString() : undefined;
   try {
-    const created = await createCapability(scope, recipient, expiresAt);
-    const base = (process.env.SIVTR_SHARE_BASE_URL ?? new URL(request.url).origin).replace(/\/+$/, "");
-    return NextResponse.json({
-      ...created,
-      url: created.capability_id ? `${base}/s/${created.capability_id}` : null,
-    });
+    return NextResponse.json(await createCapability(scope, recipient, expiresAt));
   } catch (error) {
     return NextResponse.json({ error: (error as Error).message }, { status: 500 });
   }

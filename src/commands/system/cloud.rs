@@ -453,7 +453,12 @@ fn device_share_create(args: &ShareCreateArgs, recipient: &str) -> Result<()> {
             .is_some_and(|id| id.starts_with("cap-web-")),
         "the `cap-web-` prefix is reserved for hosted links"
     );
-    let expires_at = args.expires.as_deref().map(expiry_from_label).transpose()?;
+    let expires_at = args
+        .expires
+        .as_deref()
+        .map(expiry_datetime)
+        .transpose()?
+        .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
     let value =
         crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCapabilityCreate {
             scope: args.scope.clone(),
@@ -609,18 +614,6 @@ fn revoke_hosted_share(id: &str) -> Result<()> {
         .with_context(|| format!("failed to revoke hosted share {id}"))?;
     let _ = std::fs::remove_file(hosted_token_path(id));
     Ok(())
-}
-
-fn expiry_from_label(value: &str) -> Result<String> {
-    let duration = match value {
-        "2h" => chrono::Duration::hours(2),
-        "1d" => chrono::Duration::days(1),
-        "3d" => chrono::Duration::days(3),
-        "7d" => chrono::Duration::days(7),
-        "30d" => chrono::Duration::days(30),
-        _ => bail!("--expires must be one of 2h, 1d, 3d, 7d, 30d"),
-    };
-    Ok((chrono::Utc::now() + duration).to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
 }
 
 pub(crate) fn share_url(capability_id: &str) -> String {
