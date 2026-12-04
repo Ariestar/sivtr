@@ -11,8 +11,8 @@ compatibility_date = "2026-08-25"
 #   wrangler deploy
 #   wrangler secret put SHARE_ORIGIN   # e.g. https://origin.example.com
 #
-# Attach `share.hnnulwh.cn` as a Worker custom domain after the zone is active
-# in this Cloudflare account.
+# The public host is `sivtr.pages.dev`; its Pages Function proxies /s/* here.
+# No custom Worker domain or zone record is required.
 #
 # Set the origin at deploy time:
 #   wrangler secret put SHARE_ORIGIN
