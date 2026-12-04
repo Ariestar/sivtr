@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0](https://github.com/Ariestar/sivtr/compare/v0.12.0...v0.13.0) - 2026-12-04
+
+### Added
+
+- *(share)* hosted web links by default ([#641](https://github.com/Ariestar/sivtr/pull/641))
+- *(share)* add capability-backed read-only web view ([#640](https://github.com/Ariestar/sivtr/pull/640))
+- *(web)* redesign console surfaces and session navigation ([#638](https://github.com/Ariestar/sivtr/pull/638))
+- *(cloud)* offload archive, chunk incrementally ([#637](https://github.com/Ariestar/sivtr/pull/637))
+
+### Fixed
+
+- *(share)* scope hosted chunks and bound bundle decompression ([#644](https://github.com/Ariestar/sivtr/pull/644))
+- *(share)* forward owner token through the Pages API proxy ([#642](https://github.com/Ariestar/sivtr/pull/642))
+- *(archive)* retain unchanged sessions during incremental sync ([#636](https://github.com/Ariestar/sivtr/pull/636))
+
+### Other
+
+- *(share)* remove the duplicate local share view ([#643](https://github.com/Ariestar/sivtr/pull/643))
+
 ## [0.12.0](https://github.com/Ariestar/sivtr/compare/v0.11.1...v0.12.0) - 2026-12-03
 
 ### Added
