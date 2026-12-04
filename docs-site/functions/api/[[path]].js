@@ -6,7 +6,7 @@ export async function onRequest({ request, params }) {
     return new Response("Not found", { status: 404 });
   }
   const headers = new Headers();
-  for (const name of ["content-type", "accept", "user-agent"]) {
+  for (const name of ["content-type", "accept", "authorization", "user-agent"]) {
     const value = request.headers.get(name);
     if (value) headers.set(name, value);
   }
