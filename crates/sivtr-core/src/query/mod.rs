@@ -439,6 +439,40 @@ fn rewrite_record_session_display_id(record: &mut WorkRecord, display_id: &str) 
     record.work_ref = record.work_ref.with_session(display_id);
 }
 
+/// Query one share root for the live peer transport. Records are always
+/// loaded in full because the peer renders the response; redaction is applied
+/// after filtering and before the records leave the owner.
+pub fn run_on_share(
+    root: &Path,
+    source: &str,
+    filter: crate::search::Filter,
+    redact: bool,
+) -> Result<(Vec<WorkRecord>, Vec<WorkRef>)> {
+    let result = match load_workspace_source(root, source, LoadMode::Full) {
+        Ok(result) => result,
+        // An empty workspace has no sessions and reports an empty result
+        // instead of erroring, so one empty contribution cannot abort a
+        // group fan-out.
+        Err(error) if error.to_string().starts_with(NO_RECORD_FOR_SELECTOR) => {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        Err(error) => return Err(error),
+    };
+    let set = crate::workset::apply_filter(
+        root.to_path_buf(),
+        result.records,
+        result.anchors,
+        filter.for_remote_peer(),
+    )?;
+    let (mut records, anchors) = set.into_parts();
+    if redact {
+        for record in &mut records {
+            *record = crate::privacy::redact_record(record)?;
+        }
+    }
+    Ok((records, anchors))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

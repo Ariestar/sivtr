@@ -37,3 +37,26 @@ pub fn save_settings(settings: &CloudSettings) -> Result<()> {
     fs::write(&path, contents)
         .with_context(|| format!("Failed to write cloud settings {}", path.display()))
 }
+
+/// Stable device label used by the cloud catalog and share grants. The label
+/// is derived from the host name so two devices do not need a separate
+/// enrollment step; peer keys remain the actual identity.
+pub fn device_id() -> Result<String> {
+    let name = std::env::var("SIVTR_DEVICE_NAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "sivtr-device".to_string());
+    let normalized: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let normalized = normalized.trim_matches('-');
+    ensure!(!normalized.is_empty(), "device name is empty");
+    Ok(normalized.to_string())
+}

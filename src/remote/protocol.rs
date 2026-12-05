@@ -4,7 +4,7 @@ use iroh::EndpointAddr;
 use serde::{Deserialize, Serialize};
 use sivtr_core::record::{WorkRecord, WorkRef};
 
-use crate::commands::memory::filter::Filter;
+use sivtr_core::search::Filter;
 
 pub use super::state::ShareInfo;
 pub use super::state::{

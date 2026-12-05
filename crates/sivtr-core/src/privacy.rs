@@ -9,6 +9,8 @@ use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
 
+use crate::record::{WorkContent, WorkPart, WorkPartBody, WorkRecord, WorkTarget};
+
 const REDACTED: &str = "[REDACTED]";
 
 static PATTERNS: LazyLock<Result<Vec<(&'static str, Regex)>, regex::Error>> = LazyLock::new(|| {
@@ -156,6 +158,81 @@ pub fn warnings_for_item(text: &str, item_index: usize) -> Result<Vec<PrivacyWar
         .filter(|kind| is_manual_warning(kind))
         .map(|kind| PrivacyWarning { kind, item_index })
         .collect())
+}
+
+/// Redact every string in one work record: title, labels, message bodies,
+/// tool targets, inputs, outputs, and JSON payloads.
+pub fn redact_record(record: &WorkRecord) -> Result<WorkRecord> {
+    let mut out = record.clone();
+    out.title = redact_text(&out.title)?;
+    out.parts = out
+        .parts
+        .into_iter()
+        .map(redact_part)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(out)
+}
+
+fn redact_part(mut part: WorkPart) -> Result<WorkPart> {
+    match &mut part.body {
+        WorkPartBody::Message { label, content, .. } => {
+            if let Some(label) = label {
+                *label = redact_text(label)?;
+            }
+            redact_content(content)?;
+        }
+        WorkPartBody::Action {
+            title,
+            target,
+            input,
+            output,
+            ..
+        } => {
+            if let Some(title) = title {
+                *title = redact_text(title)?;
+            }
+            redact_target(target)?;
+            if let Some(input) = input {
+                redact_content(input)?;
+            }
+            for block in output {
+                redact_content(&mut block.content)?;
+            }
+        }
+    }
+    Ok(part)
+}
+
+fn redact_target(target: &mut WorkTarget) -> Result<()> {
+    match target {
+        WorkTarget::Shell => {}
+        WorkTarget::Tool { name } => {
+            if let Some(name) = name {
+                *name = redact_text(name)?;
+            }
+        }
+        WorkTarget::Agent { name } => {
+            *name = redact_text(name)?;
+        }
+        WorkTarget::Mcp { server, tool } => {
+            *server = redact_text(server)?;
+            *tool = redact_text(tool)?;
+        }
+    }
+    Ok(())
+}
+
+fn redact_content(content: &mut WorkContent) -> Result<()> {
+    match content {
+        WorkContent::Text { content, ansi } => {
+            *content = redact_text(content)?;
+            if let Some(ansi) = ansi {
+                *ansi = redact_text(ansi)?;
+            }
+        }
+        WorkContent::Json(value) => redact_json(value)?,
+    }
+    Ok(())
 }
 
 #[cfg(test)]

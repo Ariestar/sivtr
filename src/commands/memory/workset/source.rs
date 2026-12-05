@@ -391,34 +391,6 @@ fn is_timeout_error(message: &str) -> bool {
         || lower.contains("i/o operation")
 }
 
-/// Peer-side query on a share root, optional redact. An empty workspace has
-/// no sessions and reports an empty result instead of erroring, so one
-/// member's empty contribution cannot abort a group fan-out.
-///
-/// The peer renders the response, so records are always loaded in full.
-pub fn run_on_share(
-    root: &Path,
-    source: &str,
-    filter: Filter,
-    redact: bool,
-) -> Result<(Vec<WorkRecord>, Vec<WorkRef>)> {
-    match run_local(source, root, filter.for_remote_peer(), LoadMode::Full) {
-        Ok(mut set) => {
-            if redact {
-                for record in set.records_mut() {
-                    *record = crate::remote::redact::redact_record(record)
-                        .context("redact shared record")?;
-                }
-            }
-            Ok(set.into_parts())
-        }
-        Err(error) if error.to_string().starts_with(NO_RECORD_FOR_SELECTOR) => {
-            Ok((Vec::new(), Vec::new()))
-        }
-        Err(error) => Err(error),
-    }
-}
-
 /// Load mode for one local source. Bounds that read part text (pattern,
 /// exclude, BM25 ranking) need a full load; metadata-only filters stay light
 /// and callers materialize part text on demand.
@@ -771,7 +743,6 @@ mod tests {
 
     #[test]
     fn shared_queries_require_workspace_membership() {
-        use super::run_on_share;
         use sivtr_core::agents::AgentProvider;
         use sivtr_core::archive::{self, store};
         use sivtr_core::config::SivtrConfig;
@@ -851,7 +822,8 @@ mod tests {
         for source in ["cursor", "agent"] {
             for redact in [false, true] {
                 let (records, anchors) =
-                    run_on_share(&shared, source, Filter::none(), redact).unwrap();
+                    sivtr_core::query::run_on_share(&shared, source, Filter::none(), redact)
+                        .unwrap();
                 assert_eq!(records.len(), 1, "only sessions in the shared workspace");
                 assert_eq!(anchors.len(), 1);
                 assert_eq!(
@@ -861,11 +833,15 @@ mod tests {
             }
         }
         for source in ["cursor/private", "cursor/unbound"] {
-            let (records, anchors) = run_on_share(&shared, source, Filter::none(), false).unwrap();
+            let (records, anchors) =
+                sivtr_core::query::run_on_share(&shared, source, Filter::none(), false).unwrap();
             assert!(records.is_empty() && anchors.is_empty());
         }
         for reference in private_refs {
-            assert!(run_on_share(&shared, &reference, Filter::none(), false).is_err());
+            assert!(
+                sivtr_core::query::run_on_share(&shared, &reference, Filter::none(), false)
+                    .is_err()
+            );
         }
         // Scope is applied before LIMIT, so a newer unbound session cannot crowd out
         // the shared records. Global listings still retain every archived session.
