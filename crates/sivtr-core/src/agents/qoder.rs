@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::{
     extract_content_text, filter_sessions_by_workspace, parse_jsonl_meta, parse_jsonl_session,
-    pretty_json_value, push_block, push_tool_block, AgentBlockKind, AgentProvider, AgentSession,
+    pretty_json_value, push_block, push_tool_block, AgentBlockKind, AgentDraft, AgentProvider,
     AgentSessionMeta, SessionInfo, SessionListing,
 };
 
@@ -43,7 +43,7 @@ pub(crate) fn list_cn_outcome(
     list_recent_sessions_in(&qoder_cn_projects_dir(), cwd)
 }
 
-pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
     parse_jsonl_session(path, PROVIDER_NAME, apply_event)
 }
 
@@ -148,7 +148,7 @@ fn update_meta(meta: &mut AgentSessionMeta, value: &Value) {
     }
 }
 
-fn apply_event(session: &mut AgentSession, value: &Value) {
+fn apply_event(session: &mut AgentDraft, value: &Value) {
     update_session_meta(session, value);
 
     if value.get("isMeta").and_then(Value::as_bool) == Some(true) {
@@ -167,7 +167,7 @@ fn apply_event(session: &mut AgentSession, value: &Value) {
     }
 }
 
-fn update_session_meta(session: &mut AgentSession, value: &Value) {
+fn update_session_meta(session: &mut AgentDraft, value: &Value) {
     if session.id.is_none() {
         session.id = value
             .get("sessionId")
@@ -193,7 +193,7 @@ fn update_session_meta(session: &mut AgentSession, value: &Value) {
 }
 
 fn apply_message(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     value: &Value,
     kind: AgentBlockKind,
     timestamp: Option<String>,
@@ -205,7 +205,7 @@ fn apply_message(
 }
 
 fn push_content_blocks(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     kind: AgentBlockKind,
     timestamp: Option<String>,
     content: &Value,
@@ -274,7 +274,7 @@ fn push_content_blocks(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_transcript;
+    use super::decode_transcript;
     use crate::agents::{AgentBlockKind, AgentProvider};
 
     #[test]
@@ -292,19 +292,49 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_transcript(AgentProvider::Qoder, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Qoder, &path).unwrap();
 
         assert_eq!(session.id.as_deref(), Some("abc"));
         assert_eq!(session.cwd.as_deref(), Some("D:\\repo"));
-        assert_eq!(session.blocks.len(), 5);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[2].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[2].label.as_deref(), Some("Bash"));
-        assert_eq!(session.blocks[2].call_id.as_deref(), Some("toolu_1"));
-        assert_eq!(session.blocks[3].kind, AgentBlockKind::ToolOutput);
-        assert_eq!(session.blocks[3].call_id.as_deref(), Some("toolu_1"));
-        assert_eq!(session.blocks[4].kind, AgentBlockKind::Assistant);
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 5);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::Assistant
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].kind,
+            AgentBlockKind::ToolCall
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2]
+                .label
+                .as_deref(),
+            Some("Bash")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2]
+                .call_id
+                .as_deref(),
+            Some("toolu_1")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3].kind,
+            AgentBlockKind::ToolOutput
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3]
+                .call_id
+                .as_deref(),
+            Some("toolu_1")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4].kind,
+            AgentBlockKind::Assistant
+        );
     }
 
     #[test]
@@ -322,12 +352,22 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_transcript(AgentProvider::Qoder, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Qoder, &path).unwrap();
 
         assert_eq!(session.title.as_deref(), Some("My Session"));
-        assert_eq!(session.blocks.len(), 2);
-        assert_eq!(session.blocks[0].text.trim(), "real task");
-        assert_eq!(session.blocks[1].text.trim(), "done");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 2);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0]
+                .text
+                .trim(),
+            "real task"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1]
+                .text
+                .trim(),
+            "done"
+        );
     }
 
     #[test]
@@ -343,7 +383,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_transcript(AgentProvider::Qoder, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Qoder, &path).unwrap();
 
         assert_eq!(session.cwd.as_deref(), Some("D:\\Coding\\sivtr"));
     }
@@ -361,12 +401,22 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_transcript(AgentProvider::QoderCn, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::QoderCn, &path).unwrap();
 
         assert_eq!(session.id.as_deref(), Some("cn-1"));
         assert_eq!(session.cwd.as_deref(), Some("D:\\repo"));
-        assert_eq!(session.blocks.len(), 2);
-        assert_eq!(session.blocks[0].text.trim(), "hello");
-        assert_eq!(session.blocks[1].text.trim(), "done");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 2);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0]
+                .text
+                .trim(),
+            "hello"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1]
+                .text
+                .trim(),
+            "done"
+        );
     }
 }

@@ -199,8 +199,158 @@ fn sync_sources(
     Ok(report)
 }
 
+/// ACP is append-only: decode only the bytes after the persisted cursor and
+/// append their WorkRecords to the existing session instead of re-parsing the
+/// whole transcript.
+fn sync_acp_provider(conn: &Connection, full: bool) -> SourceSyncReport {
+    let mut counts = SyncCounts::default();
+    let mut failures = Vec::new();
+    let listing = match crate::agents::profile::list(AgentProvider::Acp, None) {
+        Ok(listing) => listing,
+        Err(error) => {
+            return SourceSyncReport {
+                source: "acp".to_string(),
+                counts,
+                error: Some(format!("{error:#}")),
+                failures,
+            };
+        }
+    };
+    let mut source_paths = Vec::new();
+    for info in listing.0 {
+        let session_id = info.id.clone().unwrap_or_else(|| {
+            info.path
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|name| name.to_str())
+                .unwrap_or("acp-session")
+                .to_string()
+        });
+        source_paths.push(info.path.to_string_lossy().to_string());
+        let existing = match store::session_row_by_key(conn, "acp", &session_id) {
+            Ok(row) => row,
+            Err(error) => {
+                failures.push((info.path.clone(), format!("{error:#}")));
+                counts.failed += 1;
+                continue;
+            }
+        };
+        let cursor = match store::get_session_cursor(conn, "acp", &session_id) {
+            Ok(cursor) => {
+                cursor.filter(|(_, version)| *version == crate::agents::registry::DECODER_VERSION)
+            }
+            Err(error) => {
+                failures.push((info.path.clone(), format!("{error:#}")));
+                counts.failed += 1;
+                continue;
+            }
+        };
+        let offset = if full || cursor.is_none() {
+            0
+        } else {
+            cursor.unwrap().0.max(0) as u64
+        };
+        let (draft, new_offset) = match crate::agents::acp::decode_updates_from(&info.path, offset)
+        {
+            Ok(value) => value,
+            Err(error) => {
+                failures.push((info.path.clone(), format!("{error:#}")));
+                counts.failed += 1;
+                continue;
+            }
+        };
+        let tail = crate::agents::registry::assemble(draft);
+        let old_records = if full || cursor.is_none() {
+            Vec::new()
+        } else if let Some(row) = &existing {
+            match store::load_records_by_row(conn, row.row_id, store::BlobMode::Full) {
+                Ok(records) => records,
+                Err(error) => {
+                    failures.push((info.path.clone(), format!("{error:#}")));
+                    counts.failed += 1;
+                    continue;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let new_records =
+            WorkRecord::chat_turns_starting_at(AgentProvider::Acp, &tail, old_records.len());
+        if new_records.is_empty() && existing.is_some() {
+            counts.unchanged += 1;
+        } else {
+            let mut records = old_records;
+            records.extend(new_records);
+            let cwd = info.cwd.as_deref().or(tail.cwd.as_deref());
+            let workspace_key = cwd
+                .map(Path::new)
+                .and_then(workspace::repo_identity)
+                .unwrap_or_default();
+            let usage_events =
+                crate::usage::extract::extract("acp", &info.path).unwrap_or_default();
+            let stamp = crate::cache::file_stamp(&info.path).unwrap_or((0, 0, 0));
+            let inserted = match store::upsert_session(
+                conn,
+                &SessionUpsert {
+                    provider: "acp",
+                    session_id: &session_id,
+                    source_path: &info.path,
+                    cwd,
+                    workspace_key: &workspace_key,
+                    title: info.title.as_deref().or(tail.title.as_deref()),
+                    stamp,
+                    fingerprint: 0,
+                    records: &records,
+                    usage_events: &usage_events,
+                },
+            ) {
+                Ok(inserted) => inserted,
+                Err(error) => {
+                    failures.push((info.path.clone(), format!("{error:#}")));
+                    counts.failed += 1;
+                    continue;
+                }
+            };
+            if inserted {
+                counts.added += 1;
+            } else {
+                counts.updated += 1;
+            }
+        }
+        if let Err(error) = store::set_session_cursor(
+            conn,
+            "acp",
+            &session_id,
+            new_offset as i64,
+            crate::agents::registry::DECODER_VERSION,
+        ) {
+            failures.push((info.path, format!("{error:#}")));
+            counts.failed += 1;
+        }
+    }
+    match store::remove_missing_sessions(conn, "acp", &source_paths) {
+        Ok(removed) => counts.removed = removed,
+        Err(error) => {
+            failures.push((
+                PathBuf::from("<acp>"),
+                format!("failed to reconcile removed sessions: {error:#}"),
+            ));
+            counts.failed += 1;
+        }
+    }
+    SourceSyncReport {
+        source: "acp".to_string(),
+        counts,
+        error: None,
+        failures,
+    }
+}
+
 /// Sync one agent provider's sessions through the shared discovery engine.
 fn sync_provider(conn: &Connection, provider: AgentProvider, full: bool) -> SourceSyncReport {
+    if provider == AgentProvider::Acp {
+        return sync_acp_provider(conn, full);
+    }
     let report = |counts: SyncCounts, error: Option<String>, failures: Vec<(PathBuf, String)>| {
         SourceSyncReport {
             source: provider.command_name().to_string(),

@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::{
     extract_content_text, list_sessions_matching_outcome, pretty_json_string, push_block,
-    push_tool_block, AgentBlockKind, AgentProvider, AgentSession, AgentSessionMeta, SessionListing,
+    push_tool_block, AgentBlockKind, AgentDraft, AgentProvider, AgentSessionMeta, SessionListing,
 };
 
 const PROVIDER_NAME: &str = "Dsh";
@@ -71,7 +71,7 @@ pub(crate) fn list_transcripts(
     )
 }
 
-pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
     let bytes = read_log(path)
         .with_context(|| format!("Failed to read {PROVIDER_NAME} session: {}", path.display()))?;
     let text = std::str::from_utf8(&bytes)
@@ -273,13 +273,13 @@ fn check_format_version(value: &Value) -> Result<()> {
 /// projection: `user/message` (non-plugin), `assistant/message` parts, and
 /// `tool/result` contents. `tool/call` events only supply the callId → tool
 /// name map used to label tool results.
-fn parse_log_text(path: &Path, text: &str) -> Result<AgentSession> {
-    let mut session = AgentSession {
+fn parse_log_text(path: &Path, text: &str) -> Result<AgentDraft> {
+    let mut session = AgentDraft {
         path: path.to_path_buf(),
         id: None,
         cwd: None,
         title: None,
-        blocks: Vec::new(),
+        events: Vec::new(),
     };
     let mut tool_names: HashMap<String, String> = HashMap::new();
     let mut first_user: Option<String> = None;
@@ -342,7 +342,7 @@ fn missing_session_header(path: &Path) -> anyhow::Error {
 }
 
 fn apply_event(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     tool_names: &mut HashMap<String, String>,
     first_user: &mut Option<String>,
     value: &Value,
@@ -425,7 +425,7 @@ fn user_message_text(value: &Value) -> Option<String> {
 }
 
 fn apply_assistant_message(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     tool_names: &mut HashMap<String, String>,
     timestamp: Option<String>,
     message: &Value,
@@ -482,7 +482,7 @@ fn apply_assistant_message(
 }
 
 fn apply_tool_result_message(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     tool_names: &mut HashMap<String, String>,
     timestamp: Option<String>,
     message: &Value,
@@ -501,7 +501,7 @@ fn apply_tool_result_message(
 }
 
 fn apply_tool_result_part(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     tool_names: &mut HashMap<String, String>,
     timestamp: Option<String>,
     part: &Value,
@@ -568,7 +568,7 @@ mod tests {
         let path = dir.path().join("session.jsonl");
         std::fs::write(&path, fixture_with_cwd("C:\\repo")).unwrap();
 
-        let session = parse_transcript(AgentProvider::Dsh, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Dsh, &path).unwrap();
 
         assert_eq!(
             session.id.as_deref(),
@@ -578,23 +578,50 @@ mod tests {
         assert_eq!(session.title.as_deref(), Some("Use the bash tool to"));
         // user, thinking, tool-call, tool-output, assistant. The injected
         // message, chunk rows, and tool/call must not add blocks.
-        assert_eq!(session.blocks.len(), 5);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert_eq!(session.blocks[0].text, "Use the bash tool to run exactly: echo HELLO. Report the tool result you got back verbatim, then stop.");
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::Thinking);
-        assert_eq!(session.blocks[2].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[2].label.as_deref(), Some("bash"));
-        assert!(session.blocks[2]
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 5);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert_eq!(crate::agents::test_session(session.clone()).blocks[0].text, "Use the bash tool to run exactly: echo HELLO. Report the tool result you got back verbatim, then stop.");
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::Thinking
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].kind,
+            AgentBlockKind::ToolCall
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2]
+                .label
+                .as_deref(),
+            Some("bash")
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[2]
             .text
             .contains("\"command\": \"echo HELLO\""));
-        assert_eq!(session.blocks[3].kind, AgentBlockKind::ToolOutput);
-        assert_eq!(session.blocks[3].label.as_deref(), Some("bash"));
         assert_eq!(
-            session.blocks[3].text,
+            crate::agents::test_session(session.clone()).blocks[3].kind,
+            AgentBlockKind::ToolOutput
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3]
+                .label
+                .as_deref(),
+            Some("bash")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3].text,
             "Error: bash is disabled by policy in this session"
         );
-        assert_eq!(session.blocks[4].kind, AgentBlockKind::Assistant);
-        assert!(session.blocks[4].text.contains("I cannot run the command"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4].kind,
+            AgentBlockKind::Assistant
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[4]
+            .text
+            .contains("I cannot run the command"));
     }
 
     #[test]
@@ -614,7 +641,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_transcript(AgentProvider::Dsh, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Dsh, &path).unwrap();
 
         let user_blocks: Vec<_> = session
             .blocks
@@ -639,12 +666,18 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_transcript(AgentProvider::Dsh, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Dsh, &path).unwrap();
 
         assert_eq!(session.title.as_deref(), Some("Fix the flaky test"));
-        assert_eq!(session.blocks.len(), 2);
-        assert_eq!(session.blocks[0].text, "Fix the flaky test");
-        assert_eq!(session.blocks[1].text, "On it.");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 2);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].text,
+            "Fix the flaky test"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].text,
+            "On it."
+        );
     }
 
     #[test]
@@ -659,7 +692,7 @@ mod tests {
         )
         .unwrap();
 
-        let error = parse_transcript(AgentProvider::Dsh, &path).unwrap_err();
+        let error = crate::agents::test_parse(AgentProvider::Dsh, &path).unwrap_err();
         assert!(format!("{error:#}").contains("unsupported Dsh session log version"));
     }
 
@@ -674,7 +707,7 @@ mod tests {
         )
         .unwrap();
 
-        let error = parse_transcript(AgentProvider::Dsh, &path).unwrap_err();
+        let error = crate::agents::test_parse(AgentProvider::Dsh, &path).unwrap_err();
         assert!(format!("{error:#}").contains("missing session header"));
     }
 
@@ -684,7 +717,7 @@ mod tests {
         let path = dir.path().join("session.jsonl");
         std::fs::write(&path, "").unwrap();
 
-        let error = parse_transcript(AgentProvider::Dsh, &path).unwrap_err();
+        let error = crate::agents::test_parse(AgentProvider::Dsh, &path).unwrap_err();
         assert!(format!("{error:#}").contains("missing session header"));
     }
 
@@ -696,7 +729,7 @@ mod tests {
         let path = dir.path().join("session.jsonl.zstd");
         std::fs::write(&path, []).unwrap();
 
-        let error = parse_transcript(AgentProvider::Dsh, &path).unwrap_err();
+        let error = crate::agents::test_parse(AgentProvider::Dsh, &path).unwrap_err();
         assert!(format!("{error:#}").contains("missing session header"));
     }
 
@@ -802,13 +835,13 @@ mod tests {
         let path = dir.path().join("session.jsonl.zstd");
         std::fs::write(&path, zstd_fixture()).unwrap();
 
-        let session = parse_transcript(AgentProvider::Dsh, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Dsh, &path).unwrap();
 
         assert_eq!(
             session.id.as_deref(),
             Some("ff1c1e99-3bd4-4ef8-a954-80d607d628ba")
         );
-        assert_eq!(session.blocks.len(), 5);
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 5);
         assert_eq!(select_blocks(&session, AgentSelection::LastTurn).len(), 5);
     }
 

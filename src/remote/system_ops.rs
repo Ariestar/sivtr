@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sivtr_core::agents::{
-    extract_content_text, push_block, AgentBlockKind, AgentProvider, AgentSession,
+    extract_content_text, push_block, AgentBlockKind, AgentDraft, AgentProvider, AgentSession,
 };
 use sivtr_core::archive::store::{self, BlobMode, SessionUpsert};
 use sivtr_core::archive::sync::ensure_fresh_with_conn;
@@ -232,7 +232,7 @@ fn parse_claude(conversations: &[Value]) -> Result<Vec<AgentSession>> {
                 }
             }
         }
-        sessions.push(session);
+        sessions.push(session.assemble());
     }
     Ok(sessions)
 }
@@ -275,18 +275,18 @@ fn parse_chatgpt(conversations: &[Value]) -> Result<Vec<AgentSession>> {
         for (timestamp, kind, text) in messages {
             push_block(&mut session, kind, timestamp, None, text);
         }
-        sessions.push(session);
+        sessions.push(session.assemble());
     }
     Ok(sessions)
 }
 
-fn imported_session(id: String, title: Option<&str>) -> AgentSession {
-    AgentSession {
+fn imported_session(id: String, title: Option<&str>) -> AgentDraft {
+    AgentDraft {
         path: PathBuf::from(format!("imported#{id}")),
         id: Some(id),
         cwd: None,
         title: title.map(str::to_string),
-        blocks: Vec::new(),
+        events: Vec::new(),
     }
 }
 

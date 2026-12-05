@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::agents::{
     extract_content_text, jsonl_files, list_recent_jsonl_sessions_outcome, parse_jsonl_meta,
     parse_jsonl_session, pretty_json_string, pretty_json_value, push_block, push_tool_block,
-    AgentBlockKind, AgentProvider, AgentSession, AgentSessionMeta, SessionInfo, SessionListing,
+    AgentBlockKind, AgentDraft, AgentProvider, AgentSessionMeta, SessionInfo, SessionListing,
 };
 
 const PROVIDER_NAME: &str = "Codex";
@@ -54,12 +54,12 @@ pub(crate) fn list_transcripts(
     )
 }
 
-pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
     parse_codex_segment(path)
 }
 
 /// Parse one rollout, preferring response events while retaining unmatched plaintext reasoning.
-fn parse_codex_segment(path: &Path) -> Result<AgentSession> {
+fn parse_codex_segment(path: &Path) -> Result<AgentDraft> {
     let mut saw_response_item = false;
     let mut event_fallback_indices = Vec::new();
     let mut session = parse_jsonl_session(path, PROVIDER_NAME, |session, value| {
@@ -85,10 +85,10 @@ fn parse_codex_segment(path: &Path) -> Result<AgentSession> {
                 apply_response_item(session, payload, timestamp.clone());
             }
             Some("event_msg") => {
-                let start = session.blocks.len();
+                let start = session.events.len();
                 apply_event_msg(session, payload, timestamp);
-                if session.blocks.len() > start {
-                    event_fallback_indices.extend(start..session.blocks.len());
+                if session.events.len() > start {
+                    event_fallback_indices.extend(start..session.events.len());
                 }
             }
             _ => {}
@@ -96,28 +96,37 @@ fn parse_codex_segment(path: &Path) -> Result<AgentSession> {
     })?;
 
     if saw_response_item && !event_fallback_indices.is_empty() {
-        let mut is_event = vec![false; session.blocks.len()];
+        use crate::agents::events::NormalizedEvent;
+        let mut is_event = vec![false; session.events.len()];
         for &index in &event_fallback_indices {
             is_event[index] = true;
         }
+        let thinking_text = |event: &NormalizedEvent| match event {
+            NormalizedEvent::Thinking { text, .. } => Some(text.clone()),
+            NormalizedEvent::TextBlock { kind, text, .. } if *kind == AgentBlockKind::Thinking => {
+                Some(text.clone())
+            }
+            _ => None,
+        };
         let response_reasoning: std::collections::HashSet<_> = session
-            .blocks
+            .events
             .iter()
             .enumerate()
-            .filter(|(index, block)| block.kind == AgentBlockKind::Thinking && !is_event[*index])
-            .map(|(_, block)| block.text.clone())
+            .filter(|(index, _)| !is_event[*index])
+            .filter_map(|(_, event)| thinking_text(event))
             .collect();
-        let mut drop_mask = vec![false; session.blocks.len()];
+        let mut drop_mask = vec![false; session.events.len()];
         for index in event_fallback_indices {
-            let block = &session.blocks[index];
-            drop_mask[index] =
-                block.kind != AgentBlockKind::Thinking || response_reasoning.contains(&block.text);
+            let event = &session.events[index];
+            drop_mask[index] = thinking_text(event)
+                .map(|text| response_reasoning.contains(&text))
+                .unwrap_or(true);
         }
-        session.blocks = session
-            .blocks
+        session.events = session
+            .events
             .into_iter()
             .enumerate()
-            .filter_map(|(index, block)| (!drop_mask[index]).then_some(block))
+            .filter_map(|(index, event)| (!drop_mask[index]).then_some(event))
             .collect();
     }
 
@@ -152,7 +161,7 @@ fn parse_session_meta(path: &Path) -> Result<AgentSessionMeta> {
 }
 
 /// Retain response content and assistant phases so selection can distinguish progress from answers.
-fn apply_response_item(session: &mut AgentSession, payload: &Value, timestamp: Option<String>) {
+fn apply_response_item(session: &mut AgentDraft, payload: &Value, timestamp: Option<String>) {
     match payload.get("type").and_then(Value::as_str) {
         Some("message") => {
             let kind = match payload.get("role").and_then(Value::as_str) {
@@ -263,7 +272,7 @@ fn apply_response_item(session: &mut AgentSession, payload: &Value, timestamp: O
 }
 
 /// Supply plaintext fallback content, retaining the same phase labels as response items.
-fn apply_event_msg(session: &mut AgentSession, payload: &Value, timestamp: Option<String>) {
+fn apply_event_msg(session: &mut AgentDraft, payload: &Value, timestamp: Option<String>) {
     match payload.get("type").and_then(Value::as_str) {
         Some("user_message") => push_block(
             session,
@@ -356,7 +365,7 @@ fn find_current_thread_session() -> Result<Option<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_transcript;
+    use super::decode_transcript;
     use crate::agents::{select_blocks, AgentBlockKind, AgentProvider, AgentSelection};
     use serde_json::json;
     use std::path::Path;
@@ -504,7 +513,7 @@ mod tests {
             "{\"type\":\"response_item\",\"payload\":{\"type\":\"reasoning\",\"summary\":[{\"text\":\"shared reasoning\"}]}}\n",
             "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"text\":\"answer\"}]}}\n"
         )).unwrap();
-        let session = parse_transcript(AgentProvider::Codex, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Codex, &path).unwrap();
         let texts: Vec<_> = session
             .blocks
             .iter()
@@ -521,12 +530,20 @@ mod tests {
             "{\"type\":\"session_meta\",\"payload\":{\"id\":\"array-output-test\"}}\n",
             "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"array-call\",\"output\":[{\"type\":\"input_text\",\"text\":\"Wall time: 1 second\"},{\"type\":\"input_text\",\"text\":\"complete evidence\"}]}}\n"
         )).unwrap();
-        let session = parse_transcript(AgentProvider::Codex, &path).unwrap();
-        assert_eq!(session.blocks.len(), 1);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::ToolOutput);
-        assert_eq!(session.blocks[0].call_id.as_deref(), Some("array-call"));
+        let session = crate::agents::test_parse(AgentProvider::Codex, &path).unwrap();
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 1);
         assert_eq!(
-            session.blocks[0].text,
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::ToolOutput
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0]
+                .call_id
+                .as_deref(),
+            Some("array-call")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].text,
             "Wall time: 1 second\n\ncomplete evidence"
         );
     }
@@ -539,12 +556,27 @@ mod tests {
             "{\"type\":\"session_meta\",\"payload\":{\"id\":\"web-test\"}}\n",
             "{\"type\":\"response_item\",\"payload\":{\"type\":\"web_search_call\",\"id\":\"ws-test\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"session evidence\"}}}\n"
         )).unwrap();
-        let session = parse_transcript(AgentProvider::Codex, &path).unwrap();
-        assert_eq!(session.blocks.len(), 1);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[0].label.as_deref(), Some("web_search"));
-        assert_eq!(session.blocks[0].call_id.as_deref(), Some("ws-test"));
-        assert!(session.blocks[0].text.contains("session evidence"));
+        let session = crate::agents::test_parse(AgentProvider::Codex, &path).unwrap();
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 1);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::ToolCall
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0]
+                .label
+                .as_deref(),
+            Some("web_search")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0]
+                .call_id
+                .as_deref(),
+            Some("ws-test")
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[0]
+            .text
+            .contains("session evidence"));
     }
 
     #[test]
@@ -562,15 +594,27 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_transcript(AgentProvider::Codex, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Codex, &path).unwrap();
 
         assert_eq!(session.id.as_deref(), Some("abc"));
         assert_eq!(session.cwd.as_deref(), Some("C:\\repo"));
-        assert_eq!(session.blocks.len(), 4);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[2].kind, AgentBlockKind::ToolOutput);
-        assert_eq!(session.blocks[3].kind, AgentBlockKind::Assistant);
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 4);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::ToolCall
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].kind,
+            AgentBlockKind::ToolOutput
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3].kind,
+            AgentBlockKind::Assistant
+        );
     }
 
     #[test]
@@ -588,16 +632,42 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_transcript(AgentProvider::Codex, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Codex, &path).unwrap();
 
-        assert_eq!(session.blocks.len(), 4);
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[1].label.as_deref(), Some("apply_patch"));
-        assert_eq!(session.blocks[1].call_id.as_deref(), Some("call_1"));
-        assert!(session.blocks[1].text.contains("*** Begin Patch"));
-        assert_eq!(session.blocks[2].kind, AgentBlockKind::ToolOutput);
-        assert_eq!(session.blocks[2].call_id.as_deref(), Some("call_1"));
-        assert_eq!(session.blocks[2].text, "Patch applied");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 4);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::ToolCall
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1]
+                .label
+                .as_deref(),
+            Some("apply_patch")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1]
+                .call_id
+                .as_deref(),
+            Some("call_1")
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[1]
+            .text
+            .contains("*** Begin Patch"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].kind,
+            AgentBlockKind::ToolOutput
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2]
+                .call_id
+                .as_deref(),
+            Some("call_1")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].text,
+            "Patch applied"
+        );
     }
 
     #[test]
@@ -620,17 +690,36 @@ mod tests {
         )
         .expect("write test session log");
 
-        let session = parse_transcript(AgentProvider::Codex, &path).expect("parse test session");
+        let session =
+            crate::agents::test_parse(AgentProvider::Codex, &path).expect("parse test session");
 
         // Injected envelopes never become dialogue; the bare `<skill>` wrapper
         // becomes a labeled skill block.
-        assert_eq!(session.blocks.len(), 3);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::Skill);
-        assert_eq!(session.blocks[0].label.as_deref(), Some("skill-installer"));
-        assert!(session.blocks[0].text.starts_with("---\nbody text"));
-        assert!(!session.blocks[0].text.contains("SKILL.md"));
-        assert_eq!(session.blocks[1].text, "real question");
-        assert_eq!(session.blocks[2].text, "answer");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 3);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::Skill
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0]
+                .label
+                .as_deref(),
+            Some("skill-installer")
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[0]
+            .text
+            .starts_with("---\nbody text"));
+        assert!(!crate::agents::test_session(session.clone()).blocks[0]
+            .text
+            .contains("SKILL.md"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].text,
+            "real question"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].text,
+            "answer"
+        );
 
         let records = crate::record::WorkRecord::chat_turns(AgentProvider::Codex, &session);
         assert_eq!(records.len(), 1);
@@ -652,13 +741,19 @@ mod tests {
         )
         .expect("write test session log");
 
-        let session = parse_transcript(AgentProvider::Codex, &path).expect("parse test session");
+        let session =
+            crate::agents::test_parse(AgentProvider::Codex, &path).expect("parse test session");
 
         // A truncated wrapper is user text, not a Codex skill expansion:
         // reclassifying it would swallow real dialogue into a Skill block.
-        assert_eq!(session.blocks.len(), 1);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert!(session.blocks[0].text.starts_with("<skill>"));
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 1);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[0]
+            .text
+            .starts_with("<skill>"));
     }
 
     #[test]
@@ -676,7 +771,7 @@ mod tests {
 "#,
         )
         .unwrap();
-        let session = parse_transcript(AgentProvider::Codex, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Codex, &path).unwrap();
 
         let blocks = select_blocks(&session, AgentSelection::LastTurn);
 
@@ -706,13 +801,21 @@ mod tests {
 "#,
         )
         .unwrap();
-        let session = parse_transcript(AgentProvider::Codex, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Codex, &path).unwrap();
 
         let blocks = select_blocks(&session, AgentSelection::LastAssistant);
 
-        assert_eq!(session.blocks.len(), 4);
-        assert_eq!(session.blocks[1].text, "working update");
-        assert_eq!(session.blocks[1].label.as_deref(), Some("commentary"));
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 4);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].text,
+            "working update"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1]
+                .label
+                .as_deref(),
+            Some("commentary")
+        );
         assert_eq!(blocks[0].text, "real answer");
         let records = crate::record::WorkRecord::chat_turns(AgentProvider::Codex, &session);
         assert!(records[0].parts.iter().any(|part| matches!(
@@ -730,7 +833,7 @@ mod tests {
         let answer = json!({"type":"event_msg","payload":{"type":"agent_message","phase":"final_answer","message":"final answer"}});
         for events in [format!("{progress}\n"), format!("{answer}\n{progress}\n")] {
             std::fs::write(&path, events).unwrap();
-            let session = parse_transcript(AgentProvider::Codex, &path).unwrap();
+            let session = crate::agents::test_parse(AgentProvider::Codex, &path).unwrap();
             let all = select_blocks(&session, AgentSelection::All);
             assert_eq!(all.last().unwrap().label.as_deref(), Some("commentary"));
             let selected = select_blocks(&session, AgentSelection::LastAssistant);
@@ -755,10 +858,13 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_transcript(AgentProvider::Codex, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Codex, &path).unwrap();
 
-        assert_eq!(session.blocks.len(), 1);
-        assert_eq!(session.blocks[0].text, "real answer");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 1);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].text,
+            "real answer"
+        );
     }
 
     #[test]
@@ -773,10 +879,10 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_transcript(AgentProvider::Codex, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Codex, &path).unwrap();
 
         assert_eq!(
-            session.blocks[0].text,
+            crate::agents::test_session(session.clone()).blocks[0].text,
             "example <oai-mem-citation> literal </oai-mem-citation> text"
         );
     }
@@ -876,12 +982,18 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_transcript(AgentProvider::Codex, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Codex, &path).unwrap();
 
         assert_eq!(session.id.as_deref(), Some("abc"));
-        assert_eq!(session.blocks.len(), 2);
-        assert_eq!(session.blocks[0].text, "hello");
-        assert_eq!(session.blocks[1].text, "done");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 2);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].text,
+            "hello"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].text,
+            "done"
+        );
     }
 
     #[test]
@@ -898,15 +1010,30 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_transcript(AgentProvider::Codex, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Codex, &path).unwrap();
 
         assert_eq!(session.id.as_deref(), Some("abc"));
-        assert_eq!(session.blocks.len(), 3);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert_eq!(session.blocks[0].text, "hello from event");
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[1].text, "working");
-        assert_eq!(session.blocks[2].text, "done from event");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 3);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].text,
+            "hello from event"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::Assistant
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].text,
+            "working"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].text,
+            "done from event"
+        );
     }
 
     #[test]
@@ -924,10 +1051,16 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_transcript(AgentProvider::Codex, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Codex, &path).unwrap();
 
-        assert_eq!(session.blocks.len(), 2);
-        assert_eq!(session.blocks[0].text, "response user");
-        assert_eq!(session.blocks[1].text, "response answer");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 2);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].text,
+            "response user"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].text,
+            "response answer"
+        );
     }
 }

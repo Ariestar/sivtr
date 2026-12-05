@@ -47,6 +47,30 @@ impl AgentAssembler {
             NormalizedEvent::Thinking { text, timestamp } => {
                 self.push_text(AgentBlockKind::Thinking, text, timestamp)
             }
+            NormalizedEvent::Skill {
+                text,
+                label,
+                timestamp,
+            } => self.push_skill(label, text, timestamp),
+            NormalizedEvent::TextBlock {
+                kind,
+                text,
+                label,
+                timestamp,
+            } => {
+                self.flush();
+                let text = text.trim();
+                if !text.is_empty() {
+                    self.session.blocks.push(AgentBlock {
+                        kind,
+                        timestamp,
+                        label,
+                        call_id: None,
+                        start_line: None,
+                        text: text.to_string(),
+                    });
+                }
+            }
             NormalizedEvent::ToolCall {
                 id,
                 label,
@@ -68,13 +92,23 @@ impl AgentAssembler {
                 start_line,
             ),
             NormalizedEvent::TurnEnd { .. } => self.flush(),
-            NormalizedEvent::Block(block) => {
-                self.flush();
-                if !block.text.trim().is_empty() {
-                    self.session.blocks.push(block);
-                }
-            }
         }
+    }
+
+    fn push_skill(&mut self, label: Option<String>, text: String, timestamp: Option<String>) {
+        self.flush();
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.session.blocks.push(AgentBlock {
+            kind: AgentBlockKind::Skill,
+            timestamp,
+            label,
+            call_id: None,
+            start_line: None,
+            text: text.to_string(),
+        });
     }
 
     pub fn finish(mut self) -> AgentSession {
@@ -159,11 +193,25 @@ mod tests {
             timestamp: Some("3".into()),
         });
         let session = assembler.finish();
-        assert_eq!(session.blocks.len(), 2);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert_eq!(session.blocks[0].text, "one\ntwo");
-        assert_eq!(session.blocks[0].timestamp.as_deref(), Some("1"));
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::Assistant);
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 2);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].text,
+            "one\ntwo"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0]
+                .timestamp
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::Assistant
+        );
     }
 
     #[test]
@@ -191,7 +239,11 @@ mod tests {
             timestamp: None,
         });
         let session = assembler.finish();
-        let kinds: Vec<_> = session.blocks.iter().map(|block| block.kind).collect();
+        let kinds: Vec<_> = crate::agents::test_session(session.clone())
+            .blocks
+            .iter()
+            .map(|block| block.kind)
+            .collect();
         assert_eq!(
             kinds,
             vec![
@@ -201,8 +253,16 @@ mod tests {
                 AgentBlockKind::Assistant,
             ]
         );
-        assert_eq!(session.blocks[1].call_id.as_deref(), Some("t1"));
-        assert_eq!(session.blocks[2].text, "ok");
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1]
+                .call_id
+                .as_deref(),
+            Some("t1")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].text,
+            "ok"
+        );
     }
 
     #[test]
@@ -221,6 +281,8 @@ mod tests {
         assert_eq!(session.id.as_deref(), Some("id-1"));
         assert_eq!(session.title.as_deref(), Some("Title"));
         assert_eq!(session.cwd.as_deref(), Some("D:/repo"));
-        assert!(session.blocks.is_empty());
+        assert!(crate::agents::test_session(session.clone())
+            .blocks
+            .is_empty());
     }
 }

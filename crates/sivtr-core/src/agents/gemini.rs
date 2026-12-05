@@ -18,7 +18,7 @@
 
 use crate::agents::{
     extract_content_text, list_chat_recording_sessions_outcome, pretty_json_value, push_block,
-    push_parts_blocks, push_tool_block, AgentBlockKind, AgentProvider, AgentSession,
+    push_parts_blocks, push_tool_block, AgentBlockKind, AgentDraft, AgentProvider,
     AgentSessionMeta, SessionListing,
 };
 use anyhow::{Context, Result};
@@ -44,15 +44,15 @@ pub(crate) fn list_transcripts(
     list_chat_recording_sessions_outcome(PROVIDER_NAME, &gemini_tmp_dir(), cwd, parse_session_meta)
 }
 
-pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("Failed to read Gemini session: {}", path.display()))?;
-    let mut session = AgentSession {
+    let mut session = AgentDraft {
         path: path.to_path_buf(),
         id: None,
         cwd: None,
         title: None,
-        blocks: Vec::new(),
+        events: Vec::new(),
     };
     for line in text.lines() {
         if let Ok(value) = serde_json::from_str::<Value>(line) {
@@ -147,7 +147,7 @@ fn dialogue_text(content: &Value) -> String {
     }
 }
 
-fn apply_event(session: &mut AgentSession, value: &Value) {
+fn apply_event(session: &mut AgentDraft, value: &Value) {
     if value.get("id").is_none() {
         // Header line or metadata update; messages always carry an id.
         if session.id.is_none() {
@@ -214,7 +214,7 @@ fn apply_event(session: &mut AgentSession, value: &Value) {
     }
 }
 
-fn apply_tool_call(session: &mut AgentSession, timestamp: Option<String>, call: &Value) {
+fn apply_tool_call(session: &mut AgentDraft, timestamp: Option<String>, call: &Value) {
     let id = call.get("id").and_then(Value::as_str).map(str::to_string);
     let name = call.get("name").and_then(Value::as_str).map(str::to_string);
     let args = call.get("args").unwrap_or(&Value::Null);
@@ -269,22 +269,61 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_transcript(AgentProvider::Gemini, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Gemini, &path).unwrap();
 
         assert_eq!(session.id.as_deref(), Some("abc-123"));
-        assert_eq!(session.blocks.len(), 5);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert_eq!(session.blocks[0].text, "hello");
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::Thinking);
-        assert_eq!(session.blocks[1].text, "thinking here");
-        assert_eq!(session.blocks[2].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[2].text, "hi");
-        assert_eq!(session.blocks[3].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[3].label.as_deref(), Some("bash"));
-        assert_eq!(session.blocks[3].call_id.as_deref(), Some("t1"));
-        assert!(session.blocks[3].text.contains("ls"));
-        assert_eq!(session.blocks[4].kind, AgentBlockKind::ToolOutput);
-        assert_eq!(session.blocks[4].text, "file.txt");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 5);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].text,
+            "hello"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::Thinking
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].text,
+            "thinking here"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].kind,
+            AgentBlockKind::Assistant
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].text,
+            "hi"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3].kind,
+            AgentBlockKind::ToolCall
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3]
+                .label
+                .as_deref(),
+            Some("bash")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3]
+                .call_id
+                .as_deref(),
+            Some("t1")
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[3]
+            .text
+            .contains("ls"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4].kind,
+            AgentBlockKind::ToolOutput
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4].text,
+            "file.txt"
+        );
     }
 
     #[test]

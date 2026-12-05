@@ -222,8 +222,44 @@ impl AgentSelection {
     }
 }
 
+use crate::agents::events::NormalizedEvent;
+
+/// Decoder output before the shared assembler runs. Readers append events and
+/// metadata only; they never construct `AgentBlock`s.
+#[derive(Debug, Clone, Default)]
+pub struct AgentDraft {
+    pub path: PathBuf,
+    pub id: Option<String>,
+    pub cwd: Option<String>,
+    pub title: Option<String>,
+    pub events: Vec<NormalizedEvent>,
+}
+
+impl AgentDraft {
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Run the shared assembler over this decoder output.
+    pub fn assemble(self) -> AgentSession {
+        let mut assembler = crate::agents::assemble::AgentAssembler::new(self.path);
+        assembler.apply(NormalizedEvent::SessionMeta {
+            id: self.id,
+            title: self.title,
+            cwd: self.cwd,
+        });
+        for event in self.events {
+            assembler.apply(event);
+        }
+        assembler.finish()
+    }
+}
+
 pub fn push_block(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     kind: AgentBlockKind,
     timestamp: Option<String>,
     label: Option<String>,
@@ -246,14 +282,35 @@ pub fn push_block(
             return;
         }
     }
-    session.blocks.push(AgentBlock {
-        kind,
-        timestamp,
-        label,
-        call_id: None,
-        start_line: None,
-        text,
-    });
+    let event = match kind {
+        AgentBlockKind::User | AgentBlockKind::Assistant | AgentBlockKind::Thinking => {
+            NormalizedEvent::TextBlock {
+                kind,
+                text,
+                label,
+                timestamp,
+            }
+        }
+        AgentBlockKind::Skill => NormalizedEvent::Skill {
+            text,
+            label,
+            timestamp,
+        },
+        AgentBlockKind::ToolCall => NormalizedEvent::ToolCall {
+            id: None,
+            label,
+            input: text,
+            timestamp,
+        },
+        AgentBlockKind::ToolOutput => NormalizedEvent::ToolResult {
+            id: None,
+            label,
+            output: text,
+            timestamp,
+            start_line: None,
+        },
+    };
+    session.events.push(event);
 }
 
 /// User-role text injected by the agent runtime rather than typed by a human:
@@ -322,7 +379,7 @@ fn bare_skill_wrapper(text: &str) -> Option<(String, String)> {
 }
 
 pub fn push_tool_block(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     kind: AgentBlockKind,
     timestamp: Option<String>,
     call_id: Option<String>,
@@ -331,16 +388,30 @@ pub fn push_tool_block(
     start_line: Option<u64>,
 ) {
     let text = text.into().trim().to_string();
-    if !text.is_empty() {
-        session.blocks.push(AgentBlock {
-            kind,
-            timestamp,
-            label,
-            call_id,
-            start_line,
-            text,
-        });
+    if text.is_empty() {
+        return;
     }
+    let event = match kind {
+        AgentBlockKind::ToolCall => NormalizedEvent::ToolCall {
+            id: call_id,
+            label,
+            input: text,
+            timestamp,
+        },
+        AgentBlockKind::ToolOutput => NormalizedEvent::ToolResult {
+            id: call_id,
+            label,
+            output: text,
+            timestamp,
+            start_line,
+        },
+        _ => NormalizedEvent::Skill {
+            text,
+            label,
+            timestamp,
+        },
+    };
+    session.events.push(event);
 }
 
 /// Push Gemini-API-style content parts as blocks: `text` parts become the
@@ -351,7 +422,7 @@ pub fn push_tool_block(
 /// store content as Gemini API `Part` objects. Plain string content is pushed
 /// as a single block of `kind`.
 pub fn push_parts_blocks(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     kind: AgentBlockKind,
     timestamp: Option<String>,
     content: &Value,

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::{
     filter_sessions_by_workspace, open_readonly_db, push_block, system_time_from_millis,
-    AgentBlockKind, AgentProvider, AgentSession, SessionInfo, SessionListing,
+    AgentBlockKind, AgentDraft, AgentProvider, SessionInfo, SessionListing,
 };
 
 const SESSION_PATH_PREFIX: &str = "zcode-session-";
@@ -34,7 +34,7 @@ pub(crate) fn list_transcripts(
     list_sessions(cwd)
 }
 
-pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
     let session_id = session_id_from_path(path)?;
     parse_session(&session_id).with_context(|| {
         format!(
@@ -109,7 +109,7 @@ fn list_sessions(cwd: Option<&Path>) -> Result<SessionListing> {
     Ok((filter_sessions_by_workspace(sessions, cwd), Vec::new()))
 }
 
-fn parse_session(row_id: &str) -> Result<AgentSession> {
+fn parse_session(row_id: &str) -> Result<AgentDraft> {
     let db_path = zcode_db_path()?;
     let conn = open_readonly_db(&db_path)?;
 
@@ -125,12 +125,12 @@ fn parse_session(row_id: &str) -> Result<AgentSession> {
         anyhow::bail!("no ZCode session row for id {row_id}");
     };
 
-    let mut session = AgentSession {
+    let mut session = AgentDraft {
         path: session_path(row_id),
         id: Some(display_id(row_id)?.to_string()),
         cwd: Some(directory),
         title: Some(title),
-        blocks: Vec::new(),
+        events: Vec::new(),
     };
 
     let mut stmt = conn
@@ -164,7 +164,7 @@ fn parse_session(row_id: &str) -> Result<AgentSession> {
 }
 
 fn apply_part(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     message: &Value,
     part: &Value,
     time_created: i64,
@@ -202,7 +202,7 @@ fn apply_part(
 }
 
 fn apply_tool_part(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     part: &Value,
     timestamp: Option<String>,
 ) -> Result<()> {
@@ -263,7 +263,7 @@ fn session_id_from_path(path: &Path) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{list_transcripts, parse_transcript, session_id_from_path, session_path};
+    use super::{decode_transcript, list_transcripts, session_id_from_path, session_path};
     use crate::agents::{AgentBlockKind, AgentProvider};
     use rusqlite::Connection;
     use std::path::Path;
@@ -350,10 +350,14 @@ mod tests {
         assert_eq!(sessions[0].cwd.as_deref(), Some("D:/Coding/alpha"));
         assert_eq!(sessions[0].title.as_deref(), Some("First task"));
 
-        let session =
-            parse_transcript(AgentProvider::Zcode, &sessions[0].path).expect("parse ZCode session");
+        let session = crate::agents::test_parse(AgentProvider::Zcode, &sessions[0].path)
+            .expect("parse ZCode session");
         assert_eq!(session.id.as_deref(), Some("uuid-1"));
-        let kinds: Vec<_> = session.blocks.iter().map(|b| b.kind).collect();
+        let kinds: Vec<_> = crate::agents::test_session(session.clone())
+            .blocks
+            .iter()
+            .map(|b| b.kind)
+            .collect();
         assert_eq!(
             kinds,
             vec![
@@ -366,12 +370,34 @@ mod tests {
                 AgentBlockKind::ToolOutput,
             ]
         );
-        assert_eq!(session.blocks[0].text, "hello zcode");
-        assert_eq!(session.blocks[0].timestamp.as_deref(), Some("1000"));
-        assert_eq!(session.blocks[3].label.as_deref(), Some("Bash"));
-        assert_eq!(session.blocks[3].text, "{\n  \"command\": \"ls\"\n}");
-        assert_eq!(session.blocks[4].text, "files");
-        assert_eq!(session.blocks[6].text, "too large");
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].text,
+            "hello zcode"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0]
+                .timestamp
+                .as_deref(),
+            Some("1000")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3]
+                .label
+                .as_deref(),
+            Some("Bash")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3].text,
+            "{\n  \"command\": \"ls\"\n}"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4].text,
+            "files"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[6].text,
+            "too large"
+        );
         let records = crate::record::WorkRecord::chat_turns(AgentProvider::Zcode, &session);
         assert_eq!(records[0].work_ref.to_string(), "zcode/uuid-1/1");
 
@@ -387,7 +413,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("create temp dir");
         let original = std::env::var_os("ZCODE_HOME");
         std::env::set_var("ZCODE_HOME", dir.path());
-        let error = parse_transcript(AgentProvider::Zcode, &session_path("sess_missing"))
+        let error = crate::agents::test_parse(AgentProvider::Zcode, &session_path("sess_missing"))
             .expect_err("missing session row must error");
         assert!(format!("{error:#}").contains("Failed to load"));
         match original {

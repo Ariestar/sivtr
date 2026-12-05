@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::model::{
-    AgentSession, AgentSessionMeta, SessionInfo, SessionListing, WorkspaceMatchTarget,
+    AgentDraft, AgentSessionMeta, SessionInfo, SessionListing, WorkspaceMatchTarget,
 };
 
 /// Bump when the listing cache layout or meta parsing changes.
@@ -444,17 +444,17 @@ fn jsonl_value_from_line(line: &str) -> std::result::Result<Option<Value>, serde
 pub fn parse_jsonl_session(
     path: &Path,
     provider_name: &str,
-    mut apply_event: impl FnMut(&mut AgentSession, &Value),
-) -> Result<AgentSession> {
+    mut apply_event: impl FnMut(&mut AgentDraft, &Value),
+) -> Result<AgentDraft> {
     let file = fs::File::open(path)
         .with_context(|| format!("Failed to read {provider_name} session: {}", path.display()))?;
     let reader = BufReader::new(file);
-    let mut session = AgentSession {
+    let mut session = AgentDraft {
         path: path.to_path_buf(),
         id: None,
         cwd: None,
         title: None,
-        blocks: Vec::new(),
+        events: Vec::new(),
     };
 
     for (idx, line) in reader.lines().enumerate() {

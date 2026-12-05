@@ -194,7 +194,41 @@ pub(crate) fn list_at(root: &Path, cwd: Option<&Path>) -> Result<SessionListing>
     Ok((filter_sessions_by_workspace(sessions, cwd), Vec::new()))
 }
 
-pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+/// Decode only complete lines after `offset`, leaving a trailing partial line
+/// for the next pass. Returns the draft and the new byte offset.
+pub(crate) fn decode_updates_from(
+    path: &Path,
+    offset: u64,
+) -> Result<(crate::agents::AgentDraft, u64)> {
+    let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let start = if offset as usize <= bytes.len() {
+        offset as usize
+    } else {
+        0
+    };
+    let slice = &bytes[start..];
+    let consumed = slice
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let Some(directory) = path.parent() else {
+        anyhow::bail!("ACP update path `{}` has no parent", path.display());
+    };
+    let Some(name) = directory.file_name().and_then(|value| value.to_str()) else {
+        anyhow::bail!("ACP update path `{}` has no session id", path.display());
+    };
+    let session_id = decode_session_id(name)?;
+    let (title, cwd) = read_summary(directory);
+    let text = std::str::from_utf8(&slice[..consumed]).context("ACP updates are not UTF-8")?;
+    let draft = parse_updates_text(path, &session_id, title, cwd, text)?;
+    Ok((draft, (start + consumed) as u64))
+}
+
+pub(crate) fn decode_transcript(
+    _provider: AgentProvider,
+    path: &Path,
+) -> Result<crate::agents::AgentDraft> {
     let Some(directory) = path.parent() else {
         anyhow::bail!("ACP update path `{}` has no parent", path.display());
     };
@@ -215,7 +249,7 @@ pub(crate) fn parse_updates_text(
     title: Option<String>,
     cwd: Option<String>,
     text: &str,
-) -> Result<AgentSession> {
+) -> Result<crate::agents::AgentDraft> {
     let mut decoder = AcpDecoder::new(path.to_path_buf());
     decoder.set_meta(Some(session_id.to_string()), title, cwd);
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
@@ -229,7 +263,7 @@ pub(crate) fn parse_updates_text(
 /// The single ACP decoder. It accepts a raw `session/update` notification or
 /// the same object wrapped in Grok's `{"params": {"update": ...}}` envelope.
 pub(crate) struct AcpDecoder {
-    assembler: AgentAssembler,
+    draft: crate::agents::AgentDraft,
     tool_names: HashMap<String, String>,
     timestamp: Option<String>,
 }
@@ -237,7 +271,7 @@ pub(crate) struct AcpDecoder {
 impl AcpDecoder {
     pub(crate) fn new(path: impl Into<PathBuf>) -> Self {
         Self {
-            assembler: AgentAssembler::new(path),
+            draft: crate::agents::AgentDraft::at(path),
             tool_names: HashMap::new(),
             timestamp: None,
         }
@@ -249,8 +283,15 @@ impl AcpDecoder {
         title: Option<String>,
         cwd: Option<String>,
     ) {
-        self.assembler
-            .apply(NormalizedEvent::SessionMeta { id, title, cwd });
+        if id.is_some() {
+            self.draft.id = id;
+        }
+        if title.is_some() {
+            self.draft.title = title;
+        }
+        if cwd.is_some() {
+            self.draft.cwd = cwd;
+        }
     }
 
     pub(crate) fn apply(&mut self, value: &Value) {
@@ -265,14 +306,15 @@ impl AcpDecoder {
             Some("tool_call") => self.tool_call(update),
             Some("tool_call_update") => self.tool_update(update),
             Some("turn_completed") => self
-                .assembler
-                .apply(NormalizedEvent::TurnEnd { timestamp: None }),
+                .draft
+                .events
+                .push(NormalizedEvent::TurnEnd { timestamp: None }),
             _ => {}
         }
     }
 
-    pub(crate) fn finish(self) -> AgentSession {
-        self.assembler.finish()
+    pub(crate) fn finish(self) -> crate::agents::AgentDraft {
+        self.draft
     }
 
     fn text(&mut self, kind: AgentBlockKind, update: &Value) {
@@ -297,7 +339,7 @@ impl AcpDecoder {
             },
             _ => return,
         };
-        self.assembler.apply(event);
+        self.draft.events.push(event);
     }
 
     fn tool_call(&mut self, update: &Value) {
@@ -328,7 +370,7 @@ impl AcpDecoder {
             .get("rawInput")
             .map(pretty_json)
             .unwrap_or_else(|| pretty_json(update));
-        self.assembler.apply(NormalizedEvent::ToolCall {
+        self.draft.events.push(NormalizedEvent::ToolCall {
             id: tool_call_id.map(str::to_string),
             label: Some(name),
             input: arguments,
@@ -361,7 +403,7 @@ impl AcpDecoder {
         };
         let tool_call_id = update.get("toolCallId").and_then(Value::as_str);
         let name = tool_call_id.and_then(|id| self.tool_names.get(id)).cloned();
-        self.assembler.apply(NormalizedEvent::ToolResult {
+        self.draft.events.push(NormalizedEvent::ToolResult {
             id: tool_call_id.map(str::to_string),
             label: name,
             output: text,
@@ -370,7 +412,6 @@ impl AcpDecoder {
         });
     }
 }
-
 /// Text of a message/thought chunk: `content.text` (or array of text items).
 fn chunk_text(update: &Value) -> String {
     match update.get("content").unwrap_or(&Value::Null) {
@@ -544,11 +585,21 @@ mod tests {
             serde_json::json!({"params": update("user_message_chunk", "hi")["params"].clone()}),
             serde_json::json!({"params": update("agent_message_chunk", "hello")["params"].clone()})
         );
-        let a = parse_updates_text("updates.jsonl".as_ref(), "s1", None, None, &raw).unwrap();
-        let b = parse_updates_text("updates.jsonl".as_ref(), "s1", None, None, &grok).unwrap();
-        let kinds: Vec<_> = a.blocks.iter().map(|block| block.kind).collect();
+        let a = crate::agents::test_parse_updates("updates.jsonl".as_ref(), "s1", None, None, &raw)
+            .unwrap();
+        let b =
+            crate::agents::test_parse_updates("updates.jsonl".as_ref(), "s1", None, None, &grok)
+                .unwrap();
+        let kinds: Vec<_> = crate::agents::test_session(a.clone())
+            .blocks
+            .iter()
+            .map(|block| block.kind)
+            .collect();
         assert_eq!(kinds, vec![AgentBlockKind::User, AgentBlockKind::Assistant]);
-        assert_eq!(a.blocks, b.blocks);
+        assert_eq!(
+            crate::agents::test_session(a.clone()).blocks,
+            crate::agents::test_session(b.clone()).blocks
+        );
         assert_eq!(a.title, b.title);
         assert_eq!(a.cwd, b.cwd);
     }
@@ -567,7 +618,11 @@ mod tests {
             decoder.apply(&serde_json::from_str(line).unwrap());
         }
         let session = decoder.finish();
-        let kinds: Vec<_> = session.blocks.iter().map(|block| block.kind).collect();
+        let kinds: Vec<_> = crate::agents::test_session(session.clone())
+            .blocks
+            .iter()
+            .map(|block| block.kind)
+            .collect();
         assert_eq!(
             kinds,
             vec![
@@ -578,8 +633,17 @@ mod tests {
                 AgentBlockKind::Assistant,
             ]
         );
-        assert_eq!(session.blocks[0].text, "hi");
-        assert_eq!(session.blocks[1].text, "hello");
-        assert_eq!(session.blocks[3].text, "file");
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].text,
+            "hi"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].text,
+            "hello"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3].text,
+            "file"
+        );
     }
 }

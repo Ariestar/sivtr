@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::{
     extract_content_text, filter_sessions_by_workspace, open_readonly_db, pretty_json_value,
-    push_block, system_time_from_millis, AgentBlockKind, AgentProvider, AgentSession, SessionInfo,
+    push_block, system_time_from_millis, AgentBlockKind, AgentDraft, AgentProvider, SessionInfo,
     SessionListing,
 };
 
@@ -31,7 +31,7 @@ pub(crate) fn list_transcripts(
     Ok((filter_sessions_by_workspace(sessions, cwd), Vec::new()))
 }
 
-pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
     let (agent_id, session_id) = session_ids_from_path(path).with_context(|| {
         format!(
             "OpenClaw session path `{}` is not a state database session",
@@ -167,7 +167,7 @@ fn list_sessions_from_db(db_path: &Path, agent_id: &str) -> Result<Vec<SessionIn
     Ok(sessions)
 }
 
-fn parse_sqlite_session(db_path: &Path, agent_id: &str, session_id: &str) -> Result<AgentSession> {
+fn parse_sqlite_session(db_path: &Path, agent_id: &str, session_id: &str) -> Result<AgentDraft> {
     let conn = open_readonly_db(db_path)?;
     let entry_json: Option<String> = conn
         .query_row(
@@ -187,7 +187,7 @@ fn parse_sqlite_session(db_path: &Path, agent_id: &str, session_id: &str) -> Res
         None => Value::Null,
     };
 
-    let mut session = AgentSession {
+    let mut session = AgentDraft {
         path: openclaw_session_path(agent_id, session_id),
         id: Some(session_id.to_string()),
         cwd: entry.get("cwd").and_then(Value::as_str).map(str::to_string),
@@ -195,7 +195,7 @@ fn parse_sqlite_session(db_path: &Path, agent_id: &str, session_id: &str) -> Res
             .get("displayName")
             .and_then(Value::as_str)
             .map(str::to_string),
-        blocks: Vec::new(),
+        events: Vec::new(),
     };
 
     let mut stmt = conn.prepare(
@@ -213,7 +213,7 @@ fn parse_sqlite_session(db_path: &Path, agent_id: &str, session_id: &str) -> Res
     Ok(session)
 }
 
-fn apply_transcript_event(session: &mut AgentSession, event: &Value) {
+fn apply_transcript_event(session: &mut AgentDraft, event: &Value) {
     let timestamp = event
         .get("timestamp")
         .and_then(Value::as_str)
@@ -253,7 +253,7 @@ fn apply_transcript_event(session: &mut AgentSession, event: &Value) {
     }
 }
 
-fn apply_message(session: &mut AgentSession, message: &Value, timestamp: Option<String>) {
+fn apply_message(session: &mut AgentDraft, message: &Value, timestamp: Option<String>) {
     let Some(role) = message.get("role").and_then(Value::as_str) else {
         return;
     };
@@ -267,7 +267,7 @@ fn apply_message(session: &mut AgentSession, message: &Value, timestamp: Option<
     }
 }
 
-fn push_assistant(session: &mut AgentSession, timestamp: Option<String>, content: &Value) {
+fn push_assistant(session: &mut AgentDraft, timestamp: Option<String>, content: &Value) {
     match content {
         Value::Array(items) => {
             for item in items {
@@ -306,7 +306,7 @@ fn push_assistant(session: &mut AgentSession, timestamp: Option<String>, content
 }
 
 fn push_content(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     kind: AgentBlockKind,
     timestamp: Option<String>,
     content: &Value,
@@ -422,12 +422,28 @@ mod tests {
         let session = parse_sqlite_session(&db, "main", "sess-1").expect("parse");
         assert_eq!(session.id.as_deref(), Some("sess-1"));
         assert_eq!(session.cwd.as_deref(), Some("D:/Coding/sivtr"));
-        assert_eq!(session.blocks.len(), 3);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert!(session.blocks[0].text.contains("hello openclaw"));
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[2].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[2].label.as_deref(), Some("bash"));
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 3);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[0]
+            .text
+            .contains("hello openclaw"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::Assistant
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].kind,
+            AgentBlockKind::ToolCall
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2]
+                .label
+                .as_deref(),
+            Some("bash")
+        );
         let _ = PathBuf::from("noop");
     }
 }

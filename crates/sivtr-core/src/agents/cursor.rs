@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::{
     extract_content_text, list_recent_jsonl_sessions_outcome, parse_jsonl_meta,
-    parse_jsonl_session, pretty_json_value, push_block, AgentBlockKind, AgentProvider,
-    AgentSession, AgentSessionMeta, SessionListing,
+    parse_jsonl_session, pretty_json_value, push_block, AgentBlockKind, AgentDraft, AgentProvider,
+    AgentSessionMeta, SessionListing,
 };
 
 const PROVIDER_NAME: &str = "Cursor";
@@ -31,7 +31,7 @@ pub(crate) fn list_transcripts(
     )
 }
 
-pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
     parse_jsonl_session(path, PROVIDER_NAME, apply_event)
 }
 
@@ -82,7 +82,7 @@ fn update_meta(meta: &mut AgentSessionMeta, value: &Value) {
     }
 }
 
-fn apply_event(session: &mut AgentSession, value: &Value) {
+fn apply_event(session: &mut AgentDraft, value: &Value) {
     if session.id.is_none() {
         session.id = value
             .get("sessionId")
@@ -171,7 +171,7 @@ fn apply_event(session: &mut AgentSession, value: &Value) {
     }
 }
 
-fn push_assistant(session: &mut AgentSession, timestamp: Option<String>, value: &Value) {
+fn push_assistant(session: &mut AgentDraft, timestamp: Option<String>, value: &Value) {
     let content = value
         .get("content")
         .or_else(|| value.get("text"))
@@ -229,7 +229,7 @@ fn push_assistant(session: &mut AgentSession, timestamp: Option<String>, value: 
 }
 
 fn push_text(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     kind: AgentBlockKind,
     timestamp: Option<String>,
     value: &Value,
@@ -248,7 +248,7 @@ fn push_text(
 #[cfg(test)]
 mod tests {
     use super::{apply_event, list_transcripts};
-    use crate::agents::{AgentBlockKind, AgentProvider, AgentSession};
+    use crate::agents::{AgentBlockKind, AgentDraft, AgentProvider};
     use serde_json::json;
     use std::path::PathBuf;
 
@@ -309,12 +309,12 @@ mod tests {
 
     #[test]
     fn maps_cursor_like_message_events() {
-        let mut session = AgentSession {
+        let mut session = AgentDraft {
             path: PathBuf::from("t.jsonl"),
             id: None,
             cwd: None,
             title: None,
-            blocks: Vec::new(),
+            events: Vec::new(),
         };
         apply_event(
             &mut session,
@@ -331,20 +331,29 @@ mod tests {
             }),
         );
         assert_eq!(session.cwd.as_deref(), Some("D:/repo"));
-        assert_eq!(session.blocks.len(), 3);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[2].kind, AgentBlockKind::ToolCall);
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 3);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::Assistant
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].kind,
+            AgentBlockKind::ToolCall
+        );
     }
 
     #[test]
     fn maps_composer_role_message_envelope() {
-        let mut session = AgentSession {
+        let mut session = AgentDraft {
             path: PathBuf::from("t.jsonl"),
             id: None,
             cwd: None,
             title: None,
-            blocks: Vec::new(),
+            events: Vec::new(),
         };
         apply_event(
             &mut session,
@@ -367,13 +376,31 @@ mod tests {
                 }
             }),
         );
-        assert_eq!(session.blocks.len(), 3);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert!(session.blocks[0].text.contains("kimi 3"));
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::Assistant);
-        assert!(session.blocks[1].text.contains("Jina"));
-        assert_eq!(session.blocks[2].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[2].label.as_deref(), Some("Read"));
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 3);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[0]
+            .text
+            .contains("kimi 3"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::Assistant
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[1]
+            .text
+            .contains("Jina"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].kind,
+            AgentBlockKind::ToolCall
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2]
+                .label
+                .as_deref(),
+            Some("Read")
+        );
 
         for role in ["tool", "tool_result", "toolResult"] {
             for enveloped in [false, true] {
@@ -384,11 +411,17 @@ mod tests {
                     content
                 };
                 event["role"] = json!(role);
-                session.blocks.clear();
+                session.events.clear();
                 apply_event(&mut session, &event);
-                assert_eq!(session.blocks.len(), 1);
-                assert_eq!(session.blocks[0].kind, AgentBlockKind::ToolOutput);
-                assert_eq!(session.blocks[0].text, "tool output");
+                assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 1);
+                assert_eq!(
+                    crate::agents::test_session(session.clone()).blocks[0].kind,
+                    AgentBlockKind::ToolOutput
+                );
+                assert_eq!(
+                    crate::agents::test_session(session.clone()).blocks[0].text,
+                    "tool output"
+                );
             }
         }
     }
