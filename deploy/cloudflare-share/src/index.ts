@@ -5,11 +5,18 @@ import { renderShare, type SharedSession } from "./render";
 interface R2ObjectLike {
   text(): Promise<string>;
 }
+interface R2ListedObject {
+  key: string;
+}
 interface R2BucketLike {
   put(key: string, value: string, options?: unknown): Promise<unknown>;
   head(key: string): Promise<unknown>;
   get(key: string): Promise<R2ObjectLike | null>;
   delete(key: string): Promise<unknown>;
+  list(options?: {
+    prefix?: string;
+    cursor?: string;
+  }): Promise<{ objects: R2ListedObject[]; truncated?: boolean; cursor?: string }>;
 }
 interface Env {
   SHARES: R2BucketLike;
@@ -174,6 +181,30 @@ async function readJsonLimited(request: Request, limit: number): Promise<any> {
   return JSON.parse(new TextDecoder().decode(concat(...chunks)));
 }
 
+export async function cleanupExpired(env: Env, now = Date.now()): Promise<number> {
+  let cursor: string | undefined;
+  let removed = 0;
+  do {
+    const page = await env.SHARES.list({ prefix: SHARE_PREFIX, cursor });
+    for (const item of page.objects ?? []) {
+      const object = await env.SHARES.get(item.key);
+      if (!object) continue;
+      try {
+        const stored = JSON.parse(await object.text());
+        const expiresAt = stored?.bundle?.capability?.expires_at;
+        if (expiresAt && now > Date.parse(expiresAt)) {
+          await env.SHARES.delete(item.key);
+          removed += 1;
+        }
+      } catch {
+        // A malformed bundle stays for manual inspection.
+      }
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  return removed;
+}
+
 const PAGE_HEADERS = {
   "content-type": "text/html; charset=utf-8",
   "x-robots-tag": "noindex, nofollow",
@@ -258,5 +289,9 @@ export default {
       }
     }
     return new Response("Not found", { status: 404 });
+  },
+
+  async scheduled(_event: unknown, env: Env): Promise<void> {
+    await cleanupExpired(env);
   },
 };

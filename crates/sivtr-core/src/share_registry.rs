@@ -63,6 +63,9 @@ pub struct ShareRecord {
     /// Revoke token for hosted links. Device capabilities revoke remotely.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoke_token: Option<String>,
+    /// Uploaded bundle size in bytes (hosted links only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
@@ -372,6 +375,7 @@ impl ShareStore {
                     url: None,
                     service: None,
                     revoke_token: None,
+                    size_bytes: None,
                     created_at: value
                         .get("createdAt")
                         .and_then(|created| created.as_str())
@@ -412,6 +416,7 @@ impl ShareStore {
                         url: Some(format!("{public_base}/s/{id}")),
                         service: Some(service),
                         revoke_token: Some(token.trim().to_string()),
+                        size_bytes: None,
                         created_at: path
                             .metadata()
                             .ok()
@@ -498,6 +503,7 @@ mod tests {
             url: Some(format!("https://example.test/s/{id}")),
             service: Some("https://example.test".to_string()),
             revoke_token: Some("token".to_string()),
+            size_bytes: Some(1024),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             expires_at: Some("2099-01-01T00:00:00Z".to_string()),
         }

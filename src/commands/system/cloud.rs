@@ -16,7 +16,7 @@ use sivtr_core::cloud::{self, CapabilityScope, CloudBackend, CloudSettings, Loca
 use sivtr_core::workspace;
 
 use crate::cli::{
-    ShareAction, ShareAttachArgs, ShareCommand, ShareCreateArgs, ShareRegisterArgs,
+    ShareAction, ShareAttachArgs, ShareCommand, ShareCreateArgs, ShareListArgs, ShareRegisterArgs,
     ShareRevokeArgs, SyncAction, SyncCommand, SyncCredentialsAction, SyncCredentialsCommand,
     SyncCredentialsDeleteArgs, SyncCredentialsSetArgs, SyncCredentialsStatusArgs, SyncGcArgs,
     SyncInitArgs, SyncRemoteArgs,
@@ -179,6 +179,7 @@ pub fn execute_share(command: &ShareCommand) -> Result<()> {
         ShareAction::Create(args) => share_create(args),
         ShareAction::Attach(args) => share_attach(args),
         ShareAction::Revoke(args) => share_revoke(args),
+        ShareAction::List(args) => share_list(args),
     }
 }
 
@@ -517,6 +518,7 @@ fn upload_hosted_selection(
         url: Some(share.url.clone()),
         service: Some(share.service.clone()),
         revoke_token: Some(share.revoke_token.clone()),
+        size_bytes: Some(share.bytes),
         created_at: chrono::Utc::now().to_rfc3339(),
         expires_at: expires_at
             .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
@@ -525,27 +527,37 @@ fn upload_hosted_selection(
     Ok((share.id, share.url))
 }
 
-/// Create a seven-day hosted read-only web link for one archived session.
-pub(crate) fn share_session_to_web(session_id: &str) -> Result<(String, String)> {
+/// Create a hosted read-only web link for one archived session using the
+/// configured TUI default lifetime.
+pub(crate) fn share_session_to_web(session_id: &str) -> Result<(String, String, String)> {
     ensure!(!session_id.is_empty(), "session id is required");
-    let expires_at = Some(expiry_datetime("7d")?);
-    create_hosted_share(
+    let (expires_at, label) = share_expiry()?;
+    let (id, url) = create_hosted_share(
         &CapabilityScope::Session(session_id.to_string()),
-        expires_at,
+        Some(expires_at),
         None,
-    )
+    )?;
+    Ok((id, url, label))
 }
 
-/// Create a seven-day hosted read-only web link for an explicit record/part
-/// selection.
+/// Create a hosted read-only web link for an explicit record/part selection.
 pub(crate) fn share_selection_to_web(
     anchors: &[sivtr_core::record::WorkRef],
-) -> Result<(String, String)> {
+) -> Result<(String, String, String)> {
     ensure!(!anchors.is_empty(), "share selection is empty");
-    let expires_at = Some(expiry_datetime("7d")?);
+    let (expires_at, label) = share_expiry()?;
     let conn = crate::remote::state_access::open_archive()?;
     let selection = cloud::ShareSelection::from_anchors(&conn, anchors)?;
-    upload_hosted_selection(selection, expires_at, None)
+    let (id, url) = upload_hosted_selection(selection, Some(expires_at), None)?;
+    Ok((id, url, label))
+}
+
+fn share_expiry() -> Result<(chrono::DateTime<chrono::Utc>, String)> {
+    let config = sivtr_core::config::SivtrConfig::load()?;
+    let label = config.share.expires;
+    let expires_at = expiry_datetime(&label)
+        .with_context(|| format!("invalid share.expires `{label}` in config.toml"))?;
+    Ok((expires_at, label))
 }
 
 fn expiry_datetime(value: &str) -> Result<chrono::DateTime<chrono::Utc>> {
@@ -691,6 +703,60 @@ fn share_attach(args: &ShareAttachArgs) -> Result<()> {
         }
         Ok(())
     }
+}
+
+fn share_list(args: &ShareListArgs) -> Result<()> {
+    let store = sivtr_core::share_registry::ShareStore::open();
+    let mut shares = store.list()?;
+    shares.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+    if args.json {
+        print_json(&serde_json::json!({
+            "shares": shares,
+            "recovery": store
+                .recovery_records()?
+                .into_iter()
+                .map(|(path, record)| serde_json::json!({
+                    "id": record.id,
+                    "path": path.display().to_string(),
+                    "service": record.service,
+                }))
+                .collect::<Vec<_>>(),
+        }))?;
+        return Ok(());
+    }
+    if shares.is_empty() {
+        println!("no shares on this device");
+    }
+    for share in shares {
+        let target = share
+            .url
+            .as_deref()
+            .or(share.recipient.as_deref())
+            .unwrap_or("-");
+        let size = share
+            .size_bytes
+            .map(|bytes| format!("{} bytes", bytes))
+            .unwrap_or_else(|| "-".to_string());
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            share.id,
+            share.kind.as_str(),
+            share.scope.as_deref().unwrap_or("-"),
+            target,
+            share.status(),
+            share.expires_at.as_deref().unwrap_or("-"),
+            size
+        );
+    }
+    for (path, record) in store.recovery_records()? {
+        println!(
+            "{}\trecovery\t-\t{}\tunrecorded\t-\t{}",
+            record.id,
+            record.service.as_deref().unwrap_or("-"),
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 fn share_revoke(args: &ShareRevokeArgs) -> Result<()> {

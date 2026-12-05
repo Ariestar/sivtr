@@ -301,6 +301,7 @@ fn share_value(record: &sivtr_core::share_registry::ShareRecord) -> Value {
         "direction": "outgoing",
         "mode": record.kind.as_str(),
         "url": record.url,
+        "sizeBytes": record.size_bytes,
     })
 }
 
@@ -341,6 +342,7 @@ pub fn capability_create(
         url: None,
         service: None,
         revoke_token: None,
+        size_bytes: None,
         created_at: Utc::now().to_rfc3339(),
         expires_at: expires_at.map(str::to_string),
     };
@@ -384,6 +386,7 @@ pub fn hosted_share_create(
         url: Some(share.url.clone()),
         service: Some(share.service.clone()),
         revoke_token: Some(share.revoke_token.clone()),
+        size_bytes: Some(share.bytes),
         created_at: Utc::now().to_rfc3339(),
         expires_at: expires.map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
     };

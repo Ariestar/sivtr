@@ -7,7 +7,7 @@ import { KeyRound, RefreshCw, Share2, ShieldCheck, Trash2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { fetchJson } from "@/lib/utils";
+import { fetchJson, formatBytes } from "@/lib/utils";
 import type { Capability } from "@/lib/types";
 
 export default function SharesPage() {
@@ -39,6 +39,10 @@ export default function SharesPage() {
   const revoked = capabilities.filter((capability) => capability.status === "revoked").length;
   const outgoing = capabilities.filter((capability) => capability.direction !== "incoming").length;
   const incoming = capabilities.length - outgoing;
+  const totalBytes = capabilities.reduce(
+    (sum, capability) => sum + (capability.sizeBytes ?? 0),
+    0,
+  );
 
   return (
     <div className="border border-rule bg-card">
@@ -53,6 +57,9 @@ export default function SharesPage() {
         <span><span className="font-mono tabular text-ink">{revoked}</span> revoked</span>
         <span><span className="font-mono tabular text-ink">{outgoing}</span> outgoing</span>
         <span><span className="font-mono tabular text-ink">{incoming}</span> incoming</span>
+        {totalBytes > 0 ? (
+          <span><span className="font-mono tabular text-ink">{formatBytes(totalBytes)}</span> shared</span>
+        ) : null}
       </div>
       {isLoading ? <Skeleton className="m-3 h-64" /> : isError ? (
         <div className="flex h-48 flex-col items-center justify-center gap-3">
@@ -80,7 +87,7 @@ export default function SharesPage() {
               <span className="hidden text-[11px] md:block">{capability.mode ?? "device"}, {capability.direction === "outgoing" ? "outgoing" : "incoming"}</span>
               <span className="hidden md:block"><Badge variant={capability.status === "active" ? "verified" : capability.status === "expiring" ? "warning" : "default"}>{capability.status}</Badge></span>
               <span className="hidden font-mono text-[10px] md:block">{capability.expiresAt ?? "—"}</span>
-              <Button size="icon" variant="outline" aria-label="Revoke" disabled={capability.status === "revoked" || capability.status === "expired"} onClick={() => revoke.mutate(capability.id)}><Trash2 className="h-3.5 w-3.5" /></Button>
+              <Button size="icon" variant="outline" aria-label="Revoke" disabled={capability.status === "revoked"} onClick={() => revoke.mutate(capability.id)}><Trash2 className="h-3.5 w-3.5" /></Button>
             </div>
           ))}
         </>

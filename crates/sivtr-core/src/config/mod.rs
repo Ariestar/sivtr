@@ -20,6 +20,8 @@ pub struct SivtrConfig {
     pub embedding: EmbeddingConfig,
     /// Terminal capture proxy settings.
     pub pty_proxy: PtyProxyConfig,
+    /// Sharing defaults.
+    pub share: ShareConfig,
 }
 
 /// Editor configuration.
@@ -102,6 +104,22 @@ pub struct EmbeddingConfig {
     pub api_key_env: String,
     /// Maximum inputs per request.
     pub batch_size: usize,
+}
+
+/// Sharing defaults.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShareConfig {
+    /// Default TUI hosted-link lifetime: `2h`, `1d`, `3d`, `7d`, or `30d`.
+    pub expires: String,
+}
+
+impl Default for ShareConfig {
+    fn default() -> Self {
+        Self {
+            expires: "7d".to_string(),
+        }
+    }
 }
 
 /// Terminal capture settings.
