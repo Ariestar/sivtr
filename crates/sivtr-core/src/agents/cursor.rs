@@ -19,7 +19,10 @@ const PROVIDER_NAME: &str = "Cursor";
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CursorProvider;
 
-pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Result<SessionListing> {
+pub(crate) fn list_transcripts(
+    _provider: AgentProvider,
+    cwd: Option<&Path>,
+) -> Result<SessionListing> {
     list_recent_jsonl_sessions_outcome(
         PROVIDER_NAME,
         &cursor_transcripts_root(),
@@ -28,7 +31,7 @@ pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Resu
     )
 }
 
-pub(crate) fn parse_file(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
     parse_jsonl_session(path, PROVIDER_NAME, apply_event)
 }
 
@@ -244,7 +247,7 @@ fn push_text(
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_event, list_outcome};
+    use super::{apply_event, list_transcripts};
     use crate::agents::{AgentBlockKind, AgentProvider, AgentSession};
     use serde_json::json;
     use std::path::PathBuf;
@@ -277,7 +280,7 @@ mod tests {
         .unwrap();
 
         assert!(
-            list_outcome(AgentProvider::Cursor, Some(&dir.path().join("shared")))
+            list_transcripts(AgentProvider::Cursor, Some(&dir.path().join("shared")))
                 .unwrap()
                 .0
                 .is_empty()
@@ -293,7 +296,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            list_outcome(AgentProvider::Cursor, None).unwrap().0.len(),
+            list_transcripts(AgentProvider::Cursor, None)
+                .unwrap()
+                .0
+                .len(),
             2
         );
 

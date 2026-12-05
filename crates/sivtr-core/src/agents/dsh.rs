@@ -57,7 +57,10 @@ const MAX_ZSTD_WINDOW: u64 = 256 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DshProvider;
 
-pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Result<SessionListing> {
+pub(crate) fn list_transcripts(
+    _provider: AgentProvider,
+    cwd: Option<&Path>,
+) -> Result<SessionListing> {
     list_sessions_matching_outcome(
         PROVIDER_NAME,
         &sessions_root(),
@@ -68,7 +71,7 @@ pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Resu
     )
 }
 
-pub(crate) fn parse_file(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
     let bytes = read_log(path)
         .with_context(|| format!("Failed to read {PROVIDER_NAME} session: {}", path.display()))?;
     let text = std::str::from_utf8(&bytes)
@@ -565,7 +568,7 @@ mod tests {
         let path = dir.path().join("session.jsonl");
         std::fs::write(&path, fixture_with_cwd("C:\\repo")).unwrap();
 
-        let session = parse_file(AgentProvider::Dsh, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Dsh, &path).unwrap();
 
         assert_eq!(
             session.id.as_deref(),
@@ -611,7 +614,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_file(AgentProvider::Dsh, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Dsh, &path).unwrap();
 
         let user_blocks: Vec<_> = session
             .blocks
@@ -636,7 +639,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_file(AgentProvider::Dsh, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Dsh, &path).unwrap();
 
         assert_eq!(session.title.as_deref(), Some("Fix the flaky test"));
         assert_eq!(session.blocks.len(), 2);
@@ -656,7 +659,7 @@ mod tests {
         )
         .unwrap();
 
-        let error = parse_file(AgentProvider::Dsh, &path).unwrap_err();
+        let error = parse_transcript(AgentProvider::Dsh, &path).unwrap_err();
         assert!(format!("{error:#}").contains("unsupported Dsh session log version"));
     }
 
@@ -671,7 +674,7 @@ mod tests {
         )
         .unwrap();
 
-        let error = parse_file(AgentProvider::Dsh, &path).unwrap_err();
+        let error = parse_transcript(AgentProvider::Dsh, &path).unwrap_err();
         assert!(format!("{error:#}").contains("missing session header"));
     }
 
@@ -681,7 +684,7 @@ mod tests {
         let path = dir.path().join("session.jsonl");
         std::fs::write(&path, "").unwrap();
 
-        let error = parse_file(AgentProvider::Dsh, &path).unwrap_err();
+        let error = parse_transcript(AgentProvider::Dsh, &path).unwrap_err();
         assert!(format!("{error:#}").contains("missing session header"));
     }
 
@@ -693,7 +696,7 @@ mod tests {
         let path = dir.path().join("session.jsonl.zstd");
         std::fs::write(&path, []).unwrap();
 
-        let error = parse_file(AgentProvider::Dsh, &path).unwrap_err();
+        let error = parse_transcript(AgentProvider::Dsh, &path).unwrap_err();
         assert!(format!("{error:#}").contains("missing session header"));
     }
 
@@ -721,7 +724,7 @@ mod tests {
         std::fs::create_dir_all(&empty).unwrap();
         std::fs::write(empty.join("session.jsonl"), "").unwrap();
 
-        let listed = list_outcome(AgentProvider::Dsh, None).unwrap().0;
+        let listed = list_transcripts(AgentProvider::Dsh, None).unwrap().0;
 
         match previous {
             Some(value) => std::env::set_var("DSH_HOME", value),
@@ -765,7 +768,7 @@ mod tests {
         )
         .unwrap();
 
-        let listed = list_outcome(AgentProvider::Dsh, Some(&repo)).unwrap().0;
+        let listed = list_transcripts(AgentProvider::Dsh, Some(&repo)).unwrap().0;
 
         match previous {
             Some(value) => std::env::set_var("DSH_HOME", value),
@@ -799,7 +802,7 @@ mod tests {
         let path = dir.path().join("session.jsonl.zstd");
         std::fs::write(&path, zstd_fixture()).unwrap();
 
-        let session = parse_file(AgentProvider::Dsh, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Dsh, &path).unwrap();
 
         assert_eq!(
             session.id.as_deref(),

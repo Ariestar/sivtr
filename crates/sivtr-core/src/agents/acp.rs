@@ -2,21 +2,23 @@
 //!
 //! `sivtr acp proxy` records every `session/update` notification into
 //! `<SIVTR_HOME>/acp/<session>/updates.jsonl` plus a small `summary.json`.
-//! This provider reads that store, so any ACP agent captured through the proxy
-//! appears next to the native providers.
+//! This module owns the one ACP decoder used by that store and by Grok's
+//! `updates.jsonl` envelope.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
 
+use crate::agents::assemble::AgentAssembler;
+use crate::agents::events::NormalizedEvent;
 use crate::agents::{
-    extract_content_text, filter_sessions_by_workspace, pretty_json_value, push_block,
-    push_tool_block, AgentBlockKind, AgentProvider, AgentSession, SessionInfo, SessionListing,
+    filter_sessions_by_workspace, AgentBlockKind, AgentProvider, AgentSession, SessionInfo,
+    SessionListing,
 };
 
 const UPDATES_FILE: &str = "updates.jsonl";
@@ -140,7 +142,10 @@ fn read_summary(path: &Path) -> (Option<String>, Option<String>) {
     (title, cwd)
 }
 
-pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Result<SessionListing> {
+pub(crate) fn list_transcripts(
+    _provider: AgentProvider,
+    cwd: Option<&Path>,
+) -> Result<SessionListing> {
     list_at(&store_dir(), cwd)
 }
 
@@ -189,7 +194,7 @@ pub(crate) fn list_at(root: &Path, cwd: Option<&Path>) -> Result<SessionListing>
     Ok((filter_sessions_by_workspace(sessions, cwd), Vec::new()))
 }
 
-pub(crate) fn parse_file(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
     let Some(directory) = path.parent() else {
         anyhow::bail!("ACP update path `{}` has no parent", path.display());
     };
@@ -198,177 +203,354 @@ pub(crate) fn parse_file(_provider: AgentProvider, path: &Path) -> Result<AgentS
     };
     let session_id = decode_session_id(name)?;
     let (title, cwd) = read_summary(directory);
-    let mut session = AgentSession {
-        path: path.to_path_buf(),
-        id: Some(session_id.clone()),
-        cwd,
-        title,
-        blocks: Vec::new(),
-    };
     let text =
         fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let mut parser = AcpParser::default();
+    parse_updates_text(path, &session_id, title, cwd, &text)
+}
+
+/// Decode one ACP update stream (raw JSON-RPC lines or Grok's envelope lines).
+pub(crate) fn parse_updates_text(
+    path: &Path,
+    session_id: &str,
+    title: Option<String>,
+    cwd: Option<String>,
+    text: &str,
+) -> Result<AgentSession> {
+    let mut decoder = AcpDecoder::new(path.to_path_buf());
+    decoder.set_meta(Some(session_id.to_string()), title, cwd);
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
         let value: Value = serde_json::from_str(line)
             .with_context(|| format!("invalid ACP update in {}", path.display()))?;
-        parser.apply(&mut session, &value);
+        decoder.apply(&value);
     }
-    parser.flush(&mut session);
-    Ok(session)
+    Ok(decoder.finish())
 }
 
-/// Assembles standard `session/update` notifications into blocks.
-#[derive(Default)]
-struct AcpParser {
-    segments: Vec<(AgentBlockKind, String, Option<String>)>,
+/// The single ACP decoder. It accepts a raw `session/update` notification or
+/// the same object wrapped in Grok's `{"params": {"update": ...}}` envelope.
+pub(crate) struct AcpDecoder {
+    assembler: AgentAssembler,
     tool_names: HashMap<String, String>,
     timestamp: Option<String>,
 }
 
-impl AcpParser {
-    fn apply(&mut self, session: &mut AgentSession, value: &Value) {
-        let Some(params) = value.get("params") else {
+impl AcpDecoder {
+    pub(crate) fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            assembler: AgentAssembler::new(path),
+            tool_names: HashMap::new(),
+            timestamp: None,
+        }
+    }
+
+    pub(crate) fn set_meta(
+        &mut self,
+        id: Option<String>,
+        title: Option<String>,
+        cwd: Option<String>,
+    ) {
+        self.assembler
+            .apply(NormalizedEvent::SessionMeta { id, title, cwd });
+    }
+
+    pub(crate) fn apply(&mut self, value: &Value) {
+        let Some(update) = value.get("params").and_then(|params| params.get("update")) else {
             return;
         };
-        let Some(update) = params.get("update") else {
-            return;
-        };
-        self.timestamp = update
-            .get("timestamp")
-            .or_else(|| params.get("timestamp"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        self.timestamp = event_timestamp(value);
         match update.get("sessionUpdate").and_then(Value::as_str) {
-            Some("user_message_chunk") => {
-                self.flush(session);
-                self.append(AgentBlockKind::User, update);
-            }
-            Some("agent_message_chunk") => {
-                self.flush_user(session);
-                self.append(AgentBlockKind::Assistant, update);
-            }
-            Some("agent_thought_chunk") => {
-                self.flush_user(session);
-                self.append(AgentBlockKind::Thinking, update);
-            }
-            Some("tool_call") => {
-                self.flush(session);
-                self.apply_tool_call(session, update);
-            }
-            Some("tool_call_update") => self.apply_tool_update(session, update),
-            Some("turn_completed") => self.flush(session),
+            Some("user_message_chunk") => self.text(AgentBlockKind::User, update),
+            Some("agent_message_chunk") => self.text(AgentBlockKind::Assistant, update),
+            Some("agent_thought_chunk") => self.text(AgentBlockKind::Thinking, update),
+            Some("tool_call") => self.tool_call(update),
+            Some("tool_call_update") => self.tool_update(update),
+            Some("turn_completed") => self
+                .assembler
+                .apply(NormalizedEvent::TurnEnd { timestamp: None }),
             _ => {}
         }
     }
 
-    fn append(&mut self, kind: AgentBlockKind, update: &Value) {
-        let text = update
-            .get("content")
-            .map(extract_content_text)
-            .or_else(|| {
-                update
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .unwrap_or_default();
+    pub(crate) fn finish(self) -> AgentSession {
+        self.assembler.finish()
+    }
+
+    fn text(&mut self, kind: AgentBlockKind, update: &Value) {
+        let text = chunk_text(update);
         let text = text.trim();
         if text.is_empty() {
             return;
         }
-        match self.segments.last_mut() {
-            Some((last_kind, last_text, _)) if *last_kind == kind => {
-                last_text.push('\n');
-                last_text.push_str(text);
-            }
-            _ => self
-                .segments
-                .push((kind, text.to_string(), self.timestamp.clone())),
-        }
+        let timestamp = self.timestamp.clone();
+        let event = match kind {
+            AgentBlockKind::User => NormalizedEvent::UserText {
+                text: text.to_string(),
+                timestamp,
+            },
+            AgentBlockKind::Assistant => NormalizedEvent::AssistantText {
+                text: text.to_string(),
+                timestamp,
+            },
+            AgentBlockKind::Thinking => NormalizedEvent::Thinking {
+                text: text.to_string(),
+                timestamp,
+            },
+            _ => return,
+        };
+        self.assembler.apply(event);
     }
 
-    fn flush_user(&mut self, session: &mut AgentSession) {
-        if self
-            .segments
-            .first()
-            .is_some_and(|(kind, _, _)| *kind == AgentBlockKind::User)
-        {
-            self.flush(session);
-        }
-    }
-
-    fn flush(&mut self, session: &mut AgentSession) {
-        for (kind, text, timestamp) in self.segments.drain(..) {
-            push_block(session, kind, timestamp, None, text);
-        }
-    }
-
-    fn apply_tool_call(&mut self, session: &mut AgentSession, update: &Value) {
+    fn tool_call(&mut self, update: &Value) {
         let tool_call_id = update.get("toolCallId").and_then(Value::as_str);
         let name = update
             .get("title")
             .and_then(Value::as_str)
-            .or_else(|| update.get("name").and_then(Value::as_str))
-            .unwrap_or("tool")
-            .to_string();
+            .map(str::to_string)
+            .or_else(|| {
+                update
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                update
+                    .get("_meta")
+                    .and_then(|meta| meta.get("x.ai/tool"))
+                    .and_then(|tool| tool.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "tool".to_string());
         if let Some(id) = tool_call_id {
             self.tool_names.insert(id.to_string(), name.clone());
         }
         let arguments = update
             .get("rawInput")
-            .map(pretty_json_value)
-            .unwrap_or_else(|| pretty_json_value(update));
-        push_tool_block(
-            session,
-            AgentBlockKind::ToolCall,
-            self.timestamp.clone(),
-            tool_call_id.map(str::to_string),
-            Some(name),
-            arguments,
-            None,
-        );
+            .map(pretty_json)
+            .unwrap_or_else(|| pretty_json(update));
+        self.assembler.apply(NormalizedEvent::ToolCall {
+            id: tool_call_id.map(str::to_string),
+            label: Some(name),
+            input: arguments,
+            timestamp: self.timestamp.clone(),
+        });
     }
 
-    fn apply_tool_update(&mut self, session: &mut AgentSession, update: &Value) {
+    fn tool_update(&mut self, update: &Value) {
         if !matches!(
             update.get("status").and_then(Value::as_str),
             Some("completed" | "failed")
         ) {
             return;
         }
-        let text = update
-            .get("content")
-            .map(extract_content_text)
-            .filter(|text| !text.trim().is_empty())
-            .or_else(|| update.get("rawOutput").map(pretty_json_value))
-            .unwrap_or_default();
+        let text = tool_result_text(update);
+        if text.trim().is_empty() {
+            return;
+        }
+        let raw_type = update
+            .get("rawOutput")
+            .and_then(|raw| raw.get("type"))
+            .and_then(Value::as_str);
+        let (text, start_line) = match raw_type {
+            Some("ReadFile") => match strip_read_gutter(&text) {
+                Some((start, clean)) => (clean, Some(start)),
+                None => (text, None),
+            },
+            Some("GrepSearch") => (strip_workspace_envelope(&text), None),
+            _ => (text, None),
+        };
         let tool_call_id = update.get("toolCallId").and_then(Value::as_str);
         let name = tool_call_id.and_then(|id| self.tool_names.get(id)).cloned();
-        push_tool_block(
-            session,
-            AgentBlockKind::ToolOutput,
-            self.timestamp.clone(),
-            tool_call_id.map(str::to_string),
-            name,
-            text,
-            None,
-        );
+        self.assembler.apply(NormalizedEvent::ToolResult {
+            id: tool_call_id.map(str::to_string),
+            label: name,
+            output: text,
+            timestamp: self.timestamp.clone(),
+            start_line,
+        });
     }
+}
+
+/// Text of a message/thought chunk: `content.text` (or array of text items).
+fn chunk_text(update: &Value) -> String {
+    match update.get("content").unwrap_or(&Value::Null) {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| {
+                item.get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| item.get("Text").and_then(Value::as_str))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => other
+            .get("text")
+            .and_then(Value::as_str)
+            .or_else(|| other.get("Text").and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_string(),
+    }
+}
+
+fn pretty_json(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+}
+
+/// Text of a tool result: the raw output body per the tool's own shape
+/// (`rawOutput.type` dispatches to the field grok build wrote), byte arrays
+/// decoded as UTF-8, unknown shapes kept verbatim. `content[].content.text`
+/// only backs up events without a `rawOutput`.
+fn tool_result_text(update: &Value) -> String {
+    if let Some(text) = update
+        .get("rawOutput")
+        .map(tool_raw_output_text)
+        .filter(|text| !text.trim().is_empty())
+    {
+        return text;
+    }
+    if let Some(items) = update.get("content").and_then(Value::as_array) {
+        let text = items
+            .iter()
+            .filter_map(|item| {
+                item.get("content")
+                    .and_then(|content| content.get("text"))
+                    .and_then(Value::as_str)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !text.trim().is_empty() {
+            return text;
+        }
+    }
+    update
+        .get("content")
+        .map(crate::agents::extract_content_text)
+        .unwrap_or_default()
+}
+
+fn tool_raw_output_text(raw: &Value) -> String {
+    let body = match raw.get("type").and_then(Value::as_str) {
+        Some("GrepSearch") => raw.get("stdout"),
+        Some("Bash") => raw.get("output"),
+        Some("ReadFile") => raw.get("FileContent").and_then(|v| v.get("content")),
+        Some("ListDir") => raw.get("Content").and_then(|v| v.get("content")),
+        Some("TaskOutput") => raw.get("Result").and_then(|v| v.get("output")),
+        _ => None,
+    };
+    if let Some(body) = body {
+        return match body {
+            Value::String(text) => text.trim().to_string(),
+            Value::Array(bytes) => String::from_utf8_lossy(
+                &bytes
+                    .iter()
+                    .filter_map(Value::as_u64)
+                    .map(|byte| byte as u8)
+                    .collect::<Vec<_>>(),
+            )
+            .trim()
+            .to_string(),
+            other => serde_json::to_string_pretty(other).unwrap_or_default(),
+        };
+    }
+    serde_json::to_string_pretty(raw).unwrap_or_default()
+}
+
+fn strip_read_gutter(text: &str) -> Option<(u64, String)> {
+    let mut lines = text.lines();
+    let first = lines.next()?;
+    let (num, rest) = first.split_once('→')?;
+    let start = num.trim().parse::<u64>().ok()?;
+    let mut out = vec![strip_gutter_space(rest)];
+    for line in lines {
+        match line.split_once('→') {
+            Some((num, rest)) if num.trim().parse::<u64>().is_ok() => {
+                out.push(strip_gutter_space(rest));
+            }
+            _ => out.push(line.to_string()),
+        }
+    }
+    Some((start, out.join("\n")))
+}
+
+fn strip_gutter_space(rest: &str) -> String {
+    rest.strip_prefix(' ').unwrap_or(rest).to_string()
+}
+
+fn strip_workspace_envelope(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with("<workspace_result"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn event_timestamp(value: &Value) -> Option<String> {
+    let millis = value
+        .get("params")
+        .and_then(|params| params.get("_meta"))
+        .and_then(|meta| meta.get("agentTimestampMs"))
+        .and_then(Value::as_i64);
+    if let Some(millis) = millis {
+        return Some(rfc3339_from_millis(millis));
+    }
+    if let Some(timestamp) = value.get("timestamp").and_then(Value::as_i64) {
+        return Some(rfc3339_from_millis(timestamp.saturating_mul(1000)));
+    }
+    value
+        .get("params")
+        .and_then(|params| params.get("update"))
+        .and_then(|update| update.get("timestamp"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn rfc3339_from_millis(millis: i64) -> String {
+    let time = UNIX_EPOCH + Duration::from_millis(millis.max(0) as u64);
+    let dt: chrono::DateTime<chrono::Utc> = time.into();
+    dt.to_rfc3339()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::AcpParser;
-    use crate::agents::{AgentBlockKind, AgentSession};
+    use super::{parse_updates_text, AcpDecoder};
+    use crate::agents::AgentBlockKind;
+    use serde_json::Value;
 
-    fn session() -> AgentSession {
-        AgentSession {
-            path: "updates.jsonl".into(),
-            id: Some("s1".into()),
-            cwd: None,
-            title: None,
-            blocks: Vec::new(),
-        }
+    fn update(session_update: &str, text: &str) -> Value {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": session_update,
+                    "content": { "type": "text", "text": text }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn raw_and_grok_envelopes_produce_the_same_blocks() {
+        let raw = format!(
+            "{}\n{}\n",
+            update("user_message_chunk", "hi"),
+            update("agent_message_chunk", "hello")
+        );
+        // Grok's updates.jsonl wraps the same notification in params.update
+        // without the jsonrpc/method fields.
+        let grok = format!(
+            "{}\n{}\n",
+            serde_json::json!({"params": update("user_message_chunk", "hi")["params"].clone()}),
+            serde_json::json!({"params": update("agent_message_chunk", "hello")["params"].clone()})
+        );
+        let a = parse_updates_text("updates.jsonl".as_ref(), "s1", None, None, &raw).unwrap();
+        let b = parse_updates_text("updates.jsonl".as_ref(), "s1", None, None, &grok).unwrap();
+        let kinds: Vec<_> = a.blocks.iter().map(|block| block.kind).collect();
+        assert_eq!(kinds, vec![AgentBlockKind::User, AgentBlockKind::Assistant]);
+        assert_eq!(a.blocks, b.blocks);
+        assert_eq!(a.title, b.title);
+        assert_eq!(a.cwd, b.cwd);
     }
 
     #[test]
@@ -380,12 +562,11 @@ mod tests {
             r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":[{"type":"text","text":"file"}]}}}"#,
             r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}"#,
         ];
-        let mut session = session();
-        let mut parser = AcpParser::default();
+        let mut decoder = AcpDecoder::new("updates.jsonl");
         for line in lines {
-            parser.apply(&mut session, &serde_json::from_str(line).unwrap());
+            decoder.apply(&serde_json::from_str(line).unwrap());
         }
-        parser.flush(&mut session);
+        let session = decoder.finish();
         let kinds: Vec<_> = session.blocks.iter().map(|block| block.kind).collect();
         assert_eq!(
             kinds,

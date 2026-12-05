@@ -1,6 +1,6 @@
 //! Declared transcript formats for the providers without a dedicated module.
 //!
-//! Every provider here names one current on-disk layout in [`Layout`] and one
+//! Every provider here names one current on-disk FormatKind in [`FormatKind`] and one
 //! root list in [`profile_for`]. A provider whose format this build cannot
 //! declare is `None`: it stays registered for launching agents, but it has no
 //! native source, so nothing guesses its way into the archive.
@@ -21,9 +21,9 @@ use super::{
     SessionListing,
 };
 
-/// The transcript layout a provider stores today.
+/// The transcript FormatKind a provider stores today.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Layout {
+pub enum FormatKind {
     /// One markdown history file holding several `# aider chat started at` runs.
     AiderMarkdown,
     /// `wire.jsonl` events: `turn.prompt` / `content.part` / `tool.call` / `tool.result`.
@@ -64,7 +64,7 @@ pub struct GenericProfile {
     /// Override root variable, read before `default_roots`.
     pub env: Option<&'static str>,
     pub default_roots: &'static [&'static str],
-    pub layout: Layout,
+    pub FormatKind: FormatKind,
     pub discovery: Discovery,
     /// Which file names under a root are session leaves. Unused for
     /// directory discovery.
@@ -133,7 +133,7 @@ const CONFIGURATION_FILE_NAMES: &[&str] = &[
 /// One provider's declared current format, or `None` when this build cannot
 /// declare it. `None` providers never sync.
 pub fn profile_for(provider: AgentProvider) -> Option<&'static GenericProfile> {
-    GENERIC_PROFILES
+    GENERIC_SOURCES
         .iter()
         .find(|profile| profile.provider == provider)
 }
@@ -142,12 +142,12 @@ pub fn is_supported(provider: AgentProvider) -> bool {
     profile_for(provider).is_some()
 }
 
-const GENERIC_PROFILES: &[GenericProfile] = &[
+const GENERIC_SOURCES: &[GenericProfile] = &[
     GenericProfile {
         provider: AgentProvider::Aider,
         env: Some("AIDER_DIR"),
         default_roots: &[],
-        layout: Layout::AiderMarkdown,
+        FormatKind: FormatKind::AiderMarkdown,
         discovery: Discovery::Runs,
         leaf: Some(Leaf::Named(".aider.chat.history.md")),
     },
@@ -155,7 +155,7 @@ const GENERIC_PROFILES: &[GenericProfile] = &[
         provider: AgentProvider::Kimi,
         env: Some("KIMI_DIR"),
         default_roots: &[".kimi/sessions", ".kimi-code/sessions"],
-        layout: Layout::KimiWire,
+        FormatKind: FormatKind::KimiWire,
         discovery: Discovery::File,
         leaf: Some(Leaf::WireLog),
     },
@@ -168,7 +168,7 @@ const GENERIC_PROFILES: &[GenericProfile] = &[
             ".local/share/kimi-desktop/daimon-share/daimon/runtime/kimi-code/home/sessions",
             "AppData/Roaming/kimi-desktop/daimon-share/daimon/runtime/kimi-code/home/sessions",
         ],
-        layout: Layout::KimiWire,
+        FormatKind: FormatKind::KimiWire,
         discovery: Discovery::File,
         leaf: Some(Leaf::WireLog),
     },
@@ -176,7 +176,7 @@ const GENERIC_PROFILES: &[GenericProfile] = &[
         provider: AgentProvider::Kiro,
         env: Some("KIRO_SESSIONS_DIR"),
         default_roots: &[".kiro/sessions", ".local/share/kiro-cli"],
-        layout: Layout::KiroEvents,
+        FormatKind: FormatKind::KiroEvents,
         discovery: Discovery::File,
         leaf: Some(Leaf::Jsonl),
     },
@@ -184,7 +184,7 @@ const GENERIC_PROFILES: &[GenericProfile] = &[
         provider: AgentProvider::OpenHands,
         env: Some("OPENHANDS_CONVERSATIONS_DIR"),
         default_roots: &[".openhands/conversations"],
-        layout: Layout::OpenHandsEvents,
+        FormatKind: FormatKind::OpenHandsEvents,
         discovery: Discovery::Directory,
         leaf: None,
     },
@@ -196,7 +196,7 @@ const GENERIC_PROFILES: &[GenericProfile] = &[
             ".local/state/poolside",
             "AppData/Roaming/poolside",
         ],
-        layout: Layout::PoolsideEvents,
+        FormatKind: FormatKind::PoolsideEvents,
         discovery: Discovery::File,
         leaf: Some(Leaf::Ndjson),
     },
@@ -208,7 +208,7 @@ const GENERIC_PROFILES: &[GenericProfile] = &[
             ".config/Code/User/globalStorage/rooveterinaryinc.roo-cline",
             "AppData/Roaming/Code/User/globalStorage/rooveterinaryinc.roo-cline",
         ],
-        layout: Layout::RooCodeHistory,
+        FormatKind: FormatKind::RooCodeHistory,
         discovery: Discovery::Directory,
         leaf: None,
     },
@@ -221,7 +221,7 @@ const GENERIC_PROFILES: &[GenericProfile] = &[
             "Library/Application Support/Trae/User",
             ".config/Trae/User",
         ],
-        layout: Layout::VSCodeSession,
+        FormatKind: FormatKind::VSCodeSession,
         discovery: Discovery::File,
         leaf: Some(Leaf::ChatStorage),
     },
@@ -229,7 +229,7 @@ const GENERIC_PROFILES: &[GenericProfile] = &[
         provider: AgentProvider::TraeX,
         env: Some("TRAEX_SESSIONS_DIR"),
         default_roots: &[".trae/cli/sessions", ".trae/cli/archived_sessions"],
-        layout: Layout::CodexRollout,
+        FormatKind: FormatKind::CodexRollout,
         discovery: Discovery::File,
         leaf: Some(Leaf::Jsonl),
     },
@@ -242,7 +242,7 @@ const GENERIC_PROFILES: &[GenericProfile] = &[
             "Library/Application Support/Code/User",
             ".config/Code/User",
         ],
-        layout: Layout::VSCodeSession,
+        FormatKind: FormatKind::VSCodeSession,
         discovery: Discovery::File,
         leaf: Some(Leaf::ChatStorage),
     },
@@ -254,7 +254,7 @@ const GENERIC_PROFILES: &[GenericProfile] = &[
             "Library/Application Support/Windsurf/User",
             ".config/Windsurf/User",
         ],
-        layout: Layout::WindsurfState,
+        FormatKind: FormatKind::WindsurfState,
         discovery: Discovery::File,
         leaf: Some(Leaf::Named("state.vscdb")),
     },
@@ -268,7 +268,7 @@ const GENERIC_PROFILES: &[GenericProfile] = &[
             "AppData/Local/Zed",
             "AppData/Roaming/Zed",
         ],
-        layout: Layout::ZedThreads,
+        FormatKind: FormatKind::ZedThreads,
         discovery: Discovery::File,
         leaf: Some(Leaf::Named("threads.db")),
     },
@@ -360,17 +360,19 @@ pub(crate) fn list_provider(provider: AgentProvider, cwd: Option<&Path>) -> Resu
 
 pub(crate) fn parse_provider(provider: AgentProvider, path: &Path) -> Result<AgentSession> {
     let profile = GenericProvider::new(provider).profile()?;
-    match profile.layout {
-        Layout::AiderMarkdown => parse_aider(path),
-        Layout::KimiWire => parse_kimi(path),
-        Layout::OpenHandsEvents => parse_openhands(path),
-        Layout::RooCodeHistory => parse_roocode(path),
-        Layout::PoolsideEvents => parse_poolside(path),
-        Layout::KiroEvents => parse_kiro(path),
-        Layout::VSCodeSession => parse_vscode_session(path),
-        Layout::CodexRollout => crate::agents::codex::parse_file(AgentProvider::Codex, path),
-        Layout::ZedThreads => parse_zed(path),
-        Layout::WindsurfState => parse_windsurf(path),
+    match profile.FormatKind {
+        FormatKind::AiderMarkdown => parse_aider(path),
+        FormatKind::KimiWire => parse_kimi(path),
+        FormatKind::OpenHandsEvents => parse_openhands(path),
+        FormatKind::RooCodeHistory => parse_roocode(path),
+        FormatKind::PoolsideEvents => parse_poolside(path),
+        FormatKind::KiroEvents => parse_kiro(path),
+        FormatKind::VSCodeSession => parse_vscode_session(path),
+        FormatKind::CodexRollout => {
+            crate::agents::codex::parse_transcript(AgentProvider::Codex, path)
+        }
+        FormatKind::ZedThreads => parse_zed(path),
+        FormatKind::WindsurfState => parse_windsurf(path),
     }
 }
 
@@ -387,9 +389,9 @@ impl GenericProvider {
                 let session = parse_provider(self.provider, path)?;
                 sessions.push(session_info(path, session, true)?);
             }
-            Discovery::File => match profile.layout {
-                Layout::ZedThreads => sessions.extend(list_zed_sessions(path)?),
-                Layout::WindsurfState => sessions.extend(list_windsurf_sessions(path)?),
+            Discovery::File => match profile.FormatKind {
+                FormatKind::ZedThreads => sessions.extend(list_zed_sessions(path)?),
+                FormatKind::WindsurfState => sessions.extend(list_windsurf_sessions(path)?),
                 _ => {
                     let session = parse_provider(self.provider, path)?;
                     sessions.push(session_info(path, session, false)?);
@@ -1479,8 +1481,8 @@ mod tests {
     fn declared_formats_cover_the_kept_catalog() {
         assert!(profile_for(AgentProvider::Zed).is_some());
         assert_eq!(
-            profile_for(AgentProvider::TraeX).map(|profile| profile.layout),
-            Some(Layout::CodexRollout)
+            profile_for(AgentProvider::TraeX).map(|profile| profile.FormatKind),
+            Some(FormatKind::CodexRollout)
         );
         // Undeclared formats stay registered but never sync.
         assert!(!is_supported(AgentProvider::Amp));

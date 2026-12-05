@@ -20,7 +20,10 @@ const SESSION_PATH_SUFFIX: &str = ".json";
 #[derive(Debug, Clone, Copy, Default)]
 pub struct T3Provider;
 
-pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Result<SessionListing> {
+pub(crate) fn list_transcripts(
+    _provider: AgentProvider,
+    cwd: Option<&Path>,
+) -> Result<SessionListing> {
     let db_path = t3_db_path()?;
     if !db_path.exists() {
         return Ok((Vec::new(), Vec::new()));
@@ -28,7 +31,7 @@ pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Resu
     list_at(&db_path, cwd)
 }
 
-pub(crate) fn parse_file(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
     let thread_id = session_id_from_path(path)?;
     parse_at(&t3_db_path()?, &thread_id).with_context(|| {
         format!(

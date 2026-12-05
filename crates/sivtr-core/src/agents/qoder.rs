@@ -29,7 +29,10 @@ pub struct QoderProvider;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct QoderCnProvider;
 
-pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Result<SessionListing> {
+pub(crate) fn list_transcripts(
+    _provider: AgentProvider,
+    cwd: Option<&Path>,
+) -> Result<SessionListing> {
     list_recent_sessions_in(&qoder_projects_dir(), cwd)
 }
 
@@ -40,7 +43,7 @@ pub(crate) fn list_cn_outcome(
     list_recent_sessions_in(&qoder_cn_projects_dir(), cwd)
 }
 
-pub(crate) fn parse_file(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
     parse_jsonl_session(path, PROVIDER_NAME, apply_event)
 }
 
@@ -271,7 +274,7 @@ fn push_content_blocks(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_file;
+    use super::parse_transcript;
     use crate::agents::{AgentBlockKind, AgentProvider};
 
     #[test]
@@ -289,7 +292,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_file(AgentProvider::Qoder, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Qoder, &path).unwrap();
 
         assert_eq!(session.id.as_deref(), Some("abc"));
         assert_eq!(session.cwd.as_deref(), Some("D:\\repo"));
@@ -319,7 +322,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_file(AgentProvider::Qoder, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Qoder, &path).unwrap();
 
         assert_eq!(session.title.as_deref(), Some("My Session"));
         assert_eq!(session.blocks.len(), 2);
@@ -340,7 +343,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_file(AgentProvider::Qoder, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Qoder, &path).unwrap();
 
         assert_eq!(session.cwd.as_deref(), Some("D:\\Coding\\sivtr"));
     }
@@ -358,7 +361,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_file(AgentProvider::QoderCn, &path).unwrap();
+        let session = parse_transcript(AgentProvider::QoderCn, &path).unwrap();
 
         assert_eq!(session.id.as_deref(), Some("cn-1"));
         assert_eq!(session.cwd.as_deref(), Some("D:\\repo"));

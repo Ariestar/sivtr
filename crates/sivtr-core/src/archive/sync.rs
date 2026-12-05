@@ -458,7 +458,7 @@ fn sync_engine_session(
         .and_then(workspace::repo_identity)
         .unwrap_or_default();
     let fingerprint = crate::agents::engine::files_fingerprint(&session.files);
-    store::upsert_session(
+    let inserted = store::upsert_session(
         conn,
         &SessionUpsert {
             provider: provider.command_name(),
@@ -472,7 +472,24 @@ fn sync_engine_session(
             records: &records,
             usage_events: &usage_events,
         },
-    )
+    )?;
+    let cursor = if session.path.extension().and_then(|value| value.to_str()) == Some("jsonl")
+        && session.path.file_name().and_then(|value| value.to_str()) == Some("updates.jsonl")
+    {
+        std::fs::metadata(&session.path)
+            .map(|meta| meta.len() as i64)
+            .unwrap_or(records.len() as i64)
+    } else {
+        records.len() as i64
+    };
+    store::set_session_cursor(
+        conn,
+        provider.command_name(),
+        &session.key,
+        cursor,
+        crate::agents::registry::DECODER_VERSION,
+    )?;
+    Ok(inserted)
 }
 
 /// Refresh one session for an exact ref read without the global freshness TTL.
@@ -643,6 +660,7 @@ fn sync_max_age_secs() -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn ensure_fresh_never_hard_fails_on_empty_environments() {
@@ -848,5 +866,111 @@ mod tests {
             archived[0].source_path,
             keep_path.to_string_lossy().as_ref()
         );
+    }
+
+    #[test]
+    fn acp_append_sync_advances_cursor_and_adds_only_new_records() {
+        let _guard = crate::test_env_lock();
+        let home = tempfile::tempdir().expect("create temp home");
+        let previous = std::env::var_os("SIVTR_HOME");
+        std::env::set_var("SIVTR_HOME", home.path());
+
+        let session_dir = home.path().join("acp").join("sess-inc");
+        std::fs::create_dir_all(&session_dir).expect("create acp session dir");
+        std::fs::write(
+            session_dir.join("summary.json"),
+            r#"{"session_id":"sess-inc","title":"Incremental","cwd":"D:/repo"}"#,
+        )
+        .expect("write summary");
+        let update = |kind: &str, text: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-inc","update":{{"sessionUpdate":"{kind}","content":{{"type":"text","text":"{text}"}}}}}}}}"#
+            )
+        };
+        let updates = session_dir.join("updates.jsonl");
+        std::fs::write(
+            &updates,
+            format!(
+                "{}\n{}\n",
+                update("user_message_chunk", "first"),
+                update("agent_message_chunk", "reply")
+            ),
+        )
+        .expect("write initial updates");
+
+        let conn = schema::open().expect("open test archive");
+        let first =
+            sync_sources(&conn, false, &[AgentProvider::Acp], false).expect("first acp sync");
+        assert_eq!(first.sources[0].counts.added, 1);
+        let (row, session_id, first_count): (i64, String, i64) = conn
+            .query_row(
+                "SELECT id, session_id, record_count FROM sessions WHERE provider = 'acp'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read acp session");
+        assert_eq!(first_count, 1);
+        let first_cursor = store::get_session_cursor(&conn, "acp", &session_id)
+            .expect("read cursor")
+            .expect("cursor exists");
+        assert_eq!(
+            first_cursor.0 as u64,
+            std::fs::metadata(&updates).unwrap().len()
+        );
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&updates)
+            .expect("open updates for append")
+            .write_all(
+                format!(
+                    "{}\n{}\n",
+                    update("user_message_chunk", "second"),
+                    update("agent_message_chunk", "reply2")
+                )
+                .as_bytes(),
+            )
+            .expect("append updates");
+
+        sync_sources(&conn, false, &[AgentProvider::Acp], false).expect("second acp sync");
+        let (second_count, second_cursor): (i64, i64) = conn
+            .query_row(
+                "SELECT record_count, (SELECT cursor FROM session_cursors WHERE provider='acp' AND session_id=sessions.session_id)
+                 FROM sessions WHERE provider = 'acp'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read updated acp session");
+        assert_eq!(second_count, 2);
+        assert_eq!(
+            second_cursor as u64,
+            std::fs::metadata(&updates).unwrap().len()
+        );
+        assert!(second_cursor > first_cursor.0);
+
+        let records = store::load_records_by_row(&conn, row, store::BlobMode::Full)
+            .expect("load acp records");
+        assert_eq!(records.len(), 2);
+        let texts: String = records
+            .iter()
+            .flat_map(|record| record.parts.iter())
+            .map(|part| part.text().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(texts.contains("first"));
+        assert!(texts.contains("reply"));
+        assert!(texts.contains("second"));
+        assert!(texts.contains("reply2"));
+        let full =
+            crate::agents::profile::parse(AgentProvider::Acp, &updates).expect("full acp decode");
+        assert_eq!(
+            crate::record::WorkRecord::chat_turns(AgentProvider::Acp, &full).len(),
+            2
+        );
+
+        match previous {
+            Some(value) => std::env::set_var("SIVTR_HOME", value),
+            None => std::env::remove_var("SIVTR_HOME"),
+        }
     }
 }

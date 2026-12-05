@@ -13,7 +13,10 @@ const PROVIDER_NAME: &str = "Claude";
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClaudeProvider;
 
-pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Result<SessionListing> {
+pub(crate) fn list_transcripts(
+    _provider: AgentProvider,
+    cwd: Option<&Path>,
+) -> Result<SessionListing> {
     list_recent_jsonl_sessions_outcome(
         PROVIDER_NAME,
         &claude_home().join("projects"),
@@ -22,7 +25,7 @@ pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Resu
     )
 }
 
-pub(crate) fn parse_file(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
     parse_jsonl_session(path, PROVIDER_NAME, apply_event)
 }
 
@@ -361,7 +364,7 @@ fn tool_child_body(inner: &str, tool_kind: EmbeddedToolKind) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{list_outcome, parse_file};
+    use super::{list_transcripts, parse_transcript};
     use crate::agents::{select_blocks, AgentBlockKind, AgentProvider, AgentSelection};
     use std::env;
 
@@ -406,7 +409,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_file(AgentProvider::Claude, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Claude, &path).unwrap();
 
         assert_eq!(session.id.as_deref(), Some("abc"));
         assert_eq!(session.cwd.as_deref(), Some("C:\\repo"));
@@ -431,7 +434,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_file(AgentProvider::Claude, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Claude, &path).unwrap();
 
         assert_eq!(session.blocks.len(), 2);
         assert_eq!(session.blocks[0].text.trim(), "hello");
@@ -453,7 +456,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_file(AgentProvider::Claude, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Claude, &path).unwrap();
 
         assert_eq!(session.id.as_deref(), Some("abc"));
         assert_eq!(session.cwd.as_deref(), Some("C:\\repo"));
@@ -475,7 +478,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_file(AgentProvider::Claude, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Claude, &path).unwrap();
 
         assert_eq!(session.blocks.len(), 2);
         assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
@@ -495,7 +498,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_file(AgentProvider::Claude, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Claude, &path).unwrap();
 
         assert_eq!(session.blocks.len(), 5);
         assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
@@ -522,7 +525,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_file(AgentProvider::Claude, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Claude, &path).unwrap();
 
         assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
         assert_eq!(session.blocks[1].kind, AgentBlockKind::Assistant);
@@ -548,7 +551,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_file(AgentProvider::Claude, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Claude, &path).unwrap();
 
         assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
         assert_eq!(session.blocks[1].kind, AgentBlockKind::ToolOutput);
@@ -571,7 +574,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_file(AgentProvider::Claude, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Claude, &path).unwrap();
 
         assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
         assert_eq!(session.blocks[1].kind, AgentBlockKind::ToolCall);
@@ -592,7 +595,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_file(AgentProvider::Claude, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Claude, &path).unwrap();
 
         assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
         assert_eq!(session.blocks[1].kind, AgentBlockKind::Assistant);
@@ -619,7 +622,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_file(AgentProvider::Claude, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Claude, &path).unwrap();
 
         assert_eq!(session.blocks.len(), 2);
         assert_eq!(session.blocks[0].text, "real task");
@@ -643,7 +646,7 @@ mod tests {
         )
         .expect("write test session log");
 
-        let session = parse_file(AgentProvider::Claude, &path).expect("parse test session");
+        let session = parse_transcript(AgentProvider::Claude, &path).expect("parse test session");
 
         assert_eq!(session.blocks.len(), 2);
         assert_eq!(session.blocks[0].text, "real follow-up");
@@ -663,7 +666,7 @@ mod tests {
 "#,
         )
         .unwrap();
-        let session = parse_file(AgentProvider::Claude, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Claude, &path).unwrap();
 
         let blocks = select_blocks(&session, AgentSelection::LastTurn);
 
@@ -702,7 +705,7 @@ mod tests {
         )
         .unwrap();
 
-        let sessions = list_outcome(AgentProvider::Claude, None).unwrap().0;
+        let sessions = list_transcripts(AgentProvider::Claude, None).unwrap().0;
 
         match original_claude_home {
             Some(value) => env::set_var("CLAUDE_CONFIG_DIR", value),
@@ -730,7 +733,7 @@ mod tests {
         )
         .unwrap();
 
-        let error = parse_file(AgentProvider::Claude, &path).unwrap_err();
+        let error = parse_transcript(AgentProvider::Claude, &path).unwrap_err();
         let message = format!("{error:#}");
 
         assert!(message.contains("Failed to parse Claude session line 2 as JSON"));

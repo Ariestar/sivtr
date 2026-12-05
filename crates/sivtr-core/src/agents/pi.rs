@@ -13,11 +13,14 @@ const PROVIDER_NAME: &str = "Pi";
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PiProvider;
 
-pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Result<SessionListing> {
+pub(crate) fn list_transcripts(
+    _provider: AgentProvider,
+    cwd: Option<&Path>,
+) -> Result<SessionListing> {
     list_recent_jsonl_sessions_outcome(PROVIDER_NAME, &pi_sessions_dir(), cwd, parse_session_meta)
 }
 
-pub(crate) fn parse_file(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
     parse_jsonl_session(path, PROVIDER_NAME, apply_event)
 }
 
@@ -201,7 +204,7 @@ fn push_text_items(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_file;
+    use super::parse_transcript;
     use crate::agents::{AgentBlockKind, AgentProvider};
 
     #[test]
@@ -220,7 +223,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_file(AgentProvider::Pi, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Pi, &path).unwrap();
 
         assert_eq!(session.id.as_deref(), Some("pi-session"));
         assert_eq!(session.cwd.as_deref(), Some("D:\\sivtr"));

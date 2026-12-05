@@ -52,7 +52,10 @@ const META_MAX_LINES: usize = 200;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CmdcProvider;
 
-pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Result<SessionListing> {
+pub(crate) fn list_transcripts(
+    _provider: AgentProvider,
+    cwd: Option<&Path>,
+) -> Result<SessionListing> {
     list_sessions_matching_outcome(
         PROVIDER_NAME,
         &projects_root(),
@@ -63,8 +66,8 @@ pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Resu
     )
 }
 
-pub(crate) fn parse_file(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
-    parse_transcript(path)
+pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+    parse_transcript_inner(path)
 }
 
 /// Command Code home: `$COMMANDCODE_HOME`, else `~/.commandcode`.
@@ -222,7 +225,7 @@ fn parse_session_meta(path: &Path) -> Result<AgentSessionMeta> {
 }
 
 /// Full parse of one transcript into blocks.
-fn parse_transcript(path: &Path) -> Result<AgentSession> {
+fn parse_transcript_inner(path: &Path) -> Result<AgentSession> {
     let mut head = Head::default();
     let mut tool_names: HashMap<String, String> = HashMap::new();
     let mut first_user = None;
@@ -392,7 +395,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = write_transcript(dir.path(), "C:\\repo");
 
-        let session = parse_file(AgentProvider::CommandCode, &path).unwrap();
+        let session = parse_transcript(AgentProvider::CommandCode, &path).unwrap();
 
         assert_eq!(session.id.as_deref(), Some(SESSION_ID));
         assert_eq!(session.cwd.as_deref(), Some("C:\\repo"));
@@ -447,7 +450,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            parse_file(AgentProvider::CommandCode, &path)
+            parse_transcript(AgentProvider::CommandCode, &path)
                 .unwrap()
                 .title
                 .as_deref(),
@@ -466,7 +469,7 @@ mod tests {
         let path = write_transcript(dir.path(), "C:\\repo");
 
         assert_eq!(
-            parse_file(AgentProvider::CommandCode, &path)
+            parse_transcript(AgentProvider::CommandCode, &path)
                 .unwrap()
                 .title
                 .as_deref(),
@@ -488,7 +491,7 @@ mod tests {
 
         for path in [&foreign, &empty] {
             for error in [
-                parse_file(AgentProvider::CommandCode, path).unwrap_err(),
+                parse_transcript(AgentProvider::CommandCode, path).unwrap_err(),
                 parse_session_meta(path).unwrap_err(),
             ] {
                 assert!(format!("{error:#}").contains("missing session header"));
@@ -516,7 +519,7 @@ mod tests {
         .unwrap();
 
         for error in [
-            parse_file(AgentProvider::CommandCode, &path).unwrap_err(),
+            parse_transcript(AgentProvider::CommandCode, &path).unwrap_err(),
             parse_session_meta(&path).unwrap_err(),
         ] {
             assert!(format!("{error:#}").contains("missing session header"));
@@ -541,7 +544,9 @@ mod tests {
             .unwrap();
             fs::write(project.join("config.json"), r#"{"tasteOnboarding":{}}"#).unwrap();
             fs::write(project.join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
-            list_outcome(AgentProvider::CommandCode, None).unwrap().0
+            list_transcripts(AgentProvider::CommandCode, None)
+                .unwrap()
+                .0
         });
 
         assert_eq!(listed.len(), 1);
@@ -566,7 +571,7 @@ mod tests {
             let projects = dir.path().join("projects");
             write_transcript(&projects.join("repo"), &repo.to_string_lossy());
             write_transcript(&projects.join("elsewhere"), &elsewhere.to_string_lossy());
-            list_outcome(AgentProvider::CommandCode, Some(&repo))
+            list_transcripts(AgentProvider::CommandCode, Some(&repo))
                 .unwrap()
                 .0
         });
@@ -613,7 +618,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = write_transcript(dir.path(), "C:\\repo");
 
-        let session = parse_file(AgentProvider::CommandCode, &path).unwrap();
+        let session = parse_transcript(AgentProvider::CommandCode, &path).unwrap();
         let records = crate::record::WorkRecord::chat_turns(AgentProvider::CommandCode, &session);
         assert!(!records.is_empty());
         assert_eq!(records[0].work_ref.to_string(), "cmdc/7f3c1a2e/1");

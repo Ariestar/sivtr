@@ -64,6 +64,51 @@ pub fn upsert_session(conn: &Connection, up: &SessionUpsert) -> Result<bool> {
     Ok(upsert_session_versioned(conn, up)?.0)
 }
 
+/// Last consumed source position for one session. The decoder version guards
+/// against a format change reusing a stale offset.
+pub fn get_session_cursor(
+    conn: &Connection,
+    provider: &str,
+    session_id: &str,
+) -> Result<Option<(i64, i64)>> {
+    let row = conn
+        .query_row(
+            "SELECT cursor, decoder_version FROM session_cursors
+             WHERE provider = ?1 AND session_id = ?2",
+            params![provider, session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(row)
+}
+
+pub fn set_session_cursor(
+    conn: &Connection,
+    provider: &str,
+    session_id: &str,
+    cursor: i64,
+    decoder_version: i64,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO session_cursors (provider, session_id, cursor, decoder_version, updated_at)
+         VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+         ON CONFLICT(provider, session_id) DO UPDATE SET
+           cursor = excluded.cursor,
+           decoder_version = excluded.decoder_version,
+           updated_at = excluded.updated_at",
+        params![provider, session_id, cursor, decoder_version],
+    )?;
+    Ok(())
+}
+
+pub fn delete_session_cursor(conn: &Connection, provider: &str, session_id: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM session_cursors WHERE provider = ?1 AND session_id = ?2",
+        params![provider, session_id],
+    )?;
+    Ok(())
+}
+
 /// Upsert one session and return the committed row identity. Cloud restore
 /// uses the returned revision for its hash cache instead of reading the row
 /// again after another connection could have replaced it.

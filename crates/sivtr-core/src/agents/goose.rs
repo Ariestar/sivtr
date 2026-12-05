@@ -61,7 +61,10 @@ pub(crate) fn find_session_by_id(id: &str) -> Result<Option<PathBuf>> {
     Ok(prefix_match.map(|id| goose_session_path(&id)))
 }
 
-pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Result<SessionListing> {
+pub(crate) fn list_transcripts(
+    _provider: AgentProvider,
+    cwd: Option<&Path>,
+) -> Result<SessionListing> {
     let db_path = goose_db_path();
     if !db_path.exists() {
         return Ok((Vec::new(), Vec::new()));
@@ -97,7 +100,7 @@ pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Resu
     Ok((filter_sessions_by_workspace(sessions, cwd), Vec::new()))
 }
 
-pub(crate) fn parse_file(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
     let session_id = session_id_from_path(path).with_context(|| {
         format!(
             "Goose session path `{}` does not contain a session id",
@@ -385,7 +388,7 @@ mod tests {
         let _guard = crate::test_env_lock();
         std::env::set_var("GOOSE_PATH_ROOT", dir.path());
         let path = goose_session_path("s1");
-        let session = parse_file(AgentProvider::Goose, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Goose, &path).unwrap();
 
         assert_eq!(session.id.as_deref(), Some("s1"));
         assert_eq!(session.cwd.as_deref(), Some("D:\\repo"));
@@ -416,7 +419,7 @@ mod tests {
         let _guard = crate::test_env_lock();
         std::env::set_var("GOOSE_PATH_ROOT", dir.path());
 
-        let sessions = list_outcome(AgentProvider::Goose, None).unwrap().0;
+        let sessions = list_transcripts(AgentProvider::Goose, None).unwrap().0;
 
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id.as_deref(), Some("s1"));

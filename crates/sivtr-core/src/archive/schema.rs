@@ -168,6 +168,17 @@ CREATE TABLE IF NOT EXISTS archive_meta (
     value TEXT NOT NULL
 );
 
+-- Append-only decoders persist how far they have consumed a source. The
+-- decoder version invalidates the offset when a format parser changes.
+CREATE TABLE IF NOT EXISTS session_cursors (
+    provider        TEXT NOT NULL,
+    session_id      TEXT NOT NULL,
+    cursor          INTEGER NOT NULL DEFAULT 0,
+    decoder_version INTEGER NOT NULL DEFAULT 1,
+    updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    PRIMARY KEY (provider, session_id)
+);
+
 -- One row per archived source file. `provider` is the query namespace
 -- (`terminal`, `codex`, ...); `session_id` is the stable identity used by
 -- upserts; `source_path` anchors the stat-stamp freshness check.

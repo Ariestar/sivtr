@@ -25,7 +25,10 @@ const SUMMARY_FILE: &str = "summary.json";
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GrokProvider;
 
-pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Result<SessionListing> {
+pub(crate) fn list_transcripts(
+    _provider: AgentProvider,
+    cwd: Option<&Path>,
+) -> Result<SessionListing> {
     list_sessions_matching_outcome(
         PROVIDER_NAME,
         &grok_sessions_dir(),
@@ -36,7 +39,7 @@ pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Resu
     )
 }
 
-pub(crate) fn parse_file(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
     let session_dir = resolve_session_dir(path)?;
     let mut session = parse_updates_session(&session_dir)?;
     // Prefer summary.json for stable id/cwd/title; keep path as the session directory.
@@ -197,308 +200,15 @@ fn apply_summary_meta(session: &mut AgentSession, session_dir: &Path) -> Result<
 /// are ignored.
 fn parse_updates_session(session_dir: &Path) -> Result<AgentSession> {
     let updates = session_dir.join(UPDATES_FILE);
-    let mut session = AgentSession {
-        path: session_dir.to_path_buf(),
-        id: None,
-        cwd: None,
-        title: None,
-        blocks: Vec::new(),
-    };
-    let mut parser = UpdatesParser::default();
-    for line in fs::read_to_string(&updates)
-        .with_context(|| format!("Failed to read Grok updates {}", updates.display()))?
-        .lines()
-    {
-        if line.trim().is_empty() {
-            continue;
-        }
+    let text = fs::read_to_string(&updates)
+        .with_context(|| format!("Failed to read Grok updates {}", updates.display()))?;
+    let mut decoder = crate::agents::acp::AcpDecoder::new(session_dir.to_path_buf());
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
         let value: Value = serde_json::from_str(line)
             .with_context(|| format!("Failed to parse Grok updates {}", updates.display()))?;
-        parser.apply(&mut session, &value);
+        decoder.apply(&value);
     }
-    parser.flush(&mut session);
-    Ok(session)
-}
-
-/// Assembler for the ACP stream: pending text segments (in stream order, so
-/// interleaved thinking/message stays ordered) plus the toolCallId → tool
-/// name map used to label results.
-#[derive(Default)]
-struct UpdatesParser {
-    segments: Vec<(AgentBlockKind, String, Option<String>)>,
-    tool_names: HashMap<String, String>,
-    timestamp: Option<String>,
-}
-
-impl UpdatesParser {
-    fn apply(&mut self, session: &mut AgentSession, value: &Value) {
-        let Some(update) = value.get("params").and_then(|params| params.get("update")) else {
-            return;
-        };
-        self.timestamp = event_timestamp(value);
-        match update.get("sessionUpdate").and_then(Value::as_str) {
-            Some("user_message_chunk") => {
-                self.flush(session);
-                self.append(AgentBlockKind::User, update);
-            }
-            Some("agent_message_chunk") => {
-                self.flush_user(session);
-                self.append(AgentBlockKind::Assistant, update);
-            }
-            Some("agent_thought_chunk") => {
-                self.flush_user(session);
-                self.append(AgentBlockKind::Thinking, update);
-            }
-            Some("tool_call") => {
-                self.flush(session);
-                self.apply_tool_call(session, update);
-            }
-            Some("tool_call_update") => self.apply_tool_update(session, update),
-            Some("turn_completed") => self.flush(session),
-            _ => {}
-        }
-    }
-
-    fn append(&mut self, kind: AgentBlockKind, update: &Value) {
-        let text = chunk_text(update);
-        let text = text.trim();
-        if text.is_empty() {
-            return;
-        }
-        match self.segments.last_mut() {
-            Some((last_kind, last_text, _)) if *last_kind == kind => {
-                last_text.push('\n');
-                last_text.push_str(text);
-            }
-            _ => self
-                .segments
-                .push((kind, text.to_string(), self.timestamp.clone())),
-        }
-    }
-
-    /// Flush the pending user segment at the start of the assistant turn.
-    fn flush_user(&mut self, session: &mut AgentSession) {
-        if self
-            .segments
-            .first()
-            .is_some_and(|(kind, _, _)| *kind == AgentBlockKind::User)
-        {
-            self.flush(session);
-        }
-    }
-
-    /// Emit all pending text segments as blocks, in stream order.
-    fn flush(&mut self, session: &mut AgentSession) {
-        for (kind, text, timestamp) in self.segments.drain(..) {
-            push_block(session, kind, timestamp, None, text);
-        }
-    }
-
-    fn apply_tool_call(&mut self, session: &mut AgentSession, update: &Value) {
-        let tool_call_id = update.get("toolCallId").and_then(Value::as_str);
-        let name = update
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| {
-                update
-                    .get("_meta")
-                    .and_then(|meta| meta.get("x.ai/tool"))
-                    .and_then(|tool| tool.get("name"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| "tool".to_string());
-        if let Some(id) = tool_call_id {
-            self.tool_names.insert(id.to_string(), name.clone());
-        }
-        let arguments = update
-            .get("rawInput")
-            .map(pretty_json_value)
-            .unwrap_or_else(|| pretty_json_value(update));
-        push_tool_block(
-            session,
-            AgentBlockKind::ToolCall,
-            self.timestamp.clone(),
-            tool_call_id.map(str::to_string),
-            Some(name),
-            arguments,
-            None,
-        );
-    }
-
-    fn apply_tool_update(&mut self, session: &mut AgentSession, update: &Value) {
-        if !matches!(
-            update.get("status").and_then(Value::as_str),
-            Some("completed" | "failed")
-        ) {
-            return;
-        }
-        let text = tool_result_text(update);
-        if text.trim().is_empty() {
-            return;
-        }
-        // The provider owns its output shapes: read results number every
-        // line (`775→ …`) and grep output rides in a `<workspace_result …>`
-        // envelope — both are stripped here so blocks carry clean text, with
-        // the read start line kept as explicit metadata.
-        let raw_type = update
-            .get("rawOutput")
-            .and_then(|raw| raw.get("type"))
-            .and_then(Value::as_str);
-        let (text, start_line) = match raw_type {
-            Some("ReadFile") => match strip_read_gutter(&text) {
-                Some((start, clean)) => (clean, Some(start)),
-                None => (text, None),
-            },
-            Some("GrepSearch") => (strip_workspace_envelope(&text), None),
-            _ => (text, None),
-        };
-        let tool_call_id = update.get("toolCallId").and_then(Value::as_str);
-        let name = tool_call_id.and_then(|id| self.tool_names.get(id)).cloned();
-        push_tool_block(
-            session,
-            AgentBlockKind::ToolOutput,
-            self.timestamp.clone(),
-            tool_call_id.map(str::to_string),
-            name,
-            text,
-            start_line,
-        );
-    }
-}
-
-/// Text of a message/thought chunk: `content.text` (or array of text items).
-fn chunk_text(update: &Value) -> String {
-    match update.get("content").unwrap_or(&Value::Null) {
-        Value::String(text) => text.clone(),
-        Value::Array(items) => items
-            .iter()
-            .filter_map(|item| item.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        other => other
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-    }
-}
-
-/// Text of a tool result: the raw output body per the tool's own shape
-/// (`rawOutput.type` dispatches to the field grok build wrote), byte arrays
-/// decoded as UTF-8, unknown shapes kept verbatim so the transcript is
-/// preserved. `content[].content.text` only backs up events without a
-/// `rawOutput` — on real events it carries the human description, not the
-/// result payload.
-fn tool_result_text(update: &Value) -> String {
-    if let Some(text) = update
-        .get("rawOutput")
-        .map(tool_raw_output_text)
-        .filter(|text| !text.trim().is_empty())
-    {
-        return text;
-    }
-    if let Some(items) = update.get("content").and_then(Value::as_array) {
-        return items
-            .iter()
-            .filter_map(|item| {
-                item.get("content")
-                    .and_then(|content| content.get("text"))
-                    .and_then(Value::as_str)
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
-    String::new()
-}
-
-/// Result body of a raw output event, per its declared `type`: known shapes
-/// are extracted from the field grok build writes them to, unknown shapes
-/// keep the whole event pretty-printed — no recursive guessing.
-fn tool_raw_output_text(raw: &Value) -> String {
-    let body = match raw.get("type").and_then(Value::as_str) {
-        Some("GrepSearch") => raw.get("stdout"),
-        Some("Bash") => raw.get("output"),
-        Some("ReadFile") => raw.get("FileContent").and_then(|v| v.get("content")),
-        Some("ListDir") => raw.get("Content").and_then(|v| v.get("content")),
-        Some("TaskOutput") => raw.get("Result").and_then(|v| v.get("output")),
-        _ => None,
-    };
-    if let Some(body) = body {
-        return match body {
-            Value::String(text) => text.trim().to_string(),
-            Value::Array(bytes) => String::from_utf8_lossy(
-                &bytes
-                    .iter()
-                    .filter_map(Value::as_u64)
-                    .map(|byte| byte as u8)
-                    .collect::<Vec<_>>(),
-            )
-            .trim()
-            .to_string(),
-            other => serde_json::to_string_pretty(other).unwrap_or_default(),
-        };
-    }
-    serde_json::to_string_pretty(raw).unwrap_or_default()
-}
-
-/// grok numbers read results every ten lines (`775→` on lines 1, 10, 20 …),
-/// not per line. When the *first* line carries the `N→` gutter, strip the
-/// gutter and keep its number as the start line; unmarked lines pass through
-/// untouched, so the body is exactly the file content.
-fn strip_read_gutter(text: &str) -> Option<(u64, String)> {
-    let mut lines = text.lines();
-    let first = lines.next()?;
-    let (num, rest) = first.split_once('→')?;
-    let start = num.trim().parse::<u64>().ok()?;
-    let mut out = vec![strip_gutter_space(rest)];
-    for line in lines {
-        match line.split_once('→') {
-            Some((num, rest)) if num.trim().parse::<u64>().is_ok() => {
-                out.push(strip_gutter_space(rest));
-            }
-            _ => out.push(line.to_string()),
-        }
-    }
-    Some((start, out.join("\n")))
-}
-
-/// One optional space after the arrow keeps the code's own indentation.
-fn strip_gutter_space(rest: &str) -> String {
-    rest.strip_prefix(' ').unwrap_or(rest).to_string()
-}
-
-/// grok wraps grep output in `<workspace_result …>` — tool plumbing, not a
-/// match. The provider owns its shape, so it drops out before the generic
-/// grep structure reaches the display layer.
-fn strip_workspace_envelope(text: &str) -> String {
-    text.lines()
-        .filter(|line| !line.trim_start().starts_with("<workspace_result"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Event time from the ACP envelope: precise `agentTimestampMs` when present,
-/// else the top-level unix-seconds `timestamp`.
-fn event_timestamp(value: &Value) -> Option<String> {
-    let millis = value
-        .get("params")
-        .and_then(|params| params.get("_meta"))
-        .and_then(|meta| meta.get("agentTimestampMs"))
-        .and_then(Value::as_i64)
-        .or_else(|| {
-            value
-                .get("timestamp")
-                .and_then(Value::as_i64)
-                .map(|secs| secs * 1000)
-        });
-    millis.map(rfc3339_from_millis)
-}
-
-fn rfc3339_from_millis(millis: i64) -> String {
-    let time = UNIX_EPOCH + Duration::from_millis(millis.max(0) as u64);
-    rfc3339_from_system_time(time)
+    Ok(decoder.finish())
 }
 
 fn parse_rfc3339(value: Option<&str>) -> Option<SystemTime> {
@@ -562,7 +272,7 @@ mod tests {
         .unwrap();
 
         let _guard = EnvGuard::set("GROK_HOME", home.path());
-        let session = parse_file(AgentProvider::Grok, &dir).unwrap();
+        let session = parse_transcript(AgentProvider::Grok, &dir).unwrap();
 
         assert_eq!(session.id.as_deref(), Some(session_id));
         assert_eq!(session.blocks.len(), 8);
@@ -610,7 +320,7 @@ mod tests {
         );
         let _guard = EnvGuard::set("GROK_HOME", home.path());
         let path = home.path().join("sessions").join("bucket").join(session_id);
-        let session = parse_file(AgentProvider::Grok, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Grok, &path).unwrap();
 
         // Read result: the `N→` gutter is stripped, the start line kept as
         // generic metadata for the display layer.
@@ -623,75 +333,6 @@ mod tests {
         assert!(!session.blocks[3].text.contains("<workspace_result"));
         assert!(session.blocks[3].text.contains("Found 1 matching lines"));
         assert!(session.blocks[3].text.contains("7:fn main()"));
-    }
-
-    #[test]
-    fn read_gutter_strips_when_only_every_tenth_line_is_marked() {
-        // Real grok shape: the `N→` gutter appears on the first line and
-        // every tenth line, plain lines in between pass through untouched.
-        assert_eq!(
-            strip_read_gutter("775→ line one\nplain line\n776→ line two"),
-            Some((775, "line one\nplain line\nline two".to_string()))
-        );
-        // A leading `1→` on an empty first line keeps the blank line.
-        assert_eq!(
-            strip_read_gutter("1→\n--\nname: help\n10→\n\n# Title"),
-            Some((1, "\n--\nname: help\n\n\n# Title".to_string()))
-        );
-        // No gutter at all: verbatim (None keeps the transcript).
-        assert_eq!(strip_read_gutter("plain text\nmore"), None);
-    }
-
-    #[test]
-    fn tool_raw_output_text_extracts_each_shape_verbatim() {
-        // GrepSearch: stdout is a UTF-8 byte array.
-        let grep = serde_json::json!({
-            "status": "completed",
-            "rawOutput": {
-                "type": "GrepSearch",
-                "stdout": [70, 111, 117, 110, 100, 32, 50, 32, 109, 97, 116, 99, 104, 101, 115],
-            },
-        });
-        assert_eq!(tool_result_text(&grep), "Found 2 matches");
-
-        // Bash: output byte array.
-        let bash = serde_json::json!({
-            "status": "completed",
-            "rawOutput": {
-                "type": "Bash",
-                "output": [111, 107, 10, 119, 97, 114, 110],
-            },
-        });
-        assert_eq!(tool_result_text(&bash), "ok\nwarn");
-
-        // ReadFile / ListDir: nested content strings.
-        let read = serde_json::json!({
-            "status": "completed",
-            "rawOutput": {
-                "type": "ReadFile",
-                "FileContent": {"content": "fn main() {}\n"},
-            },
-        });
-        assert_eq!(tool_result_text(&read), "fn main() {}");
-
-        // Unknown shape: the whole rawOutput survives, nothing is guessed.
-        let unknown = serde_json::json!({
-            "status": "completed",
-            "rawOutput": {
-                "type": "Todo",
-                "TodosUpdated": {"summary_for_prompt": "count 3"},
-            },
-        });
-        let text = tool_result_text(&unknown);
-        assert!(text.contains("summary_for_prompt"));
-        assert!(text.contains("count 3"));
-
-        // content text backs up events without rawOutput.
-        let described = serde_json::json!({
-            "status": "completed",
-            "content": [{"type": "content", "content": {"type": "text", "text": "fn main() {}"}}],
-        });
-        assert_eq!(tool_result_text(&described), "fn main() {}");
     }
 
     #[test]
@@ -720,7 +361,7 @@ mod tests {
         .unwrap();
 
         let _guard = EnvGuard::set("GROK_HOME", home.path());
-        let session = parse_file(AgentProvider::Grok, &dir).unwrap();
+        let session = parse_transcript(AgentProvider::Grok, &dir).unwrap();
         assert!(session.blocks.is_empty());
     }
 
@@ -746,7 +387,7 @@ mod tests {
         );
 
         let _guard = EnvGuard::set("GROK_HOME", home.path());
-        let listed = list_outcome(AgentProvider::Grok, Some(&repo))
+        let listed = list_transcripts(AgentProvider::Grok, Some(&repo))
             .expect("list")
             .0;
         let ids: Vec<_> = listed
@@ -770,7 +411,7 @@ mod tests {
         let _guard = EnvGuard::set("GROK_HOME", home.path());
         let session_dir = home.path().join("sessions/bucket/sess-same-len");
 
-        let first = list_outcome(AgentProvider::Grok, None).unwrap().0;
+        let first = list_transcripts(AgentProvider::Grok, None).unwrap().0;
         assert_eq!(first[0].title.as_deref(), Some("title-A"));
         let directory_stamp = crate::cache::file_stamp(&session_dir);
 
@@ -782,7 +423,7 @@ mod tests {
         .unwrap();
         assert_eq!(crate::cache::file_stamp(&session_dir), directory_stamp);
 
-        let second = list_outcome(AgentProvider::Grok, None).unwrap().0;
+        let second = list_transcripts(AgentProvider::Grok, None).unwrap().0;
         assert_eq!(second[0].title.as_deref(), Some("title-B"));
     }
 
