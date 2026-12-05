@@ -217,7 +217,7 @@ fn capture_once() -> Result<Vec<String>> {
     let Some(settings) = sivtr_core::cloud::load_settings()? else {
         return Ok(warnings);
     };
-    let backend = crate::commands::system::cloud::backend_for_settings(&settings)?;
+    let backend = sivtr_cloud::backend_for_settings(&settings)?;
     let key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
     let attached = crate::commands::system::cloud::load_attached_sessions()?;
     let conn = sivtr_core::archive::open()?;

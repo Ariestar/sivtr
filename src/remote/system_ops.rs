@@ -38,7 +38,7 @@ pub fn session_list(starred: bool) -> Result<Value> {
 pub fn session_offload(provider: &str, session_id: &str) -> Result<Value> {
     let settings =
         cloud::load_settings()?.context("cloud sync is not initialized; run `sivtr sync init`")?;
-    let backend = crate::commands::system::cloud::backend_for_settings(&settings)?;
+    let backend = sivtr_cloud::backend_for_settings(&settings)?;
     let key = cloud::load_library_key(&settings.key_file)?;
     let conn = sivtr_core::archive::open()?;
     if store::session_row_by_key(&conn, provider, session_id)?.is_none() {
@@ -54,7 +54,7 @@ pub fn session_offload(provider: &str, session_id: &str) -> Result<Value> {
 pub fn session_restore(provider: &str, session_id: &str) -> Result<Value> {
     let settings =
         cloud::load_settings()?.context("cloud sync is not initialized; run `sivtr sync init`")?;
-    let backend = crate::commands::system::cloud::backend_for_settings(&settings)?;
+    let backend = sivtr_cloud::backend_for_settings(&settings)?;
     let key = cloud::load_library_key(&settings.key_file)?;
     let conn = sivtr_core::archive::open()?;
     let report = cloud::sync_pull_session(&conn, backend.as_ref(), &key, provider, session_id)?;
