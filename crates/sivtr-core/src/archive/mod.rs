@@ -14,5 +14,6 @@ pub mod semantic;
 pub mod stats;
 pub mod store;
 pub mod sync;
+pub mod web;
 
 pub use schema::{db_path, open};

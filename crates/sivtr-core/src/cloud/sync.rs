@@ -1,0 +1,1122 @@
+//! Push, pull, verification, and garbage collection.
+
+use super::*;
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncPushReport {
+    pub generation: u64,
+    pub sessions_total: usize,
+    pub sessions_written: usize,
+    pub sessions_removed: usize,
+    pub chunks_uploaded: usize,
+    pub chunks_reused: usize,
+    pub bytes_uploaded: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GcReport {
+    pub generation: u64,
+    pub scanned: usize,
+    pub referenced: usize,
+    pub orphaned: usize,
+    pub deleted: usize,
+    pub retained: usize,
+    pub bytes_deleted: u64,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncPullReport {
+    pub generation: u64,
+    pub sessions_added: usize,
+    pub sessions_unchanged: usize,
+    pub records_added: usize,
+    pub conflicts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifyReport {
+    pub generation: u64,
+    pub sessions: usize,
+    pub chunks_checked: usize,
+    pub bytes_verified: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncStatus {
+    pub generation: u64,
+    pub created_at: String,
+    pub device_id: String,
+    pub local_sessions: usize,
+    pub remote_sessions: usize,
+    pub missing: Vec<String>,
+    pub changed: Vec<String>,
+    /// Plaintext bytes before dedupe across sessions.
+    pub logical_bytes: u64,
+    /// Unique chunk bytes the catalog references.
+    pub stored_bytes: u64,
+    pub unique_chunks: usize,
+}
+
+pub fn sync_push(
+    conn: &Connection,
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    device_id: &str,
+) -> Result<SyncPushReport> {
+    sync_push_excluding(conn, backend, key, device_id, &BTreeSet::new())
+}
+
+pub(crate) fn cache_cloud_hashes(conn: &Connection, updates: &[(store::SessionRow, String)]) {
+    if let Err(error) = store::store_cloud_hashes(conn, updates) {
+        crate::diagnostics::warn(format!("failed to cache cloud content hashes: {error:#}"));
+    }
+}
+
+pub(crate) struct SessionContent {
+    canonical: Vec<u8>,
+    usage_events: Vec<crate::usage::UsageEvent>,
+    content_hash: String,
+    preview: String,
+}
+
+pub(crate) struct SessionParts {
+    records: Vec<WorkRecord>,
+    canonical: Vec<u8>,
+    usage_events: Vec<crate::usage::UsageEvent>,
+    usage_json: Vec<u8>,
+}
+
+pub(crate) fn load_session_parts(
+    conn: &Connection,
+    row: &store::SessionRow,
+) -> Result<SessionParts> {
+    let records = store::load_records_by_key(conn, &row.provider, &row.session_id, BlobMode::Full)?
+        .with_context(|| {
+            format!(
+                "archived session {}/{} disappeared",
+                row.provider, row.session_id
+            )
+        })?;
+    let canonical = canonical_jsonl(&records)?;
+    let (usage_events, usage_json) = load_session_usage(conn, &row.provider, &row.session_id)?;
+    Ok(SessionParts {
+        records,
+        canonical,
+        usage_events,
+        usage_json,
+    })
+}
+
+pub(crate) fn load_session_content(
+    conn: &Connection,
+    row: &store::SessionRow,
+) -> Result<SessionContent> {
+    let parts = load_session_parts(conn, row)?;
+    let content_hash = session_hash(&parts.canonical, &parts.usage_json);
+    let preview = session_preview(&parts.records);
+    Ok(SessionContent {
+        canonical: parts.canonical,
+        usage_events: parts.usage_events,
+        content_hash,
+        preview,
+    })
+}
+
+pub(crate) fn session_hash_for_row(conn: &Connection, row: &store::SessionRow) -> Result<String> {
+    let parts = load_session_parts(conn, row)?;
+    Ok(session_hash(&parts.canonical, &parts.usage_json))
+}
+
+pub(crate) fn session_entry(
+    row: &store::SessionRow,
+    content_hash: String,
+    usage_events: Vec<crate::usage::UsageEvent>,
+    preview: String,
+    record_count: usize,
+    chunks: Vec<ChunkRef>,
+) -> Result<SessionEntry> {
+    Ok(SessionEntry {
+        provider: row.provider.clone(),
+        session_id: row.session_id.clone(),
+        source_path: row.source_path.clone(),
+        cwd: row.cwd.clone(),
+        workspace_key: row.workspace_key.clone(),
+        title: row.title.clone(),
+        project: row.project.clone(),
+        starred: row.starred,
+        started_at: row.started_at.clone(),
+        ended_at: row.ended_at.clone(),
+        content_hash,
+        usage_events,
+        record_count,
+        preview,
+        chunks,
+    })
+}
+
+pub(crate) fn session_metadata_equal(old: &SessionEntry, row: &store::SessionRow) -> bool {
+    old.source_path == row.source_path
+        && old.cwd == row.cwd
+        && old.workspace_key == row.workspace_key
+        && old.title == row.title
+        && old.project == row.project
+        && old.starred == row.starred
+        && old.started_at == row.started_at
+        && old.ended_at == row.ended_at
+        && usize::try_from(row.record_count).is_ok_and(|count| old.record_count == count)
+}
+
+pub(crate) fn mark_local_cloud_backed(conn: &Connection, sessions: &[SessionEntry]) -> Result<()> {
+    let remote: HashMap<(String, String), &str> = sessions
+        .iter()
+        .map(|entry| {
+            (
+                (entry.provider.clone(), entry.session_id.clone()),
+                entry.content_hash.as_str(),
+            )
+        })
+        .collect();
+    let cache = store::cloud_hash_map(conn)?;
+    let mut keys = Vec::new();
+    for row in store::list_session_rows(conn, None, None, None)? {
+        let Some(remote_hash) = remote.get(&(row.provider.clone(), row.session_id.clone())) else {
+            continue;
+        };
+        let local_hash = match store::cached_cloud_hash(&cache, &row) {
+            Some(hash) => hash.to_owned(),
+            None => session_hash_for_row(conn, &row)?,
+        };
+        if local_hash == *remote_hash {
+            keys.push((row.provider, row.session_id, row.content_revision));
+        }
+    }
+    store::mark_cloud_backed(conn, &keys)?;
+    Ok(())
+}
+
+pub(crate) fn reconcile_paths(
+    entries: &mut BTreeMap<(String, String), SessionEntry>,
+    local_keys: &HashSet<(String, String)>,
+    local_paths: &HashMap<(String, String), (String, String)>,
+) -> Vec<(String, String)> {
+    let stale = entries
+        .iter()
+        .filter_map(|(key, entry)| {
+            let path_key = (entry.provider.clone(), entry.source_path.clone());
+            let current = local_paths.get(&path_key)?;
+            (current != key && !local_keys.contains(key)).then(|| key.clone())
+        })
+        .collect::<Vec<_>>();
+    for key in &stale {
+        entries.remove(key);
+    }
+    stale
+}
+
+pub fn sync_push_excluding(
+    conn: &Connection,
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    device_id: &str,
+    excluded: &BTreeSet<(String, String)>,
+) -> Result<SyncPushReport> {
+    let _lock = acquire_cloud_lock(backend)?;
+    let previous = read_catalog(backend, key)?;
+    let mut sessions_by_key: BTreeMap<(String, String), SessionEntry> = previous
+        .sessions
+        .iter()
+        .cloned()
+        .map(|entry| ((entry.provider.clone(), entry.session_id.clone()), entry))
+        .collect();
+    let cache = store::cloud_hash_map(conn)?;
+    let rows = store::list_session_rows(conn, None, None, None)?;
+    let local_keys: HashSet<(String, String)> = rows
+        .iter()
+        .map(|row| (row.provider.clone(), row.session_id.clone()))
+        .collect();
+    let local_paths: HashMap<(String, String), (String, String)> = rows
+        .iter()
+        .filter(|row| !row.source_path.is_empty())
+        .filter(|row| !excluded.contains(&(row.provider.clone(), row.session_id.clone())))
+        .map(|row| {
+            (
+                (row.provider.clone(), row.source_path.clone()),
+                (row.provider.clone(), row.session_id.clone()),
+            )
+        })
+        .collect();
+    let mut removed_keys = HashSet::new();
+    for key in reconcile_paths(&mut sessions_by_key, &local_keys, &local_paths) {
+        removed_keys.insert(key);
+    }
+
+    let mut chunks_uploaded = 0usize;
+    let mut chunks_reused = 0usize;
+    let mut bytes_uploaded = 0u64;
+    let mut sessions_written = 0usize;
+    let mut cache_updates = Vec::new();
+
+    for row in rows {
+        let map_key = (row.provider.clone(), row.session_id.clone());
+        if excluded.contains(&map_key) {
+            continue;
+        }
+        let old = sessions_by_key.get(&map_key).cloned();
+        let cached = store::cached_cloud_hash(&cache, &row).map(str::to_owned);
+        let mut content = None;
+        let content_hash = match cached {
+            Some(hash) if old.as_ref().is_some_and(|old| old.content_hash == hash) => {
+                let old = old.as_ref().context("cached cloud session disappeared")?;
+                if session_metadata_equal(old, &row) {
+                    continue;
+                }
+                hash
+            }
+            _ => {
+                let loaded = load_session_content(conn, &row)?;
+                let hash = loaded.content_hash.clone();
+                cache_updates.push((row.clone(), hash.clone()));
+                content = Some(loaded);
+                hash
+            }
+        };
+
+        let content_matches_old = old
+            .as_ref()
+            .is_some_and(|old| old.content_hash == content_hash);
+        if content_matches_old
+            && session_metadata_equal(
+                old.as_ref().context("cached cloud session disappeared")?,
+                &row,
+            )
+        {
+            continue;
+        }
+
+        let (usage_events, preview, chunks) = if content_matches_old {
+            let old = old.as_ref().context("cached cloud session disappeared")?;
+            (
+                old.usage_events.clone(),
+                old.preview.clone(),
+                old.chunks.clone(),
+            )
+        } else {
+            let content = match content {
+                Some(content) => content,
+                None => load_session_content(conn, &row)?,
+            };
+            let chunks = upload_chunks(
+                backend,
+                &session_key(key, &row.provider, &row.session_id),
+                &row.session_id,
+                &content.canonical,
+                &mut chunks_uploaded,
+                &mut chunks_reused,
+                &mut bytes_uploaded,
+            )?;
+            (content.usage_events, content.preview, chunks)
+        };
+        sessions_written += 1;
+        sessions_by_key.insert(
+            map_key,
+            session_entry(
+                &row,
+                content_hash,
+                usage_events,
+                preview,
+                usize::try_from(row.record_count)
+                    .context("archived session record count is negative")?,
+                chunks,
+            )?,
+        );
+    }
+
+    cache_cloud_hashes(conn, &cache_updates);
+
+    if previous.generation > 0 && sessions_written == 0 && removed_keys.is_empty() {
+        mark_local_cloud_backed(conn, &previous.sessions)?;
+        return Ok(SyncPushReport {
+            generation: previous.generation,
+            sessions_total: previous.sessions.len(),
+            sessions_written: 0,
+            sessions_removed: 0,
+            chunks_uploaded: 0,
+            chunks_reused: 0,
+            bytes_uploaded: 0,
+        });
+    }
+
+    let current = read_catalog(backend, key)?;
+    let (sessions, generation) = if current.generation == previous.generation {
+        (
+            sessions_by_key.into_values().collect(),
+            current.generation.saturating_add(1),
+        )
+    } else {
+        let mut merged: BTreeMap<(String, String), SessionEntry> = current
+            .sessions
+            .into_iter()
+            .map(|entry| ((entry.provider.clone(), entry.session_id.clone()), entry))
+            .collect();
+        for key in reconcile_paths(&mut merged, &local_keys, &local_paths) {
+            removed_keys.insert(key);
+        }
+        for (key, entry) in sessions_by_key {
+            if !removed_keys.contains(&key) {
+                merged.insert(key, entry);
+            }
+        }
+        (
+            merged.into_values().collect(),
+            current.generation.saturating_add(1),
+        )
+    };
+    let manifest = Catalog {
+        schema_version: SCHEMA_VERSION,
+        device_id: device_id.to_string(),
+        generation,
+        created_at: now_rfc3339(),
+        sessions,
+    };
+    let plaintext =
+        compress(&serde_json::to_vec(&manifest).context("Failed to serialize cloud catalog")?)?;
+    let envelope = encrypt(&plaintext, key, &manifest_aad())?;
+    backend.put(CATALOG_KEY, &envelope)?;
+    mark_local_cloud_backed(conn, &manifest.sessions).with_context(|| {
+        "catalog publication succeeded but the local cloud-backed marker update failed"
+    })?;
+
+    Ok(SyncPushReport {
+        generation,
+        sessions_total: manifest.sessions.len(),
+        sessions_written,
+        sessions_removed: removed_keys.len(),
+        chunks_uploaded,
+        chunks_reused,
+        bytes_uploaded,
+    })
+}
+
+pub fn sync_pull(
+    conn: &Connection,
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+) -> Result<SyncPullReport> {
+    sync_pull_scope(conn, backend, key, &CapabilityScope::All)
+}
+
+pub fn sync_pull_scope(
+    conn: &Connection,
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    scope: &CapabilityScope,
+) -> Result<SyncPullReport> {
+    let manifest = read_catalog(backend, key)?;
+    ensure!(
+        manifest.generation > 0,
+        "no cloud catalog exists at this remote"
+    );
+
+    let offloaded = store::offloaded_keys(conn, None)?;
+    let entries = sessions_in_scope(&manifest, scope)
+        .into_iter()
+        .filter(|entry| !offloaded.contains(&(entry.provider.clone(), entry.session_id.clone())))
+        .collect();
+    sync_pull_entries(conn, backend, key, manifest.generation, entries)
+}
+
+/// Restore exactly one offloaded session. The cloud catalog must contain the
+/// provider/session pair; the tombstone is cleared by the caller after this
+/// returns.
+pub fn sync_pull_session(
+    conn: &Connection,
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    provider: &str,
+    session_id: &str,
+) -> Result<SyncPullReport> {
+    let manifest = read_catalog(backend, key)?;
+    ensure!(
+        manifest.generation > 0,
+        "no cloud catalog exists at this remote"
+    );
+    let entries: Vec<SessionEntry> = manifest
+        .sessions
+        .iter()
+        .filter(|entry| entry.provider == provider && entry.session_id == session_id)
+        .cloned()
+        .collect();
+    ensure!(
+        !entries.is_empty(),
+        "session {provider}/{session_id} was not found in the cloud catalog"
+    );
+    sync_pull_entries(conn, backend, key, manifest.generation, entries)
+}
+
+/// Refuse to offload a session unless the remote catalog holds the same
+/// content and every referenced chunk is present.
+pub fn verify_remote_session(
+    conn: &Connection,
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    provider: &str,
+    session_id: &str,
+) -> Result<()> {
+    let manifest = read_catalog(backend, key)?;
+    let entry = manifest
+        .sessions
+        .iter()
+        .find(|entry| entry.provider == provider && entry.session_id == session_id)
+        .with_context(|| {
+            format!(
+                "session {provider}/{session_id} is not in the cloud catalog; run `sivtr sync now` first"
+            )
+        })?;
+    let row = store::session_row_by_key(conn, provider, session_id)?
+        .with_context(|| format!("session {provider}/{session_id} is not in the local archive"))?;
+    ensure!(
+        session_hash_for_row(conn, &row)? == entry.content_hash,
+        "session {provider}/{session_id} has local changes not uploaded; run `sivtr sync now` first"
+    );
+    let session_key = session_key(key, provider, session_id);
+    let scope_id = chunk_scope(&session_key, session_id);
+    for chunk in &entry.chunks {
+        let object_key = chunk_key(&chunk.hash, &scope_id)?;
+        ensure!(
+            backend.get(&object_key)?.is_some(),
+            "remote chunk {} for {provider}/{session_id} is missing; refusing to offload",
+            chunk.hash
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn sync_pull_entries(
+    conn: &Connection,
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    generation: u64,
+    entries: Vec<SessionEntry>,
+) -> Result<SyncPullReport> {
+    let mut added = 0usize;
+    let mut unchanged = 0usize;
+    let mut records_added = 0usize;
+    let mut conflicts = Vec::new();
+    let mut local_rows: HashMap<(String, String), store::SessionRow> =
+        store::list_session_rows(conn, None, None, None)?
+            .into_iter()
+            .map(|row| ((row.provider.clone(), row.session_id.clone()), row))
+            .collect();
+    let mut local_paths: HashMap<(String, String), (String, String)> = local_rows
+        .iter()
+        .filter(|(_, row)| !row.source_path.is_empty())
+        .map(|(key, row)| ((row.provider.clone(), row.source_path.clone()), key.clone()))
+        .collect();
+    let cache = store::cloud_hash_map(conn)?;
+    let mut cache_updates = Vec::new();
+    let mut backed = Vec::new();
+
+    for entry in &entries {
+        let map_key = (entry.provider.clone(), entry.session_id.clone());
+        if let Some(row) = local_rows.get(&map_key) {
+            let local_hash = match store::cached_cloud_hash(&cache, row) {
+                Some(hash) => hash.to_owned(),
+                None => {
+                    let hash = session_hash_for_row(conn, row)?;
+                    cache_updates.push((row.clone(), hash.clone()));
+                    hash
+                }
+            };
+            if local_hash == entry.content_hash {
+                unchanged += 1;
+                backed.push((
+                    entry.provider.clone(),
+                    entry.session_id.clone(),
+                    row.content_revision,
+                ));
+            } else {
+                conflicts.push(format!(
+                    "{}/{} differs locally",
+                    entry.provider, entry.session_id
+                ));
+            }
+            continue;
+        }
+
+        let path_key = (entry.provider.clone(), entry.source_path.clone());
+        if let Some(existing) = local_paths.get(&path_key) {
+            conflicts.push(format!(
+                "{}/{} source path is already archived as {}/{}",
+                entry.provider, entry.session_id, existing.0, existing.1
+            ));
+            continue;
+        }
+
+        let json = download_session(
+            backend,
+            &session_key(key, &entry.provider, &entry.session_id),
+            entry,
+        )?;
+        let records: Vec<WorkRecord> = parse_jsonl(&json, &entry.session_id)?;
+        ensure!(
+            records.len() == entry.record_count,
+            "cloud session {}/{} declares {} records but contains {}",
+            entry.provider,
+            entry.session_id,
+            entry.record_count,
+            records.len()
+        );
+        ensure!(
+            session_hash(&json, &serde_json::to_vec(&entry.usage_events)?) == entry.content_hash,
+            "cloud session {}/{} content hash mismatch",
+            entry.provider,
+            entry.session_id
+        );
+        let workspace_key = entry.workspace_key.clone();
+        let (_, row) = store::upsert_cloud_backed(
+            conn,
+            &SessionUpsert {
+                provider: &entry.provider,
+                session_id: &entry.session_id,
+                source_path: Path::new(&entry.source_path),
+                cwd: entry.cwd.as_deref(),
+                workspace_key: &workspace_key,
+                title: entry.title.as_deref(),
+                stamp: (0, 0, 0),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &entry.usage_events,
+            },
+        )
+        .with_context(|| {
+            format!(
+                "Failed to restore cloud session {}/{}",
+                entry.provider, entry.session_id
+            )
+        })?;
+        if entry.starred {
+            store::set_session_starred(conn, &entry.provider, &entry.session_id, true)?;
+        }
+        cache_updates.push((row.clone(), entry.content_hash.clone()));
+        local_rows.insert(map_key, row);
+        if !entry.source_path.is_empty() {
+            local_paths.insert(path_key, (entry.provider.clone(), entry.session_id.clone()));
+        }
+        added += 1;
+        records_added += records.len();
+    }
+    store::mark_cloud_backed(conn, &backed)?;
+    cache_cloud_hashes(conn, &cache_updates);
+
+    Ok(SyncPullReport {
+        generation,
+        sessions_added: added,
+        sessions_unchanged: unchanged,
+        records_added,
+        conflicts,
+    })
+}
+
+pub fn sync_pull_capability(
+    conn: &Connection,
+    backend: &dyn CloudBackend,
+    capability_id: &str,
+    payload: &CapabilityPayload,
+) -> Result<SyncPullReport> {
+    ensure!(
+        read_capability(backend, capability_id)?.is_some(),
+        "capability `{capability_id}` was revoked"
+    );
+    let mut added = 0usize;
+    let mut unchanged = 0usize;
+    let mut records_added = 0usize;
+    let mut conflicts = Vec::new();
+    let mut local_rows: HashMap<(String, String), store::SessionRow> =
+        store::list_session_rows(conn, None, None, None)?
+            .into_iter()
+            .map(|row| ((row.provider.clone(), row.session_id.clone()), row))
+            .collect();
+    let mut local_paths: HashMap<(String, String), (String, String)> = local_rows
+        .iter()
+        .filter(|(_, row)| !row.source_path.is_empty())
+        .map(|(key, row)| ((row.provider.clone(), row.source_path.clone()), key.clone()))
+        .collect();
+    let cache = store::cloud_hash_map(conn)?;
+    let mut cache_updates = Vec::new();
+    let mut backed = Vec::new();
+
+    for scoped in &payload.sessions {
+        let entry = &scoped.entry;
+        let map_key = (entry.provider.clone(), entry.session_id.clone());
+        if let Some(row) = local_rows.get(&map_key) {
+            let local_hash = match store::cached_cloud_hash(&cache, row) {
+                Some(hash) => hash.to_owned(),
+                None => {
+                    let hash = session_hash_for_row(conn, row)?;
+                    cache_updates.push((row.clone(), hash.clone()));
+                    hash
+                }
+            };
+            if local_hash == entry.content_hash {
+                unchanged += 1;
+                backed.push((
+                    entry.provider.clone(),
+                    entry.session_id.clone(),
+                    row.content_revision,
+                ));
+            } else {
+                conflicts.push(format!(
+                    "{}/{} differs locally",
+                    entry.provider, entry.session_id
+                ));
+            }
+            continue;
+        }
+
+        let path_key = (entry.provider.clone(), entry.source_path.clone());
+        if let Some(existing) = local_paths.get(&path_key) {
+            conflicts.push(format!(
+                "{}/{} source path is already archived as {}/{}",
+                entry.provider, entry.session_id, existing.0, existing.1
+            ));
+            continue;
+        }
+
+        let json = download_session(backend, &scoped.session_key, entry)?;
+        let records = parse_jsonl(&json, &entry.session_id)?;
+        ensure!(
+            records.len() == entry.record_count,
+            "cloud session {}/{} declares {} records but contains {}",
+            entry.provider,
+            entry.session_id,
+            entry.record_count,
+            records.len()
+        );
+        ensure!(
+            session_hash(&json, &serde_json::to_vec(&entry.usage_events)?) == entry.content_hash,
+            "cloud session {}/{} content hash mismatch",
+            entry.provider,
+            entry.session_id
+        );
+        let workspace_key = entry.workspace_key.clone();
+        let (_, row) = store::upsert_cloud_backed(
+            conn,
+            &SessionUpsert {
+                provider: &entry.provider,
+                session_id: &entry.session_id,
+                source_path: Path::new(&entry.source_path),
+                cwd: entry.cwd.as_deref(),
+                workspace_key: &workspace_key,
+                title: entry.title.as_deref(),
+                stamp: (0, 0, 0),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &entry.usage_events,
+            },
+        )
+        .with_context(|| {
+            format!(
+                "Failed to restore cloud session {}/{}",
+                entry.provider, entry.session_id
+            )
+        })?;
+        if entry.starred {
+            store::set_session_starred(conn, &entry.provider, &entry.session_id, true)?;
+        }
+        cache_updates.push((row.clone(), entry.content_hash.clone()));
+        local_rows.insert(map_key, row);
+        if !entry.source_path.is_empty() {
+            local_paths.insert(path_key, (entry.provider.clone(), entry.session_id.clone()));
+        }
+        added += 1;
+        records_added += records.len();
+    }
+    store::mark_cloud_backed(conn, &backed)?;
+    cache_cloud_hashes(conn, &cache_updates);
+
+    Ok(SyncPullReport {
+        generation: 0,
+        sessions_added: added,
+        sessions_unchanged: unchanged,
+        records_added,
+        conflicts,
+    })
+}
+
+pub fn reclaim_cache(
+    conn: &mut Connection,
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    scope: &CapabilityScope,
+) -> Result<usize> {
+    let catalog = read_catalog(backend, key)?;
+    ensure!(
+        catalog.generation > 0,
+        "remote catalog is missing; refusing to reclaim local history"
+    );
+    let keep: BTreeSet<(String, String)> = sessions_in_scope(&catalog, scope)
+        .into_iter()
+        .map(|entry| (entry.provider, entry.session_id))
+        .collect();
+    let manifest: HashMap<(String, String), &SessionEntry> = catalog
+        .sessions
+        .iter()
+        .map(|entry| ((entry.provider.clone(), entry.session_id.clone()), entry))
+        .collect();
+    let mut candidates = Vec::new();
+    for row in store::list_session_rows(conn, None, None, None)? {
+        let map_key = (row.provider.clone(), row.session_id.clone());
+        if keep.contains(&map_key) {
+            continue;
+        }
+        let Some(entry) = manifest.get(&map_key) else {
+            continue;
+        };
+        let session_key = session_key(key, &entry.provider, &entry.session_id);
+        let scope_id = chunk_scope(&session_key, &entry.session_id);
+        for chunk in &entry.chunks {
+            let object_key = chunk_key(&chunk.hash, &scope_id)?;
+            ensure!(
+                backend.get(&object_key)?.is_some(),
+                "remote chunk {} for {}/{} is missing; refusing to reclaim",
+                chunk.hash,
+                entry.provider,
+                entry.session_id
+            );
+        }
+        candidates.push(row);
+    }
+    let transaction = conn
+        .transaction()
+        .context("Failed to start cache reclaim transaction")?;
+    for row in &candidates {
+        transaction
+            .execute(
+                "INSERT OR REPLACE INTO offloaded_sessions
+                 (provider, session_id, source_path, title, size_bytes)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    row.provider,
+                    row.session_id,
+                    row.source_path,
+                    row.title,
+                    row.size,
+                ],
+            )
+            .context("Failed to record the reclaimed session tombstone")?;
+        store::remove_session_embeddings(&transaction, &row.provider, &row.session_id)?;
+        transaction
+            .execute("DELETE FROM records WHERE session_row = ?1", [row.row_id])
+            .context("Failed to remove cached records")?;
+        transaction
+            .execute("DELETE FROM sessions WHERE id = ?1", [row.row_id])
+            .context("Failed to remove cached session")?;
+    }
+    transaction
+        .commit()
+        .context("Failed to commit cache reclaim")?;
+    Ok(candidates.len())
+}
+
+pub fn verify_remote(backend: &dyn CloudBackend, key: &[u8; 32]) -> Result<VerifyReport> {
+    let manifest = read_catalog(backend, key)?;
+    let mut chunks_checked = 0usize;
+    let mut bytes_verified = 0u64;
+    for entry in &manifest.sessions {
+        let session_key = session_key(key, &entry.provider, &entry.session_id);
+        let scope = chunk_scope(&session_key, &entry.session_id);
+        let mut session_bytes = Vec::new();
+        for chunk in &entry.chunks {
+            let object_key = chunk_key(&chunk.hash, &scope)?;
+            let envelope = backend
+                .get(&object_key)?
+                .with_context(|| format!("cloud chunk {} is missing", chunk.hash))?;
+            let plaintext = decrypt(
+                &envelope,
+                &session_key,
+                &chunk_aad(&entry.session_id, &chunk.hash),
+            )
+            .with_context(|| format!("Failed to decrypt cloud chunk {}", chunk.hash))?;
+            let bytes = decompress(&plaintext)
+                .with_context(|| format!("Failed to decompress cloud chunk {}", chunk.hash))?;
+            ensure!(
+                sha256_hex(&bytes) == chunk.hash,
+                "cloud chunk {} hash mismatch",
+                chunk.hash
+            );
+            session_bytes.extend_from_slice(&bytes);
+            chunks_checked += 1;
+            bytes_verified += bytes.len() as u64;
+        }
+        ensure!(
+            session_hash(&session_bytes, &serde_json::to_vec(&entry.usage_events)?)
+                == entry.content_hash,
+            "cloud session {}/{} content hash mismatch",
+            entry.provider,
+            entry.session_id
+        );
+    }
+    Ok(VerifyReport {
+        generation: manifest.generation,
+        sessions: manifest.sessions.len(),
+        chunks_checked,
+        bytes_verified,
+    })
+}
+
+pub fn sync_status(
+    conn: &Connection,
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+) -> Result<SyncStatus> {
+    let manifest = read_catalog(backend, key)?;
+    let remote: HashMap<(&str, &str), &SessionEntry> = manifest
+        .sessions
+        .iter()
+        .map(|entry| ((entry.provider.as_str(), entry.session_id.as_str()), entry))
+        .collect();
+    let cache = store::cloud_hash_map(conn)?;
+    let mut missing = Vec::new();
+    let mut changed = Vec::new();
+    let mut local_sessions = 0usize;
+    let mut cache_updates = Vec::new();
+
+    for row in store::list_session_rows(conn, None, None, None)? {
+        local_sessions += 1;
+        let label = format!("{}/{}", row.provider, row.session_id);
+        let Some(entry) = remote.get(&(row.provider.as_str(), row.session_id.as_str())) else {
+            missing.push(label);
+            continue;
+        };
+        let content_hash = match store::cached_cloud_hash(&cache, &row) {
+            Some(hash) => hash.to_owned(),
+            None => {
+                let hash = session_hash_for_row(conn, &row)?;
+                cache_updates.push((row.clone(), hash.clone()));
+                hash
+            }
+        };
+        if content_hash != entry.content_hash {
+            changed.push(label);
+        }
+    }
+    cache_cloud_hashes(conn, &cache_updates);
+
+    let mut logical_bytes = 0u64;
+    let mut unique = HashMap::<(&str, &str, &str), u64>::new();
+    for entry in &manifest.sessions {
+        for chunk in &entry.chunks {
+            logical_bytes = logical_bytes.saturating_add(chunk.bytes);
+            unique.insert(
+                (
+                    entry.provider.as_str(),
+                    entry.session_id.as_str(),
+                    chunk.hash.as_str(),
+                ),
+                chunk.bytes,
+            );
+        }
+    }
+    let stored_bytes = unique.values().copied().sum();
+
+    Ok(SyncStatus {
+        generation: manifest.generation,
+        created_at: manifest.created_at,
+        device_id: manifest.device_id,
+        local_sessions,
+        remote_sessions: manifest.sessions.len(),
+        missing,
+        changed,
+        logical_bytes,
+        stored_bytes,
+        unique_chunks: unique.len(),
+    })
+}
+
+pub(crate) fn chunk_keys_for_entry(
+    entry: &SessionEntry,
+    session_key: &[u8; 32],
+) -> Result<Vec<String>> {
+    let scope = chunk_scope(session_key, &entry.session_id);
+    entry
+        .chunks
+        .iter()
+        .map(|chunk| chunk_key(&chunk.hash, &scope))
+        .collect()
+}
+
+pub fn garbage_collect(
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    grace: Duration,
+    dry_run: bool,
+) -> Result<GcReport> {
+    let _lock = acquire_cloud_lock(backend)?;
+    let catalog = read_catalog(backend, key)?;
+    ensure!(
+        catalog.generation > 0,
+        "remote catalog is missing; refusing to garbage collect"
+    );
+    let mut referenced = HashSet::new();
+    for capability in backend.list("caps/")? {
+        let id = capability
+            .key
+            .strip_prefix("caps/")
+            .and_then(|key| key.strip_suffix(".enc"))
+            .with_context(|| format!("invalid capability object `{}`", capability.key))?;
+        let pin = read_capability_pin(backend, key, id)?.with_context(|| {
+            format!("capability `{id}` has no pin; revoke or recreate it before gc")
+        })?;
+        referenced.extend(pin.object_keys);
+    }
+    for entry in &catalog.sessions {
+        let session_key = session_key(key, &entry.provider, &entry.session_id);
+        referenced.extend(chunk_keys_for_entry(entry, &session_key)?);
+    }
+
+    let now = SystemTime::now();
+    let mut report = GcReport {
+        generation: catalog.generation,
+        scanned: 0,
+        referenced: referenced.len(),
+        orphaned: 0,
+        deleted: 0,
+        retained: 0,
+        bytes_deleted: 0,
+        dry_run,
+    };
+    for object in backend.list("objects/")? {
+        report.scanned += 1;
+        if referenced.contains(&object.key) {
+            continue;
+        }
+        report.orphaned += 1;
+        let old_enough = match object.modified {
+            Some(modified) => now
+                .duration_since(modified)
+                .map(|age| age >= grace)
+                .unwrap_or(false),
+            None => grace.is_zero(),
+        };
+        if !old_enough {
+            report.retained += 1;
+            continue;
+        }
+        if !dry_run {
+            backend.delete(&object.key)?;
+        }
+        report.deleted += 1;
+        report.bytes_deleted += object.size;
+    }
+    Ok(report)
+}
+
+pub(crate) fn load_session_usage(
+    conn: &Connection,
+    provider: &str,
+    session_id: &str,
+) -> Result<(Vec<crate::usage::UsageEvent>, Vec<u8>)> {
+    let stored = store::load_usage_events(conn, Some(provider), Some(session_id), None, None)?;
+    let events = stored
+        .into_iter()
+        .map(|event| crate::usage::UsageEvent {
+            model: event.model,
+            input_tokens: event.input_tokens,
+            output_tokens: event.output_tokens,
+            cache_creation_tokens: event.cache_creation_tokens,
+            cache_read_tokens: event.cache_read_tokens,
+            occurred_at: event.occurred_at,
+            dedup_key: event.dedup_key,
+        })
+        .collect::<Vec<_>>();
+    let json = serde_json::to_vec(&events).context("Failed to serialize usage events")?;
+    Ok((events, json))
+}
+
+pub(crate) fn upload_chunks(
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    session_id: &str,
+    jsonl: &[u8],
+    uploaded: &mut usize,
+    reused: &mut usize,
+    bytes_uploaded: &mut u64,
+) -> Result<Vec<ChunkRef>> {
+    let scope = chunk_scope(key, session_id);
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .clamp(1, 4);
+    let pieces = split_chunks(jsonl);
+    let mut chunks = Vec::with_capacity(pieces.len());
+    for batch in pieces.chunks(workers) {
+        let prepared = std::thread::scope(|threads| {
+            let mut handles = Vec::with_capacity(batch.len());
+            let mut first_error = None;
+            for piece in batch {
+                let piece = *piece;
+                match std::thread::Builder::new()
+                    .spawn_scoped(threads, move || prepare_chunk(key, session_id, piece))
+                {
+                    Ok(handle) => handles.push(handle),
+                    Err(error) => {
+                        first_error = Some(anyhow::Error::from(error));
+                        break;
+                    }
+                }
+            }
+            let mut prepared = Vec::with_capacity(handles.len());
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(chunk)) => prepared.push(chunk),
+                    Ok(Err(error)) => {
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
+                    Err(_) => {
+                        if first_error.is_none() {
+                            first_error = Some(anyhow::anyhow!("cloud chunk worker panicked"));
+                        }
+                    }
+                }
+            }
+            first_error.map_or(Ok(prepared), Err)
+        })?;
+        for prepared in prepared {
+            let object_key = chunk_key(&prepared.hash, &scope)?;
+            if backend.put_if_absent(&object_key, &prepared.envelope)? {
+                *uploaded += 1;
+                *bytes_uploaded += prepared.envelope.len() as u64;
+            } else {
+                *reused += 1;
+            }
+            chunks.push(ChunkRef {
+                hash: prepared.hash,
+                bytes: prepared.bytes,
+            });
+        }
+    }
+    Ok(chunks)
+}
+
+pub(crate) fn download_session(
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    entry: &SessionEntry,
+) -> Result<Vec<u8>> {
+    let scope = chunk_scope(key, &entry.session_id);
+    let mut output = Vec::new();
+    for chunk in &entry.chunks {
+        let object_key = chunk_key(&chunk.hash, &scope)?;
+        let envelope = backend
+            .get(&object_key)?
+            .with_context(|| format!("cloud chunk {} is missing", chunk.hash))?;
+        let plaintext = decrypt(&envelope, key, &chunk_aad(&entry.session_id, &chunk.hash))?;
+        output.extend_from_slice(
+            &decompress(&plaintext)
+                .with_context(|| format!("Failed to decompress cloud chunk {}", chunk.hash))?,
+        );
+    }
+    Ok(output)
+}

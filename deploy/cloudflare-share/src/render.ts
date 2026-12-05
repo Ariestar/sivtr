@@ -9,6 +9,7 @@ import {
   conversationHtml,
   conversationScript,
 } from "../../../web/lib/conversation-view";
+import { shareTokenCss } from "../../../web/lib/design-tokens";
 
 export type SharedSession = {
   provider: string;
@@ -30,10 +31,21 @@ function escapeHtml(value: string): string {
     .replace(/"/g, "&quot;");
 }
 
+function recordIndex(record: DecodedRecord, fallback: number): number {
+  const match = record.work_ref?.match(/\/(\d+)$/);
+  // WorkRef indices are 1-based; the web view renders idx + 1.
+  return match ? Math.max(0, Number(match[1]) - 1) : fallback;
+}
+
 function renderSession(session: SharedSession): string {
-  const records = (session.records ?? []).map((record, index) =>
-    sessionRecordFromDecoded(session.provider, session.session_id, index, record),
-  );
+  // Older bundles were serialized with string ordering (10 before 2); sort by
+  // the numeric record index so existing links render in turn order.
+  const records = (session.records ?? [])
+    .map((record, position) => ({ record, idx: recordIndex(record, position) }))
+    .sort((left, right) => left.idx - right.idx)
+    .map(({ record, idx }) =>
+      sessionRecordFromDecoded(session.provider, session.session_id, idx, record),
+    );
   const title = session.title || records[0]?.title || session.session_id;
   const project = session.project || session.cwd || "";
   const recordWord = records.length === 1 ? "record" : "records";
@@ -56,10 +68,7 @@ function renderSession(session: SharedSession): string {
 </section>`;
 }
 
-const TOKEN_CSS = `
-:root{color-scheme:light;--paper:250 250 250;--card:255 255 255;--surface:244 244 245;--ink:10 10 10;--muted:115 115 115;--verified:63 63 70;--danger:185 28 28;--rule:229 229 229}
-@media (prefers-color-scheme:dark){:root{color-scheme:dark;--paper:0 0 0;--card:0 0 0;--surface:10 10 10;--ink:250 250 250;--muted:138 138 138;--verified:212 212 212;--danger:248 113 113;--rule:38 38 38}}
-`;
+const TOKEN_CSS = shareTokenCss();
 
 const SHELL_CSS = `
 *{box-sizing:border-box}

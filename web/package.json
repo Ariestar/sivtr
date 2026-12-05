@@ -3,9 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "predev": "bun scripts/sync-design-tokens.ts",
     "dev": "next dev --hostname 127.0.0.1 --port 4310",
+    "prebuild": "bun scripts/sync-design-tokens.ts",
     "build": "next build",
     "start": "next start --hostname 127.0.0.1 --port 4310",
+    "tokens:check": "bun scripts/sync-design-tokens.ts --check",
     "lint": "next lint"
   },
   "dependencies": {

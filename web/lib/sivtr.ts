@@ -244,6 +244,12 @@ export async function createCapability(scope: string, recipient: string, expires
   });
 }
 
+export async function createHostedShare(scope: string, expiresAt?: string) {
+  return daemonRequest<{ capability_id?: string; url?: string; expires_at?: string | null }>({
+    WebHostedShareCreate: { scope, id: null, expires_at: expiresAt ?? null },
+  });
+}
+
 export async function revokeCapability(id: string) {
   await daemonRequest({ WebCapabilityRevoke: { id, remote: null } });
 }

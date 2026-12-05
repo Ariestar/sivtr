@@ -61,10 +61,6 @@ fn config_path() -> PathBuf {
     home_dir().join("config.toml")
 }
 
-fn web_shares_path() -> PathBuf {
-    home_dir().join("web-shares.json")
-}
-
 fn caps_dir() -> PathBuf {
     home_dir().join("caps")
 }
@@ -253,16 +249,11 @@ pub fn credentials_delete(profile: &str) -> Result<Value> {
 }
 
 pub fn capabilities() -> Result<Value> {
-    let mut values: Vec<Value> = std::fs::read_to_string(web_shares_path())
-        .ok()
-        .and_then(|text| serde_json::from_str::<Vec<Value>>(&text).ok())
-        .unwrap_or_default();
-    for value in &mut values {
-        if let Some(object) = value.as_object_mut() {
-            object.insert("direction".into(), json!("outgoing"));
-            object.insert("status".into(), json!("active"));
-        }
-    }
+    let mut values: Vec<Value> = sivtr_core::share_registry::ShareStore::open()
+        .list()?
+        .iter()
+        .map(share_value)
+        .collect();
     if let Ok(entries) = std::fs::read_dir(caps_dir()) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -284,10 +275,33 @@ pub fn capabilities() -> Result<Value> {
                 "expiresAt": field("expires_at"),
                 "status": "active",
                 "direction": "incoming",
+                "mode": "device",
             }));
         }
     }
     Ok(Value::Array(values))
+}
+
+fn share_value(record: &sivtr_core::share_registry::ShareRecord) -> Value {
+    let recipient = record.recipient.clone().unwrap_or_else(|| {
+        if record.kind == sivtr_core::share_registry::ShareKind::Hosted {
+            "web link".to_string()
+        } else {
+            "—".to_string()
+        }
+    });
+    json!({
+        "id": record.id,
+        "scope": record.scope.clone().unwrap_or_else(|| "—".to_string()),
+        "recipient": recipient,
+        "permission": "read",
+        "createdAt": if record.created_at.is_empty() { "—" } else { record.created_at.as_str() },
+        "expiresAt": record.expires_at,
+        "status": record.status(),
+        "direction": "outgoing",
+        "mode": record.kind.as_str(),
+        "url": record.url,
+    })
 }
 
 pub fn capability_create(
@@ -319,25 +333,122 @@ pub fn capability_create(
         &id,
         expires,
     )?;
-    let mut outgoing: Vec<Value> = std::fs::read_to_string(web_shares_path())
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
-    outgoing.push(json!({
-        "id": id,
-        "scope": scope,
-        "recipient": recipient,
-        "permission": "read",
-        "createdAt": Utc::now().to_rfc3339(),
-        "expiresAt": expires_at,
-        "status": "active",
-        "direction": "outgoing",
-    }));
-    write_web_shares(&outgoing)?;
+    let record = sivtr_core::share_registry::ShareRecord {
+        id: id.clone(),
+        kind: sivtr_core::share_registry::ShareKind::Device,
+        scope: Some(scope.to_string()),
+        recipient: Some(recipient.to_string()),
+        url: None,
+        service: None,
+        revoke_token: None,
+        created_at: Utc::now().to_rfc3339(),
+        expires_at: expires_at.map(str::to_string),
+    };
+    if let Err(error) = sivtr_core::share_registry::ShareStore::open().upsert(record) {
+        return match sivtr_core::cloud::revoke_capability(backend.as_ref(), &id) {
+            Ok(()) => Err(error.context(
+                "capability was revoked because the local share registry could not record it",
+            )),
+            Err(cleanup_error) => Err(error.context(format!(
+                "capability is live; the local registry write failed and the remote revoke also failed: {cleanup_error:#}"
+            ))),
+        };
+    }
     Ok(json!({ "capability_id": id, "expires_at": expires_at }))
 }
 
+/// Create a hosted read-only web link from the web app. `scope` uses the same
+/// `all` / `session:<id>` / `provider:<name>` grammar as the CLI.
+pub fn hosted_share_create(
+    scope: &str,
+    id: Option<&str>,
+    expires_at: Option<&str>,
+) -> Result<Value> {
+    let parsed_scope = cloud::parse_scope(scope)?;
+    let expires = expires_at
+        .map(|value| {
+            DateTime::parse_from_rfc3339(value)
+                .map(|value| value.with_timezone(&Utc))
+                .with_context(|| format!("invalid share expiry `{value}`"))
+        })
+        .transpose()?;
+    let conn = sivtr_core::archive::open()?;
+    let selection = sivtr_core::cloud::ShareSelection::from_scope(&conn, &parsed_scope)?;
+    let share =
+        sivtr_core::share_service::create_hosted(&selection, expires, id.map(str::to_string))?;
+    let record = sivtr_core::share_registry::ShareRecord {
+        id: share.id.clone(),
+        kind: sivtr_core::share_registry::ShareKind::Hosted,
+        scope: Some(selection.scope.label()),
+        recipient: None,
+        url: Some(share.url.clone()),
+        service: Some(share.service.clone()),
+        revoke_token: Some(share.revoke_token.clone()),
+        created_at: Utc::now().to_rfc3339(),
+        expires_at: expires.map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+    };
+    sivtr_core::share_registry::ShareStore::open().persist_hosted(&record)?;
+    Ok(json!({
+        "capability_id": share.id,
+        "url": share.url,
+        "mode": "hosted",
+        "expires_at": expires_at,
+    }))
+}
+
 pub fn capability_revoke(id: &str, remote_override: Option<&str>) -> Result<Value> {
+    let store = sivtr_core::share_registry::ShareStore::open();
+    if id.starts_with("cap-web-") {
+        let mut revoked = false;
+        // Recovery files are readable even when the registry itself is broken.
+        for (path, record) in store.recovery_records()? {
+            if record.id != id {
+                continue;
+            }
+            let service = record
+                .service
+                .clone()
+                .unwrap_or_else(sivtr_core::share_service::service_url);
+            let token = record
+                .revoke_token
+                .as_deref()
+                .context("recovered hosted share has no revoke token")?;
+            sivtr_core::share_service::revoke_hosted(&service, id, token)?;
+            store.remove_recovery(&path)?;
+            revoked = true;
+        }
+        match store.get(id) {
+            Ok(Some(record)) => {
+                let service = record
+                    .service
+                    .clone()
+                    .unwrap_or_else(sivtr_core::share_service::service_url);
+                let token = record
+                    .revoke_token
+                    .as_deref()
+                    .context("hosted share has no revoke token")?;
+                sivtr_core::share_service::revoke_hosted(&service, id, token)?;
+                if let Err(error) = store.remove_if_token(id, token) {
+                    return Ok(json!({
+                        "revoked": id,
+                        "mode": "hosted",
+                        "local_cleanup_error": error.to_string(),
+                    }));
+                }
+                revoked = true;
+            }
+            Ok(None) => {}
+            Err(_) if revoked => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("hosted share {id} is not in the registry and no recovery file matched")
+                });
+            }
+        }
+        anyhow::ensure!(revoked, "hosted share {id} is not recorded");
+        return Ok(json!({ "revoked": id, "mode": "hosted" }));
+    }
+
     let remote = match remote_override {
         Some(remote) => remote.to_string(),
         None => cloud::web_attached_remote(id)?.unwrap_or_else(|| {
@@ -361,25 +472,7 @@ pub fn capability_revoke(id: &str, remote_override: Option<&str>) -> Result<Valu
     let backend = cloud::backend_for_settings(&settings)?;
     sivtr_core::cloud::revoke_capability(backend.as_ref(), id)?;
     cloud::web_forget_attached(id);
-    let outgoing: Vec<Value> = std::fs::read_to_string(web_shares_path())
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
-    let kept: Vec<Value> = outgoing
-        .into_iter()
-        .filter(|value| value.get("id").and_then(Value::as_str) != Some(id))
-        .collect();
-    write_web_shares(&kept)?;
-    Ok(json!({ "revoked": id }))
-}
-
-fn write_web_shares(values: &[Value]) -> Result<()> {
-    let path = web_shares_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temporary = format!("{}.tmp", path.display());
-    std::fs::write(&temporary, serde_json::to_vec_pretty(values)?)?;
-    std::fs::rename(&temporary, &path)?;
-    Ok(())
+    // Remote revocation already succeeded; report local cleanup separately.
+    let cleanup_error = store.remove(id).err().map(|error| error.to_string());
+    Ok(json!({ "revoked": id, "local_cleanup_error": cleanup_error }))
 }

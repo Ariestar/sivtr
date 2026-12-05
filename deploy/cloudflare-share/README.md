@@ -1,9 +1,11 @@
 # Cloudflare share host
 
 `sivtr-share` stores encrypted hosted share bundles in R2, decrypts them with
-the service recipient key, and renders read-only session pages. The public URL
-is `https://sivtr.pages.dev/s/<capability>` through the Pages Function in
-`docs-site/functions/s/[id].js`, which proxies to this Worker.
+the service recipient key, and renders read-only session pages. The CLI calls
+the Worker API directly at `https://sivtr-share.wolllf.workers.dev`; the public
+page URL is still `https://sivtr.pages.dev/s/<capability>`, through the Pages
+Function in `docs-site/functions/s/[id].js`. Move the page to a custom domain
+before deleting that proxy.
 
 ## Prerequisites
 

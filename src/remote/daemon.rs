@@ -397,6 +397,16 @@ async fn process_local(
             })
             .await?,
         ),
+        LocalRequest::WebHostedShareCreate {
+            scope,
+            id,
+            expires_at,
+        } => LocalResponse::WebJson(
+            blocking(move || {
+                web_admin::hosted_share_create(&scope, id.as_deref(), expires_at.as_deref())
+            })
+            .await?,
+        ),
         LocalRequest::WebCapabilityRevoke { id, remote } => LocalResponse::WebJson(
             blocking(move || web_admin::capability_revoke(&id, remote.as_deref())).await?,
         ),

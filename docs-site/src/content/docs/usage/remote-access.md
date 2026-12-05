@@ -20,7 +20,9 @@ capability created: cap-xxxxxxxxxxxx
 url: https://sivtr.pages.dev/s/cap-web-xxxxxxxxxxxx
 ```
 
-Set `SIVTR_SHARE_BASE_URL` to the public share host when running the CLI. The web app falls back to the request origin.
+Set `SIVTR_SHARE_BASE_URL` to the public share host when running the CLI. The web app renders the share origin from the same setting.
+
+The **Shares** page creates hosted links without a recipient device and lists every local share from `shares.json`, including hosted links created by the CLI or TUI. Revoking a hosted link deletes the remote object; device capabilities also disappear from the recipient on the next fetch.
 
 The link renders the scoped conversation with the same conversation view and design tokens as the web session page. Viewers install nothing and sign in nowhere. The share host decrypts the capability server-side with its managed key; do not put secrets in sessions you share.
 
@@ -59,7 +61,7 @@ Revocation deletes the capability object from the remote. Unknown, revoked, and 
 
 ## Web UI
 
-The **Shares** page lists outgoing and incoming capabilities and lets you revoke them. Hosted read-only links are created with the TUI `s` shortcut or `sivtr share create`; the web session **Create** action creates a device capability for the `--to` flow. Scope, expiry, and revocation are the same in both places.
+The **Shares** page lists outgoing and incoming capabilities and lets you revoke them. The web session **Create** action defaults to a hosted web link; choose **Device capability** there to use the `--to` flow. Hosted links can also be created with the TUI `s` shortcut or `sivtr share create`. The TUI shortcut fixes a seven-day expiry; `sivtr share create` accepts `--expires` or creates a link without an expiry. The web Shares page disables **Revoke** for expired records, while `sivtr share revoke` can still delete an expired hosted link.
 
 ## Safety defaults
 

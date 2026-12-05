@@ -13,6 +13,8 @@ pub mod record;
 pub mod search;
 pub mod session;
 pub mod session_source;
+pub mod share_registry;
+pub mod share_service;
 pub mod storage;
 pub mod time;
 pub mod usage;

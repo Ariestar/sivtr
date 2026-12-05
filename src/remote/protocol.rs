@@ -10,6 +10,7 @@ pub use super::state::ShareInfo;
 pub use super::state::{
     GrantInfo, GroupInfo, GroupMemberInfo, GroupShareInfo, MountInfo, PeerInfo,
 };
+pub use sivtr_core::archive::web::{WebLibraryStats, WebSessionRow, WebStatBucket, WebUsage};
 
 pub const REMOTE_ALPN: &[u8] = b"sivtr/memory/1";
 pub const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
@@ -267,57 +268,6 @@ pub struct LocalEnvelope {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WebSessionRow {
-    pub provider: String,
-    pub session_id: String,
-    pub source_path: String,
-    pub title: Option<String>,
-    pub cwd: Option<String>,
-    pub started_at: Option<String>,
-    pub ended_at: Option<String>,
-    pub record_count: i64,
-    pub project: Option<String>,
-    pub starred: bool,
-    pub size: i64,
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub cache_read_tokens: i64,
-    pub models: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WebStatBucket {
-    pub key: String,
-    pub sessions: i64,
-    pub records: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WebUsage {
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub cache_read_tokens: i64,
-    pub requests: i64,
-    pub cost_microdollars: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WebLibraryStats {
-    pub active_days: i64,
-    pub sessions: i64,
-    pub records: i64,
-    pub workspaces: i64,
-    pub secret_findings: i64,
-    pub starred_sessions: i64,
-    pub total_duration_ms: f64,
-    pub providers: Vec<WebStatBucket>,
-    pub projects: Vec<WebStatBucket>,
-    pub usage: WebUsage,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebRecordBlob {
     pub idx: i64,
     #[serde(rename = "blob")]
@@ -431,6 +381,11 @@ pub enum LocalRequest {
     WebCapabilityCreate {
         scope: String,
         recipient: String,
+        id: Option<String>,
+        expires_at: Option<String>,
+    },
+    WebHostedShareCreate {
+        scope: String,
         id: Option<String>,
         expires_at: Option<String>,
     },

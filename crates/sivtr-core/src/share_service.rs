@@ -1,0 +1,168 @@
+//! Hosted share service client.
+//!
+//! The service stores one encrypted bundle per capability and decrypts it
+//! server-side to render the read-only page. Building the bundle lives in
+//! [`crate::cloud`]; this module owns the HTTP boundary so the CLI, the TUI,
+//! and the daemon all create and revoke links the same way.
+
+use anyhow::{Context, Result};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+
+use crate::cloud::{self, HostedShareBundle, ShareSelection};
+
+/// Default API origin for the hosted share service.
+/// `SIVTR_SHARE_SERVICE_URL` overrides it.
+pub const DEFAULT_SERVICE: &str = "https://sivtr-share.wolllf.workers.dev";
+
+/// Default origin used for generated links. Pages keeps the public
+/// `sivtr.pages.dev/s/<id>` address; `SIVTR_SHARE_BASE_URL` overrides it.
+pub const DEFAULT_PUBLIC_BASE: &str = "https://sivtr.pages.dev";
+
+/// A hosted link created on the share service.
+#[derive(Debug, Clone)]
+pub struct HostedShare {
+    pub id: String,
+    pub url: String,
+    pub revoke_token: String,
+    pub service: String,
+}
+
+pub fn service_url() -> String {
+    std::env::var("SIVTR_SHARE_SERVICE_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_SERVICE.to_string())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+pub fn share_url(service: &str, id: &str) -> String {
+    format!("{}/s/{id}", service.trim_end_matches('/'))
+}
+
+/// Display origin for generated links. `SIVTR_SHARE_BASE_URL` overrides the
+/// service origin so a proxy or custom domain can front the API.
+fn public_base(service: &str) -> String {
+    std::env::var("SIVTR_SHARE_BASE_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| {
+            if service == DEFAULT_SERVICE {
+                DEFAULT_PUBLIC_BASE.to_string()
+            } else {
+                service.to_string()
+            }
+        })
+}
+
+/// Build, upload, and return one hosted link.
+pub fn create_hosted(
+    selection: &ShareSelection,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    id: Option<String>,
+) -> Result<HostedShare> {
+    let service = service_url();
+    let id = id.unwrap_or_else(|| format!("cap-web-{}", random_token(12)));
+    anyhow::ensure!(
+        id.starts_with("cap-web-"),
+        "hosted share ids must start with `cap-web-`"
+    );
+    let service_key = fetch_service_key(&service)?;
+    let bundle = cloud::prepare_hosted_share(selection, &service_key, &id, expires_at)?;
+    let revoke_token = upload_bundle(&service, &id, &bundle)?;
+    Ok(HostedShare {
+        url: share_url(&public_base(&service), &id),
+        id,
+        revoke_token,
+        service,
+    })
+}
+
+/// Delete a hosted link. The revoke token is issued once at creation.
+/// A 404 means the service already removed it, so the local registry can
+/// still drop its record.
+pub fn revoke_hosted(service: &str, id: &str, token: &str) -> Result<()> {
+    let response = agent()
+        .delete(&format!(
+            "{}/api/shares/{id}",
+            service.trim_end_matches('/')
+        ))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("User-Agent", "sivtr-share")
+        .call();
+    match response {
+        Ok(mut response) => {
+            let _ = response
+                .body_mut()
+                .with_config()
+                .limit(64 * 1024)
+                .read_to_vec();
+            Ok(())
+        }
+        Err(ureq::Error::StatusCode(404)) => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("failed to revoke hosted share {id}")),
+    }
+}
+
+fn fetch_service_key(service: &str) -> Result<[u8; 32]> {
+    let mut response = agent()
+        .get(&format!("{}/api/key", service.trim_end_matches('/')))
+        .header("User-Agent", "sivtr-share")
+        .call()
+        .with_context(|| format!("failed to fetch the share service key from {service}"))?;
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(16 * 1024)
+        .read_to_vec()
+        .context("failed to read the share service key")?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).context("share service key response is invalid")?;
+    let encoded = value["public_key"]
+        .as_str()
+        .context("share service key response has no public_key")?;
+    let decoded = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .context("share service public key is not base64url")?;
+    decoded
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("share service public key must be 32 bytes"))
+}
+
+fn upload_bundle(service: &str, id: &str, bundle: &HostedShareBundle) -> Result<String> {
+    let body = serde_json::to_vec(&serde_json::json!({ "id": id, "bundle": bundle }))
+        .context("failed to serialize hosted share bundle")?;
+    let mut response = agent()
+        .post(&format!("{}/api/shares", service.trim_end_matches('/')))
+        .header("Content-Type", "application/json")
+        .header("User-Agent", "sivtr-share")
+        .send(body)
+        .with_context(|| format!("failed to upload the shared session to {service}"))?;
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024)
+        .read_to_vec()
+        .context("failed to read the share service response")?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).context("share service response is invalid")?;
+    value["revoke_token"]
+        .as_str()
+        .map(str::to_string)
+        .context("share service did not return a revoke token")
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .build()
+        .new_agent()
+}
+
+fn random_token(bytes: usize) -> String {
+    let mut data = vec![0_u8; bytes];
+    getrandom::fill(&mut data).expect("OS random source unavailable");
+    URL_SAFE_NO_PAD.encode(data)
+}
