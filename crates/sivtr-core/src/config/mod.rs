@@ -22,6 +22,8 @@ pub struct SivtrConfig {
     pub pty_proxy: PtyProxyConfig,
     /// Sharing defaults.
     pub share: ShareConfig,
+    /// Background provider capture.
+    pub capture: CaptureConfig,
 }
 
 /// Editor configuration.
@@ -118,6 +120,28 @@ impl Default for ShareConfig {
     fn default() -> Self {
         Self {
             expires: "7d".to_string(),
+        }
+    }
+}
+
+/// Background provider capture.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CaptureConfig {
+    /// Scan provider stores continuously while the daemon runs.
+    pub enabled: bool,
+    /// Seconds between capture passes; values below 5 are raised to 5.
+    pub interval_secs: u64,
+    /// Push changed sessions to the configured cloud remote after each pass.
+    pub cloud_push: bool,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_secs: 60,
+            cloud_push: true,
         }
     }
 }

@@ -86,6 +86,13 @@ async fn run_async() -> Result<()> {
     });
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
+    if sivtr_core::config::SivtrConfig::load()
+        .map(|config| config.capture.enabled)
+        .unwrap_or(true)
+    {
+        spawn_capture(shutdown_tx.subscribe());
+    }
+
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -139,6 +146,59 @@ impl Drop for DaemonInfoGuard {
             crate::output::error(format!("failed to remove daemon info: {error:#}"));
         }
     }
+}
+
+fn spawn_capture(mut shutdown: watch::Receiver<bool>) {
+    tokio::spawn(async move {
+        let interval_secs = sivtr_core::config::SivtrConfig::load()
+            .map(|config| config.capture.interval_secs.max(5))
+            .unwrap_or(60);
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    match tokio::task::spawn_blocking(capture_once).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            crate::output::warning(format!("capture pass failed: {error:#}"));
+                        }
+                        Err(error) => {
+                            crate::output::warning(format!("capture task failed: {error}"));
+                        }
+                    }
+                }
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// One background pass: ingest new provider sessions, then push when cloud
+/// sync is configured. Runs on the blocking pool because both sides use SQLite.
+fn capture_once() -> Result<()> {
+    sivtr_core::archive::sync::sync_all(false)?;
+    let config = sivtr_core::config::SivtrConfig::load()?;
+    if !config.capture.cloud_push {
+        return Ok(());
+    }
+    let Some(settings) = sivtr_core::cloud::load_settings()? else {
+        return Ok(());
+    };
+    let backend = crate::commands::system::cloud::backend_for_settings(&settings)?;
+    let key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
+    let conn = sivtr_core::archive::open()?;
+    sivtr_core::cloud::sync_push(
+        &conn,
+        backend.as_ref(),
+        &key,
+        &crate::commands::system::cloud::device_id()?,
+    )?;
+    Ok(())
 }
 
 async fn handle_local(

@@ -25,6 +25,7 @@ pub mod profile;
 pub mod qoder;
 pub mod qwen;
 pub mod sqlite;
+pub mod t3;
 pub mod zcode;
 
 pub use jsonl::{
@@ -329,6 +330,13 @@ const AGENT_PROVIDER_SPECS: &[AgentProviderSpec] = &[
         provider: AgentProvider::TraeX,
         name: "TraeX",
         command_name: "traex",
+        current_transcript_env: None,
+        current_session_id_env: None,
+    },
+    AgentProviderSpec {
+        provider: AgentProvider::T3Code,
+        name: "T3 Code",
+        command_name: "t3code",
         current_transcript_env: None,
         current_session_id_env: None,
     },

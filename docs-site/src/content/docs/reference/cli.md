@@ -768,7 +768,7 @@ sivtr update
 sivtr setup
 ```
 
-One-command setup for a fresh install: detects the environment, installs shell hooks, registers the MCP server with detected agent hosts, installs the `sivtr-memory` skill when missing, and runs a smoke test. Equivalent to running `sivtr init`, `sivtr mcp install`, the skill install, and `sivtr doctor` step by step.
+One-command setup for a fresh install: detects the environment, installs shell hooks, registers the MCP server with detected agent hosts, installs the `sivtr-memory` skill when missing, initializes encrypted cloud backup, and runs a smoke test. The backup remote comes from `SIVTR_CLOUD_REMOTE`; otherwise setup offers a local `file://` remote under `<SIVTR_HOME>/cloud`. Equivalent to running `sivtr init`, `sivtr mcp install`, the skill install, and `sivtr doctor` step by step.
 
 ```bash
 sivtr setup

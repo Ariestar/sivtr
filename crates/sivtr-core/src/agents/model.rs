@@ -47,6 +47,7 @@ pub enum AgentProvider {
     Shelley,
     Trae,
     TraeX,
+    T3Code,
     Vibe,
     VSCodeCopilot,
     Windsurf,

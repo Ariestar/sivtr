@@ -8,7 +8,7 @@ use anyhow::Result;
 
 use super::{
     claude, cmdc, codex, cursor, dsh, gemini, generic, goose, grok, hermes, openclaw, opencode, pi,
-    qoder, qwen, zcode, AgentProvider, AgentSession, SessionListing,
+    qoder, qwen, t3, zcode, AgentProvider, AgentSession, SessionListing,
 };
 
 type ListFn = fn(AgentProvider, Option<&Path>) -> Result<SessionListing>;
@@ -114,6 +114,12 @@ const NATIVE: &[NativeProfile] = &[
         parse: qwen::parse_file,
     },
     NativeProfile {
+        provider: AgentProvider::T3Code,
+        merge_siblings: false,
+        list: t3::list_outcome,
+        parse: t3::parse_file,
+    },
+    NativeProfile {
         provider: AgentProvider::Zcode,
         merge_siblings: false,
         list: zcode::list_outcome,
@@ -211,7 +217,7 @@ mod tests {
                 assert!(seen.insert(provider));
             }
         }
-        assert_eq!(NATIVE.len(), 16);
+        assert_eq!(NATIVE.len(), 17);
         assert!(merges_siblings(AgentProvider::Codex));
         assert!(!merges_siblings(AgentProvider::Claude));
         assert!(!is_registered(AgentProvider::Amp));

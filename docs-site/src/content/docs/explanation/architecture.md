@@ -67,7 +67,7 @@ This layer can depend on terminal UI libraries, platform APIs, process spawning,
 | Module | Responsibility |
 | --- | --- |
 | `archive` | Unified SQLite archive (`archive.db`), schema, and the sync engine that fills it |
-| `agents` | `AgentProvider` registry plus per-provider discovery/parsing (Codex, Claude, Cursor, OpenCode, OpenClaw, Hermes, Grok, Pi, …) |
+| `agents` | `AgentProvider` registry plus per-provider discovery/parsing (Codex, Claude, Cursor, OpenCode, OpenClaw, Hermes, Grok, Pi, T3 Code, …) |
 | `record` | `WorkRecord`, `WorkPart`, `WorkRef` as `WorkScope` + `WorkPath` + `WorkAt` (`[scope:]path[/at]`) |
 | `query` | load workspace records and local-shaped sources for CLI and daemon |
 | `capture` | pipe and subprocess capture helpers |
