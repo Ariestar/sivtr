@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0](https://github.com/Ariestar/sivtr/compare/v0.13.0...v0.14.0) - 2026-12-05
+
+### Added
+
+- *(acp)* generic recording proxy and ACP provider ([#651](https://github.com/Ariestar/sivtr/pull/651))
+- *(capture)* T3 Code provider, persistent capture, setup cloud init ([#648](https://github.com/Ariestar/sivtr/pull/648))
+- *(share)* session viewer, expiry cleanup, and share management ([#647](https://github.com/Ariestar/sivtr/pull/647))
+- *(share)* record-level selection and web conversation page
+
+### Fixed
+
+- *(agents)* capture Zed ACP threads from the local data root ([#650](https://github.com/Ariestar/sivtr/pull/650))
+- *(core)* stats round-trip, T3 refs, sync gate, and OpenCode v2 ([#649](https://github.com/Ariestar/sivtr/pull/649))
+
+### Other
+
+- match the peer, hosted, and cloud command surfaces ([#660](https://github.com/Ariestar/sivtr/pull/660))
+- *(remote)* move query and cloud services behind core APIs ([#659](https://github.com/Ariestar/sivtr/pull/659))
+- *(remote)* expose the peer share invite and grant flow ([#658](https://github.com/Ariestar/sivtr/pull/658))
+- *(share)* move share state and use cases into sivtr-core ([#657](https://github.com/Ariestar/sivtr/pull/657))
+- *(cloud)* move S3 transport and credentials into sivtr-cloud ([#655](https://github.com/Ariestar/sivtr/pull/655))
+- *(agents)* make provider sources total and preserve pending ACP turns ([#654](https://github.com/Ariestar/sivtr/pull/654))
+- *(agents)* event-only readers and incremental ACP decoding ([#653](https://github.com/Ariestar/sivtr/pull/653))
+- *(agents)* unify provider parsing behind events and one registry ([#652](https://github.com/Ariestar/sivtr/pull/652))
+- *(share)* restore group CLI and unify the share stack ([#646](https://github.com/Ariestar/sivtr/pull/646))
+- *(share)* unify scope and record selection on one builder
+- *(share)* drop ignored browser seeding tests
+- *(share)* share the conversation renderer with the web page
+- *(cloud)* unify pull paths and chunk verification ([#656](https://github.com/Ariestar/sivtr/pull/656))
+
 ## [0.13.0](https://github.com/Ariestar/sivtr/compare/v0.12.0...v0.13.0) - 2026-12-04
 
 ### Added
