@@ -94,7 +94,7 @@ pub fn compute(conn: &Connection, query: &StatsQuery) -> Result<StatsSummary> {
         unknown: 0,
     };
     let mut stmt = conn.prepare(
-        "SELECT r.ended_at, r.outcome, r.blob
+        "SELECT r.ended_at, r.outcome, r.blob, r.session_row, r.idx
          FROM records r JOIN sessions s ON s.id = r.session_row
          WHERE (?1 IS NULL OR s.provider = ?1)
            AND (?2 IS NULL OR date(COALESCE(s.ended_at, s.started_at)) >= date(?2))
@@ -105,12 +105,15 @@ pub fn compute(conn: &Connection, query: &StatsQuery) -> Result<StatsSummary> {
             row.get::<_, Option<String>>(0)?,
             row.get::<_, Option<String>>(1)?,
             row.get::<_, Vec<u8>>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
         ))
     })?;
     for row in rows {
-        let (ended_at, outcome, blob) = row?;
-        let record: crate::record::WorkRecord = rmp_serde::from_slice(&blob)
-            .context("failed to decode record while computing stats")?;
+        let (ended_at, outcome, blob, session_row, idx) = row?;
+        let record: crate::record::WorkRecord = rmp_serde::from_slice(&blob).with_context(|| {
+            format!("failed to decode record while computing stats (session_row={session_row}, idx={idx})")
+        })?;
         total_duration_ms = total_duration_ms.saturating_add(record.time.duration_ms.unwrap_or(0));
         match outcome.as_deref() {
             Some("success") => outcomes.success = outcomes.success.saturating_add(1),
