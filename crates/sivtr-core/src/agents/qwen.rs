@@ -32,11 +32,14 @@ const META_SCAN_LINES: usize = 40;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct QwenProvider;
 
-pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Result<SessionListing> {
+pub(crate) fn list_transcripts(
+    _provider: AgentProvider,
+    cwd: Option<&Path>,
+) -> Result<SessionListing> {
     list_chat_recording_sessions_outcome(PROVIDER_NAME, &qwen_tmp_dir(), cwd, parse_session_meta)
 }
 
-pub(crate) fn parse_file(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
     parse_jsonl_session(path, PROVIDER_NAME, apply_event)
 }
 
@@ -244,7 +247,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_file(AgentProvider::Qwen, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Qwen, &path).unwrap();
 
         assert_eq!(
             session.id.as_deref(),

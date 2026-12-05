@@ -162,6 +162,9 @@ fn spawn_capture(mut shutdown: watch::Receiver<bool>) {
             .unwrap_or(60);
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Skip the immediate tick: a daemon started only to serve one saved-set
+        // query should not import native transcripts before it exits.
+        ticker.tick().await;
         let mut reported: std::collections::HashSet<String> = std::collections::HashSet::new();
         loop {
             tokio::select! {

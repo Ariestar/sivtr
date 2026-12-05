@@ -6,14 +6,18 @@
 //! - per-provider modules keep only storage paths + schema mapping
 
 pub mod acp;
+pub mod assemble;
 pub mod claude;
 pub mod cmdc;
 pub mod codex;
 pub mod cursor;
 pub mod dsh;
 pub mod engine;
+pub mod events;
 pub mod gemini;
 pub mod generic;
+#[cfg(test)]
+mod golden;
 pub mod goose;
 pub mod grok;
 pub mod hermes;
@@ -25,6 +29,7 @@ pub mod pi;
 pub mod profile;
 pub mod qoder;
 pub mod qwen;
+pub mod registry;
 pub mod sqlite;
 pub mod t3;
 pub mod zcode;

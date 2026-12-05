@@ -27,11 +27,14 @@ const SESSION_ID_PREFIX: &str = "sess_";
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ZcodeProvider;
 
-pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Result<SessionListing> {
+pub(crate) fn list_transcripts(
+    _provider: AgentProvider,
+    cwd: Option<&Path>,
+) -> Result<SessionListing> {
     list_sessions(cwd)
 }
 
-pub(crate) fn parse_file(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
     let session_id = session_id_from_path(path)?;
     parse_session(&session_id).with_context(|| {
         format!(
@@ -260,7 +263,7 @@ fn session_id_from_path(path: &Path) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{list_outcome, parse_file, session_id_from_path, session_path};
+    use super::{list_transcripts, parse_transcript, session_id_from_path, session_path};
     use crate::agents::{AgentBlockKind, AgentProvider};
     use rusqlite::Connection;
     use std::path::Path;
@@ -339,7 +342,7 @@ mod tests {
         std::env::set_var("ZCODE_HOME", dir.path());
         write_db(dir.path());
 
-        let sessions = list_outcome(AgentProvider::Zcode, None)
+        let sessions = list_transcripts(AgentProvider::Zcode, None)
             .expect("list ZCode sessions")
             .0;
         assert_eq!(sessions.len(), 1);
@@ -348,7 +351,7 @@ mod tests {
         assert_eq!(sessions[0].title.as_deref(), Some("First task"));
 
         let session =
-            parse_file(AgentProvider::Zcode, &sessions[0].path).expect("parse ZCode session");
+            parse_transcript(AgentProvider::Zcode, &sessions[0].path).expect("parse ZCode session");
         assert_eq!(session.id.as_deref(), Some("uuid-1"));
         let kinds: Vec<_> = session.blocks.iter().map(|b| b.kind).collect();
         assert_eq!(
@@ -384,7 +387,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("create temp dir");
         let original = std::env::var_os("ZCODE_HOME");
         std::env::set_var("ZCODE_HOME", dir.path());
-        let error = parse_file(AgentProvider::Zcode, &session_path("sess_missing"))
+        let error = parse_transcript(AgentProvider::Zcode, &session_path("sess_missing"))
             .expect_err("missing session row must error");
         assert!(format!("{error:#}").contains("Failed to load"));
         match original {

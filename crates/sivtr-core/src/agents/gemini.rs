@@ -37,11 +37,14 @@ const META_SCAN_LINES: usize = 30;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GeminiProvider;
 
-pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Result<SessionListing> {
+pub(crate) fn list_transcripts(
+    _provider: AgentProvider,
+    cwd: Option<&Path>,
+) -> Result<SessionListing> {
     list_chat_recording_sessions_outcome(PROVIDER_NAME, &gemini_tmp_dir(), cwd, parse_session_meta)
 }
 
-pub(crate) fn parse_file(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("Failed to read Gemini session: {}", path.display()))?;
     let mut session = AgentSession {
@@ -266,7 +269,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_file(AgentProvider::Gemini, &path).unwrap();
+        let session = parse_transcript(AgentProvider::Gemini, &path).unwrap();
 
         assert_eq!(session.id.as_deref(), Some("abc-123"));
         assert_eq!(session.blocks.len(), 5);
@@ -303,7 +306,7 @@ mod tests {
         touch(&older, 1_700_000_000);
         touch(&nested, 1_800_000_001);
 
-        let sessions = list_outcome(AgentProvider::Gemini, None).unwrap().0;
+        let sessions = list_transcripts(AgentProvider::Gemini, None).unwrap().0;
 
         // Subagent files nested under chats/<parent>/ are skipped.
         assert_eq!(sessions.len(), 2);

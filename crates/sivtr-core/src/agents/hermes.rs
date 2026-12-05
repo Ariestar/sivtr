@@ -19,14 +19,17 @@ const SESSION_PATH_SUFFIX: &str = ".sqlite";
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HermesProvider;
 
-pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Result<SessionListing> {
+pub(crate) fn list_transcripts(
+    _provider: AgentProvider,
+    cwd: Option<&Path>,
+) -> Result<SessionListing> {
     Ok((
         filter_sessions_by_workspace(list_sqlite_sessions()?, cwd),
         Vec::new(),
     ))
 }
 
-pub(crate) fn parse_file(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
     let session_id = session_id_from_sqlite_path(path).with_context(|| {
         format!(
             "Hermes session path `{}` is not a state.db session",
@@ -390,7 +393,7 @@ mod tests {
         drop(conn);
 
         let _guard = EnvGuard::set("HERMES_HOME", home.path());
-        let sessions = list_outcome(AgentProvider::Hermes, Some(Path::new("/repo")))
+        let sessions = list_transcripts(AgentProvider::Hermes, Some(Path::new("/repo")))
             .expect("list")
             .0;
 
@@ -399,7 +402,7 @@ mod tests {
             .filter_map(|session| session.id.clone())
             .collect();
         assert_eq!(ids, vec!["s_match"]);
-        let all = list_outcome(AgentProvider::Hermes, None)
+        let all = list_transcripts(AgentProvider::Hermes, None)
             .expect("list all")
             .0;
         assert_eq!(all.len(), 3);
@@ -435,7 +438,7 @@ mod tests {
 
         let _guard = EnvGuard::set("HERMES_HOME", home.path());
         let path = sqlite_session_path("sess1");
-        let session = parse_file(AgentProvider::Hermes, &path).expect("parse");
+        let session = parse_transcript(AgentProvider::Hermes, &path).expect("parse");
 
         assert_eq!(session.id.as_deref(), Some("sess1"));
         assert_eq!(

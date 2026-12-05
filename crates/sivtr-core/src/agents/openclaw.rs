@@ -21,14 +21,17 @@ const AGENT_DB_NAME: &str = "openclaw-agent.sqlite";
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OpenClawProvider;
 
-pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Result<SessionListing> {
+pub(crate) fn list_transcripts(
+    _provider: AgentProvider,
+    cwd: Option<&Path>,
+) -> Result<SessionListing> {
     let mut sessions = list_sqlite_sessions()?;
     sessions.sort_by_key(|session| session.modified);
     sessions.reverse();
     Ok((filter_sessions_by_workspace(sessions, cwd), Vec::new()))
 }
 
-pub(crate) fn parse_file(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
     let (agent_id, session_id) = session_ids_from_path(path).with_context(|| {
         format!(
             "OpenClaw session path `{}` is not a state database session",
