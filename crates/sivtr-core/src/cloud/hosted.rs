@@ -334,19 +334,13 @@ pub fn open_hosted_share(
                     chunk.hash.as_str(),
                 ))
                 .with_context(|| format!("hosted chunk {} is missing", chunk.hash))?;
-            let plaintext = decrypt(
+            let bytes = decode_chunk(
                 envelope,
                 &scoped.session_key,
-                &chunk_aad(&entry.session_id, &chunk.hash),
+                &entry.session_id,
+                &chunk.hash,
             )
-            .with_context(|| format!("Failed to decrypt hosted chunk {}", chunk.hash))?;
-            let bytes = decompress(&plaintext)
-                .with_context(|| format!("Failed to decompress hosted chunk {}", chunk.hash))?;
-            ensure!(
-                sha256_hex(&bytes) == chunk.hash,
-                "hosted chunk {} hash mismatch",
-                chunk.hash
-            );
+            .with_context(|| format!("Failed to decode hosted chunk {}", chunk.hash))?;
             jsonl.extend_from_slice(&bytes);
         }
         let records = parse_jsonl(&jsonl, &entry.session_id)?;
