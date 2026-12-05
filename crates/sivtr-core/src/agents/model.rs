@@ -420,6 +420,7 @@ pub fn extract_content_text(content: &Value) -> String {
         Value::Object(object) => object
             .get("text")
             .and_then(Value::as_str)
+            .or_else(|| object.get("Text").and_then(Value::as_str))
             .or_else(|| object.get("input_text").and_then(Value::as_str))
             .or_else(|| object.get("output_text").and_then(Value::as_str))
             .or_else(|| object.get("content").and_then(Value::as_str))
@@ -430,6 +431,7 @@ pub fn extract_content_text(content: &Value) -> String {
             .filter_map(|item| {
                 item.get("text")
                     .and_then(Value::as_str)
+                    .or_else(|| item.get("Text").and_then(Value::as_str))
                     .or_else(|| item.get("input_text").and_then(Value::as_str))
                     .or_else(|| item.get("output_text").and_then(Value::as_str))
                     .or_else(|| item.as_str())
@@ -741,5 +743,15 @@ mod tests {
             filter_sessions_by_workspace(worktree_session, Some(&main)).len(),
             1
         );
+    }
+
+    #[test]
+    fn extracts_pascal_case_text_content() {
+        let content = serde_json::json!([
+            { "Text": "hello" },
+            { "Mention": { "uri": "skill" } },
+            { "Text": "world" }
+        ]);
+        assert_eq!(extract_content_text(&content), "hello\n\nworld");
     }
 }
