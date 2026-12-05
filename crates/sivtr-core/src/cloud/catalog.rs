@@ -83,12 +83,26 @@ pub(crate) fn session_preview(records: &[WorkRecord]) -> String {
     preview
 }
 
+/// Sync serialization order. Cloud catalogs store content hashes computed from
+/// this ordering, so it must stay string-ordered for backward compatibility;
+/// changing it makes unchanged sessions look modified during pull/verify.
 pub(crate) fn canonical_jsonl(records: &[WorkRecord]) -> Result<Vec<u8>> {
     let mut ordered: Vec<&WorkRecord> = records.iter().collect();
-    // Record indices are numeric; string ordering puts 10 before 2.
+    ordered.sort_by_cached_key(|record| record.work_ref.to_string());
+    write_jsonl(ordered)
+}
+
+/// Hosted share serialization order. Record indices are numeric; string
+/// ordering puts 10 before 2, so new bundles sort by the record index.
+pub(crate) fn canonical_jsonl_ordered(records: &[WorkRecord]) -> Result<Vec<u8>> {
+    let mut ordered: Vec<&WorkRecord> = records.iter().collect();
     ordered.sort_by_cached_key(|record| (record.work_ref.index(), record.work_ref.to_string()));
+    write_jsonl(ordered)
+}
+
+fn write_jsonl(records: Vec<&WorkRecord>) -> Result<Vec<u8>> {
     let mut output = Vec::new();
-    for record in ordered {
+    for record in records {
         serde_json::to_writer(&mut output, record).context("Failed to serialize cloud record")?;
         output.push(b'\n');
     }
@@ -113,25 +127,40 @@ pub(crate) fn parse_jsonl(bytes: &[u8], session_id: &str) -> Result<Vec<WorkReco
 
 #[cfg(test)]
 mod tests {
-    use super::canonical_jsonl;
+    use super::{canonical_jsonl, canonical_jsonl_ordered};
 
-    #[test]
-    fn canonical_jsonl_orders_records_by_numeric_index() {
-        let records: Vec<_> = (1..=12)
-            .map(|index| {
-                crate::test_fixtures::terminal_record("numeric-order", index, "record", "m")
-            })
-            .collect();
-        let bytes = canonical_jsonl(&records).expect("serialize records");
-        let text = String::from_utf8(bytes).expect("utf8");
-        let indices: Vec<usize> = text
+    fn record_indices(bytes: Vec<u8>) -> Vec<usize> {
+        String::from_utf8(bytes)
+            .expect("utf8")
             .lines()
             .map(|line| {
                 let record: crate::record::WorkRecord =
                     serde_json::from_str(line).expect("parse record");
                 record.work_ref.index()
             })
-            .collect();
-        assert_eq!(indices, (1..=12).collect::<Vec<_>>());
+            .collect()
+    }
+
+    fn numeric_records() -> Vec<crate::record::WorkRecord> {
+        (1..=12)
+            .map(|index| {
+                crate::test_fixtures::terminal_record("numeric-order", index, "record", "m")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hosted_serializer_orders_records_by_numeric_index() {
+        let bytes = canonical_jsonl_ordered(&numeric_records()).expect("serialize records");
+        assert_eq!(record_indices(bytes), (1..=12).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn sync_serializer_keeps_legacy_string_order() {
+        let bytes = canonical_jsonl(&numeric_records()).expect("serialize records");
+        assert_eq!(
+            record_indices(bytes),
+            vec![1, 10, 11, 12, 2, 3, 4, 5, 6, 7, 8, 9]
+        );
     }
 }

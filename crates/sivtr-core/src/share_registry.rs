@@ -154,7 +154,7 @@ impl ShareStore {
     /// If the registry write fails, the live link is revoked; when that also
     /// fails, the token is kept in a recovery file that `share revoke` reads.
     pub fn persist_hosted(&self, record: &ShareRecord) -> Result<()> {
-        let persisted = {
+        let persisted = (|| -> Result<()> {
             let _lock = self.lock()?;
             let mut shares = self.load_or_migrate()?;
             match shares.iter().find(|share| share.id == record.id) {
@@ -176,7 +176,7 @@ impl ShareStore {
                     self.save(&shares)
                 }
             }
-        };
+        })();
 
         match persisted {
             Ok(()) => Ok(()),
@@ -198,9 +198,13 @@ impl ShareStore {
                         path.display(),
                         record.id
                     ))),
-                    Err(recovery_error) => Err(persist_error.context(format!(
-                        "hosted share is live and the recovery file could not be written: {recovery_error:#}"
-                    ))),
+                    Err(recovery_error) => {
+                        let token = record.revoke_token.as_deref().unwrap_or("");
+                        Err(persist_error.context(format!(
+                            "hosted share is live and could not be recorded or revoked: {recovery_error:#}. Manual revoke: sivtr share revoke {} --service {} --token {}",
+                            record.id, service, token
+                        )))
+                    }
                 }
             }
         }
@@ -533,6 +537,20 @@ mod tests {
         assert_eq!(found[0].1.id, "cap-web-r");
         store.remove_recovery(&path).unwrap();
         assert!(store.recovery_records().unwrap().is_empty());
+    }
+
+    #[test]
+    fn triple_persistence_failure_keeps_a_manual_revoke_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("home");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        let store = ShareStore::at(blocker.join("shares.json"));
+        let mut value = record("cap-web-triple");
+        value.service = Some("http://127.0.0.1:1".to_string());
+        let error = store.persist_hosted(&value).unwrap_err().to_string();
+        assert!(error.contains("cap-web-triple"), "{error}");
+        assert!(error.contains("--token token"), "{error}");
+        assert!(error.contains("Manual revoke"), "{error}");
     }
 
     #[test]

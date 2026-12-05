@@ -218,7 +218,7 @@ pub fn prepare_hosted_share(
     let mut sessions = Vec::with_capacity(selection.sessions.len());
     for selected in &selection.sessions {
         let row = &selected.row;
-        let canonical = canonical_jsonl(&selected.records)?;
+        let canonical = canonical_jsonl_ordered(&selected.records)?;
         let key = session_key(&library_key, &row.provider, &row.session_id);
         let mut refs = Vec::new();
         for piece in split_chunks(&canonical) {

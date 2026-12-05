@@ -694,6 +694,32 @@ fn share_attach(args: &ShareAttachArgs) -> Result<()> {
 }
 
 fn share_revoke(args: &ShareRevokeArgs) -> Result<()> {
+    if let Some(token) = args.token.as_deref() {
+        let service = args
+            .service
+            .clone()
+            .unwrap_or_else(sivtr_core::share_service::service_url);
+        sivtr_core::share_service::revoke_hosted(&service, &args.capability_id, token)?;
+        let store = sivtr_core::share_registry::ShareStore::open();
+        let _ = store.remove(&args.capability_id);
+        if let Ok(recovered) = store.recovery_records() {
+            for (path, record) in recovered {
+                if record.id == args.capability_id {
+                    let _ = store.remove_recovery(&path);
+                }
+            }
+        }
+        if args.json {
+            print_json(&serde_json::json!({
+                "capability_id": args.capability_id,
+                "revoked": true,
+                "mode": "hosted",
+            }))?;
+        } else {
+            println!("revoked capability: {}", args.capability_id);
+        }
+        return Ok(());
+    }
     if args.capability_id.starts_with("cap-web-") {
         revoke_hosted_share(&args.capability_id)?;
         if args.json {

@@ -227,6 +227,14 @@ pub struct ShareRevokeArgs {
     #[arg(long)]
     pub remote: Option<String>,
 
+    /// Hosted service origin for a manual recovery revoke
+    #[arg(long)]
+    pub service: Option<String>,
+
+    /// Hosted revoke token for a manual recovery revoke
+    #[arg(long)]
+    pub token: Option<String>,
+
     /// Emit the complete machine-readable report
     #[arg(long)]
     pub json: bool,
