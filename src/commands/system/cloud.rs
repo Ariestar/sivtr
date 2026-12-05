@@ -4,9 +4,9 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use sivtr_cloud::{backend_for_settings, normalize_remote, StoredCredentials};
 use sivtr_core::cloud::{self, CapabilityScope, CloudSettings};
+use sivtr_core::share::{self, attached};
 use sivtr_core::workspace;
 
 use crate::cli::{
@@ -15,13 +15,6 @@ use crate::cli::{
     SyncCredentialsDeleteArgs, SyncCredentialsSetArgs, SyncCredentialsStatusArgs, SyncGcArgs,
     SyncInitArgs, SyncRemoteArgs,
 };
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct AttachedCapability {
-    remote: String,
-    scope: String,
-    sessions: Vec<(String, String)>,
-}
 
 pub fn execute_sync(command: &SyncCommand) -> Result<()> {
     match &command.action {
@@ -134,7 +127,7 @@ pub(crate) fn web_sync_init(
     };
     let backend = backend_for_settings(&settings)?;
     cloud::create_library_key(&settings.key_file)?;
-    let recipient_key = recipient_key_path(None);
+    let recipient_key = share::recipient_key_path(None);
     if !recipient_key.exists() {
         cloud::create_recipient_key(&recipient_key)?;
     }
@@ -215,7 +208,7 @@ pub(crate) fn web_sync_now(
     let backend = backend_for_settings(&settings)?;
     let key = cloud::load_library_key(&settings.key_file)?;
     let mut conn = crate::remote::state_access::open_archive()?;
-    let attached = load_attached_sessions()?;
+    let attached = attached::load_sessions()?;
     let pushed =
         cloud::sync_push_excluding(&conn, backend.as_ref(), &key, &device_id()?, &attached)?;
     let pulled = cloud::sync_pull(&conn, backend.as_ref(), &key)?;
@@ -329,38 +322,19 @@ fn resolve_share_settings(
     Ok(settings)
 }
 
-pub(crate) fn web_share_register(
-    remote: Option<&str>,
-    device: &str,
-    key_file: Option<&str>,
-) -> Result<serde_json::Value> {
+fn share_register(args: &ShareRegisterArgs) -> Result<()> {
+    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
+    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
     let settings = resolve_share_settings(
-        remote,
+        remote.as_deref(),
         "fresh home requires --remote when registering a device",
     )?;
     let backend = backend_for_settings(&settings)?;
-    let path = recipient_key_path(key_file.map(Path::new));
-    let secret = if path.exists() {
-        cloud::load_recipient_key(&path)?
-    } else {
-        cloud::create_recipient_key(&path)?
-    };
-    cloud::register_public_key(
-        backend.as_ref(),
-        device,
-        &cloud::recipient_public_key(&secret),
-    )?;
-    Ok(serde_json::json!({ "device": device }))
-}
-
-fn share_register(args: &ShareRegisterArgs) -> Result<()> {
-    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebShareRegister {
-        remote: args.remote.as_deref().map(normalize_remote).transpose()?,
-        device: args.device.clone(),
-        key_file: args.key_file.as_ref().map(absolute_cli_path).transpose()?,
-    })?;
+    let path = share::recipient_key_path(key_file.as_deref().map(Path::new));
+    let secret = share::load_or_create_recipient_key(&path)?;
+    share::register_device(backend.as_ref(), &args.device, &secret)?;
     if args.json {
-        print_json(&value)
+        print_json(&serde_json::json!({ "device": args.device }))
     } else {
         println!("registered device: {}", args.device);
         Ok(())
@@ -375,30 +349,25 @@ fn share_create(args: &ShareCreateArgs) -> Result<()> {
 }
 
 fn device_share_create(args: &ShareCreateArgs, recipient: &str) -> Result<()> {
-    ensure!(
-        !args
-            .id
-            .as_deref()
-            .is_some_and(|id| id.starts_with("cap-web-")),
-        "the `cap-web-` prefix is reserved for hosted links"
-    );
-    let expires_at = args
-        .expires
-        .as_deref()
-        .map(expiry_datetime)
-        .transpose()?
-        .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
-    let value =
-        crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCapabilityCreate {
-            scope: args.scope.clone(),
-            recipient: recipient.to_string(),
-            id: args.id.clone(),
-            expires_at,
-        })?;
+    let scope = CapabilityScope::parse(&args.scope)?;
+    let expires_at = args.expires.as_deref().map(expiry_datetime).transpose()?;
+    let settings = load_settings(None)?;
+    let backend = backend_for_settings(&settings)?;
+    let library_key = cloud::load_library_key(&settings.key_file)?;
+    let id = share::create_device_share(
+        backend.as_ref(),
+        &library_key,
+        recipient,
+        scope,
+        args.id.as_deref(),
+        expires_at,
+    )?;
     if args.json {
-        print_json(&value)?;
+        print_json(&serde_json::json!({
+            "capability_id": id,
+            "expires_at": expires_at.map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+        }))?;
     } else {
-        let id = value["capability_id"].as_str().unwrap_or("");
         println!("capability created: {id}");
         println!("attach with: sivtr share attach {id}");
     }
@@ -406,7 +375,7 @@ fn device_share_create(args: &ShareCreateArgs, recipient: &str) -> Result<()> {
 }
 
 fn hosted_share_create(args: &ShareCreateArgs) -> Result<()> {
-    let scope = parse_scope(&args.scope)?;
+    let scope = CapabilityScope::parse(&args.scope)?;
     let expires_at = args.expires.as_deref().map(expiry_datetime).transpose()?;
     let (id, url) = create_hosted_share(&scope, expires_at, args.id.clone())?;
     if args.json {
@@ -429,29 +398,7 @@ fn create_hosted_share(
 ) -> Result<(String, String)> {
     let conn = crate::remote::state_access::open_archive()?;
     let selection = cloud::ShareSelection::from_scope(&conn, scope)?;
-    upload_hosted_selection(selection, expires_at, id)
-}
-
-fn upload_hosted_selection(
-    selection: cloud::ShareSelection,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
-    id: Option<String>,
-) -> Result<(String, String)> {
-    let share = sivtr_core::share_service::create_hosted(&selection, expires_at, id)?;
-    let record = sivtr_core::share_registry::ShareRecord {
-        id: share.id.clone(),
-        kind: sivtr_core::share_registry::ShareKind::Hosted,
-        scope: Some(selection.scope.label()),
-        recipient: None,
-        url: Some(share.url.clone()),
-        service: Some(share.service.clone()),
-        revoke_token: Some(share.revoke_token.clone()),
-        size_bytes: Some(share.bytes),
-        created_at: chrono::Utc::now().to_rfc3339(),
-        expires_at: expires_at
-            .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
-    };
-    sivtr_core::share_registry::ShareStore::open().persist_hosted(&record)?;
+    let share = share::create_hosted_share(&selection, expires_at, id)?;
     Ok((share.id, share.url))
 }
 
@@ -476,8 +423,8 @@ pub(crate) fn share_selection_to_web(
     let (expires_at, label) = share_expiry()?;
     let conn = crate::remote::state_access::open_archive()?;
     let selection = cloud::ShareSelection::from_anchors(&conn, anchors)?;
-    let (id, url) = upload_hosted_selection(selection, Some(expires_at), None)?;
-    Ok((id, url, label))
+    let share = share::create_hosted_share(&selection, Some(expires_at), None)?;
+    Ok((share.id, share.url, label))
 }
 
 fn share_expiry() -> Result<(chrono::DateTime<chrono::Utc>, String)> {
@@ -500,119 +447,37 @@ fn expiry_datetime(value: &str) -> Result<chrono::DateTime<chrono::Utc>> {
     Ok(chrono::Utc::now() + duration)
 }
 
-fn revoke_hosted_share(id: &str) -> Result<()> {
-    let store = sivtr_core::share_registry::ShareStore::open();
-    let mut revoked = false;
-    // A failed registry write during creation leaves a recovery file instead.
-    // Read those first so a corrupt registry cannot block recovery.
-    for (path, record) in store.recovery_records()? {
-        if record.id != id {
-            continue;
-        }
-        let service = record
-            .service
-            .clone()
-            .unwrap_or_else(sivtr_core::share_service::service_url);
-        let token = record
-            .revoke_token
-            .as_deref()
-            .context("recovered hosted share has no revoke token")?;
-        sivtr_core::share_service::revoke_hosted(&service, id, token)?;
-        store.remove_recovery(&path)?;
-        revoked = true;
-    }
-    match store.get(id) {
-        Ok(Some(record)) => {
-            let service = record
-                .service
-                .clone()
-                .unwrap_or_else(sivtr_core::share_service::service_url);
-            let token = record
-                .revoke_token
-                .as_deref()
-                .context("hosted share has no revoke token")?;
-            sivtr_core::share_service::revoke_hosted(&service, id, token)?;
-            store.remove_if_token(id, token)?;
-            revoked = true;
-        }
-        Ok(None) => {}
-        Err(_) if revoked => {
-            // The recovery record was enough; the registry itself stays broken.
-        }
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!("hosted share {id} is not in the registry and no recovery file matched")
-            });
-        }
-    }
-    ensure!(revoked, "hosted share {id} is not recorded; cannot revoke");
-    Ok(())
-}
-
 pub(crate) fn web_share_attach(
     remote: Option<&str>,
     capability_id: &str,
     key_file: Option<&str>,
 ) -> Result<serde_json::Value> {
-    ensure!(
-        !capability_id.starts_with("cap-web-"),
-        "hosted web links are read-only and cannot be attached; share with `--to <device>` for device import"
-    );
     let settings = resolve_share_settings(
         remote,
         "fresh home requires --remote when attaching a capability",
     )?;
     let backend = backend_for_settings(&settings)?;
-    let capability = cloud::read_capability(backend.as_ref(), capability_id)?
-        .with_context(|| format!("capability `{capability_id}` is unavailable"))?;
-    let recipient_path = recipient_key_path(key_file.map(Path::new));
+    let recipient_path = share::recipient_key_path(key_file.map(Path::new));
     ensure!(
         recipient_path.exists(),
         "recipient key is missing; run `sivtr share register` first"
     );
-    let payload =
-        cloud::unwrap_capability(&capability, &cloud::load_recipient_key(&recipient_path)?)?;
-    let attached_session_ids: Vec<(String, String)> = payload
-        .sessions
-        .iter()
-        .map(|scoped| {
-            (
-                scoped.entry.provider.clone(),
-                scoped.entry.session_id.clone(),
-            )
-        })
-        .collect();
-    record_attached_sessions(&attached_session_ids)?;
+    let secret = cloud::load_recipient_key(&recipient_path)?;
     let conn = crate::remote::state_access::open_archive()?;
-    let report = cloud::sync_pull_capability(&conn, backend.as_ref(), capability_id, &payload)?;
-    let attached = AttachedCapability {
-        remote: settings.remote.clone(),
-        scope: capability.scope.label(),
-        sessions: payload
-            .sessions
-            .iter()
-            .map(|scoped| {
-                (
-                    scoped.entry.provider.clone(),
-                    scoped.entry.session_id.clone(),
-                )
-            })
-            .collect(),
-    };
-    let state_path = attached_state_path(capability_id);
-    if let Some(parent) = state_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&state_path, toml::to_string(&attached)?)?;
+    let report = share::attach_capability(
+        &conn,
+        backend.as_ref(),
+        &settings.remote,
+        capability_id,
+        &secret,
+    )?;
     Ok(serde_json::to_value(report)?)
 }
 
 fn share_attach(args: &ShareAttachArgs) -> Result<()> {
-    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebShareAttach {
-        remote: args.remote.as_deref().map(normalize_remote).transpose()?,
-        capability_id: args.capability_id.clone(),
-        key_file: args.key_file.as_ref().map(absolute_cli_path).transpose()?,
-    })?;
+    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
+    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
+    let value = web_share_attach(remote.as_deref(), &args.capability_id, key_file.as_deref())?;
     if args.json {
         print_json(&value)
     } else {
@@ -634,14 +499,12 @@ fn share_attach(args: &ShareAttachArgs) -> Result<()> {
 }
 
 fn share_list(args: &ShareListArgs) -> Result<()> {
-    let store = sivtr_core::share_registry::ShareStore::open();
-    let mut shares = store.list()?;
+    let mut shares = share::list_shares()?;
     shares.sort_by(|left, right| right.created_at.cmp(&left.created_at));
     if args.json {
         print_json(&serde_json::json!({
             "shares": shares,
-            "recovery": store
-                .recovery_records()?
+            "recovery": share::recovery_records()?
                 .into_iter()
                 .map(|(path, record)| serde_json::json!({
                     "id": record.id,
@@ -676,7 +539,7 @@ fn share_list(args: &ShareListArgs) -> Result<()> {
             size
         );
     }
-    for (path, record) in store.recovery_records()? {
+    for (path, record) in share::recovery_records()? {
         println!(
             "{}\trecovery\t-\t{}\tunrecorded\t-\t{}",
             record.id,
@@ -689,12 +552,9 @@ fn share_list(args: &ShareListArgs) -> Result<()> {
 
 fn share_revoke(args: &ShareRevokeArgs) -> Result<()> {
     if let Some(token) = args.token.as_deref() {
-        let service = args
-            .service
-            .clone()
-            .unwrap_or_else(sivtr_core::share_service::service_url);
-        sivtr_core::share_service::revoke_hosted(&service, &args.capability_id, token)?;
-        let store = sivtr_core::share_registry::ShareStore::open();
+        let service = args.service.clone().unwrap_or_else(share::service_url);
+        share::revoke_hosted(&service, &args.capability_id, token)?;
+        let store = share::ShareStore::open();
         let _ = store.remove_if_token(&args.capability_id, token);
         if let Ok(recovered) = store.recovery_records() {
             for (path, record) in recovered {
@@ -714,26 +574,20 @@ fn share_revoke(args: &ShareRevokeArgs) -> Result<()> {
         }
         return Ok(());
     }
-    if args.capability_id.starts_with("cap-web-") {
-        revoke_hosted_share(&args.capability_id)?;
-        if args.json {
-            print_json(&serde_json::json!({
-                "capability_id": args.capability_id,
-                "revoked": true,
-                "mode": "hosted",
-            }))?;
-        } else {
-            println!("revoked capability: {}", args.capability_id);
-        }
-        return Ok(());
-    }
-    let value =
-        crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebCapabilityRevoke {
-            id: args.capability_id.clone(),
-            remote: args.remote.as_deref().map(normalize_remote).transpose()?,
-        })?;
+    let backend = if args.capability_id.starts_with("cap-web-") {
+        None
+    } else {
+        let settings = load_settings(args.remote.as_deref())?;
+        Some(backend_for_settings(&settings)?)
+    };
+    let report = share::revoke_share(&args.capability_id, backend.as_deref())?;
     if args.json {
-        print_json(&value)
+        print_json(&serde_json::json!({
+            "capability_id": args.capability_id,
+            "revoked": true,
+            "mode": report.mode,
+            "local_cleanup_error": report.local_cleanup_error,
+        }))
     } else {
         println!("revoked capability: {}", args.capability_id);
         Ok(())
@@ -747,88 +601,6 @@ pub(crate) fn load_settings(remote_override: Option<&str>) -> Result<CloudSettin
         settings.remote = remote.to_string();
     }
     Ok(settings)
-}
-
-fn recipient_key_path(override_path: Option<&Path>) -> PathBuf {
-    override_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace::home_dir().join("recipient.key"))
-}
-
-pub(crate) fn web_attached_remote(id: &str) -> Result<Option<String>> {
-    if attached_state_path(id).exists() {
-        Ok(Some(load_attached_capability(id)?.remote))
-    } else {
-        Ok(None)
-    }
-}
-
-pub(crate) fn web_forget_attached(id: &str) {
-    let _ = std::fs::remove_file(attached_state_path(id));
-}
-
-fn attached_state_path(id: &str) -> PathBuf {
-    workspace::home_dir()
-        .join("caps")
-        .join(format!("{id}.toml"))
-}
-
-fn attached_sessions_path() -> PathBuf {
-    workspace::home_dir().join("attached-sessions.json")
-}
-
-fn load_attached_capability(id: &str) -> Result<AttachedCapability> {
-    let path = attached_state_path(id);
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("capability `{}` is not attached", id))?;
-    toml::from_str(&text).context("Failed to read attached capability")
-}
-
-pub(crate) fn load_attached_sessions() -> Result<std::collections::BTreeSet<(String, String)>> {
-    let path = attached_sessions_path();
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(std::collections::BTreeSet::new());
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("Failed to read {}", path.display()));
-        }
-    };
-    serde_json::from_str(&text).with_context(|| format!("Failed to parse {}", path.display()))
-}
-
-fn record_attached_sessions(sessions: &[(String, String)]) -> Result<()> {
-    let path = attached_sessions_path();
-    let mut known = load_attached_sessions()?;
-    known.extend(sessions.iter().cloned());
-    let entries: Vec<serde_json::Value> = known
-        .iter()
-        .map(|(provider, session_id)| serde_json::json!([provider, session_id]))
-        .collect();
-    std::fs::write(&path, serde_json::to_string_pretty(&entries)?)
-        .with_context(|| format!("Failed to write {}", path.display()))
-}
-
-pub(crate) fn parse_scope(value: &str) -> Result<CapabilityScope> {
-    match value {
-        "all" => Ok(CapabilityScope::All),
-        value if value.starts_with("session:") => {
-            let id = value
-                .strip_prefix("session:")
-                .expect("checked by starts_with");
-            ensure!(!id.is_empty(), "session scope requires an id");
-            Ok(CapabilityScope::Session(id.to_string()))
-        }
-        value if value.starts_with("provider:") => {
-            let provider = value
-                .strip_prefix("provider:")
-                .expect("checked by starts_with");
-            ensure!(!provider.is_empty(), "provider scope requires a name");
-            Ok(CapabilityScope::Provider(provider.to_string()))
-        }
-        _ => bail!("scope must be all, session:<id>, or provider:<name>"),
-    }
 }
 
 pub(crate) fn device_id() -> Result<String> {
@@ -851,12 +623,6 @@ pub(crate) fn device_id() -> Result<String> {
     Ok(normalized.to_string())
 }
 
-pub(crate) fn random_token(bytes: usize) -> String {
-    let mut data = vec![0_u8; bytes];
-    getrandom::fill(&mut data).expect("OS random source unavailable");
-    URL_SAFE_NO_PAD.encode(data)
-}
-
 fn print_json<T: serde::Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
@@ -868,12 +634,12 @@ mod tests {
 
     #[test]
     fn parses_scopes() {
-        assert_eq!(parse_scope("all").unwrap(), CapabilityScope::All);
+        assert_eq!(CapabilityScope::parse("all").unwrap(), CapabilityScope::All);
         assert_eq!(
-            parse_scope("session:abc").unwrap(),
+            CapabilityScope::parse("session:abc").unwrap(),
             CapabilityScope::Session("abc".into())
         );
-        assert!(parse_scope("bad").is_err());
+        assert!(CapabilityScope::parse("bad").is_err());
     }
 
     #[test]
