@@ -1,5 +1,6 @@
 use anyhow::{bail, Result};
 
+pub mod acp;
 pub mod cloud;
 pub mod config;
 pub mod doctor;

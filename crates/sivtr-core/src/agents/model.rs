@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AgentProvider {
+    Acp,
     Amp,
     Aider,
     Antigravity,

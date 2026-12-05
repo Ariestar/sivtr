@@ -523,6 +523,31 @@ Scopes are `all`, `session:<id>`, or `provider:<name>`. The TUI `s` shortcut goe
 
 Hosted links and device capabilities are recorded in `shares.json`; the web **Shares** page lists and revokes both.
 
+## acp
+
+```bash
+sivtr acp proxy -- <agent-command> [args...]
+```
+
+Runs an ACP agent behind a recording proxy. The proxy forwards JSON-RPC
+between the client (stdin/stdout) and the agent unchanged, and writes every
+`session/update` notification to `<SIVTR_HOME>/acp/<session>/updates.jsonl`
+with a small `summary.json` (title, cwd). The `acp` provider then exposes
+those sessions as `acp/<session>/<record>` refs.
+
+To capture a client, replace its agent command with the proxy wrapper:
+
+```bash
+# before: my-agent --flag
+# after:
+sivtr acp proxy -- my-agent --flag
+```
+
+This works for any ACP client (Zed external agents, T3 ACP providers, or a
+custom client) and any ACP-speaking model, so there is one capture path
+instead of per-editor storage adapters. The proxy adds nothing to stdout;
+diagnostics go to stderr.
+
 ## group
 
 A group is a named set of devices that share workspace memory with each other.
