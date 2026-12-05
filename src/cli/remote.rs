@@ -47,11 +47,24 @@ pub struct RemoteCommand {
 pub enum RemoteAction {
     /// List remotes in the current workspace (like `git remote -v`)
     List,
+    /// Create or reuse this workspace's peer share and print a single-use invite
+    Invite {
+        /// Invitation lifetime, such as 10m, 2h, or 1d
+        #[arg(long, default_value = "1d")]
+        expires: String,
+        /// Share name; defaults to the workspace directory name
+        #[arg(long)]
+        share_name: Option<String>,
+    },
+    /// List peers granted access to this workspace's peer share
+    Grants,
+    /// Revoke a peer's grant on this workspace's peer share
+    Revoke { peer: String },
     /// Redeem an invitation and name a remote share in this workspace (like `git remote add`)
     Add {
         /// Local remote name used in refs, e.g. `desk:terminal/...`
         alias: String,
-        /// Single-use invite key from `sivtr share invite` (bare key only)
+        /// Single-use invite key from `sivtr remote invite` (bare key only)
         invite: String,
     },
     /// Remove a remote name from the current workspace

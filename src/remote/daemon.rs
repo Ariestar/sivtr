@@ -515,9 +515,6 @@ async fn process_local(
             redact,
         )?),
         LocalRequest::ShareList => LocalResponse::Shares(context.store.shares()?),
-        LocalRequest::ShareRemove { share } => {
-            LocalResponse::Share(context.store.remove_share(&share)?)
-        }
         LocalRequest::ShareSetEnabled { share, enabled } => {
             LocalResponse::Share(context.store.set_share_enabled(&share, enabled)?)
         }
