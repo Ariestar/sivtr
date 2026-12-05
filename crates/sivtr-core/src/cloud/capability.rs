@@ -158,10 +158,30 @@ pub fn read_capability(backend: &dyn CloudBackend, id: &str) -> Result<Option<Ca
     Ok(Some(capability))
 }
 
+/// Reject a capability whose expiry has passed. Callers that read a capability
+/// from the object store must call this before unwrapping or pulling its
+/// scoped sessions; revocation only deletes the object, so time-based expiry
+/// needs an explicit check.
+pub fn ensure_capability_active(capability: &Capability) -> Result<()> {
+    let Some(expires_at) = capability.expires_at.as_deref() else {
+        return Ok(());
+    };
+    let expires_at = chrono::DateTime::parse_from_rfc3339(expires_at)
+        .with_context(|| format!("capability `{}` has an invalid expiry", capability.id))?
+        .with_timezone(&chrono::Utc);
+    ensure!(
+        chrono::Utc::now() < expires_at,
+        "capability `{}` expired at {expires_at}",
+        capability.id
+    );
+    Ok(())
+}
+
 pub fn unwrap_capability(
     capability: &Capability,
     recipient_secret: &[u8; 32],
 ) -> Result<CapabilityPayload> {
+    ensure_capability_active(capability)?;
     let secret = StaticSecret::from(*recipient_secret);
     let public = PublicKey::from(capability.ephemeral_public);
     let shared = secret.diffie_hellman(&public);
@@ -282,4 +302,30 @@ pub(crate) fn read_capability_pin(
         "capability pin does not match capability `{id}`"
     );
     Ok(Some(pin))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ensure_capability_active, Capability, CapabilityScope};
+    use crate::cloud::SCHEMA_VERSION;
+
+    fn capability(expires_at: Option<&str>) -> Capability {
+        Capability {
+            schema_version: SCHEMA_VERSION,
+            id: "cap-test".to_string(),
+            scope: CapabilityScope::All,
+            wrapped_payload: Vec::new(),
+            ephemeral_public: [0; 32],
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            expires_at: expires_at.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn expires_and_active_capabilities_are_distinguished() {
+        assert!(ensure_capability_active(&capability(Some("2099-01-01T00:00:00Z"))).is_ok());
+        assert!(ensure_capability_active(&capability(None)).is_ok());
+        assert!(ensure_capability_active(&capability(Some("2000-01-01T00:00:00Z"))).is_err());
+        assert!(ensure_capability_active(&capability(Some("not-a-date"))).is_err());
+    }
 }
