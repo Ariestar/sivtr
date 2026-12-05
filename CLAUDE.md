@@ -80,6 +80,7 @@ src/                       ← CLI binary
 - **Rust 2021 edition, MSRV 1.95** — see `Cargo.toml` `rust-version` (toolchain channel is `stable`)
 - **Agent lists** — any CLI help / error that names providers must use `AgentProvider::command_names()` / `command_names_csv()`, not a hand-written list
 - **Workspace filter** — scoped session lists require an exact cwd or shared git-directory identity match; unbound sessions stay in unfiltered listings only. Reuse `filter_sessions_by_workspace` / the JSONL listing helper; never bypass an empty filtered result with an unfiltered fallback.
+- **Test isolation** — tests and verification runs use a temporary `SIVTR_HOME` under `%TEMP%` (`scripts/safe-test-home.ps1`), never the real user profile. Before recursive deletion, resolve the path and refuse it when it equals `%USERPROFILE%`, is a drive root, or is outside the temp root.
 ## Working Directory
 
 Always confirm before starting work:
