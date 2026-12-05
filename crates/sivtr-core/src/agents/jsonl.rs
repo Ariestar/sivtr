@@ -401,7 +401,11 @@ fn push_session(
 }
 
 fn load_listing_cache(provider: &str, root: &Path) -> ListingCache {
-    let Ok(bytes) = std::fs::read(crate::cache::listing_cache_path(provider, root)) else {
+    let Ok(bytes) = std::fs::read(crate::cache::listing_cache_path(
+        provider,
+        root,
+        LISTING_CACHE_VERSION,
+    )) else {
         return ListingCache::default();
     };
     let Ok(cached) = rmp_serde::from_slice::<ListingCache>(&bytes) else {
@@ -419,9 +423,10 @@ fn store_listing_cache(provider: &str, root: &Path, cache: &ListingCache) {
         return;
     }
     crate::cache::write_cache_atomic(
-        &crate::cache::listing_cache_path(provider, root),
+        &crate::cache::listing_cache_path(provider, root, LISTING_CACHE_VERSION),
         &serializer.into_inner(),
     );
+    crate::cache::prune_cache_versions("listing-", LISTING_CACHE_VERSION);
 }
 
 fn jsonl_value_from_line(line: &str) -> std::result::Result<Option<Value>, serde_json::Error> {

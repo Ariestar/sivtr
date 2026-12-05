@@ -7,6 +7,8 @@ use crate::commands::interactive;
 use crate::commands::system::doctor;
 use crate::commands::system::skill;
 use crate::output;
+use crate::remote::ipc;
+use crate::remote::protocol::LocalRequest;
 
 pub fn execute() -> Result<()> {
     output::info("sivtr setup — get from zero to working in one command");
@@ -20,6 +22,12 @@ pub fn execute() -> Result<()> {
         let path = SivtrConfig::init_default()?;
         Ok(format!("created {}", path.display()))
     })?;
+
+    output::info("initializing cloud backup");
+    match ensure_cloud_backup() {
+        Ok(detail) => output::success(detail),
+        Err(error) => output::warning(format!("skipped: {error}")),
+    }
 
     run_step(
         &format!("installing shell integration for {}", shells.join(", ")),
@@ -148,6 +156,37 @@ fn want_skill_install() -> Result<bool> {
         &format!("Install the `{}` skill for agents?", skill::SKILL_NAME),
         true,
     )
+}
+
+fn ensure_cloud_backup() -> Result<String> {
+    if sivtr_core::cloud::load_settings()?.is_some() {
+        return Ok("already initialized".to_string());
+    }
+    let remote = std::env::var("SIVTR_CLOUD_REMOTE")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            let path = workspace::home_dir().join("cloud");
+            format!("file://{}", path.to_string_lossy().replace('\\', "/"))
+        });
+    let remote = crate::commands::system::cloud::normalize_remote(&remote)?;
+    if !interactive::confirm(
+        &format!("Initialize encrypted cloud backup at {remote}?"),
+        true,
+    )? {
+        return Ok("skipped".to_string());
+    }
+    let value = ipc::web(LocalRequest::WebSyncInit {
+        remote,
+        key_file: None,
+        credential_profile: None,
+        s3_region: None,
+        s3_endpoint: None,
+    })?;
+    Ok(format!(
+        "initialized at {}",
+        value["remote"].as_str().unwrap_or("")
+    ))
 }
 
 fn run_step(msg: &str, action: impl FnOnce() -> Result<String>) -> Result<()> {

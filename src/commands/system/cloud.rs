@@ -934,7 +934,7 @@ fn print_json<T: serde::Serialize>(value: &T) -> Result<()> {
     Ok(())
 }
 
-fn normalize_remote(remote: &str) -> Result<String> {
+pub(crate) fn normalize_remote(remote: &str) -> Result<String> {
     if let Some(path) = remote.strip_prefix("file://") {
         let path = PathBuf::from(path);
         let absolute = if path.is_absolute() {

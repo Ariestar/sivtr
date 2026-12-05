@@ -368,9 +368,25 @@ fn is_legacy_cache_name(name: &str) -> bool {
 }
 
 fn is_hex_cache_name(name: &str, prefix: &str, suffix: &str) -> bool {
-    name.strip_prefix(prefix)
+    let Some(middle) = name
+        .strip_prefix(prefix)
         .and_then(|rest| rest.strip_suffix(suffix))
-        .is_some_and(is_hex_16)
+    else {
+        return false;
+    };
+    let hash = match middle.strip_prefix('v') {
+        Some(rest) => {
+            let Some((version, hash)) = rest.split_once('-') else {
+                return false;
+            };
+            if version.is_empty() || !version.bytes().all(|byte| byte.is_ascii_digit()) {
+                return false;
+            }
+            hash
+        }
+        None => middle,
+    };
+    is_hex_16(hash)
 }
 
 fn is_hex_16(value: &str) -> bool {

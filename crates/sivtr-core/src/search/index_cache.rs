@@ -53,7 +53,7 @@ struct CachedIndex {
 /// every run.
 pub fn load_index(records: &[crate::record::WorkRecord]) -> Option<Bm25Index> {
     let fingerprint = fingerprint(records);
-    let path = index_cache_path(fingerprint);
+    let path = index_cache_path(fingerprint, INDEX_CACHE_VERSION);
     if !path.exists() {
         return None;
     }
@@ -102,16 +102,31 @@ fn touch(path: &Path) -> Result<()> {
 /// `bm25-`, 16 lowercase hex digits, `.bin`. Anything else in the cache
 /// directory is not ours to prune.
 fn is_index_cache_file(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix("bm25-"))
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(middle) = name
+        .strip_prefix("bm25-")
         .and_then(|name| name.strip_suffix(".bin"))
-        .is_some_and(|digits| {
-            digits.len() == 16
-                && digits
-                    .bytes()
-                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        })
+    else {
+        return false;
+    };
+    let hash = match middle.strip_prefix('v') {
+        Some(rest) => {
+            let Some((version, hash)) = rest.split_once('-') else {
+                return false;
+            };
+            if version.is_empty() || !version.bytes().all(|byte| byte.is_ascii_digit()) {
+                return false;
+            }
+            hash
+        }
+        None => middle,
+    };
+    hash.len() == 16
+        && hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Remove all but the [`MAX_CACHED_INDEXES`] most recently used index files,
@@ -173,7 +188,7 @@ pub fn store_index(records: &[crate::record::WorkRecord], index: &Bm25Index) {
             return;
         }
     };
-    let path = index_cache_path(cached.fingerprint);
+    let path = index_cache_path(cached.fingerprint, INDEX_CACHE_VERSION);
     if !write_cache_atomic(&path, &bytes) {
         crate::diagnostics::warn(format!(
             "failed to write BM25 index cache {}",
@@ -181,6 +196,7 @@ pub fn store_index(records: &[crate::record::WorkRecord], index: &Bm25Index) {
         ));
         return;
     }
+    crate::cache::prune_cache_versions("bm25-", INDEX_CACHE_VERSION);
     // Best-effort: whatever is not pruned now is left for the next store.
     if let Err(error) = prune_stale_indexes(&path) {
         crate::diagnostics::warn(format!("failed to prune BM25 index cache: {error:#}"));
@@ -270,7 +286,7 @@ mod tests {
             .collect();
         let paths: Vec<PathBuf> = corpora
             .iter()
-            .map(|records| index_cache_path(fingerprint(records)))
+            .map(|records| index_cache_path(fingerprint(records), INDEX_CACHE_VERSION))
             .collect();
         // Oldest first; each store happens "now", so back-date it afterwards.
         for (n, records) in corpora.iter().enumerate() {
@@ -298,7 +314,7 @@ mod tests {
         assert_eq!(index_file_count(), MAX_CACHED_INDEXES);
         assert!(paths[3].exists(), "recently read index survives");
         assert!(!paths[4].exists(), "least recently used index is pruned");
-        assert!(index_cache_path(fingerprint(&fresh)).exists());
+        assert!(index_cache_path(fingerprint(&fresh), INDEX_CACHE_VERSION).exists());
         assert!(other.exists(), "non-index cache files are left alone");
         assert!(lookalike.exists(), "only generated index names are pruned");
     }

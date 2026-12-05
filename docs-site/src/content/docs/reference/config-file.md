@@ -23,6 +23,11 @@ max_age_secs = 15
 [share]
 expires = "7d"
 
+[capture]
+enabled = true
+interval_secs = 60
+cloud_push = true
+
 [hotkey]
 chord = "alt+y"
 
@@ -84,8 +89,26 @@ expires = "7d"
 | --- | --- | --- | --- |
 | `expires` | string | `"7d"` | Default lifetime for links created by the TUI `s` shortcut. Accepts `2h`, `1d`, `3d`, `7d`, or `30d`. |
 
-## embedding
+## capture
 
+```toml
+[capture]
+enabled = true
+interval_secs = 60
+cloud_push = true
+```
+
+The daemon scans every provider store on this interval, ingests new sessions
+into the archive, and (when cloud sync is configured) pushes changed sessions.
+Values below 5 seconds are raised to 5.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `enabled` | bool | `true` | Run capture passes while the daemon is up. |
+| `interval_secs` | integer | `60` | Seconds between passes. |
+| `cloud_push` | bool | `true` | Push changed sessions after each clean scan. |
+
+## embedding
 ```toml
 [embedding]
 endpoint = "https://api.openai.com/v1/embeddings"
