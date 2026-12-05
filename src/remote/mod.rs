@@ -7,7 +7,6 @@ pub mod ipc;
 pub mod mcp_state;
 pub mod net;
 pub mod protocol;
-pub mod redact;
 pub mod state;
 pub mod state_access;
 pub mod system_ops;

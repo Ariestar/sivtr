@@ -8,7 +8,7 @@ use crate::agents::AgentProvider;
 use crate::query::{load_session_records, LoadMode};
 use crate::record::{WorkAt, WorkRecord, WorkRef, WorkScope};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const WORKSET_SCHEMA_VERSION: u32 = 2;
 
@@ -426,6 +426,25 @@ impl WorkSet {
         }
         Ok(())
     }
+}
+
+/// Apply the canonical filter pipeline over loaded records and return the
+/// selected WorkSet. Shared by the CLI, daemon peer queries, and MCP surfaces.
+pub fn apply_filter(
+    cwd: PathBuf,
+    records: Vec<WorkRecord>,
+    anchors: Vec<WorkRef>,
+    filter: crate::search::Filter,
+) -> Result<WorkSet> {
+    let searcher = crate::search::Searcher::new(&records);
+    let hits = searcher.search(&filter, &anchors, &cwd)?;
+    let anchors: Vec<WorkRef> = hits.into_iter().map(|hit| hit.anchor).collect();
+    let selected_records = records_for_anchors(&records, &anchors);
+    Ok(WorkSet::from_parts(
+        cwd.display().to_string(),
+        selected_records,
+        anchors,
+    ))
 }
 
 pub fn records_for_anchors(records: &[WorkRecord], anchors: &[WorkRef]) -> Vec<WorkRecord> {

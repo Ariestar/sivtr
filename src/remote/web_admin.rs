@@ -12,8 +12,6 @@ use sivtr_core::share::{self, attached};
 use sivtr_core::storage;
 use sivtr_core::workspace::home_dir;
 
-use crate::commands::system::cloud;
-
 pub fn system_info() -> Result<Value> {
     let home = home_dir();
     let archive = home.join("cache").join("archive.db");
@@ -201,7 +199,20 @@ pub fn cloud_sync(
     key_file: Option<&str>,
     prune: bool,
 ) -> Result<Value> {
-    cloud::web_sync_now(remote_override, key_file, prune)
+    let settings = sivtr_core::cloud::settings_with_overrides(remote_override, key_file)?;
+    let backend = backend_for_settings(&settings)?;
+    let key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
+    let mut connection = sivtr_core::archive::open()?;
+    let attached = share::attached::load_sessions()?;
+    let report = sivtr_core::cloud::sync_now(
+        &mut connection,
+        backend.as_ref(),
+        &key,
+        &sivtr_core::cloud::device_id()?,
+        &attached,
+        prune,
+    )?;
+    Ok(serde_json::to_value(report)?)
 }
 
 pub fn cloud_gc(
@@ -210,18 +221,10 @@ pub fn cloud_gc(
     grace_hours: u64,
     dry_run: bool,
 ) -> Result<Value> {
-    let mut settings = cloud::load_settings(remote_override)?;
-    if let Some(key_file) = key_file {
-        settings.key_file = PathBuf::from(key_file);
-    }
+    let settings = sivtr_core::cloud::settings_with_overrides(remote_override, key_file)?;
     let backend = backend_for_settings(&settings)?;
     let key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
-    let report = sivtr_core::cloud::garbage_collect(
-        backend.as_ref(),
-        &key,
-        std::time::Duration::from_secs(grace_hours.saturating_mul(3600)),
-        dry_run,
-    )?;
+    let report = sivtr_core::cloud::gc(backend.as_ref(), &key, grace_hours, dry_run)?;
     Ok(serde_json::to_value(report)?)
 }
 
@@ -265,7 +268,22 @@ pub fn sync_init(
     s3_region: Option<&str>,
     s3_endpoint: Option<&str>,
 ) -> Result<Value> {
-    cloud::web_sync_init(remote, key_file, credential_profile, s3_region, s3_endpoint)
+    let settings = sivtr_core::cloud::CloudSettings {
+        remote: sivtr_cloud::normalize_remote(remote)?,
+        key_file: key_file
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("cloud.key")),
+        credential_profile: credential_profile.map(str::to_string),
+        s3_region: s3_region.map(str::to_string),
+        s3_endpoint: s3_endpoint.map(str::to_string),
+    };
+    let backend = backend_for_settings(&settings)?;
+    sivtr_core::cloud::init(
+        &settings,
+        backend.as_ref(),
+        &sivtr_core::cloud::device_id()?,
+    )?;
+    Ok(serde_json::to_value(settings)?)
 }
 
 pub fn credentials_status(profile: &str) -> Result<Value> {

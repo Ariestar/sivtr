@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use sivtr_core::record::{WorkOutcome, WorkRecord, WorkRef};
-use sivtr_core::search::{Field, FilterMode, PartKind, Searcher, Sort};
+use sivtr_core::search::{Field, FilterMode, PartKind, Sort};
 
 use crate::cli::{FilterArgs, SearchArgs, WorkPartsArgs};
 use crate::commands::memory::show;
@@ -172,15 +172,7 @@ pub(crate) fn apply(
     anchors: Vec<WorkRef>,
     filter: Filter,
 ) -> Result<WorkSet> {
-    let searcher = Searcher::new(&records);
-    let hits = searcher.search(&filter, &anchors, &cwd)?;
-    let anchors: Vec<WorkRef> = hits.into_iter().map(|hit| hit.anchor).collect();
-    let selected_records = workset::records_for_anchors(&records, &anchors);
-    Ok(WorkSet::from_parts(
-        cwd.display().to_string(),
-        selected_records,
-        anchors,
-    ))
+    sivtr_core::workset::apply_filter(cwd, records, anchors, filter)
 }
 
 fn validate_duration_bounds(min: Option<u64>, max: Option<u64>) -> Result<()> {

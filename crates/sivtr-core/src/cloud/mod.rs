@@ -9,12 +9,14 @@ mod capability;
 mod catalog;
 mod crypto;
 mod hosted;
+mod service;
 mod sync;
 
 pub use capability::*;
 pub use catalog::*;
 pub use crypto::*;
 pub use hosted::*;
+pub use service::*;
 pub use sync::*;
 
 // Sibling modules resolve private helpers through the crate-visible glob.
@@ -26,6 +28,8 @@ pub(crate) use catalog::*;
 pub(crate) use crypto::*;
 #[allow(unused_imports)]
 pub(crate) use hosted::*;
+#[allow(unused_imports)]
+pub(crate) use service::*;
 #[allow(unused_imports)]
 pub(crate) use sync::*;
 
@@ -61,7 +65,7 @@ mod lock;
 mod settings;
 
 pub use backend::{CloudBackend, CloudObject, LocalDirBackend};
-pub use settings::{load_settings, save_settings, settings_path, CloudSettings};
+pub use settings::{device_id, load_settings, save_settings, settings_path, CloudSettings};
 
 #[allow(unused_imports)]
 pub(crate) use backend::*;
