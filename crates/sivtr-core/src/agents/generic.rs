@@ -264,6 +264,8 @@ const GENERIC_PROFILES: &[GenericProfile] = &[
         default_roots: &[
             "Library/Application Support/Zed",
             ".config/zed",
+            ".local/share/zed",
+            "AppData/Local/Zed",
             "AppData/Roaming/Zed",
         ],
         layout: Layout::ZedThreads,
