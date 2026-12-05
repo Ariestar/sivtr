@@ -199,9 +199,9 @@ impl ShareStore {
                 let service = record
                     .service
                     .clone()
-                    .unwrap_or_else(crate::share_service::service_url);
+                    .unwrap_or_else(super::hosted::service_url);
                 if let Some(token) = record.revoke_token.as_deref() {
-                    if crate::share_service::revoke_hosted(&service, &record.id, token).is_ok() {
+                    if super::hosted::revoke_hosted(&service, &record.id, token).is_ok() {
                         return Err(persist_error.context(
                             "hosted share was revoked because the registry could not record it",
                         ));

@@ -11,6 +11,23 @@ pub enum CapabilityScope {
 }
 
 impl CapabilityScope {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "all" => Ok(Self::All),
+            value if value.starts_with("session:") => {
+                let id = value.strip_prefix("session:").unwrap_or_default();
+                ensure!(!id.is_empty(), "session scope requires an id");
+                Ok(Self::Session(id.to_string()))
+            }
+            value if value.starts_with("provider:") => {
+                let provider = value.strip_prefix("provider:").unwrap_or_default();
+                ensure!(!provider.is_empty(), "provider scope requires a name");
+                Ok(Self::Provider(provider.to_string()))
+            }
+            _ => anyhow::bail!("scope must be all, session:<id>, or provider:<name>"),
+        }
+    }
+
     pub fn label(&self) -> String {
         match self {
             Self::All => "all".to_string(),

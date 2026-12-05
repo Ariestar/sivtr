@@ -219,7 +219,7 @@ fn capture_once() -> Result<Vec<String>> {
     };
     let backend = sivtr_cloud::backend_for_settings(&settings)?;
     let key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
-    let attached = crate::commands::system::cloud::load_attached_sessions()?;
+    let attached = sivtr_core::share::attached::load_sessions()?;
     let conn = sivtr_core::archive::open()?;
     sivtr_core::cloud::sync_push_excluding(
         &conn,
