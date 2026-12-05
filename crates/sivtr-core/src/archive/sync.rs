@@ -963,10 +963,13 @@ mod tests {
         assert!(texts.contains("reply2"));
         let full =
             crate::agents::profile::parse(AgentProvider::Acp, &updates).expect("full acp decode");
-        assert_eq!(
-            crate::record::WorkRecord::chat_turns(AgentProvider::Acp, &full).len(),
-            2
-        );
+        let full_records = crate::record::WorkRecord::chat_turns(AgentProvider::Acp, &full);
+        assert_eq!(full_records.len(), 2);
+        assert_eq!(records.len(), full_records.len());
+        for (archived, fresh) in records.iter().zip(full_records.iter()) {
+            assert_eq!(archived.work_ref, fresh.work_ref);
+            assert_eq!(archived.parts, fresh.parts);
+        }
 
         match previous {
             Some(value) => std::env::set_var("SIVTR_HOME", value),
