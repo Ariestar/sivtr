@@ -149,6 +149,21 @@ impl ShareStore {
         Ok(removed)
     }
 
+    /// Remove a hosted record only when its token still matches the token used
+    /// for the successful DELETE. A replacement share created in the meantime
+    /// keeps its own record and token.
+    pub fn remove_if_token(&self, id: &str, token: &str) -> Result<bool> {
+        let _lock = self.lock()?;
+        let mut shares = self.load_or_migrate()?;
+        let before = shares.len();
+        shares.retain(|share| !(share.id == id && share.revoke_token.as_deref() == Some(token)));
+        let removed = shares.len() != before;
+        if removed {
+            self.save(&shares)?;
+        }
+        Ok(removed)
+    }
+
     /// Persist a freshly uploaded hosted share. A second create with the same
     /// ID on a different service is refused, and the new upload is revoked.
     /// If the registry write fails, the live link is revoked; when that also
@@ -537,6 +552,34 @@ mod tests {
         assert_eq!(found[0].1.id, "cap-web-r");
         store.remove_recovery(&path).unwrap();
         assert!(store.recovery_records().unwrap().is_empty());
+    }
+
+    #[test]
+    fn remove_if_token_keeps_a_replacement_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ShareStore::at(dir.path().join("shares.json"));
+        let mut replacement = record("cap-web-r");
+        replacement.revoke_token = Some("new-token".to_string());
+        store.upsert(replacement).unwrap();
+        assert!(!store.remove_if_token("cap-web-r", "old-token").unwrap());
+        assert!(store.get("cap-web-r").unwrap().is_some());
+        assert!(store.remove_if_token("cap-web-r", "new-token").unwrap());
+        assert!(store.get("cap-web-r").unwrap().is_none());
+    }
+
+    #[test]
+    fn registry_load_failure_still_writes_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shares.json");
+        std::fs::write(&path, "{not json").unwrap();
+        let store = ShareStore::at(path);
+        let mut value = record("cap-web-load");
+        value.service = Some("http://127.0.0.1:1".to_string());
+        let error = store.persist_hosted(&value).unwrap_err().to_string();
+        assert!(error.contains("revoke token saved"), "{error}");
+        let recovered = store.recovery_records().unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].1.id, "cap-web-load");
     }
 
     #[test]

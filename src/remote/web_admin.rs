@@ -428,7 +428,7 @@ pub fn capability_revoke(id: &str, remote_override: Option<&str>) -> Result<Valu
                     .as_deref()
                     .context("hosted share has no revoke token")?;
                 sivtr_core::share_service::revoke_hosted(&service, id, token)?;
-                if let Err(error) = store.remove(id) {
+                if let Err(error) = store.remove_if_token(id, token) {
                     return Ok(json!({
                         "revoked": id,
                         "mode": "hosted",

@@ -592,7 +592,7 @@ fn revoke_hosted_share(id: &str) -> Result<()> {
                 .as_deref()
                 .context("hosted share has no revoke token")?;
             sivtr_core::share_service::revoke_hosted(&service, id, token)?;
-            store.remove(id)?;
+            store.remove_if_token(id, token)?;
             revoked = true;
         }
         Ok(None) => {}
@@ -701,7 +701,7 @@ fn share_revoke(args: &ShareRevokeArgs) -> Result<()> {
             .unwrap_or_else(sivtr_core::share_service::service_url);
         sivtr_core::share_service::revoke_hosted(&service, &args.capability_id, token)?;
         let store = sivtr_core::share_registry::ShareStore::open();
-        let _ = store.remove(&args.capability_id);
+        let _ = store.remove_if_token(&args.capability_id, token);
         if let Ok(recovered) = store.recovery_records() {
             for (path, record) in recovered {
                 if record.id == args.capability_id {
