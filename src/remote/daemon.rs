@@ -225,7 +225,7 @@ fn capture_once() -> Result<Vec<String>> {
         &conn,
         backend.as_ref(),
         &key,
-        &crate::commands::system::cloud::device_id()?,
+        &sivtr_core::cloud::device_id()?,
         &attached,
     )?;
     Ok(warnings)
@@ -775,7 +775,7 @@ async fn process_remote(
         } => {
             let share = context.store.authorize(peer_id, &share_id, "query")?;
             let response = tokio::task::spawn_blocking(move || {
-                let (records, anchors) = crate::commands::memory::workset::run_on_share(
+                let (records, anchors) = sivtr_core::query::run_on_share(
                     std::path::Path::new(&share.root),
                     &source,
                     filter,

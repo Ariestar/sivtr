@@ -19,7 +19,7 @@ use super::context::DaemonContext;
 use super::net;
 use super::protocol::{InviteTicket, LocalResponse, MemberInfo, RemoteRequest, RemoteResponse};
 use super::state::{GroupMemberInfo, RosterRow, StateStore};
-use crate::commands::memory::filter::Filter;
+use sivtr_core::search::Filter;
 
 /// Time budgets for group convergence. The client-side IPC read timeout
 /// (`workset::GROUP_QUERY_TIMEOUT`) must stay at least [`SYNC_PULL_TIMEOUT`]
