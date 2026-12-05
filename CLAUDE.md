@@ -36,13 +36,17 @@ crates/sivtr-core/src/     ← Core library (no CLI deps)
     model.rs               ← WorkRecord, WorkPart, WorkTime (canonical model)
     refs.rs                ← WorkRef parsing (local body + origin:body remote form)
     index.rs               ← Record indexing and lookup
-  query/                   ← Workspace record/source loading
+  query/                   ← Workspace record/source loading, shared share-root queries
   search/                  ← Filter/Searcher pipeline, BM25 ranking (types.rs, filter.rs, bm25.rs, eval.rs)
+  share/                   ← Share registry, hosted links, attached state, create/attach/revoke service
+  cloud/                   ← Encrypted catalog sync, capabilities, cloud application services
+  privacy.rs               ← Secret redaction for text, JSON, and whole WorkRecords
   workspace.rs             ← Workspace resolution (git root → sessions), home_dir()
   workset.rs               ← WorkSet / WorkSelection* canonical selection model
   config/                  ← SivtrConfig, serde TOML
   session.rs               ← Session log reading
   time.rs                  ← Timestamp normalization
+crates/sivtr-cloud/src/    ← S3-compatible transport + keychain credentials (CLI/daemon adapter)
 src/                       ← CLI binary
   main.rs                  ← Command routing
   cli/
@@ -52,8 +56,7 @@ src/                       ← CLI binary
   commands/
     browse/                ← Product TUI (bare `sivtr`, hotkey, pick)
     memory/                ← search, filter, var, nav, zoom, show, work, workset
-    publish/               ← Privacy-projected shared publications
-    remote/                ← serve, share, mounts, peer, group, workspace
+    remote/                ← serve, share, remote, peer, group, workspace
     system/                ← config, doctor, export, hotkey, import, quality, session, stats, sync, usage, version
     terminal/              ← run, pipe, init, pty-proxy, clear
   pty/                     ← Capture proxy: owns the pty, records OSC 133 blocks

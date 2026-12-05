@@ -51,6 +51,18 @@ sivtr share attach cap-xxxxxxxxxxxx
 
 Attached sessions are read-only copies. Later revocation by the owner stops the web link; previously attached local copies remain in the recipient archive.
 
+## Peer workspace sharing
+
+A peer share needs no bucket and no hosted service. The owner's daemon serves live, read-only queries from one workspace:
+
+```bash
+sivtr remote invite --expires 1d       # stdout is the single-use invite key
+sivtr remote add desk <invite>         # on the peer, in the target workspace
+sivtr s desk:terminal --latest 5       # query through the mount
+```
+
+`remote invite` creates or reuses the daemon share for the current workspace and prints the bare invite key on stdout. The owner must keep the daemon running while peers query; `sivtr remote grants` lists peer access and `sivtr remote revoke <peer>` withdraws it. Peer shares are not uploaded anywhere and do not require cloud sync.
+
 ## Revoke
 
 ```bash
@@ -79,6 +91,8 @@ The **Shares** page lists outgoing and incoming capabilities and lets you revoke
 | `sivtr share create --scope <scope> [--to <device>] [--expires <ttl>]` | Hosted link by default; device capability with `--to` |
 | `sivtr share attach <capability-id>` | Import the scoped sessions into this archive |
 | `sivtr share revoke <capability-id>` | Delete the capability and stop the link |
+| `sivtr remote invite` | Create/reuse this workspace's peer share and print an invite |
+| `sivtr remote add <alias> <invite>` | Mount a peer workspace share (no bucket or hosted service) |
 | `sivtr sync now` | Push local sessions and refresh the cloud catalog |
 
 Exact syntax: [CLI Reference](/reference/cli/).

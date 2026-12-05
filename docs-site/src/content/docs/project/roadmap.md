@@ -131,7 +131,7 @@ Remote collaboration extends the local memory model to permissioned teammate rec
 Core model landed: **Device Daemon + Identity + Share + Grant + Mount** over encrypted iroh transport. Refs use `origin:body` (`desk:terminal/...`).
 
 - [x] Device daemon with auto-start (`sivtr serve`).
-- [x] Explicit workspace sharing (`sivtr share` / `share add` / `invite` / `grants` / `revoke`).
+- [x] Explicit workspace sharing (`sivtr remote invite` / `grants` / `revoke`).
 - [x] Workspace-local mounts (`sivtr remote add|list|remove|rename|test`).
 - [x] Peer identity list/forget (`sivtr peer`).
 - [x] Remote origins in WorkRef (`origin:body`) for search, show, filter, nav, zoom, copy.

@@ -21,11 +21,10 @@ description: sivtr 如何让 Agent memory、终端输出和 transcript 保持在
 终端捕获和 Agent session 位于一个本地 SQLite archive（`cache/archive.db`），位于 sivtr 的 home 目录下。这个过程中没有任何数据离开本机：原生 session 文件仍是 source of truth，sync 引擎读取它们；当 session 在 archive 中缺失或过期时，按 session 寻址的加载会通过解析原生文件自愈。
 ## 显式远程分享
 
-跨设备记忆访问同样是 opt-in。只有你创建 share（`sivtr share` / `share add`）、签发 invite（`share invite`），并且 peer 兑换之后，数据才会离开本机：
+跨设备记忆访问同样是 opt-in。只有你运行 `sivtr remote invite`，并且 peer 兑换 invite 之后，数据才会离开本机：
 
 ```bash
-sivtr share                   # 交互式；只创建 share
-sivtr share invite alice-desk # 单次 invite（stdout = bare key）
+sivtr remote invite           # 为当前 workspace 建/复用 peer share；stdout = bare invite key
 sivtr remote add desk <invite> # peer 在其 workspace 里给 remote 起名
 ```
 
@@ -56,5 +55,5 @@ sivtr copy claude out
 - 把内容粘贴到公开聊天、issue、托管 Agent 或外部 AI 工具前，先检查复制文本。
 - 用 line 和 regex filter 只复制必要证据。
 - 工具链使用 `--format json` / `--refs` search 输出时，也要记住 JSON content 可能包含敏感文本。
-- 协作结束后优先用短寿命 invite，并用 `sivtr share revoke` 撤销 grant。
+- 协作结束后优先用短寿命 invite，并用 `sivtr remote revoke` 撤销 grant。
 
