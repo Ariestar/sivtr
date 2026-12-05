@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/sivtr-core", "."]
+members = ["crates/sivtr-core", "crates/sivtr-cloud", "."]
 resolver = "2"
 
 [workspace.package]
@@ -79,6 +79,7 @@ bin-dir = "sivtr-v{ version }-macos/{ bin }{ binary-ext }"
 
 [dependencies]
 sivtr-core = { version = "0.13.0", path = "crates/sivtr-core" }
+sivtr-cloud = { version = "0.13.0", path = "crates/sivtr-cloud" }
 chrono = { version = "0.4", features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
 ratatui = "0.30"
@@ -110,18 +111,8 @@ ureq = { version = "3.3.0", default-features = false, features = ["rustls"] }
 zip = { version = "9.0.0", default-features = false, features = ["deflate"] }
 flate2 = "1.1.9"
 tar = { version = "0.4.46", default-features = false }
-object_store = { version = "0.14.2", features = ["aws"] }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 toml = "1"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-keyring = { version = "3", features = ["sync-secret-service", "vendored"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "3", features = ["apple-native"] }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-keyring = { version = "3", features = ["windows-native"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
