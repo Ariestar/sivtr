@@ -404,9 +404,6 @@ pub enum LocalRequest {
         redact: bool,
     },
     ShareList,
-    ShareRemove {
-        share: String,
-    },
     ShareSetEnabled {
         share: String,
         enabled: bool,
