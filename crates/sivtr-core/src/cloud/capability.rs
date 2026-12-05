@@ -1,0 +1,285 @@
+//! Capability scopes, encrypted payloads, pins, and revocation.
+
+use super::*;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CapabilityScope {
+    All,
+    Session(String),
+    Provider(String),
+    /// Explicit record-level selection, keyed as `provider/session_id`.
+    Selection(Vec<String>),
+}
+
+impl CapabilityScope {
+    pub fn label(&self) -> String {
+        match self {
+            Self::All => "all".to_string(),
+            Self::Session(id) => format!("session:{id}"),
+            Self::Provider(provider) => format!("provider:{provider}"),
+            Self::Selection(ids) => format!("selection:{}", ids.join(",")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Capability {
+    pub schema_version: u32,
+    pub id: String,
+    pub scope: CapabilityScope,
+    pub wrapped_payload: Vec<u8>,
+    pub ephemeral_public: [u8; 32],
+    pub created_at: String,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScopedSession {
+    pub entry: SessionEntry,
+    pub session_key: [u8; 32],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapabilityPayload {
+    pub sessions: Vec<ScopedSession>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CapabilityPin {
+    schema_version: u32,
+    capability_id: String,
+    pub(crate) object_keys: Vec<String>,
+}
+
+pub fn register_public_key(
+    backend: &dyn CloudBackend,
+    device_id: &str,
+    public: &[u8; 32],
+) -> Result<()> {
+    let key = format!("peers/{device_id}.pub");
+    if backend.put_if_absent(&key, public)? {
+        return Ok(());
+    }
+    let existing = backend
+        .get(&key)?
+        .with_context(|| format!("device `{device_id}` has an unreadable public key"))?;
+    ensure!(
+        existing.as_slice() == public,
+        "device `{device_id}` already has a different public key; key rotation requires explicit removal"
+    );
+    Ok(())
+}
+
+pub fn load_public_key(backend: &dyn CloudBackend, device_id: &str) -> Result<[u8; 32]> {
+    let bytes = backend
+        .get(&format!("peers/{device_id}.pub"))?
+        .with_context(|| format!("device `{device_id}` has no registered public key"))?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("registered public key has invalid length"))
+}
+
+pub fn create_capability(
+    backend: &dyn CloudBackend,
+    library_key: &[u8; 32],
+    recipient_public: &[u8; 32],
+    scope: CapabilityScope,
+    id: &str,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Capability> {
+    let _lock = acquire_cloud_lock(backend)?;
+    ensure!(
+        read_capability(backend, id)?.is_none(),
+        "capability `{id}` already exists; revoke it before republishing"
+    );
+    let catalog = read_catalog(backend, library_key)?;
+    let matches = sessions_in_scope(&catalog, &scope);
+    if let CapabilityScope::Session(session_id) = &scope {
+        ensure!(
+            matches.len() == 1,
+            "session `{session_id}` matched {} sessions; expected exactly one",
+            matches.len()
+        );
+    }
+    let sessions = matches
+        .into_iter()
+        .map(|entry| ScopedSession {
+            session_key: session_key(library_key, &entry.provider, &entry.session_id),
+            entry,
+        })
+        .collect();
+    let payload = CapabilityPayload { sessions };
+    let capability = wrap_capability_payload(&payload, recipient_public, scope, id, expires_at)?;
+    write_capability_pin(backend, library_key, id, &payload)?;
+    let bytes = serde_json::to_vec(&capability).context("Failed to serialize capability")?;
+    if let Err(error) = backend.put(&format!("caps/{id}.enc"), &bytes) {
+        let _ = backend.delete(&capability_pin_key(id));
+        return Err(error);
+    }
+    Ok(capability)
+}
+
+pub(crate) fn wrap_capability_payload(
+    payload: &CapabilityPayload,
+    recipient_public: &[u8; 32],
+    scope: CapabilityScope,
+    id: &str,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Capability> {
+    let mut ephemeral_bytes = [0_u8; 32];
+    getrandom::fill(&mut ephemeral_bytes).context("OS random source unavailable")?;
+    let ephemeral = StaticSecret::from(ephemeral_bytes);
+    let shared = ephemeral.diffie_hellman(&PublicKey::from(*recipient_public));
+    ensure!(
+        shared.was_contributory(),
+        "recipient public key is non-contributory"
+    );
+    let wrapping_key = capability_key(shared.as_bytes(), id);
+    let plaintext =
+        serde_json::to_vec(payload).context("Failed to serialize capability payload")?;
+    let wrapped_payload = encrypt(&plaintext, &wrapping_key, &capability_aad(id))?;
+    Ok(Capability {
+        schema_version: SCHEMA_VERSION,
+        id: id.to_string(),
+        scope,
+        wrapped_payload,
+        ephemeral_public: PublicKey::from(&ephemeral).to_bytes(),
+        created_at: now_rfc3339(),
+        expires_at: expires_at
+            .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+    })
+}
+
+pub fn read_capability(backend: &dyn CloudBackend, id: &str) -> Result<Option<Capability>> {
+    let Some(bytes) = backend.get(&format!("caps/{id}.enc"))? else {
+        return Ok(None);
+    };
+    let capability: Capability =
+        serde_json::from_slice(&bytes).context("Failed to parse capability")?;
+    Ok(Some(capability))
+}
+
+pub fn unwrap_capability(
+    capability: &Capability,
+    recipient_secret: &[u8; 32],
+) -> Result<CapabilityPayload> {
+    let secret = StaticSecret::from(*recipient_secret);
+    let public = PublicKey::from(capability.ephemeral_public);
+    let shared = secret.diffie_hellman(&public);
+    ensure!(
+        shared.was_contributory(),
+        "capability public key is non-contributory"
+    );
+    let wrapping_key = capability_key(shared.as_bytes(), &capability.id);
+    let bytes = decrypt(
+        &capability.wrapped_payload,
+        &wrapping_key,
+        &capability_aad(&capability.id),
+    )?;
+    serde_json::from_slice(&bytes).context("Failed to parse capability payload")
+}
+
+pub fn revoke_capability(backend: &dyn CloudBackend, id: &str) -> Result<()> {
+    let _lock = acquire_cloud_lock(backend)?;
+    backend.delete(&format!("caps/{id}.enc"))?;
+    backend.delete(&capability_pin_key(id))?;
+    Ok(())
+}
+
+pub fn sessions_in_scope(catalog: &Catalog, scope: &CapabilityScope) -> Vec<SessionEntry> {
+    catalog
+        .sessions
+        .iter()
+        .filter(|entry| match scope {
+            CapabilityScope::All => true,
+            CapabilityScope::Session(session_id) => entry.session_id == *session_id,
+            CapabilityScope::Provider(provider) => entry.provider == *provider,
+            CapabilityScope::Selection(ids) => ids
+                .iter()
+                .any(|id| id == &format!("{}/{}", entry.provider, entry.session_id)),
+        })
+        .cloned()
+        .collect()
+}
+
+pub fn cross_session_matches<'a>(catalog: &'a Catalog, query: &str) -> Vec<&'a SessionEntry> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    catalog
+        .sessions
+        .iter()
+        .filter(|entry| {
+            entry.preview.to_ascii_lowercase().contains(&needle)
+                || entry
+                    .title
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+                || entry.session_id.to_ascii_lowercase().contains(&needle)
+        })
+        .collect()
+}
+
+pub(crate) fn capability_key(shared_secret: &[u8], id: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(shared_secret);
+    hasher.update(b"sivtr-capability-v1");
+    hasher.update(id.as_bytes());
+    hasher.finalize().into()
+}
+
+pub(crate) fn capability_aad(id: &str) -> String {
+    format!("sivtr-capability-v{SCHEMA_VERSION}:{id}")
+}
+
+pub(crate) fn capability_pin_key(id: &str) -> String {
+    format!("pins/{id}.enc")
+}
+
+pub(crate) fn capability_pin_aad(id: &str) -> String {
+    format!("sivtr-cloud-pin-v{SCHEMA_VERSION}:{id}")
+}
+
+pub(crate) fn capability_pin_keys(payload: &CapabilityPayload) -> Result<Vec<String>> {
+    let mut keys = Vec::new();
+    for scoped in &payload.sessions {
+        keys.extend(chunk_keys_for_entry(&scoped.entry, &scoped.session_key)?);
+    }
+    Ok(keys)
+}
+
+pub(crate) fn write_capability_pin(
+    backend: &dyn CloudBackend,
+    library_key: &[u8; 32],
+    id: &str,
+    payload: &CapabilityPayload,
+) -> Result<()> {
+    let pin = CapabilityPin {
+        schema_version: SCHEMA_VERSION,
+        capability_id: id.to_string(),
+        object_keys: capability_pin_keys(payload)?,
+    };
+    let plaintext = serde_json::to_vec(&pin).context("Failed to serialize capability pin")?;
+    let envelope = encrypt(&plaintext, library_key, &capability_pin_aad(id))?;
+    backend.put(&capability_pin_key(id), &envelope)
+}
+
+pub(crate) fn read_capability_pin(
+    backend: &dyn CloudBackend,
+    library_key: &[u8; 32],
+    id: &str,
+) -> Result<Option<CapabilityPin>> {
+    let Some(envelope) = backend.get(&capability_pin_key(id))? else {
+        return Ok(None);
+    };
+    let plaintext = decrypt(&envelope, library_key, &capability_pin_aad(id))?;
+    let pin: CapabilityPin =
+        serde_json::from_slice(&plaintext).context("Failed to parse capability pin")?;
+    ensure!(
+        pin.schema_version == SCHEMA_VERSION && pin.capability_id == id,
+        "capability pin does not match capability `{id}`"
+    );
+    Ok(Some(pin))
+}
