@@ -32,7 +32,11 @@ pub fn run() -> Result<()> {
         .enable_all()
         .build()
         .context("Failed to start daemon runtime")?;
-    runtime.block_on(run_async())
+    let result = runtime.block_on(run_async());
+    // A stalled capture/cloud push must not keep the process alive after
+    // shutdown; fifteen seconds covers an in-flight local pass.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(15));
+    result
 }
 
 async fn run_async() -> Result<()> {
@@ -86,11 +90,14 @@ async fn run_async() -> Result<()> {
     });
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
-    if sivtr_core::config::SivtrConfig::load()
-        .map(|config| config.capture.enabled)
-        .unwrap_or(true)
-    {
-        spawn_capture(shutdown_tx.subscribe());
+    match sivtr_core::config::SivtrConfig::load() {
+        Ok(config) if config.capture.enabled => {
+            spawn_capture(shutdown_tx.subscribe());
+        }
+        Ok(_) => {}
+        Err(error) => {
+            crate::output::warning(format!("background capture disabled: {error:#}"));
+        }
     }
 
     loop {
@@ -155,11 +162,18 @@ fn spawn_capture(mut shutdown: watch::Receiver<bool>) {
             .unwrap_or(60);
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut reported: std::collections::HashSet<String> = std::collections::HashSet::new();
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
                     match tokio::task::spawn_blocking(capture_once).await {
-                        Ok(Ok(())) => {}
+                        Ok(Ok(warnings)) => {
+                            for warning in warnings {
+                                if reported.insert(warning.clone()) {
+                                    crate::output::warning(format!("capture: {warning}"));
+                                }
+                            }
+                        }
                         Ok(Err(error)) => {
                             crate::output::warning(format!("capture pass failed: {error:#}"));
                         }
@@ -180,25 +194,38 @@ fn spawn_capture(mut shutdown: watch::Receiver<bool>) {
 
 /// One background pass: ingest new provider sessions, then push when cloud
 /// sync is configured. Runs on the blocking pool because both sides use SQLite.
-fn capture_once() -> Result<()> {
-    sivtr_core::archive::sync::sync_all(false)?;
+/// Returns provider warnings (listing errors and parse failures) for the caller
+/// to report once.
+fn capture_once() -> Result<Vec<String>> {
+    let report = sivtr_core::archive::sync::sync_all(false)?;
+    let mut warnings = Vec::new();
+    for source in report.sources {
+        if let Some(error) = source.error {
+            warnings.push(format!("{}: {error}", source.source));
+        }
+        for (path, reason) in source.failures {
+            warnings.push(format!("{}: {}: {reason}", source.source, path.display()));
+        }
+    }
     let config = sivtr_core::config::SivtrConfig::load()?;
     if !config.capture.cloud_push {
-        return Ok(());
+        return Ok(warnings);
     }
     let Some(settings) = sivtr_core::cloud::load_settings()? else {
-        return Ok(());
+        return Ok(warnings);
     };
     let backend = crate::commands::system::cloud::backend_for_settings(&settings)?;
     let key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
+    let attached = crate::commands::system::cloud::load_attached_sessions()?;
     let conn = sivtr_core::archive::open()?;
-    sivtr_core::cloud::sync_push(
+    sivtr_core::cloud::sync_push_excluding(
         &conn,
         backend.as_ref(),
         &key,
         &crate::commands::system::cloud::device_id()?,
+        &attached,
     )?;
-    Ok(())
+    Ok(warnings)
 }
 
 async fn handle_local(

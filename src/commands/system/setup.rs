@@ -169,6 +169,7 @@ fn ensure_cloud_backup() -> Result<String> {
             let path = workspace::home_dir().join("cloud");
             format!("file://{}", path.to_string_lossy().replace('\\', "/"))
         });
+    let remote = crate::commands::system::cloud::normalize_remote(&remote)?;
     if !interactive::confirm(
         &format!("Initialize encrypted cloud backup at {remote}?"),
         true,
