@@ -60,8 +60,45 @@ fn t3_db_path() -> Result<PathBuf> {
 
 fn session_path(thread_id: &str) -> PathBuf {
     PathBuf::from(format!(
-        "{SESSION_PATH_PREFIX}{thread_id}{SESSION_PATH_SUFFIX}"
+        "{SESSION_PATH_PREFIX}{}{SESSION_PATH_SUFFIX}",
+        encode_thread_id(thread_id)
     ))
+}
+
+/// Thread ids can contain `:` (for example `thread:subagent:...`) and `/`.
+/// Work refs use those as separators, so percent-encode the id in the virtual
+/// path and decode it again before querying T3.
+fn encode_thread_id(thread_id: &str) -> String {
+    thread_id
+        .replace('%', "%25")
+        .replace(':', "%3A")
+        .replace('/', "%2F")
+}
+
+fn decode_thread_id(value: &str) -> Result<String> {
+    let bytes = value.as_bytes();
+    let mut output = String::with_capacity(value.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            output.push(bytes[index] as char);
+            index += 1;
+            continue;
+        }
+        let hex = value
+            .get(index + 1..index + 3)
+            .with_context(|| format!("invalid T3 Code thread id escape in `{value}`"))?;
+        let byte = u8::from_str_radix(hex, 16)
+            .with_context(|| format!("invalid T3 Code thread id escape in `{value}`"))?;
+        output.push(match byte {
+            b':' => ':',
+            b'/' => '/',
+            b'%' => '%',
+            _ => anyhow::bail!("unsupported T3 Code thread id escape `%{hex}`"),
+        });
+        index += 3;
+    }
+    Ok(output)
 }
 
 fn session_id_from_path(path: &Path) -> Result<String> {
@@ -79,7 +116,7 @@ fn session_id_from_path(path: &Path) -> Result<String> {
                 path.display()
             )
         })?;
-    Ok(id.to_string())
+    decode_thread_id(id)
 }
 
 fn parse_system_time(value: &str) -> SystemTime {
@@ -121,7 +158,7 @@ pub(crate) fn list_at(db_path: &Path, cwd: Option<&Path>) -> Result<SessionListi
         sessions.push(SessionInfo {
             path: session_path(&thread_id),
             physical_path: Some(db_path.to_path_buf()),
-            id: Some(thread_id),
+            id: Some(encode_thread_id(&thread_id)),
             cwd: workspace_root.filter(|value| !value.trim().is_empty()),
             title: title.filter(|value| !value.trim().is_empty()),
             modified,
@@ -149,7 +186,7 @@ pub(crate) fn parse_at(db_path: &Path, thread_id: &str) -> Result<AgentSession> 
 
     let mut session = AgentSession {
         path: session_path(thread_id),
-        id: Some(thread_id.to_string()),
+        id: Some(encode_thread_id(thread_id)),
         cwd: cwd.filter(|value| !value.trim().is_empty()),
         title: title.filter(|value| !value.trim().is_empty()),
         blocks: Vec::new(),
@@ -221,6 +258,13 @@ mod tests {
             [],
         )
         .unwrap();
+        conn.execute(
+            "insert into orchestration_v2_projection_threads values
+             ('thread:subagent:abc', 'p1', 'Subagent thread',
+              '2026-12-03T10:06:00Z', '2026-12-03T10:07:00Z', null)",
+            [],
+        )
+        .unwrap();
         for (id, role, at, text) in [
             ("m1", "user", "2026-12-03T10:00:00Z", "hello from t3"),
             ("m2", "assistant", "2026-12-03T10:00:01Z", "answer from t3"),
@@ -247,9 +291,20 @@ mod tests {
         let dir = fixture();
         let (sessions, failures) = list_at(&dir.path().join("statev2.sqlite"), None).unwrap();
         assert!(failures.is_empty());
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].id.as_deref(), Some("thread-1"));
-        assert_eq!(sessions[0].cwd.as_deref(), Some("D:/Coding/sivtr"));
+        assert_eq!(sessions.len(), 2);
+        let thread = sessions
+            .iter()
+            .find(|session| session.id.as_deref() == Some("thread-1"))
+            .unwrap();
+        assert_eq!(thread.cwd.as_deref(), Some("D:/Coding/sivtr"));
+        let subagent = sessions
+            .iter()
+            .find(|session| session.id.as_deref() == Some("thread%3Asubagent%3Aabc"))
+            .unwrap();
+        assert_eq!(
+            subagent.path.file_name().unwrap().to_str().unwrap(),
+            "t3code-session-thread%3Asubagent%3Aabc.json"
+        );
     }
 
     #[test]

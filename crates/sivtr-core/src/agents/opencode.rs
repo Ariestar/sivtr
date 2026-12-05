@@ -24,10 +24,15 @@ fn find_session_in(db: Option<&Path>, id: &str) -> Result<Option<PathBuf>> {
     }
 
     let conn = open_readonly_db(&db_path)?;
+    let Some(table) = session_table(&conn)? else {
+        return Ok(None);
+    };
     let exact = conn
-        .query_row("select id from session where id = ?1", params![id], |row| {
-            row.get::<_, String>(0)
-        })
+        .query_row(
+            &format!("select id from {table} where id = ?1"),
+            params![id],
+            |row| row.get::<_, String>(0),
+        )
         .optional()?;
     if let Some(id) = exact {
         return Ok(Some(opencode_session_path(&id)));
@@ -36,12 +41,33 @@ fn find_session_in(db: Option<&Path>, id: &str) -> Result<Option<PathBuf>> {
     let prefix = format!("{id}%");
     let prefix_match = conn
         .query_row(
-            "select id from session where id like ?1 order by time_updated desc limit 1",
+            &format!("select id from {table} where id like ?1 order by time_updated desc limit 1"),
             params![prefix],
             |row| row.get::<_, String>(0),
         )
         .optional()?;
     Ok(prefix_match.map(|id| opencode_session_path(&id)))
+}
+
+fn has_table(conn: &Connection, name: &str) -> Result<bool> {
+    let count: i64 = conn.query_row(
+        "select count(*) from sqlite_master where type = 'table' and name = ?1",
+        [name],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+/// OpenCode moved from `session`/`message`/`part` to `session_v2`/
+/// `session_message`/`session_part`; support both layouts.
+fn session_table(conn: &Connection) -> Result<Option<&'static str>> {
+    if has_table(conn, "session")? {
+        Ok(Some("session"))
+    } else if has_table(conn, "session_v2")? {
+        Ok(Some("session_v2"))
+    } else {
+        Ok(None)
+    }
 }
 
 pub(crate) fn list_outcome(_provider: AgentProvider, cwd: Option<&Path>) -> Result<SessionListing> {
@@ -59,9 +85,12 @@ fn list_with_db(cwd: Option<&Path>, db: Option<&Path>) -> Result<SessionListing>
     }
 
     let conn = open_readonly_db(&db_path)?;
-    let mut stmt = conn.prepare(
-        "select id, directory, time_updated, title from session order by time_updated desc, id desc",
-    )?;
+    let Some(table) = session_table(&conn)? else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let mut stmt = conn.prepare(&format!(
+        "select id, directory, time_updated, title from {table} order by time_updated desc, id desc"
+    ))?;
     let rows = stmt.query_map([], |row| {
         let id: String = row.get(0)?;
         let cwd: String = row.get(1)?;
@@ -99,9 +128,12 @@ fn parse_at(db: Option<&Path>, path: &Path) -> Result<AgentSession> {
 fn parse_session_in(db: Option<&Path>, session_id: &str) -> Result<AgentSession> {
     let db_path = db.map(Path::to_path_buf).unwrap_or_else(opencode_db_path);
     let conn = open_readonly_db(&db_path)?;
+    let Some(table) = session_table(&conn)? else {
+        anyhow::bail!("OpenCode database has no session table");
+    };
     let meta = conn
         .query_row(
-            "select id, directory, title from session where id = ?1",
+            &format!("select id, directory, title from {table} where id = ?1"),
             params![session_id],
             |row| {
                 Ok((
@@ -122,7 +154,11 @@ fn parse_session_in(db: Option<&Path>, session_id: &str) -> Result<AgentSession>
         blocks: Vec::new(),
     };
 
-    apply_message_rows(&conn, session_id, &mut session)?;
+    if table == "session" {
+        apply_message_rows(&conn, session_id, &mut session)?;
+    } else {
+        apply_v2_message_rows(&conn, session_id, &mut session)?;
+    }
     Ok(session)
 }
 
@@ -154,6 +190,62 @@ fn session_id_from_path(path: &Path) -> Option<String> {
     name.strip_prefix(SESSION_PATH_PREFIX)?
         .strip_suffix(SESSION_PATH_SUFFIX)
         .map(str::to_string)
+}
+
+fn apply_v2_message_rows(
+    conn: &Connection,
+    session_id: &str,
+    session: &mut AgentSession,
+) -> Result<()> {
+    if !has_table(conn, "session_message")? {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare(
+        "select type, time_created, data from session_message
+         where session_id = ?1 order by seq, time_created, id",
+    )?;
+    let rows = stmt.query_map(params![session_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (kind, timestamp, data) = row?;
+        let message = parse_json(&data)?;
+        let role = message.get("role").and_then(Value::as_str).unwrap_or(&kind);
+        let block_kind = match role {
+            "user" => AgentBlockKind::User,
+            "assistant" => AgentBlockKind::Assistant,
+            _ => continue,
+        };
+        let text = message_text(&message);
+        push_block(session, block_kind, Some(timestamp.to_string()), None, text);
+    }
+    Ok(())
+}
+
+fn message_text(message: &Value) -> String {
+    if let Some(text) = message.get("text").and_then(Value::as_str) {
+        return text.to_string();
+    }
+    let Some(content) = message.get("content") else {
+        return String::new();
+    };
+    if let Some(text) = content.as_str() {
+        return text.to_string();
+    }
+    content
+        .as_array()
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
 }
 
 fn apply_message_rows(
@@ -501,5 +593,75 @@ mod tests {
         assert_eq!(session.blocks[3].text, "hi");
         assert_eq!(session.blocks[4].kind, AgentBlockKind::Assistant);
         assert_eq!(session.blocks[4].text, "done");
+    }
+
+    #[test]
+    fn lists_and_parses_the_session_v2_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            r#"
+            create table session_v2 (
+                id text primary key,
+                directory text not null,
+                title text not null,
+                time_updated integer not null
+            );
+            create table session_message (
+                id text primary key,
+                session_id text not null,
+                type text not null,
+                seq integer not null,
+                time_created integer not null,
+                data text not null
+            );
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "insert into session_v2 values (?1, ?2, ?3, ?4)",
+            params!["v2-session", "D:\\sivtr", "V2 thread", 2000_i64],
+        )
+        .unwrap();
+        conn.execute(
+            "insert into session_message values (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                "m1",
+                "v2-session",
+                "user",
+                1_i64,
+                2001_i64,
+                r#"{"role":"user","text":"hello v2"}"#
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "insert into session_message values (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                "m2",
+                "v2-session",
+                "assistant",
+                2_i64,
+                2002_i64,
+                r#"{"role":"assistant","content":[{"type":"text","text":"answer v2"}]}"#
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let (sessions, failures) = list_with_db(None, Some(&path)).unwrap();
+        assert!(failures.is_empty());
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id.as_deref(), Some("v2-session"));
+
+        let session = parse_at(
+            Some(&path),
+            &PathBuf::from("opencode-session-v2-session.json"),
+        )
+        .unwrap();
+        assert_eq!(session.blocks.len(), 2);
+        assert_eq!(session.blocks[0].text, "hello v2");
+        assert_eq!(session.blocks[1].text, "answer v2");
     }
 }

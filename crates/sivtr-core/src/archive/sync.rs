@@ -96,7 +96,17 @@ pub fn sync_all(full: bool) -> Result<SyncReport> {
 
 /// [`sync_all`] on a caller-owned connection, so one process pass reuses a
 /// single handle (the query path syncs and reads on the same connection).
+/// Background capture and query freshness share [`SYNC_GATE`], so they never
+/// write the archive in parallel.
 pub fn sync_all_with_conn(conn: &Connection, full: bool) -> Result<SyncReport> {
+    let _gate = match SYNC_GATE.lock() {
+        Ok(gate) => gate,
+        Err(poison) => poison.into_inner(),
+    };
+    sync_sources_gated(conn, full)
+}
+
+fn sync_sources_gated(conn: &Connection, full: bool) -> Result<SyncReport> {
     let providers: Vec<_> = AgentProvider::all()
         .iter()
         .filter(|spec| spec.provider.has_native_source())
@@ -567,16 +577,17 @@ pub fn ensure_fresh() -> Result<Vec<SkippedSession>> {
 
 /// [`ensure_fresh`] on a caller-owned connection.
 ///
-/// One freshness pass at a time per process: concurrent readers (the browse
-/// TUI spawns one loader per source) single-flight on [`FRESH_GATE`]. The
-/// first caller runs the pass; everyone else fails open and reads the
-/// archive as-is (stale-while-revalidate: WAL readers never block, and any
-/// later query re-checks the stamp). Without the gate, N concurrent readers
-/// each run a full sweep and race each other's SQLite writes.
-static FRESH_GATE: Mutex<()> = Mutex::new(());
+/// One archive write pass at a time per process: concurrent readers (the
+/// browse TUI spawns one loader per source) and background capture
+/// single-flight on [`SYNC_GATE`]. The first caller runs the pass; everyone
+/// else fails open and reads the archive as-is (stale-while-revalidate: WAL
+/// readers never block, and any later query re-checks the stamp). Without the
+/// gate, N concurrent readers each run a full sweep and race each other's
+/// SQLite writes.
+static SYNC_GATE: Mutex<()> = Mutex::new(());
 
 pub fn ensure_fresh_with_conn(conn: &Connection) -> Result<Vec<SkippedSession>> {
-    let _gate = match FRESH_GATE.try_lock() {
+    let _gate = match SYNC_GATE.try_lock() {
         Ok(gate) => gate,
         // Another pass is already running in this process: read the current
         // archive instead of queuing behind it.
@@ -602,7 +613,7 @@ pub fn ensure_fresh_with_conn(conn: &Connection) -> Result<Vec<SkippedSession>> 
         }
     }
 
-    let report = sync_all_with_conn(conn, false)?;
+    let report = sync_sources_gated(conn, false)?;
     let mut skipped = Vec::new();
     for source in &report.sources {
         if let Some(error) = &source.error {
@@ -719,7 +730,7 @@ mod tests {
     #[test]
     fn ensure_fresh_fails_open_while_a_pass_is_running() {
         let _guard = crate::test_env_lock();
-        let held = FRESH_GATE.try_lock().expect("gate free in test");
+        let held = SYNC_GATE.try_lock().expect("gate free in test");
         let dir = tempfile::tempdir().expect("create temporary data directory");
         let previous = std::env::var_os("SIVTR_HOME");
         std::env::set_var("SIVTR_HOME", dir.path());
