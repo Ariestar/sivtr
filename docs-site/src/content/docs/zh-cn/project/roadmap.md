@@ -131,7 +131,7 @@ TUI 应保持快速和键盘优先,但需要从单个输出浏览扩展到多 so
 核心模型已落地：**Device Daemon + Identity + Share + Grant + Mount**，传输走加密 iroh。ref 使用 `origin:body`（如 `desk:terminal/...`）。
 
 - [x] 设备级 daemon，可自动启动（`sivtr serve`）。
-- [x] 显式 workspace 分享（`sivtr share` / `share add` / `invite` / `grants` / `revoke`）。
+- [x] 显式 workspace 分享（`sivtr remote invite` / `grants` / `revoke`）。
 - [x] workspace 本地 mount（`sivtr remote add|list|remove|rename|test`）。
 - [x] peer 身份 list/forget（`sivtr peer`）。
 - [x] WorkRef 支持 remote origin（`origin:body`），可用于 search / show / filter / nav / zoom / copy。

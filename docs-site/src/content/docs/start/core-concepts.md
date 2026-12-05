@@ -200,7 +200,7 @@ Shared workspace memory can be opened, searched, copied, expanded, compared, or 
 | `sivtr var` | Save, list, merge, drop, or remove named WorkSet variables |
 | `sivtr nav` | Move anchors with deterministic parent/child/sibling/session motion |
 | `sivtr show` | Expand exact content by ref or WorkSet |
-| `sivtr share` / `remote` | Opt-in read-only cross-device memory remotes |
+| `sivtr remote` | Opt-in read-only cross-device memory remotes |
 | `sivtr diff` | Compare two recent terminal command blocks |
 | `sivtr run` / pipe | Temporarily capture and browse one command output |
 

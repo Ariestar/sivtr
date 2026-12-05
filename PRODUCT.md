@@ -46,7 +46,7 @@ The product is a managed workspace, not a collection of unrelated local tools, o
 - Cloud-first: the cloud catalog is authoritative; local state is a rebuildable cache.
 - Unified model: one session-history catalog, one sync engine, one sharing primitive.
 - Managed-key boundary: the service manages keys and performs server-side decryption to enable server-side search and product features. This is a deliberate trust decision and must be communicated clearly in the UI.
-- End state must remove old compatibility surfaces instead of keeping aliases for backup, publish, group sharing, or legacy local sync commands.
+- End state must remove old compatibility surfaces instead of keeping aliases for backup, publish, or legacy local sync commands. Peer sharing and groups remain first-class transports; they are not compatibility shims.
 - Use mature component libraries and established patterns. Do not hand-roll base UI primitives.
 - The web app should present three linked views of the same data: personal history, team/shared spaces, and cloud-drive style library/capacity management.
 - CLI workflows must remain usable for capture and automation; the web app manages and presents the resulting history.

@@ -158,4 +158,4 @@ sivtr show pi/<session>/<dialogue>/<line>
 
 Sessions from every registered provider are synced into one local SQLite archive (`archive.db`) alongside terminal captures. Queries run an automatic freshness pass, so new sessions show up without manual steps; `sivtr sync` forces a pass on demand.
 
-Cross-device sharing is opt-in and handled by Remote Access (`sivtr share` / `sivtr group`), not by exporting session trees. See [Remote Access](/usage/remote-access/).
+Cross-device sharing is opt-in and handled by Remote Access (`sivtr remote` / `sivtr group`), not by exporting session trees. See [Remote Access](/usage/remote-access/).

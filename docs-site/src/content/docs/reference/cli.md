@@ -581,18 +581,24 @@ Names a peer share in the current git workspace (like `git remote`). The name is
 | Command | Meaning |
 | --- | --- |
 | `list` | List remotes in the current workspace |
+| `invite [--expires <TTL>]` | Create/reuse this workspace's peer share and print a single-use invite |
+| `grants` | List peers granted access to this workspace's peer share |
+| `revoke <PEER>` | Revoke a peer's grant on this workspace's peer share |
 | `add <NAME> <INVITE>` | Redeem an invite and add the remote |
 | `remove <NAME>` | Remove a local remote name (grant remains until the owner revokes it) |
 | `rename <NAME> <NEW>` | Rename a remote in this workspace |
 | `test <NAME>` | Reachability + authorization probe |
 
 ```bash
+sivtr remote invite --expires 1d
 sivtr remote add desk <invite-key>
+sivtr remote grants
 sivtr remote test desk
 sivtr remote list
 sivtr s desk:terminal --status failure --latest 5 --refs
 sivtr show desk:agent/<session>/3 --full
 sivtr remote rename desk bob-desk
+sivtr remote revoke <peer>
 sivtr remote remove desk
 ```
 
