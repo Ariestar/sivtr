@@ -35,7 +35,6 @@ src/
 │   ├── browse/                ← Product TUI (bare `sivtr` / hotkey / pick)
 │   │   ├── mod.rs / load.rs / picker.rs / selection.rs / content.rs / panes.rs
 │   │   └── help.rs / nav.rs / vim.rs / visual.rs / text.rs / publish_overlay.rs
-│   ├── publish/               ← Privacy-projected shared publications
 │   ├── remote/                ← Device daemon CLI surface
 │   │   └── serve.rs / share.rs / mounts.rs / peer.rs / group.rs / origin.rs / workspace.rs
 │   └── system/                ← config, doctor, export, hotkey, import, mcp, quality,
@@ -44,13 +43,17 @@ src/
 ├── pty/                       ← Capture proxy: owns the pty, records OSC 133 blocks
 ├── remote/                    ← Daemon runtime (not CLI handlers)
 │   ├── daemon.rs / identity.rs / protocol.rs / ipc.rs / net.rs
-│   └── fanout.rs / groups.rs / redact.rs / context.rs / state/
+│   └── fanout.rs / groups.rs / context.rs / state/
 └── tui/                       ← Terminal UI framework (not product entry)
     ├── terminal.rs / theme.rs / pane.rs / panic.rs / search.rs
     └── content/ / workspace/
 
+crates/sivtr-cloud/src/        ← S3-compatible transport + keychain credentials
+
 crates/sivtr-core/src/
 ├── lib.rs                     ← Core library root
+├── cloud/                     ← Encrypted catalog sync, capabilities, services
+├── share/                     ← Registry, hosted links, attached state, service
 ├── agents/                    ← AgentProvider registry + per-provider parsers
 ├── archive/                   ← Unified SQLite archive: schema, store, sync, stats
 ├── record/                    ← WorkRecord, WorkRef, index
