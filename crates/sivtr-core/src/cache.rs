@@ -104,10 +104,10 @@ pub fn prune_cache_versions(prefix: &str, keep_version: u32) -> usize {
             .is_some_and(|(version, _)| {
                 !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit())
             });
-        if versioned || is_hex_cache_name(name, prefix) {
-            if std::fs::remove_file(entry.path()).is_ok() {
-                removed += 1;
-            }
+        if (versioned || is_hex_cache_name(name, prefix))
+            && std::fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
         }
     }
     removed

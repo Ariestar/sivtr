@@ -364,7 +364,7 @@ fn tool_child_body(inner: &str, tool_kind: EmbeddedToolKind) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_transcript, list_transcripts};
+    use super::list_transcripts;
     use crate::agents::{select_blocks, AgentBlockKind, AgentProvider, AgentSelection};
     use std::env;
 

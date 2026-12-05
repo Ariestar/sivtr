@@ -29,12 +29,16 @@ pub(crate) struct NativeSource {
 
 pub(crate) enum ProviderSource {
     Native(NativeSource),
-    Generic(&'static generic::GenericProfile),
+    Generic,
+    /// Registered for launching/importing, but this build has no native
+    /// transcript reader for it.
+    LaunchOnly,
 }
 
-/// Resolve every registered provider to exactly one source. `None` means this
-/// build cannot read that provider.
-pub(crate) fn source(provider: AgentProvider) -> Option<ProviderSource> {
+/// Resolve every provider to exactly one source descriptor. Providers without
+/// a reader resolve to [`ProviderSource::LaunchOnly`] instead of `None`, so the
+/// registry remains total and testable.
+pub(crate) fn source(provider: AgentProvider) -> ProviderSource {
     let native = match provider {
         AgentProvider::Acp => Some(NativeSource {
             merge_siblings: false,
@@ -130,22 +134,25 @@ pub(crate) fn source(provider: AgentProvider) -> Option<ProviderSource> {
     };
     native
         .map(ProviderSource::Native)
-        .or_else(|| generic::profile_for(provider).map(ProviderSource::Generic))
+        .or_else(|| generic::profile_for(provider).map(|_| ProviderSource::Generic))
+        .unwrap_or(ProviderSource::LaunchOnly)
 }
 
 pub(crate) fn list(provider: AgentProvider, cwd: Option<&Path>) -> Result<SessionListing> {
     match source(provider) {
-        Some(ProviderSource::Native(source)) => (source.list)(provider, cwd),
-        Some(ProviderSource::Generic(_)) => generic::list_provider(provider, cwd),
-        None => Ok((Vec::new(), Vec::new())),
+        ProviderSource::Native(source) => (source.list)(provider, cwd),
+        ProviderSource::Generic => generic::list_provider(provider, cwd),
+        ProviderSource::LaunchOnly => Ok((Vec::new(), Vec::new())),
     }
 }
 
 pub(crate) fn parse(provider: AgentProvider, path: &Path) -> Result<AgentSession> {
     let parsed = match source(provider) {
-        Some(ProviderSource::Native(source)) => (source.parse)(provider, path)?,
-        Some(ProviderSource::Generic(_)) => generic::parse_provider(provider, path)?,
-        None => anyhow::bail!("{} has no registered decoder", provider.command_name()),
+        ProviderSource::Native(source) => (source.parse)(provider, path)?,
+        ProviderSource::Generic => generic::parse_provider(provider, path)?,
+        ProviderSource::LaunchOnly => {
+            anyhow::bail!("{} has no registered decoder", provider.command_name())
+        }
     };
     Ok(assemble(parsed))
 }
@@ -164,10 +171,10 @@ pub(crate) fn assemble_for_test(draft: AgentDraft) -> AgentSession {
 pub(crate) fn merges_siblings(provider: AgentProvider) -> bool {
     matches!(
         source(provider),
-        Some(ProviderSource::Native(NativeSource {
+        ProviderSource::Native(NativeSource {
             merge_siblings: true,
             ..
-        }))
+        })
     )
 }
 
@@ -179,13 +186,11 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn every_registered_provider_has_exactly_one_source() {
+    fn every_provider_has_exactly_one_source() {
         let mut seen = HashSet::new();
         for spec in AgentProvider::all() {
             let provider = spec.provider;
-            let Some(source) = source(provider) else {
-                continue;
-            };
+            let source = source(provider);
             assert!(seen.insert(provider), "duplicate source for {provider:?}");
             match source {
                 ProviderSource::Native(_) => {
@@ -194,18 +199,16 @@ mod tests {
                         "{provider:?} is both native and generic"
                     );
                 }
-                ProviderSource::Generic(_) => {
+                ProviderSource::Generic => {
                     assert!(generic::is_supported(provider));
+                }
+                ProviderSource::LaunchOnly => {
+                    assert!(!generic::is_supported(provider));
+                    assert!(!crate::agents::profile::is_registered(provider));
                 }
             }
         }
-        assert_eq!(
-            seen.len(),
-            AgentProvider::all()
-                .iter()
-                .filter(|spec| source(spec.provider).is_some())
-                .count()
-        );
+        assert_eq!(seen.len(), AgentProvider::all().len());
     }
 
     #[test]
@@ -215,7 +218,10 @@ mod tests {
             AgentProvider::Aider,
             AgentProvider::Windsurf,
         ] {
-            assert!(source(provider).is_some(), "{provider:?} did not resolve");
+            assert!(
+                !matches!(source(provider), ProviderSource::LaunchOnly),
+                "{provider:?} did not resolve"
+            );
         }
     }
 }

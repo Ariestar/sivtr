@@ -6,13 +6,14 @@
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-use super::{
-    codex, generic, goose, opencode, registry, AgentProvider, AgentSession, SessionListing,
-};
+use super::{codex, goose, opencode, registry, AgentProvider, AgentSession, SessionListing};
 
 /// A provider whose current format this build can read.
 pub fn is_registered(provider: AgentProvider) -> bool {
-    registry::source(provider).is_some()
+    matches!(
+        registry::source(provider),
+        registry::ProviderSource::Native(_) | registry::ProviderSource::Generic
+    )
 }
 
 pub fn merges_siblings(provider: AgentProvider) -> bool {
@@ -69,6 +70,7 @@ pub fn parse(provider: AgentProvider, path: &Path) -> Result<AgentSession> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::generic;
 
     #[test]
     fn generic_layouts_are_registered() {
@@ -81,11 +83,11 @@ mod tests {
     fn every_registered_provider_resolves_once() {
         for spec in AgentProvider::all() {
             let provider = spec.provider;
-            assert_eq!(
-                registry::source(provider).is_some(),
-                is_registered(provider),
-                "{provider:?}"
+            let registered = matches!(
+                registry::source(provider),
+                registry::ProviderSource::Native(_) | registry::ProviderSource::Generic
             );
+            assert_eq!(registered, is_registered(provider), "{provider:?}");
         }
     }
 }

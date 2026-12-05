@@ -9,16 +9,14 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::agents::assemble::AgentAssembler;
 use crate::agents::events::NormalizedEvent;
 use crate::agents::{
-    filter_sessions_by_workspace, AgentBlockKind, AgentProvider, AgentSession, SessionInfo,
-    SessionListing,
+    filter_sessions_by_workspace, AgentBlockKind, AgentProvider, SessionInfo, SessionListing,
 };
 
 const UPDATES_FILE: &str = "updates.jsonl";
@@ -195,7 +193,9 @@ pub(crate) fn list_at(root: &Path, cwd: Option<&Path>) -> Result<SessionListing>
 }
 
 /// Decode only complete lines after `offset`, leaving a trailing partial line
-/// for the next pass. Returns the draft and the new byte offset.
+/// for the next pass. Returns the draft and the last byte offset that completed
+/// a WorkRecord turn; events after that boundary stay pending for the next
+/// sync instead of being skipped by the cursor.
 pub(crate) fn decode_updates_from(
     path: &Path,
     offset: u64,
@@ -221,8 +221,32 @@ pub(crate) fn decode_updates_from(
     let session_id = decode_session_id(name)?;
     let (title, cwd) = read_summary(directory);
     let text = std::str::from_utf8(&slice[..consumed]).context("ACP updates are not UTF-8")?;
-    let draft = parse_updates_text(path, &session_id, title, cwd, text)?;
-    Ok((draft, (start + consumed) as u64))
+    let mut decoder = AcpDecoder::new(path.to_path_buf());
+    decoder.set_meta(Some(session_id), title, cwd);
+    let mut line_offset = start;
+    let mut boundary = start as u64;
+    let mut turns = 0;
+    for line in text.split_inclusive('\n') {
+        if !line.ends_with('\n') {
+            break;
+        }
+        let value: Value = serde_json::from_str(line.trim_end())
+            .with_context(|| format!("invalid ACP update in {}", path.display()))?;
+        decoder.apply(&value);
+        line_offset += line.len();
+        let snapshot = decoder.draft.clone().assemble();
+        let count = crate::record::WorkRecord::chat_turns(AgentProvider::Acp, &snapshot).len();
+        let complete = count > turns
+            && snapshot
+                .blocks
+                .last()
+                .is_some_and(|block| block.kind != crate::agents::AgentBlockKind::User);
+        if complete {
+            turns = count;
+            boundary = line_offset as u64;
+        }
+    }
+    Ok((decoder.finish(), boundary))
 }
 
 pub(crate) fn decode_transcript(
@@ -553,7 +577,7 @@ fn rfc3339_from_millis(millis: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_updates_text, AcpDecoder};
+    use super::AcpDecoder;
     use crate::agents::AgentBlockKind;
     use serde_json::Value;
 
@@ -563,6 +587,7 @@ mod tests {
             "method": "session/update",
             "params": {
                 "sessionId": "s1",
+                "_meta": { "agentTimestampMs": 1_000_000 },
                 "update": {
                     "sessionUpdate": session_update,
                     "content": { "type": "text", "text": text }
@@ -602,6 +627,12 @@ mod tests {
         );
         assert_eq!(a.title, b.title);
         assert_eq!(a.cwd, b.cwd);
+        let expected = chrono::DateTime::<chrono::Utc>::from(
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_000_000),
+        )
+        .to_rfc3339();
+        assert_eq!(a.blocks[0].timestamp.as_deref(), Some(expected.as_str()));
+        assert_eq!(a.blocks[1].timestamp.as_deref(), Some(expected.as_str()));
     }
 
     #[test]

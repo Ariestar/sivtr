@@ -245,10 +245,9 @@ fn sync_acp_provider(conn: &Connection, full: bool) -> SourceSyncReport {
                 continue;
             }
         };
-        let offset = if full || cursor.is_none() {
-            0
-        } else {
-            cursor.unwrap().0.max(0) as u64
+        let offset = match cursor {
+            Some((offset, _)) if !full => offset.max(0) as u64,
+            _ => 0,
         };
         let (draft, new_offset) = match crate::agents::acp::decode_updates_from(&info.path, offset)
         {
@@ -274,48 +273,63 @@ fn sync_acp_provider(conn: &Connection, full: bool) -> SourceSyncReport {
         } else {
             Vec::new()
         };
-        let new_records =
+        let mut new_records =
             WorkRecord::chat_turns_starting_at(AgentProvider::Acp, &tail, old_records.len());
-        if new_records.is_empty() && existing.is_some() {
-            counts.unchanged += 1;
-        } else {
-            let mut records = old_records;
-            records.extend(new_records);
-            let cwd = info.cwd.as_deref().or(tail.cwd.as_deref());
-            let workspace_key = cwd
-                .map(Path::new)
-                .and_then(workspace::repo_identity)
-                .unwrap_or_default();
-            let usage_events =
-                crate::usage::extract::extract("acp", &info.path).unwrap_or_default();
-            let stamp = crate::cache::file_stamp(&info.path).unwrap_or((0, 0, 0));
-            let inserted = match store::upsert_session(
-                conn,
-                &SessionUpsert {
-                    provider: "acp",
-                    session_id: &session_id,
-                    source_path: &info.path,
-                    cwd,
-                    workspace_key: &workspace_key,
-                    title: info.title.as_deref().or(tail.title.as_deref()),
-                    stamp,
-                    fingerprint: 0,
-                    records: &records,
-                    usage_events: &usage_events,
-                },
-            ) {
-                Ok(inserted) => inserted,
-                Err(error) => {
-                    failures.push((info.path.clone(), format!("{error:#}")));
-                    counts.failed += 1;
-                    continue;
-                }
-            };
+        // A trailing user chunk is an open turn; keep it pending instead of
+        // storing a user-only record and advancing past the assistant reply.
+        if tail.blocks.last().map(|block| block.kind) == Some(crate::agents::AgentBlockKind::User) {
+            new_records.pop();
+        }
+        let has_new = !new_records.is_empty();
+        let mut records = old_records;
+        records.extend(new_records);
+        if !has_new && existing.is_none() {
+            // A user-only or turn-marker tail has no record yet; leave the
+            // cursor at the previous boundary so the next pass re-reads it.
+            continue;
+        }
+        let cwd = info.cwd.as_deref().or(tail.cwd.as_deref());
+        let workspace_key = cwd
+            .map(Path::new)
+            .and_then(workspace::repo_identity)
+            .unwrap_or_default();
+        let usage_events = crate::usage::extract::extract("acp", &info.path).unwrap_or_default();
+        let stamp = crate::cache::file_stamp(&info.path).unwrap_or((0, 0, 0));
+        let inserted = match store::upsert_session(
+            conn,
+            &SessionUpsert {
+                provider: "acp",
+                session_id: &session_id,
+                source_path: &info.path,
+                cwd,
+                workspace_key: &workspace_key,
+                title: info.title.as_deref().or(tail.title.as_deref()),
+                stamp,
+                fingerprint: 0,
+                records: &records,
+                usage_events: &usage_events,
+            },
+        ) {
+            Ok(inserted) => inserted,
+            Err(error) => {
+                failures.push((info.path.clone(), format!("{error:#}")));
+                counts.failed += 1;
+                continue;
+            }
+        };
+        if has_new {
             if inserted {
                 counts.added += 1;
             } else {
                 counts.updated += 1;
             }
+        } else {
+            counts.unchanged += 1;
+        }
+        if !has_new {
+            // Refresh the source stamp but keep the old cursor so a later
+            // assistant chunk completes this turn from the same offset.
+            continue;
         }
         if let Err(error) = store::set_session_cursor(
             conn,
@@ -328,14 +342,19 @@ fn sync_acp_provider(conn: &Connection, full: bool) -> SourceSyncReport {
             counts.failed += 1;
         }
     }
-    match store::remove_missing_sessions(conn, "acp", &source_paths) {
-        Ok(removed) => counts.removed = removed,
-        Err(error) => {
-            failures.push((
-                PathBuf::from("<acp>"),
-                format!("failed to reconcile removed sessions: {error:#}"),
-            ));
-            counts.failed += 1;
+    // An empty listing means the store root is gone or every session vanished
+    // at once. Keep the archived ACP history in that case; a single deleted
+    // session still reconciles because the remaining paths are non-empty.
+    if !source_paths.is_empty() {
+        match store::remove_missing_sessions(conn, "acp", &source_paths) {
+            Ok(removed) => counts.removed = removed,
+            Err(error) => {
+                failures.push((
+                    PathBuf::from("<acp>"),
+                    format!("failed to reconcile removed sessions: {error:#}"),
+                ));
+                counts.failed += 1;
+            }
         }
     }
     SourceSyncReport {
@@ -1120,6 +1139,222 @@ mod tests {
             assert_eq!(archived.work_ref, fresh.work_ref);
             assert_eq!(archived.parts, fresh.parts);
         }
+
+        match previous {
+            Some(value) => std::env::set_var("SIVTR_HOME", value),
+            None => std::env::remove_var("SIVTR_HOME"),
+        }
+    }
+
+    fn acp_update(kind: &str, text: &str) -> String {
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-mid","update":{{"sessionUpdate":"{kind}","content":{{"type":"text","text":"{text}"}}}}}}}}"#
+        )
+    }
+
+    fn acp_fixture(home: &Path) -> PathBuf {
+        let session_dir = home.join("acp").join("sess-mid");
+        std::fs::create_dir_all(&session_dir).expect("create acp session dir");
+        std::fs::write(
+            session_dir.join("summary.json"),
+            r#"{"session_id":"sess-mid","title":"Mid turn","cwd":"D:/repo"}"#,
+        )
+        .expect("write summary");
+        let updates = session_dir.join("updates.jsonl");
+        std::fs::write(
+            &updates,
+            format!("{}\n", acp_update("user_message_chunk", "first")),
+        )
+        .expect("write user-only update");
+        updates
+    }
+
+    #[test]
+    fn acp_mid_turn_sync_keeps_partial_events_for_the_next_pass() {
+        let _guard = crate::test_env_lock();
+        let home = tempfile::tempdir().expect("create temp home");
+        let previous = std::env::var_os("SIVTR_HOME");
+        std::env::set_var("SIVTR_HOME", home.path());
+        let updates = acp_fixture(home.path());
+        let conn = schema::open().expect("open test archive");
+
+        sync_sources(&conn, false, &[AgentProvider::Acp], false).expect("user-only sync");
+        let sessions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE provider='acp'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(sessions, 0, "a user-only tail has no complete turn yet");
+        assert_eq!(
+            store::get_session_cursor(&conn, "acp", "sess-mid").unwrap(),
+            None
+        );
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&updates)
+            .unwrap()
+            .write_all(format!("{}\n", acp_update("agent_message_chunk", "reply")).as_bytes())
+            .unwrap();
+        sync_sources(&conn, false, &[AgentProvider::Acp], false).expect("completed-turn sync");
+
+        let records: Vec<crate::record::WorkRecord> = conn
+            .query_row("SELECT id FROM sessions WHERE provider='acp'", [], |row| {
+                row.get(0)
+            })
+            .map(|row: i64| store::load_records_by_row(&conn, row, store::BlobMode::Full).unwrap())
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0]
+            .input_text()
+            .as_deref()
+            .unwrap_or("")
+            .contains("first"));
+        assert!(records[0]
+            .output_text()
+            .as_deref()
+            .unwrap_or("")
+            .contains("reply"));
+        let cursor = store::get_session_cursor(&conn, "acp", "sess-mid")
+            .unwrap()
+            .expect("cursor after complete turn");
+        assert_eq!(cursor.0 as u64, std::fs::metadata(&updates).unwrap().len());
+
+        match previous {
+            Some(value) => std::env::set_var("SIVTR_HOME", value),
+            None => std::env::remove_var("SIVTR_HOME"),
+        }
+    }
+
+    #[test]
+    fn acp_turn_marker_does_not_advance_the_cursor_over_a_pending_turn() {
+        let _guard = crate::test_env_lock();
+        let home = tempfile::tempdir().expect("create temp home");
+        let previous = std::env::var_os("SIVTR_HOME");
+        std::env::set_var("SIVTR_HOME", home.path());
+        let updates = acp_fixture(home.path());
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&updates)
+            .unwrap()
+            .write_all(
+                format!(
+                    "{}\n{}\n",
+                    acp_update("agent_message_chunk", "reply"),
+                    acp_update("turn_completed", "")
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let conn = schema::open().expect("open test archive");
+        sync_sources(&conn, false, &[AgentProvider::Acp], false).expect("first complete sync");
+        let first_cursor = store::get_session_cursor(&conn, "acp", "sess-mid")
+            .unwrap()
+            .expect("cursor");
+        assert!(first_cursor.0 > 0);
+        assert!(
+            (first_cursor.0 as u64) < std::fs::metadata(&updates).unwrap().len(),
+            "the trailing turn marker stays pending"
+        );
+
+        // A bare turn marker adds no record; the cursor must stay put.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&updates)
+            .unwrap()
+            .write_all(format!("{}\n", acp_update("turn_completed", "")).as_bytes())
+            .unwrap();
+        sync_sources(&conn, false, &[AgentProvider::Acp], false).expect("marker-only sync");
+        let marker_cursor = store::get_session_cursor(&conn, "acp", "sess-mid")
+            .unwrap()
+            .expect("cursor");
+        assert_eq!(marker_cursor.0, first_cursor.0);
+        let count: i64 = conn
+            .query_row(
+                "SELECT record_count FROM sessions WHERE provider='acp'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+
+        // The pending marker is re-read together with the next turn.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&updates)
+            .unwrap()
+            .write_all(
+                format!(
+                    "{}\n{}\n",
+                    acp_update("user_message_chunk", "second"),
+                    acp_update("agent_message_chunk", "reply2")
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        sync_sources(&conn, false, &[AgentProvider::Acp], false).expect("next turn sync");
+        let count: i64 = conn
+            .query_row(
+                "SELECT record_count FROM sessions WHERE provider='acp'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+        let end_cursor = store::get_session_cursor(&conn, "acp", "sess-mid")
+            .unwrap()
+            .expect("cursor");
+        assert_eq!(
+            end_cursor.0 as u64,
+            std::fs::metadata(&updates).unwrap().len()
+        );
+
+        match previous {
+            Some(value) => std::env::set_var("SIVTR_HOME", value),
+            None => std::env::remove_var("SIVTR_HOME"),
+        }
+    }
+
+    /// Losing the whole ACP store must not reconcile the archive down to
+    /// nothing: the store may be on a volume that is temporarily unavailable.
+    #[test]
+    fn acp_missing_store_keeps_archived_sessions() {
+        let _guard = crate::test_env_lock();
+        let home = tempfile::tempdir().expect("create temp home");
+        let previous = std::env::var_os("SIVTR_HOME");
+        std::env::set_var("SIVTR_HOME", home.path());
+        let updates = acp_fixture(home.path());
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&updates)
+            .expect("open updates for append")
+            .write_all(format!("{}\n", acp_update("agent_message_chunk", "reply")).as_bytes())
+            .expect("append assistant update");
+        let conn = schema::open().expect("open test archive");
+        sync_sources(&conn, false, &[AgentProvider::Acp], false).expect("first acp sync");
+        let before: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE provider='acp'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(before, 1);
+
+        std::fs::remove_dir_all(home.path().join("acp")).expect("remove acp store root");
+        let report = sync_sources(&conn, false, &[AgentProvider::Acp], false)
+            .expect("sync with a missing store");
+        assert_eq!(report.sources[0].counts.removed, 0);
+        let after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE provider='acp'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(after, before);
 
         match previous {
             Some(value) => std::env::set_var("SIVTR_HOME", value),
