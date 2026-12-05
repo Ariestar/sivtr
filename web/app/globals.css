@@ -2,39 +2,6 @@
 @tailwind components;
 @tailwind utilities;
 
-:root {
-  color-scheme: light;
-  --paper: 250 250 250;
-  --card: 255 255 255;
-  --surface: 244 244 245;
-  --rail: 10 10 10;
-  --ink: 10 10 10;
-  --muted: 115 115 115;
-  --accent: 10 10 10;
-  --accent-ink: 255 255 255;
-  --verified: 63 63 70;
-  --warn: 24 24 27;
-  --danger: 185 28 28;
-  --rule: 229 229 229;
-  --rail-focus: 255 255 255;
-}
-
-.dark {
-  color-scheme: dark;
-  --paper: 0 0 0;
-  --card: 0 0 0;
-  --surface: 10 10 10;
-  --rail: 0 0 0;
-  --ink: 250 250 250;
-  --muted: 138 138 138;
-  --accent: 250 250 250;
-  --accent-ink: 0 0 0;
-  --verified: 212 212 212;
-  --warn: 250 250 250;
-  --danger: 248 113 113;
-  --rule: 38 38 38;
-}
-
 html,
 body,
 #__next {

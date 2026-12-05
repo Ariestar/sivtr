@@ -68,8 +68,10 @@ export type Capability = {
   permission: "read" | "copy";
   createdAt: string;
   expiresAt: string | null;
-  status: "active" | "expiring" | "revoked";
+  status: "active" | "expiring" | "revoked" | "expired";
   direction?: "incoming" | "outgoing";
+  mode?: "device" | "hosted";
+  url?: string | null;
 };
 
 export type ProviderStat = {

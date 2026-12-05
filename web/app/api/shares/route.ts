@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { createCapability, getCapabilities, revokeCapability } from "@/lib/sivtr";
+import { createCapability, createHostedShare, getCapabilities, revokeCapability } from "@/lib/sivtr";
 import { mutationRejection, readJsonObject, stringField } from "@/lib/api-request";
 
 export async function GET() {
@@ -16,9 +16,16 @@ export async function POST(request: Request) {
   const body = await readJsonObject(request);
   const scope = stringField(body, "scope");
   const recipient = stringField(body, "recipient");
+  const mode = stringField(body, "mode") ?? (recipient ? "device" : "hosted");
   const expiresIn = stringField(body, "expiresIn");
-  if (!scope || !/^(all|session:.+|provider:.+)$/.test(scope) || !recipient) {
-    return NextResponse.json({ error: "A valid scope and recipient are required" }, { status: 400 });
+  if (!scope || !/^(all|session:.+|provider:.+)$/.test(scope)) {
+    return NextResponse.json({ error: "A valid scope is required" }, { status: 400 });
+  }
+  if (mode === "device" && !recipient) {
+    return NextResponse.json({ error: "Device shares require a recipient" }, { status: 400 });
+  }
+  if (mode !== "device" && mode !== "hosted") {
+    return NextResponse.json({ error: "mode must be device or hosted" }, { status: 400 });
   }
   const expiryMs: Record<string, number> = {
     "2h": 2 * 60 * 60 * 1000,
@@ -32,7 +39,11 @@ export async function POST(request: Request) {
   }
   const expiresAt = expiresIn ? new Date(Date.now() + expiryMs[expiresIn]).toISOString() : undefined;
   try {
-    return NextResponse.json(await createCapability(scope, recipient, expiresAt));
+    return NextResponse.json(
+      mode === "hosted"
+        ? await createHostedShare(scope, expiresAt)
+        : await createCapability(scope, recipient!, expiresAt),
+    );
   } catch (error) {
     return NextResponse.json({ error: (error as Error).message }, { status: 500 });
   }

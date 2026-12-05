@@ -508,17 +508,22 @@ fn upload_hosted_selection(
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
     id: Option<String>,
 ) -> Result<(String, String)> {
-    let id = id.unwrap_or_else(|| format!("cap-web-{}", random_token(12)));
-    ensure!(
-        id.starts_with("cap-web-"),
-        "hosted share ids must start with `cap-web-`"
-    );
-    let service = share_service_url();
-    let service_key = fetch_share_service_key(&service)?;
-    let bundle = cloud::prepare_hosted_share(&selection, &service_key, &id, expires_at)?;
-    upload_hosted_bundle(&service, &id, &bundle)?;
-    let url = share_url(&id);
-    Ok((id, url))
+    let share = sivtr_core::share_service::create_hosted(&selection, expires_at, id)?;
+    sivtr_core::share_registry::ShareStore::open().upsert(
+        sivtr_core::share_registry::ShareRecord {
+            id: share.id.clone(),
+            kind: sivtr_core::share_registry::ShareKind::Hosted,
+            scope: Some(selection.scope.label()),
+            recipient: None,
+            url: Some(share.url.clone()),
+            service: Some(share.service.clone()),
+            revoke_token: Some(share.revoke_token),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            expires_at: expires_at
+                .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+        },
+    )?;
+    Ok((share.id, share.url))
 }
 
 /// Create a seven-day hosted read-only web link for one archived session.
@@ -556,112 +561,22 @@ fn expiry_datetime(value: &str) -> Result<chrono::DateTime<chrono::Utc>> {
     Ok(chrono::Utc::now() + duration)
 }
 
-fn share_service_url() -> String {
-    std::env::var("SIVTR_SHARE_SERVICE_URL")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "https://sivtr.pages.dev".to_string())
-        .trim_end_matches('/')
-        .to_string()
-}
-
-fn share_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(30)))
-        .build()
-        .new_agent()
-}
-
-fn fetch_share_service_key(service: &str) -> Result<[u8; 32]> {
-    let mut response = share_agent()
-        .get(&format!("{service}/api/key"))
-        .header("User-Agent", "sivtr-share")
-        .call()
-        .with_context(|| format!("failed to fetch the share service key from {service}"))?;
-    let bytes = response
-        .body_mut()
-        .with_config()
-        .limit(16 * 1024)
-        .read_to_vec()
-        .context("failed to read the share service key")?;
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).context("share service key response is invalid")?;
-    let encoded = value["public_key"]
-        .as_str()
-        .context("share service key response has no public_key")?;
-    let decoded = URL_SAFE_NO_PAD
-        .decode(encoded)
-        .context("share service public key is not base64url")?;
-    decoded
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("share service public key must be 32 bytes"))
-}
-
-fn hosted_token_path(id: &str) -> PathBuf {
-    workspace::home_dir()
-        .join("shares")
-        .join(format!("{id}.token"))
-}
-
-fn save_hosted_token(id: &str, token: &str) -> Result<()> {
-    let path = hosted_token_path(id);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    std::fs::write(&path, token)
-        .with_context(|| format!("failed to save the revoke token to {}", path.display()))
-}
-
-fn load_hosted_token(id: &str) -> Result<String> {
-    let path = hosted_token_path(id);
-    std::fs::read_to_string(&path)
-        .with_context(|| format!("revoke token missing at {}", path.display()))
-}
-
-fn upload_hosted_bundle(service: &str, id: &str, bundle: &cloud::HostedShareBundle) -> Result<()> {
-    let body = serde_json::to_vec(&serde_json::json!({ "id": id, "bundle": bundle }))
-        .context("failed to serialize hosted share bundle")?;
-    let mut response = share_agent()
-        .post(&format!("{service}/api/shares"))
-        .header("Content-Type", "application/json")
-        .header("User-Agent", "sivtr-share")
-        .send(body)
-        .with_context(|| format!("failed to upload the shared session to {service}"))?;
-    let bytes = response
-        .body_mut()
-        .with_config()
-        .limit(64 * 1024)
-        .read_to_vec()
-        .context("failed to read the share service response")?;
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).context("share service response is invalid")?;
-    let token = value["revoke_token"]
-        .as_str()
-        .context("share service did not return a revoke token")?;
-    save_hosted_token(id, token)
-}
-
 fn revoke_hosted_share(id: &str) -> Result<()> {
-    let token = load_hosted_token(id)?;
-    let service = share_service_url();
-    share_agent()
-        .delete(&format!("{service}/api/shares/{id}"))
-        .header("Authorization", format!("Bearer {token}"))
-        .header("User-Agent", "sivtr-share")
-        .call()
-        .with_context(|| format!("failed to revoke hosted share {id}"))?;
-    let _ = std::fs::remove_file(hosted_token_path(id));
+    let store = sivtr_core::share_registry::ShareStore::open();
+    let record = store
+        .get(id)?
+        .with_context(|| format!("hosted share {id} is not recorded; cannot revoke"))?;
+    let service = record
+        .service
+        .clone()
+        .unwrap_or_else(sivtr_core::share_service::service_url);
+    let token = record
+        .revoke_token
+        .as_deref()
+        .context("hosted share has no revoke token")?;
+    sivtr_core::share_service::revoke_hosted(&service, id, token)?;
+    store.remove(id)?;
     Ok(())
-}
-
-pub(crate) fn share_url(capability_id: &str) -> String {
-    match std::env::var("SIVTR_SHARE_BASE_URL") {
-        Ok(base) if !base.trim().is_empty() => {
-            format!("{}/s/{capability_id}", base.trim_end_matches('/'))
-        }
-        _ => format!("https://sivtr.pages.dev/s/{capability_id}"),
-    }
 }
 
 pub(crate) fn web_share_attach(
