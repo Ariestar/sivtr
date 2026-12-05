@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -7,6 +7,8 @@ use sivtr_cloud::{
     backend_for_settings, web_credentials_delete, web_credentials_set, web_credentials_status,
 };
 use sivtr_core::archive::{db_path, store};
+use sivtr_core::cloud::CapabilityScope;
+use sivtr_core::share::{self, attached};
 use sivtr_core::storage;
 use sivtr_core::workspace::home_dir;
 
@@ -64,8 +66,24 @@ fn config_path() -> PathBuf {
     home_dir().join("config.toml")
 }
 
-fn caps_dir() -> PathBuf {
-    home_dir().join("caps")
+fn share_settings(remote_override: Option<&str>) -> Result<sivtr_core::cloud::CloudSettings> {
+    let mut settings =
+        sivtr_core::cloud::load_settings()?.context("cloud sync is not initialized")?;
+    if let Some(remote) = remote_override {
+        settings.remote = remote.to_string();
+    }
+    anyhow::ensure!(!settings.remote.is_empty(), "cloud sync is not initialized");
+    Ok(settings)
+}
+
+fn parse_expiry(value: Option<&str>) -> Result<Option<DateTime<Utc>>> {
+    value
+        .map(|value| {
+            DateTime::parse_from_rfc3339(value)
+                .map(|value| value.with_timezone(&Utc))
+                .with_context(|| format!("invalid share expiry `{value}`"))
+        })
+        .transpose()
 }
 
 pub fn config_read() -> Result<Value> {
@@ -208,7 +226,12 @@ pub fn cloud_gc(
 }
 
 pub fn share_register(remote: Option<&str>, device: &str, key_file: Option<&str>) -> Result<Value> {
-    cloud::web_share_register(remote, device, key_file)
+    let settings = share_settings(remote)?;
+    let backend = backend_for_settings(&settings)?;
+    let path = share::recipient_key_path(key_file.map(Path::new));
+    let secret = share::load_or_create_recipient_key(&path)?;
+    share::register_device(backend.as_ref(), device, &secret)?;
+    Ok(json!({ "device": device }))
 }
 
 pub fn share_attach(
@@ -216,7 +239,23 @@ pub fn share_attach(
     capability_id: &str,
     key_file: Option<&str>,
 ) -> Result<Value> {
-    cloud::web_share_attach(remote, capability_id, key_file)
+    let settings = share_settings(remote)?;
+    let backend = backend_for_settings(&settings)?;
+    let path = share::recipient_key_path(key_file.map(Path::new));
+    anyhow::ensure!(
+        path.exists(),
+        "recipient key is missing; run `sivtr share register` first"
+    );
+    let secret = sivtr_core::cloud::load_recipient_key(&path)?;
+    let conn = sivtr_core::archive::open()?;
+    let report = share::attach_capability(
+        &conn,
+        backend.as_ref(),
+        &settings.remote,
+        capability_id,
+        &secret,
+    )?;
+    Ok(serde_json::to_value(report)?)
 }
 
 pub fn sync_init(
@@ -252,42 +291,26 @@ pub fn credentials_delete(profile: &str) -> Result<Value> {
 }
 
 pub fn capabilities() -> Result<Value> {
-    let mut values: Vec<Value> = sivtr_core::share_registry::ShareStore::open()
-        .list()?
-        .iter()
-        .map(share_value)
-        .collect();
-    if let Ok(entries) = std::fs::read_dir(caps_dir()) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("toml") {
-                continue;
-            }
-            let Some(id) = path.file_stem().and_then(|value| value.to_str()) else {
-                continue;
-            };
-            let text = std::fs::read_to_string(&path)?;
-            let table = toml::from_str::<toml::Table>(&text).unwrap_or_default();
-            let field = |key: &str| table.get(key).and_then(toml::Value::as_str);
-            values.push(json!({
-                "id": id,
-                "scope": field("scope").unwrap_or("—"),
-                "recipient": field("recipient").unwrap_or("—"),
-                "permission": if field("permission") == Some("copy") { "copy" } else { "read" },
-                "createdAt": field("created_at").unwrap_or("—"),
-                "expiresAt": field("expires_at"),
-                "status": "active",
-                "direction": "incoming",
-                "mode": "device",
-            }));
-        }
+    let mut values: Vec<Value> = share::list_shares()?.iter().map(share_value).collect();
+    for (id, entry) in attached::list()? {
+        values.push(json!({
+            "id": id,
+            "scope": entry.scope,
+            "recipient": entry.remote,
+            "permission": "read",
+            "createdAt": "—",
+            "expiresAt": null,
+            "status": "active",
+            "direction": "incoming",
+            "mode": "device",
+        }));
     }
     Ok(Value::Array(values))
 }
 
-fn share_value(record: &sivtr_core::share_registry::ShareRecord) -> Value {
+fn share_value(record: &share::ShareRecord) -> Value {
     let recipient = record.recipient.clone().unwrap_or_else(|| {
-        if record.kind == sivtr_core::share_registry::ShareKind::Hosted {
+        if record.kind == share::ShareKind::Hosted {
             "web link".to_string()
         } else {
             "—".to_string()
@@ -314,51 +337,19 @@ pub fn capability_create(
     id: Option<&str>,
     expires_at: Option<&str>,
 ) -> Result<Value> {
-    let settings = cloud::load_settings(None)?;
+    let settings = share_settings(None)?;
     let backend = backend_for_settings(&settings)?;
     let library_key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
-    let parsed_scope = cloud::parse_scope(scope)?;
-    let recipient_key = sivtr_core::cloud::load_public_key(backend.as_ref(), recipient)?;
-    let expires = expires_at
-        .map(|value| {
-            DateTime::parse_from_rfc3339(value)
-                .map(|value| value.with_timezone(&Utc))
-                .with_context(|| format!("invalid capability expiry `{value}`"))
-        })
-        .transpose()?;
-    let id = id
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("cap-{}", cloud::random_token(12)));
-    sivtr_core::cloud::create_capability(
+    let parsed_scope = CapabilityScope::parse(scope)?;
+    let expires = parse_expiry(expires_at)?;
+    let id = share::create_device_share(
         backend.as_ref(),
         &library_key,
-        &recipient_key,
+        recipient,
         parsed_scope,
-        &id,
+        id,
         expires,
     )?;
-    let record = sivtr_core::share_registry::ShareRecord {
-        id: id.clone(),
-        kind: sivtr_core::share_registry::ShareKind::Device,
-        scope: Some(scope.to_string()),
-        recipient: Some(recipient.to_string()),
-        url: None,
-        service: None,
-        revoke_token: None,
-        size_bytes: None,
-        created_at: Utc::now().to_rfc3339(),
-        expires_at: expires_at.map(str::to_string),
-    };
-    if let Err(error) = sivtr_core::share_registry::ShareStore::open().upsert(record) {
-        return match sivtr_core::cloud::revoke_capability(backend.as_ref(), &id) {
-            Ok(()) => Err(error.context(
-                "capability was revoked because the local share registry could not record it",
-            )),
-            Err(cleanup_error) => Err(error.context(format!(
-                "capability is live; the local registry write failed and the remote revoke also failed: {cleanup_error:#}"
-            ))),
-        };
-    }
     Ok(json!({ "capability_id": id, "expires_at": expires_at }))
 }
 
@@ -369,31 +360,11 @@ pub fn hosted_share_create(
     id: Option<&str>,
     expires_at: Option<&str>,
 ) -> Result<Value> {
-    let parsed_scope = cloud::parse_scope(scope)?;
-    let expires = expires_at
-        .map(|value| {
-            DateTime::parse_from_rfc3339(value)
-                .map(|value| value.with_timezone(&Utc))
-                .with_context(|| format!("invalid share expiry `{value}`"))
-        })
-        .transpose()?;
+    let parsed_scope = CapabilityScope::parse(scope)?;
+    let expires = parse_expiry(expires_at)?;
     let conn = sivtr_core::archive::open()?;
     let selection = sivtr_core::cloud::ShareSelection::from_scope(&conn, &parsed_scope)?;
-    let share =
-        sivtr_core::share_service::create_hosted(&selection, expires, id.map(str::to_string))?;
-    let record = sivtr_core::share_registry::ShareRecord {
-        id: share.id.clone(),
-        kind: sivtr_core::share_registry::ShareKind::Hosted,
-        scope: Some(selection.scope.label()),
-        recipient: None,
-        url: Some(share.url.clone()),
-        service: Some(share.service.clone()),
-        revoke_token: Some(share.revoke_token.clone()),
-        size_bytes: Some(share.bytes),
-        created_at: Utc::now().to_rfc3339(),
-        expires_at: expires.map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
-    };
-    sivtr_core::share_registry::ShareStore::open().persist_hosted(&record)?;
+    let share = share::create_hosted_share(&selection, expires, id.map(str::to_string))?;
     Ok(json!({
         "capability_id": share.id,
         "url": share.url,
@@ -403,82 +374,20 @@ pub fn hosted_share_create(
 }
 
 pub fn capability_revoke(id: &str, remote_override: Option<&str>) -> Result<Value> {
-    let store = sivtr_core::share_registry::ShareStore::open();
-    if id.starts_with("cap-web-") {
-        let mut revoked = false;
-        // Recovery files are readable even when the registry itself is broken.
-        for (path, record) in store.recovery_records()? {
-            if record.id != id {
-                continue;
-            }
-            let service = record
-                .service
-                .clone()
-                .unwrap_or_else(sivtr_core::share_service::service_url);
-            let token = record
-                .revoke_token
-                .as_deref()
-                .context("recovered hosted share has no revoke token")?;
-            sivtr_core::share_service::revoke_hosted(&service, id, token)?;
-            store.remove_recovery(&path)?;
-            revoked = true;
-        }
-        match store.get(id) {
-            Ok(Some(record)) => {
-                let service = record
-                    .service
-                    .clone()
-                    .unwrap_or_else(sivtr_core::share_service::service_url);
-                let token = record
-                    .revoke_token
-                    .as_deref()
-                    .context("hosted share has no revoke token")?;
-                sivtr_core::share_service::revoke_hosted(&service, id, token)?;
-                if let Err(error) = store.remove_if_token(id, token) {
-                    return Ok(json!({
-                        "revoked": id,
-                        "mode": "hosted",
-                        "local_cleanup_error": error.to_string(),
-                    }));
-                }
-                revoked = true;
-            }
-            Ok(None) => {}
-            Err(_) if revoked => {}
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("hosted share {id} is not in the registry and no recovery file matched")
-                });
-            }
-        }
-        anyhow::ensure!(revoked, "hosted share {id} is not recorded");
-        return Ok(json!({ "revoked": id, "mode": "hosted" }));
-    }
-
-    let remote = match remote_override {
-        Some(remote) => remote.to_string(),
-        None => cloud::web_attached_remote(id)?.unwrap_or_else(|| {
-            sivtr_core::cloud::load_settings()
-                .ok()
-                .flatten()
-                .map(|settings| settings.remote)
-                .unwrap_or_default()
-        }),
+    let backend = if id.starts_with("cap-web-") {
+        None
+    } else {
+        let remote = match remote_override {
+            Some(remote) => Some(remote.to_string()),
+            None => attached::attached_remote(id).ok().flatten(),
+        };
+        let settings = share_settings(remote.as_deref())?;
+        Some(backend_for_settings(&settings)?)
     };
-    anyhow::ensure!(!remote.is_empty(), "cloud sync is not initialized");
-    let mut settings =
-        sivtr_core::cloud::load_settings()?.unwrap_or_else(|| sivtr_core::cloud::CloudSettings {
-            remote: String::new(),
-            key_file: PathBuf::new(),
-            credential_profile: None,
-            s3_region: None,
-            s3_endpoint: None,
-        });
-    settings.remote = remote;
-    let backend = backend_for_settings(&settings)?;
-    sivtr_core::cloud::revoke_capability(backend.as_ref(), id)?;
-    cloud::web_forget_attached(id);
-    // Remote revocation already succeeded; report local cleanup separately.
-    let cleanup_error = store.remove(id).err().map(|error| error.to_string());
-    Ok(json!({ "revoked": id, "local_cleanup_error": cleanup_error }))
+    let report = share::revoke_share(id, backend.as_deref())?;
+    Ok(json!({
+        "revoked": id,
+        "mode": report.mode,
+        "local_cleanup_error": report.local_cleanup_error,
+    }))
 }
