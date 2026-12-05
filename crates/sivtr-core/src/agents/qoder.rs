@@ -274,7 +274,6 @@ fn push_content_blocks(
 
 #[cfg(test)]
 mod tests {
-    use super::decode_transcript;
     use crate::agents::{AgentBlockKind, AgentProvider};
 
     #[test]

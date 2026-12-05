@@ -204,7 +204,6 @@ fn push_text_items(
 
 #[cfg(test)]
 mod tests {
-    use super::decode_transcript;
     use crate::agents::{AgentBlockKind, AgentProvider};
 
     #[test]

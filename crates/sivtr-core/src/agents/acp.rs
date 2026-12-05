@@ -9,16 +9,14 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::agents::assemble::AgentAssembler;
 use crate::agents::events::NormalizedEvent;
 use crate::agents::{
-    filter_sessions_by_workspace, AgentBlockKind, AgentProvider, AgentSession, SessionInfo,
-    SessionListing,
+    filter_sessions_by_workspace, AgentBlockKind, AgentProvider, SessionInfo, SessionListing,
 };
 
 const UPDATES_FILE: &str = "updates.jsonl";
@@ -195,7 +193,9 @@ pub(crate) fn list_at(root: &Path, cwd: Option<&Path>) -> Result<SessionListing>
 }
 
 /// Decode only complete lines after `offset`, leaving a trailing partial line
-/// for the next pass. Returns the draft and the new byte offset.
+/// for the next pass. Returns the draft and the last byte offset that completed
+/// a WorkRecord turn; events after that boundary stay pending for the next
+/// sync instead of being skipped by the cursor.
 pub(crate) fn decode_updates_from(
     path: &Path,
     offset: u64,
@@ -221,8 +221,83 @@ pub(crate) fn decode_updates_from(
     let session_id = decode_session_id(name)?;
     let (title, cwd) = read_summary(directory);
     let text = std::str::from_utf8(&slice[..consumed]).context("ACP updates are not UTF-8")?;
-    let draft = parse_updates_text(path, &session_id, title, cwd, text)?;
-    Ok((draft, (start + consumed) as u64))
+    let mut decoder = AcpDecoder::new(path.to_path_buf());
+    decoder.set_meta(Some(session_id), title, cwd);
+    let mut line_offset = start as u64;
+    let mut event_spans: Vec<(u64, u64)> = Vec::new();
+    for line in text.split_inclusive('\n') {
+        if !line.ends_with('\n') {
+            break;
+        }
+        let line_start = line_offset;
+        line_offset += line.len() as u64;
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: Value = serde_json::from_str(line)
+            .with_context(|| format!("invalid ACP update in {}", path.display()))?;
+        let before = decoder.draft.events.len();
+        decoder.apply(&value);
+        for _ in before..decoder.draft.events.len() {
+            event_spans.push((line_start, line_offset));
+        }
+    }
+    let (committed, boundary) = committed_prefix(&decoder.draft.events, &event_spans, start as u64);
+    decoder.draft.events.truncate(committed);
+    Ok((decoder.finish(), boundary))
+}
+
+/// Split the decoded events into a committed prefix and a pending tail. The
+/// committed prefix is the part of the transcript whose complete turns are
+/// stored by sync; the returned boundary is the byte offset sync persists as
+/// the cursor, so records and cursor always describe the same prefix.
+fn committed_prefix(events: &[NormalizedEvent], spans: &[(u64, u64)], start: u64) -> (usize, u64) {
+    let Some(last_real) = events
+        .iter()
+        .rposition(|event| !matches!(event, NormalizedEvent::TurnEnd { .. }))
+    else {
+        return (0, start);
+    };
+    let marker_start = last_real + 1;
+    let trailing_markers = marker_start < events.len();
+    if matches!(events[last_real], NormalizedEvent::UserText { .. }) {
+        let mut run_start = last_real;
+        while run_start > 0 && matches!(events[run_start - 1], NormalizedEvent::UserText { .. }) {
+            run_start -= 1;
+        }
+        // A trailing user run is pending when no assistant reply closed an
+        // earlier turn; a new user after a reply starts the next pending turn.
+        if events[..run_start]
+            .iter()
+            .any(|event| matches!(event, NormalizedEvent::AssistantText { .. }))
+        {
+            return (run_start, spans[run_start].0);
+        }
+        return (0, start);
+    }
+    let last_assistant = events[..=last_real]
+        .iter()
+        .rposition(|event| matches!(event, NormalizedEvent::AssistantText { .. }));
+    if let Some(assistant) = last_assistant {
+        if let Some(next_user) = events[assistant + 1..=last_real]
+            .iter()
+            .position(|event| matches!(event, NormalizedEvent::UserText { .. }))
+        {
+            let pending = assistant + 1 + next_user;
+            return (pending, spans[pending].0);
+        }
+        if trailing_markers {
+            return (marker_start, spans[marker_start].0);
+        }
+        return (events.len(), spans[last_real].1);
+    }
+    if trailing_markers {
+        // A turn marker closes the preceding tool/thinking-only turn, but the
+        // marker itself stays pending so it is re-read with the next turn.
+        return (marker_start, spans[marker_start].0);
+    }
+    (0, start)
 }
 
 pub(crate) fn decode_transcript(
@@ -553,9 +628,10 @@ fn rfc3339_from_millis(millis: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_updates_text, AcpDecoder};
+    use super::AcpDecoder;
     use crate::agents::AgentBlockKind;
     use serde_json::Value;
+    use std::io::Write;
 
     fn update(session_update: &str, text: &str) -> Value {
         serde_json::json!({
@@ -563,6 +639,7 @@ mod tests {
             "method": "session/update",
             "params": {
                 "sessionId": "s1",
+                "_meta": { "agentTimestampMs": 1_000_000 },
                 "update": {
                     "sessionUpdate": session_update,
                     "content": { "type": "text", "text": text }
@@ -602,6 +679,12 @@ mod tests {
         );
         assert_eq!(a.title, b.title);
         assert_eq!(a.cwd, b.cwd);
+        let expected = chrono::DateTime::<chrono::Utc>::from(
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_000_000),
+        )
+        .to_rfc3339();
+        assert_eq!(a.blocks[0].timestamp.as_deref(), Some(expected.as_str()));
+        assert_eq!(a.blocks[1].timestamp.as_deref(), Some(expected.as_str()));
     }
 
     #[test]
@@ -644,6 +727,104 @@ mod tests {
         assert_eq!(
             crate::agents::test_session(session.clone()).blocks[3].text,
             "file"
+        );
+    }
+
+    fn write_updates(lines: &[String]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let directory = tempfile::tempdir().expect("create temporary directory");
+        let session = directory.path().join("acp").join("s1");
+        std::fs::create_dir_all(&session).expect("create ACP session directory");
+        let path = session.join("updates.jsonl");
+        std::fs::write(&path, format!("{}\n", lines.join("\n"))).expect("write updates");
+        (directory, path)
+    }
+
+    fn update_line(kind: &str, text: &str) -> String {
+        serde_json::to_string(&update(kind, text)).expect("serialize update")
+    }
+
+    #[test]
+    fn incremental_decode_keeps_records_and_cursor_on_the_same_prefix() {
+        let lines = vec![
+            update_line("user_message_chunk", "first"),
+            String::new(),
+            update_line("agent_thought_chunk", "wait"),
+            update_line("user_message_chunk", "second"),
+            update_line("agent_message_chunk", "reply"),
+        ];
+        let (_directory, path) = write_updates(&lines);
+        let length = std::fs::metadata(&path).expect("stat updates").len();
+
+        let (draft, boundary) = super::decode_updates_from(&path, 0).expect("decode updates");
+        assert_eq!(
+            boundary, length,
+            "a completed turn commits the whole prefix"
+        );
+        let session = draft.assemble();
+        let records =
+            crate::record::WorkRecord::chat_turns(crate::agents::AgentProvider::Acp, &session);
+        assert_eq!(records.len(), 1);
+        let input = records[0].input_text().unwrap_or_default();
+        assert!(input.contains("first"), "{input}");
+        assert!(input.contains("second"), "{input}");
+        let output = records[0].output_text().unwrap_or_default();
+        assert!(output.contains("reply"), "{output}");
+
+        let (draft, next_boundary) =
+            super::decode_updates_from(&path, boundary).expect("decode after boundary");
+        assert!(draft.events.is_empty(), "the cursor consumed every event");
+        assert_eq!(next_boundary, boundary);
+    }
+
+    #[test]
+    fn pending_trailing_user_stays_pending_for_the_next_pass() {
+        let first = update_line("user_message_chunk", "first");
+        let reply = update_line("agent_message_chunk", "reply");
+        let second = update_line("user_message_chunk", "second");
+        let reply2 = update_line("agent_message_chunk", "reply2");
+        let (_directory, path) = write_updates(&[first.clone(), reply.clone(), second.clone()]);
+        let committed = (first.len() + reply.len() + 2) as u64;
+
+        let (draft, boundary) = super::decode_updates_from(&path, 0).expect("decode pending user");
+        assert_eq!(boundary, committed);
+        let records = crate::record::WorkRecord::chat_turns(
+            crate::agents::AgentProvider::Acp,
+            &draft.assemble(),
+        );
+        assert_eq!(records.len(), 1);
+        assert!(records[0]
+            .input_text()
+            .unwrap_or_default()
+            .contains("first"));
+        assert!(!records[0]
+            .input_text()
+            .unwrap_or_default()
+            .contains("second"));
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open updates for append")
+            .write_all(format!("{reply2}\n").as_bytes())
+            .expect("append reply");
+        let (draft, boundary) =
+            super::decode_updates_from(&path, boundary).expect("decode completed turn");
+        let records = crate::record::WorkRecord::chat_turns(
+            crate::agents::AgentProvider::Acp,
+            &draft.assemble(),
+        );
+        assert_eq!(records.len(), 1);
+        assert!(records[0]
+            .input_text()
+            .unwrap_or_default()
+            .contains("second"));
+        assert!(records[0]
+            .output_text()
+            .unwrap_or_default()
+            .contains("reply2"));
+        assert_eq!(
+            boundary,
+            std::fs::metadata(&path).expect("stat updates").len()
         );
     }
 }

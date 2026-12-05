@@ -974,18 +974,21 @@ fn push_vscode_response(session: &mut AgentDraft, timestamp: Option<String>, res
 fn list_zed_sessions(path: &Path) -> Result<Vec<SessionInfo>> {
     let conn = open_readonly_db(path)?;
     let modified = file_modified(path)?;
-    let mut stmt =
-        conn.prepare("SELECT CAST(id AS TEXT), CAST(summary AS TEXT) FROM threads ORDER BY rowid")?;
+    let mut stmt = conn.prepare(
+        "SELECT CAST(id AS TEXT), CAST(summary AS TEXT), CAST(folder_paths AS TEXT)
+         FROM threads ORDER BY rowid",
+    )?;
     let rows = stmt
         .query_map([], |row| {
             Ok((
                 row.get::<_, Option<String>>(0)?,
                 row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut sessions = Vec::new();
-    for (id, title) in rows {
+    for (id, title, folder_paths) in rows {
         let Some(id) = id.map(|id| addressable_session_id(&id)) else {
             continue;
         };
@@ -994,11 +997,27 @@ fn list_zed_sessions(path: &Path) -> Result<Vec<SessionInfo>> {
             path: sqlite_virtual_path(path, &id),
             physical_path: Some(path.to_path_buf()),
             id: Some(id),
-            cwd: None,
+            cwd: zed_cwd(folder_paths.as_deref()),
             title: title.filter(|title| !title.trim().is_empty()),
         });
     }
     Ok(sessions)
+}
+
+fn zed_cwd(folder_paths: Option<&str>) -> Option<String> {
+    let text = folder_paths?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(text) {
+        if let Some(paths) = value.as_array() {
+            return paths.first().and_then(Value::as_str).map(str::to_string);
+        }
+        if let Some(path) = value.as_str() {
+            return Some(path.to_string());
+        }
+    }
+    Some(text.to_string())
 }
 
 fn parse_zed(path: &Path) -> Result<AgentDraft> {
@@ -1007,19 +1026,27 @@ fn parse_zed(path: &Path) -> Result<AgentDraft> {
     let mut session = empty_session(path);
     session.id = only_session.or_else(|| Some(path_id(&physical)));
     let mut stmt = conn.prepare(
-        "SELECT CAST(data_type AS TEXT), CAST(data AS BLOB) FROM threads
-         WHERE (?1 IS NULL OR CAST(id AS TEXT) = ?1) ORDER BY rowid",
+        "SELECT CAST(data_type AS TEXT), CAST(data AS BLOB), CAST(folder_paths AS TEXT), CAST(summary AS TEXT)
+         FROM threads WHERE (?1 IS NULL OR CAST(id AS TEXT) = ?1) ORDER BY rowid",
     )?;
     let rows = stmt.query_map(rusqlite::params![session.id], |row| {
         Ok((
             row.get::<_, Option<String>>(0)?,
             row.get::<_, Option<Vec<u8>>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
         ))
     })?;
     for row in rows {
-        let (data_type, Some(bytes)) = row? else {
+        let (data_type, Some(bytes), folder_paths, summary) = row? else {
             continue;
         };
+        if session.cwd.is_none() {
+            session.cwd = zed_cwd(folder_paths.as_deref());
+        }
+        if session.title.is_none() {
+            session.title = summary.filter(|title| !title.trim().is_empty());
+        }
         let bytes = decode_sqlite_payload(&bytes, data_type.as_deref().unwrap_or(""))?;
         let value: Value =
             serde_json::from_slice(&bytes).context("Zed thread data is not valid JSON")?;
@@ -1481,10 +1508,11 @@ mod tests {
     #[test]
     fn declared_formats_cover_the_kept_catalog() {
         assert!(profile_for(AgentProvider::Zed).is_some());
-        assert_eq!(
-            profile_for(AgentProvider::TraeX).map(|profile| profile.decode as usize),
-            Some(parse_codex_rollout as usize)
-        );
+        let profile = profile_for(AgentProvider::TraeX).expect("TraeX profile");
+        assert!(std::ptr::fn_addr_eq(
+            profile.decode,
+            parse_codex_rollout as crate::agents::registry::DecodeFn
+        ));
         // Undeclared formats stay registered but never sync.
         assert!(!is_supported(AgentProvider::Amp));
         assert_eq!(
@@ -1502,6 +1530,7 @@ mod tests {
             "CREATE TABLE threads (
                 id TEXT PRIMARY KEY,
                 summary TEXT,
+                folder_paths TEXT,
                 data_type TEXT,
                 data BLOB
             )",
@@ -1600,5 +1629,20 @@ mod tests {
             crate::agents::test_session(parsed.clone()).blocks[0].kind,
             AgentBlockKind::User
         );
+    }
+
+    #[test]
+    fn zed_cwd_rejects_an_empty_workspace_array() {
+        assert_eq!(zed_cwd(Some("[]")), None);
+        assert_eq!(zed_cwd(Some("  [ ]  ")), None);
+        assert_eq!(
+            zed_cwd(Some(r#"["D:/repo","D:/other"]"#)),
+            Some("D:/repo".to_string())
+        );
+        assert_eq!(
+            zed_cwd(Some(r#""D:/quoted""#)),
+            Some("D:/quoted".to_string())
+        );
+        assert_eq!(zed_cwd(Some("D:/raw")).as_deref(), Some("D:/raw"));
     }
 }

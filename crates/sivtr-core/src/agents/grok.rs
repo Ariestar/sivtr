@@ -1,13 +1,11 @@
 use anyhow::{Context, Result};
 use serde_json::Value;
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::agents::{
-    list_sessions_matching_outcome, pretty_json_value, push_block, push_tool_block, AgentBlockKind,
-    AgentProvider, AgentSession, AgentSessionMeta, SessionListing,
+    list_sessions_matching_outcome, AgentProvider, AgentSessionMeta, SessionListing,
 };
 
 const PROVIDER_NAME: &str = "Grok";

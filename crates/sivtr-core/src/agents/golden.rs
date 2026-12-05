@@ -19,6 +19,13 @@ fn assert_transcript(session: &AgentSession, kinds: &[AgentBlockKind], texts: &[
     assert_eq!(actual_texts, texts, "block text");
 }
 
+fn record_refs(provider: AgentProvider, session: &AgentSession) -> Vec<String> {
+    crate::record::WorkRecord::chat_turns(provider, session)
+        .iter()
+        .map(|record| record.work_ref.to_string())
+        .collect()
+}
+
 fn write_claude(dir: &Path) -> std::path::PathBuf {
     let path = dir.join("session.jsonl");
     fs::write(
@@ -181,15 +188,15 @@ fn parses_one_provider_per_format_family() {
     let codex_path = write_codex(dir.path());
     let codex = profile::parse(AgentProvider::Codex, &codex_path).unwrap();
     assert_eq!(codex.cwd.as_deref(), Some("D:/repo"));
+    assert_eq!(codex.title.as_deref(), Some("hello"));
     assert_transcript(
         &codex,
         &[AgentBlockKind::User, AgentBlockKind::Assistant],
         &["hello", "world"],
     );
-    assert!(
-        crate::record::WorkRecord::chat_turns(AgentProvider::Codex, &codex)
-            .iter()
-            .all(|record| record.work_ref.to_string().starts_with("codex/"))
+    assert_eq!(
+        record_refs(AgentProvider::Codex, &codex),
+        vec!["codex/codex-go/1"]
     );
 
     // OpenCode SQLite
@@ -200,10 +207,15 @@ fn parses_one_provider_per_format_family() {
     assert_eq!(opencode_list.len(), 1);
     let opencode = profile::parse(AgentProvider::OpenCode, &opencode_list[0].path).unwrap();
     assert_eq!(opencode.cwd.as_deref(), Some("D:/repo"));
+    assert_eq!(opencode.title.as_deref(), Some("Golden OpenCode"));
     assert_transcript(
         &opencode,
         &[AgentBlockKind::User, AgentBlockKind::Assistant],
         &["hello", "world"],
+    );
+    assert_eq!(
+        record_refs(AgentProvider::OpenCode, &opencode),
+        vec!["opencode/opencode/1"]
     );
     std::env::remove_var("OPENCODE_DB");
 
@@ -221,6 +233,10 @@ fn parses_one_provider_per_format_family() {
         &[AgentBlockKind::User, AgentBlockKind::Assistant],
         &["hello", "world"],
     );
+    assert_eq!(
+        record_refs(AgentProvider::T3Code, &t3),
+        vec!["t3code/t3-golde/1"]
+    );
     std::env::remove_var("SIVTR_T3_DB");
 
     // Zed thread document (plain JSON payload)
@@ -233,10 +249,16 @@ fn parses_one_provider_per_format_family() {
     assert_eq!(zed_list.len(), 1, "zed listing: {zed_list:?}");
     assert_eq!(zed_list[0].title.as_deref(), Some("Golden Zed"));
     let zed = profile::parse(AgentProvider::Zed, &zed_list[0].path).unwrap();
+    assert_eq!(zed.title.as_deref(), Some("Golden Zed"));
+    assert_eq!(zed.cwd.as_deref(), Some("D:/repo"));
     assert_transcript(
         &zed,
         &[AgentBlockKind::User, AgentBlockKind::Assistant],
         &["hello", "world"],
+    );
+    assert_eq!(
+        record_refs(AgentProvider::Zed, &zed),
+        vec!["zed/zed-gold/1"]
     );
     std::env::remove_var("ZED_DIR");
 }
@@ -270,6 +292,10 @@ fn acp_store_uses_the_shared_decoder() {
         &session,
         &[AgentBlockKind::User, AgentBlockKind::Assistant],
         &["hello", "world"],
+    );
+    assert_eq!(
+        record_refs(AgentProvider::Acp, &session),
+        vec!["acp/acp-gold/1"]
     );
     std::env::remove_var("SIVTR_HOME");
 }

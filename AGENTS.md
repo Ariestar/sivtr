@@ -59,6 +59,8 @@ Keep this file limited to durable, cross-session guidance. Current progress, tem
 
 ## Verification
 
+- Never point tests, CLI evidence, or verification at the real user profile. Set `SIVTR_HOME` and every agent home to a throwaway directory under `%TEMP%`; use `scripts/safe-test-home.ps1` (`New-SivtrTestHome` / `Remove-SivtrTestHome`) for commands that create or delete one.
+- Before any recursive delete, resolve the target and refuse it when it equals `%USERPROFILE%`, is a drive root, or is outside the temp root. Treat the real `~/.sivtr`, `~/.grok`, `~/.t3`, and `~/.claude` as read-only evidence.
 - Build after every code change (`cargo build`, or the project's equivalent). Never leave a change unbuilt, even a one-line edit.
 - Run the relevant project checks after making changes.
 - Fix failures caused by the current change, then rerun the checks.

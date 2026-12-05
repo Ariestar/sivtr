@@ -263,7 +263,7 @@ fn session_id_from_path(path: &Path) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_transcript, list_transcripts, session_id_from_path, session_path};
+    use super::{list_transcripts, session_id_from_path, session_path};
     use crate::agents::{AgentBlockKind, AgentProvider};
     use rusqlite::Connection;
     use std::path::Path;

@@ -130,7 +130,29 @@ fn parse_codex_segment(path: &Path) -> Result<AgentDraft> {
             .collect();
     }
 
+    if session.title.is_none() {
+        session.title = session.events.iter().find_map(|event| match event {
+            crate::agents::events::NormalizedEvent::UserText { text, .. } => Some(first_line(text)),
+            crate::agents::events::NormalizedEvent::TextBlock { kind, text, .. }
+                if *kind == AgentBlockKind::User =>
+            {
+                Some(first_line(text))
+            }
+            _ => None,
+        });
+    }
+
     Ok(session)
+}
+
+fn first_line(text: &str) -> String {
+    text.trim()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(80)
+        .collect()
 }
 
 pub fn codex_home() -> PathBuf {
@@ -365,7 +387,6 @@ fn find_current_thread_session() -> Result<Option<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_transcript;
     use crate::agents::{select_blocks, AgentBlockKind, AgentProvider, AgentSelection};
     use serde_json::json;
     use std::path::Path;
