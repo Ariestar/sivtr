@@ -1010,8 +1010,8 @@ fn zed_cwd(folder_paths: Option<&str>) -> Option<String> {
         return None;
     }
     if let Ok(value) = serde_json::from_str::<Value>(text) {
-        if let Some(first) = value.as_array().and_then(|paths| paths.first()) {
-            return first.as_str().map(str::to_string);
+        if let Some(paths) = value.as_array() {
+            return paths.first().and_then(Value::as_str).map(str::to_string);
         }
         if let Some(path) = value.as_str() {
             return Some(path.to_string());
@@ -1629,5 +1629,20 @@ mod tests {
             crate::agents::test_session(parsed.clone()).blocks[0].kind,
             AgentBlockKind::User
         );
+    }
+
+    #[test]
+    fn zed_cwd_rejects_an_empty_workspace_array() {
+        assert_eq!(zed_cwd(Some("[]")), None);
+        assert_eq!(zed_cwd(Some("  [ ]  ")), None);
+        assert_eq!(
+            zed_cwd(Some(r#"["D:/repo","D:/other"]"#)),
+            Some("D:/repo".to_string())
+        );
+        assert_eq!(
+            zed_cwd(Some(r#""D:/quoted""#)),
+            Some("D:/quoted".to_string())
+        );
+        assert_eq!(zed_cwd(Some("D:/raw")).as_deref(), Some("D:/raw"));
     }
 }
