@@ -281,13 +281,21 @@ fn sync_acp_provider(conn: &Connection, full: bool) -> SourceSyncReport {
             new_records.pop();
         }
         let has_new = !new_records.is_empty();
+        if !has_new {
+            if existing.is_none() {
+                // A user-only or turn-marker tail has no record yet; leave the
+                // cursor at the previous boundary so the next pass re-reads it.
+                continue;
+            }
+            if old_records.is_empty() {
+                // A full rebuild with no complete turn must not replace the
+                // archived session with an empty record list.
+                counts.unchanged += 1;
+                continue;
+            }
+        }
         let mut records = old_records;
         records.extend(new_records);
-        if !has_new && existing.is_none() {
-            // A user-only or turn-marker tail has no record yet; leave the
-            // cursor at the previous boundary so the next pass re-reads it.
-            continue;
-        }
         let cwd = info.cwd.as_deref().or(tail.cwd.as_deref());
         let workspace_key = cwd
             .map(Path::new)
@@ -342,10 +350,11 @@ fn sync_acp_provider(conn: &Connection, full: bool) -> SourceSyncReport {
             counts.failed += 1;
         }
     }
-    // An empty listing means the store root is gone or every session vanished
-    // at once. Keep the archived ACP history in that case; a single deleted
-    // session still reconciles because the remaining paths are non-empty.
-    if !source_paths.is_empty() {
+    // A missing store root keeps the archived ACP history (the volume may be
+    // temporarily unavailable). An existing root with no sessions means every
+    // session, including the last one, was deleted and must reconcile.
+    let store_root_exists = crate::agents::acp::store_dir().is_dir();
+    if !source_paths.is_empty() || store_root_exists {
         match store::remove_missing_sessions(conn, "acp", &source_paths) {
             Ok(removed) => counts.removed = removed,
             Err(error) => {
@@ -1355,6 +1364,86 @@ mod tests {
             )
             .unwrap();
         assert_eq!(after, before);
+
+        match previous {
+            Some(value) => std::env::set_var("SIVTR_HOME", value),
+            None => std::env::remove_var("SIVTR_HOME"),
+        }
+    }
+
+    #[test]
+    fn acp_full_rebuild_without_a_complete_turn_preserves_records() {
+        let _guard = crate::test_env_lock();
+        let home = tempfile::tempdir().expect("create temp home");
+        let previous = std::env::var_os("SIVTR_HOME");
+        std::env::set_var("SIVTR_HOME", home.path());
+        let updates = acp_fixture(home.path());
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&updates)
+            .expect("open updates for append")
+            .write_all(format!("{}\n", acp_update("agent_message_chunk", "reply")).as_bytes())
+            .expect("append assistant update");
+        let conn = schema::open().expect("open test archive");
+        sync_sources(&conn, false, &[AgentProvider::Acp], false).expect("initial acp sync");
+
+        std::fs::write(&updates, "").expect("empty the transcript");
+        let report = sync_sources(&conn, true, &[AgentProvider::Acp], false)
+            .expect("full rebuild with an empty transcript");
+        assert_eq!(report.sources[0].counts.unchanged, 1);
+        let count: i64 = conn
+            .query_row(
+                "SELECT record_count FROM sessions WHERE provider='acp'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read record count");
+        assert_eq!(count, 1, "an empty rebuild keeps the archived records");
+        let records: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM records WHERE session_row = (SELECT id FROM sessions WHERE provider='acp')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read archived records");
+        assert_eq!(records, 1);
+
+        match previous {
+            Some(value) => std::env::set_var("SIVTR_HOME", value),
+            None => std::env::remove_var("SIVTR_HOME"),
+        }
+    }
+
+    #[test]
+    fn acp_existing_empty_store_root_reconciles_the_last_session_removal() {
+        let _guard = crate::test_env_lock();
+        let home = tempfile::tempdir().expect("create temp home");
+        let previous = std::env::var_os("SIVTR_HOME");
+        std::env::set_var("SIVTR_HOME", home.path());
+        let updates = acp_fixture(home.path());
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&updates)
+            .expect("open updates for append")
+            .write_all(format!("{}\n", acp_update("agent_message_chunk", "reply")).as_bytes())
+            .expect("append assistant update");
+        let conn = schema::open().expect("open test archive");
+        sync_sources(&conn, false, &[AgentProvider::Acp], false).expect("initial acp sync");
+
+        let session = updates.parent().expect("session directory").to_path_buf();
+        std::fs::remove_dir_all(&session).expect("remove the last session");
+        assert!(home.path().join("acp").is_dir(), "store root still exists");
+        let report = sync_sources(&conn, false, &[AgentProvider::Acp], false)
+            .expect("sync with an empty store root");
+        assert_eq!(report.sources[0].counts.removed, 1);
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE provider='acp'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count archived sessions");
+        assert_eq!(remaining, 0);
 
         match previous {
             Some(value) => std::env::set_var("SIVTR_HOME", value),
