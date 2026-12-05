@@ -3,6 +3,9 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
+use sivtr_cloud::{
+    backend_for_settings, web_credentials_delete, web_credentials_set, web_credentials_status,
+};
 use sivtr_core::archive::{db_path, store};
 use sivtr_core::storage;
 use sivtr_core::workspace::home_dir;
@@ -156,7 +159,7 @@ pub fn cloud_status(remote_override: Option<&str>, key_file: Option<&str>) -> Re
     if let Some(key_file) = key_file {
         settings.key_file = PathBuf::from(key_file);
     }
-    let backend = cloud::backend_for_settings(&settings)?;
+    let backend = backend_for_settings(&settings)?;
     let key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
     let connection = sivtr_core::archive::open()?;
     let report = sivtr_core::cloud::sync_status(&connection, backend.as_ref(), &key)?;
@@ -193,7 +196,7 @@ pub fn cloud_gc(
     if let Some(key_file) = key_file {
         settings.key_file = PathBuf::from(key_file);
     }
-    let backend = cloud::backend_for_settings(&settings)?;
+    let backend = backend_for_settings(&settings)?;
     let key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
     let report = sivtr_core::cloud::garbage_collect(
         backend.as_ref(),
@@ -229,7 +232,7 @@ pub fn sync_init(
 pub fn credentials_status(profile: &str) -> Result<Value> {
     Ok(json!({
         "profile": profile,
-        "configured": cloud::web_credentials_status(profile)?,
+        "configured": web_credentials_status(profile)?,
     }))
 }
 
@@ -239,12 +242,12 @@ pub fn credentials_set(
     secret_access_key: &str,
     session_token: Option<&str>,
 ) -> Result<Value> {
-    cloud::web_credentials_set(profile, access_key_id, secret_access_key, session_token)?;
+    web_credentials_set(profile, access_key_id, secret_access_key, session_token)?;
     Ok(json!({ "profile": profile, "configured": true }))
 }
 
 pub fn credentials_delete(profile: &str) -> Result<Value> {
-    cloud::web_credentials_delete(profile)?;
+    web_credentials_delete(profile)?;
     Ok(json!({ "profile": profile, "configured": false }))
 }
 
@@ -312,7 +315,7 @@ pub fn capability_create(
     expires_at: Option<&str>,
 ) -> Result<Value> {
     let settings = cloud::load_settings(None)?;
-    let backend = cloud::backend_for_settings(&settings)?;
+    let backend = backend_for_settings(&settings)?;
     let library_key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
     let parsed_scope = cloud::parse_scope(scope)?;
     let recipient_key = sivtr_core::cloud::load_public_key(backend.as_ref(), recipient)?;
@@ -472,7 +475,7 @@ pub fn capability_revoke(id: &str, remote_override: Option<&str>) -> Result<Valu
             s3_endpoint: None,
         });
     settings.remote = remote;
-    let backend = cloud::backend_for_settings(&settings)?;
+    let backend = backend_for_settings(&settings)?;
     sivtr_core::cloud::revoke_capability(backend.as_ref(), id)?;
     cloud::web_forget_attached(id);
     // Remote revocation already succeeded; report local cleanup separately.
