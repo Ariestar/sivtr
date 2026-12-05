@@ -515,7 +515,8 @@ Capability-based sharing of encrypted session history.
 sivtr share register --device <NAME> [--remote <URL>] [--key-file <PATH>]
 sivtr share create --scope <SCOPE> [--to <DEVICE>] [--expires <TTL>] [--id <ID>]
 sivtr share attach <CAPABILITY_ID> [--remote <URL>] [--key-file <PATH>]
-sivtr share revoke <CAPABILITY_ID>
+sivtr share revoke <CAPABILITY_ID> [--service <URL> --token <TOKEN>]
+sivtr share list [--json]
 ```
 
 Scopes are `all`, `session:<id>`, or `provider:<name>`. The TUI `s` shortcut goes finer: a marked dialogue/block selection, including marks across sessions, is uploaded as a record-level bundle. Without `--to`, `share create` uploads an encrypted bundle to the share service and prints a browser-only `https://sivtr.pages.dev/s/cap-web-...` link; that link cannot be attached. With `--to`, it creates a device capability on the configured cloud remote, which the recipient attaches and fetches into its local cache. Revocation stops new fetches and removes hosted links; copies already downloaded remain local.

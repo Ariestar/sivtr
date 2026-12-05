@@ -13,3 +13,8 @@ compatibility_date = "2026-08-25"
 [[r2_buckets]]
 binding = "SHARES"
 bucket_name = "sivtr-shares"
+
+# Delete expired bundles daily. Expired links already return 404; this frees
+# the R2 objects instead of leaving them indefinitely.
+[triggers]
+crons = ["17 3 * * *"]

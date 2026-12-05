@@ -37,7 +37,7 @@ function recordIndex(record: DecodedRecord, fallback: number): number {
   return match ? Math.max(0, Number(match[1]) - 1) : fallback;
 }
 
-function renderSession(session: SharedSession): string {
+function renderSession(session: SharedSession, index: number): string {
   // Older bundles were serialized with string ordering (10 before 2); sort by
   // the numeric record index so existing links render in turn order.
   const records = (session.records ?? [])
@@ -49,7 +49,9 @@ function renderSession(session: SharedSession): string {
   const title = session.title || records[0]?.title || session.session_id;
   const project = session.project || session.cwd || "";
   const recordWord = records.length === 1 ? "record" : "records";
-  return `<section class="session border border-rule bg-card">
+  return `<section class="session border border-rule bg-card" id="session-${index}" data-session data-search="${escapeHtml(
+    [title, session.provider, project, session.session_id].join(" "),
+  )}">
   <header class="session-head border-b border-rule">
     <div class="session-title-wrap">
       <h1 class="session-title text-ink">${escapeHtml(title)}</h1>
@@ -67,6 +69,48 @@ function renderSession(session: SharedSession): string {
   </div>
 </section>`;
 }
+
+const SHARE_SCRIPT = `
+const search = document.getElementById("share-search");
+const count = document.getElementById("share-search-count");
+const sections = Array.from(document.querySelectorAll("[data-session]"));
+const updateCount = () => {
+  if (!count) return;
+  const query = (search && search.value ? search.value : "").trim().toLowerCase();
+  let shown = 0;
+  for (const section of sections) {
+    const match = !query || section.textContent.toLowerCase().includes(query);
+    section.hidden = !match;
+    if (match) shown += 1;
+  }
+  count.textContent = query ? shown + " of " + sections.length + " sessions" : sections.length + " sessions";
+};
+if (search) search.addEventListener("input", updateCount);
+updateCount();
+for (const button of document.querySelectorAll("[data-copy-link]")) {
+  button.addEventListener("click", async () => {
+    const label = button.textContent;
+    try {
+      await navigator.clipboard.writeText(location.href);
+      button.textContent = "Copied";
+      setTimeout(() => { button.textContent = label; }, 1200);
+    } catch {
+      window.prompt("Copy this link", location.href);
+    }
+  });
+}
+for (const button of document.querySelectorAll("[data-download]")) {
+  button.addEventListener("click", () => {
+    const html = "<!doctype html>\\n" + document.documentElement.outerHTML;
+    const url = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "sivtr-share.html";
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+}
+`;
 
 const TOKEN_CSS = shareTokenCss();
 
@@ -89,16 +133,41 @@ body{margin:0;background:rgb(var(--paper));color:rgb(var(--ink));font:14px/1.5 I
 .session-meta{display:flex;flex-wrap:wrap;gap:12px;margin-top:4px;font-size:10px}
 .session-body{padding:12px 14px}
 .conversation-title{font-size:12px;font-weight:600;margin-bottom:8px}
+.topbar-actions{display:flex;align-items:center;gap:8px}
+.button{font:inherit;font-size:10px;color:rgb(var(--ink));background:rgb(var(--card));border:1px solid rgb(var(--rule));border-radius:4px;padding:3px 8px;cursor:pointer}
+.button:hover{background:rgb(var(--surface))}
+.session-index{padding:10px 14px;margin-bottom:10px}
+.index-title{font-size:10px;text-transform:uppercase;letter-spacing:.06em;margin-bottom:6px}
+.session-index ol{margin:0;padding-left:18px;font-size:12px;line-height:1.8}
+.session-index a{text-decoration:none}
+.session-index a:hover{text-decoration:underline}
+.share-tools{display:flex;align-items:center;gap:10px;margin:0 0 10px}
+.search{flex:1;min-width:0;font:inherit;font-size:12px;padding:6px 10px;border:1px solid rgb(var(--rule));border-radius:4px;background:rgb(var(--card));color:rgb(var(--ink))}
+[hidden]{display:none!important}
 @media (max-width:640px){.shell{padding:8px}}
 `;
 
 export function renderShare(sessions: SharedSession[], expiresAt?: string | null): string {
   const title = sessions.length === 1 ? sessions[0].title || "Shared session" : `${sessions.length} shared sessions`;
   const expiry = expiresAt ? `<span>Link expires ${escapeHtml(expiresAt)}</span>` : "";
+  const index =
+    sessions.length > 1
+      ? `<nav class="session-index border border-rule bg-card" aria-label="Shared sessions">
+  <div class="index-title text-muted">Sessions</div>
+  <ol>${sessions
+    .map((session, position) => {
+      const label = session.title || session.session_id;
+      return `<li><a href="#session-${position}" class="text-ink">${position + 1}. ${escapeHtml(label)}</a></li>`;
+    })
+    .join("")}</ol>
+</nav>`
+      : "";
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>${escapeHtml(String(title))} · sivtr</title><style>${TOKEN_CSS}${conversationCss}${SHELL_CSS}</style></head>
 <body class="bg-paper text-ink"><main class="shell">
-<header class="topbar border border-rule bg-card"><span class="brand">sivtr</span><span class="badge font-mono text-muted">Read-only</span></header>
+<header class="topbar border border-rule bg-card"><span class="brand">sivtr</span><div class="topbar-actions"><span class="badge font-mono text-muted">Read-only</span><button type="button" class="button" data-copy-link>Copy link</button><button type="button" class="button" data-download>Download</button></div></header>
 <p class="share-note text-muted">Shared read-only conversation. The owner can revoke this link at any time. ${expiry}</p>
+${index}
+<div class="share-tools"><input id="share-search" type="search" class="search" placeholder="Search sessions and messages…" autocomplete="off" /><span id="share-search-count" class="font-mono text-muted"></span></div>
 ${sessions.map(renderSession).join("")}
-</main><script>${conversationScript}</script></body></html>`;
+</main><script>${conversationScript}</script><script>${SHARE_SCRIPT}</script></body></html>`;
 }

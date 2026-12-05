@@ -20,6 +20,9 @@ command = "nvim"
 [sync]
 max_age_secs = 15
 
+[share]
+expires = "7d"
+
 [hotkey]
 chord = "alt+y"
 
@@ -69,6 +72,17 @@ max_age_secs = 15
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `max_age_secs` | integer | `15` | How stale the archive may be (seconds since the last sync) before a query triggers an incremental re-sync. `0` re-lists on every query. |
+
+## share
+
+```toml
+[share]
+expires = "7d"
+```
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `expires` | string | `"7d"` | Default lifetime for links created by the TUI `s` shortcut. Accepts `2h`, `1d`, `3d`, `7d`, or `30d`. |
 
 ## embedding
 

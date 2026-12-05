@@ -69,6 +69,23 @@ describe("public share renderer", () => {
     expect(html.indexOf("#2")).toBeLessThan(html.indexOf("#10"));
   });
 
+  test("renders a session index, search, and export controls for multi-session shares", () => {
+    const second: SharedSession = {
+      ...session,
+      session_id: "demo2",
+      title: "Second session",
+    };
+    const html = renderShare([session, second], null);
+    expect(html).toContain('aria-label="Shared sessions"');
+    expect(html).toContain('href="#session-0"');
+    expect(html).toContain('href="#session-1"');
+    expect(html).toContain("2. Second session");
+    expect(html).toContain('id="share-search"');
+    expect(html).toContain("data-copy-link");
+    expect(html).toContain("data-download");
+    expect(html).toContain("session-1");
+  });
+
   test("renders the shared conversation card structure and every part label", () => {
     const html = renderShare([session], "2026-12-11T10:00:00Z");
     for (const label of ["User", "Assistant", "Thinking", "Skill", "Tool", "Result", "Shell", "Error"]) {

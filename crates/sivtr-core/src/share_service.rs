@@ -26,6 +26,8 @@ pub struct HostedShare {
     pub url: String,
     pub revoke_token: String,
     pub service: String,
+    /// Serialized bundle size uploaded to the service.
+    pub bytes: u64,
 }
 
 pub fn service_url() -> String {
@@ -71,12 +73,13 @@ pub fn create_hosted(
     );
     let service_key = fetch_service_key(&service)?;
     let bundle = cloud::prepare_hosted_share(selection, &service_key, &id, expires_at)?;
-    let revoke_token = upload_bundle(&service, &id, &bundle)?;
+    let (revoke_token, bytes) = upload_bundle(&service, &id, &bundle)?;
     Ok(HostedShare {
         url: share_url(&public_base(&service), &id),
         id,
         revoke_token,
         service,
+        bytes,
     })
 }
 
@@ -131,9 +134,10 @@ fn fetch_service_key(service: &str) -> Result<[u8; 32]> {
         .map_err(|_| anyhow::anyhow!("share service public key must be 32 bytes"))
 }
 
-fn upload_bundle(service: &str, id: &str, bundle: &HostedShareBundle) -> Result<String> {
+fn upload_bundle(service: &str, id: &str, bundle: &HostedShareBundle) -> Result<(String, u64)> {
     let body = serde_json::to_vec(&serde_json::json!({ "id": id, "bundle": bundle }))
         .context("failed to serialize hosted share bundle")?;
+    let body_bytes = body.len() as u64;
     let mut response = agent()
         .post(&format!("{}/api/shares", service.trim_end_matches('/')))
         .header("Content-Type", "application/json")
@@ -148,10 +152,11 @@ fn upload_bundle(service: &str, id: &str, bundle: &HostedShareBundle) -> Result<
         .context("failed to read the share service response")?;
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).context("share service response is invalid")?;
-    value["revoke_token"]
+    let token = value["revoke_token"]
         .as_str()
         .map(str::to_string)
-        .context("share service did not return a revoke token")
+        .context("share service did not return a revoke token")?;
+    Ok((token, body_bytes))
 }
 
 fn agent() -> ureq::Agent {

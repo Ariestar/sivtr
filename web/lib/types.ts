@@ -72,6 +72,7 @@ export type Capability = {
   direction?: "incoming" | "outgoing";
   mode?: "device" | "hosted";
   url?: string | null;
+  sizeBytes?: number | null;
 };
 
 export type ProviderStat = {

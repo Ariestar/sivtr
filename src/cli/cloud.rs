@@ -87,6 +87,15 @@ pub enum ShareAction {
     Attach(ShareAttachArgs),
     /// Revoke a capability on the remote
     Revoke(ShareRevokeArgs),
+    /// List local hosted links and device capabilities
+    List(ShareListArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ShareListArgs {
+    /// Emit the complete machine-readable report
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]

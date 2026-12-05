@@ -33,7 +33,7 @@ pub(crate) fn finish_picker(
             memory::copy::export_picked(&picked, print_full, regex, lines, ansi)
         }
         browse::PickerResult::Share(request) => {
-            let (id, url) = match request {
+            let (id, url, expires) = match request {
                 browse::ShareRequest::Session(session_id) => {
                     system::cloud::share_session_to_web(&session_id)?
                 }
@@ -44,7 +44,7 @@ pub(crate) fn finish_picker(
             if let Err(error) = sivtr_core::export::clipboard::copy_to_clipboard(&url) {
                 output::warning(format!("shared, but the link was not copied: {error}"));
             }
-            output::success("shared conversation for 7 days");
+            output::success(format!("shared conversation for {expires}"));
             output::detail("capability", &id);
             output::detail("url", &url);
             output::hint("`sivtr share revoke <capability>` stops the link");
