@@ -20,7 +20,9 @@ capability created: cap-xxxxxxxxxxxx
 url: https://sivtr.pages.dev/s/cap-web-xxxxxxxxxxxx
 ```
 
-Set `SIVTR_SHARE_BASE_URL` to the public share host when running the CLI. The web app falls back to the request origin.
+Set `SIVTR_SHARE_BASE_URL` to the public share host when running the CLI. The web app renders the share origin from the same setting.
+
+The **Shares** page creates hosted links without a recipient device and lists every local share from `shares.json`, including hosted links created by the CLI or TUI. Revoking a hosted link deletes the remote object; device capabilities also disappear from the recipient on the next fetch.
 
 The link renders the scoped conversation with the same conversation view and design tokens as the web session page. Viewers install nothing and sign in nowhere. The share host decrypts the capability server-side with its managed key; do not put secrets in sessions you share.
 

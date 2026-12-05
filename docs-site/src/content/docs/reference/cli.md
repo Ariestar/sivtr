@@ -520,6 +520,30 @@ sivtr share revoke <CAPABILITY_ID>
 
 Scopes are `all`, `session:<id>`, or `provider:<name>`. The TUI `s` shortcut goes finer: a marked dialogue/block selection, including marks across sessions, is uploaded as a record-level bundle. Without `--to`, `share create` uploads an encrypted bundle to the share service and prints a browser-only `https://sivtr.pages.dev/s/cap-web-...` link; that link cannot be attached. With `--to`, it creates a device capability on the configured cloud remote, which the recipient attaches and fetches into its local cache. Revocation stops new fetches and removes hosted links; copies already downloaded remain local.
 
+Hosted links and device capabilities are recorded in `shares.json`; the web **Shares** page lists and revokes both.
+
+## group
+
+A group is a named set of devices that share workspace memory with each other.
+
+```bash
+sivtr group create <NAME> [--workspace <PATH>] [--share-name <NAME>]
+sivtr group invite <GROUP> [--expires <TTL>] [--max-uses <N>]
+sivtr group join <INVITE> [--workspace <PATH>] [--share-name <NAME>] [--no-redact]
+sivtr group list
+sivtr group members <GROUP>
+sivtr group remove <GROUP> <PEER>
+sivtr group rename <GROUP> <NEW_NAME>
+sivtr group leave <GROUP>
+sivtr group sync <GROUP>
+```
+
+`create` shares the current workspace and makes this device the roster owner. `invite` prints a join link; `join` contributes the selected workspace(s), and re-running it in another workspace adds that contribution. The group name is the ref segment (`team:terminal/...`), so members can query it like any other origin:
+
+```bash
+sivtr s team:terminal --latest 5
+```
+
 ## remote
 
 ```bash

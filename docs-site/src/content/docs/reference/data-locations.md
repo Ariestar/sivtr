@@ -102,7 +102,8 @@ Cross-device remote memory uses a device-scoped daemon. Files live under the sin
 | File | Purpose |
 | --- | --- |
 | `identity.key` | Stable device identity for iroh |
-| `remote-state.db` | SQLite peers, shares, grants, invites, mounts, audit |
+| `remote-state.db` | SQLite peers, shares, grants, invites, mounts, groups, audit |
+| `shares.json` | Local registry of hosted links and device capabilities (scope, URL, expiry, revoke token) |
 | `daemon.json` | Running daemon control info (port, token, node id) |
 | `daemon.lock` | Single-instance lock |
 | `daemon.log` | Daemon log file (`sivtr serve logs`) |
@@ -110,10 +111,10 @@ Cross-device remote memory uses a device-scoped daemon. Files live under the sin
 ```bash
 sivtr serve status
 sivtr serve logs
-sivtr share list
+sivtr group list
 sivtr remote list
 sivtr peer list
 sivtr ws list
 ```
 
-Remote access is opt-in. Nothing is shared until `sivtr share` (or `share add`) runs. Mounts are workspace-local aliases registered with `sivtr remote add`. Feature guide: [Remote Access](/usage/remote-access/).
+Remote access is opt-in. Nothing is shared until a `sivtr share create` or `sivtr group` command runs. Mounts are workspace-local aliases registered with `sivtr remote add`. Feature guide: [Remote Access](/usage/remote-access/).

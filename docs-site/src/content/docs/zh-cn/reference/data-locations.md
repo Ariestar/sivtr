@@ -97,7 +97,8 @@ sivtr hotkey stop
 | 文件 | 用途 |
 | --- | --- |
 | `identity.key` | iroh 使用的稳定设备身份 |
-| `remote-state.db` | SQLite：peers、shares、grants、invites、mounts、audit |
+| `remote-state.db` | SQLite：peers、shares、grants、invites、mounts、groups、audit |
+| `shares.json` | 本机分享登记：托管链接与设备 capability（scope、URL、过期时间、撤销令牌） |
 | `daemon.json` | 运行中 daemon 控制信息（port、token、node id） |
 | `daemon.lock` | 单实例锁 |
 | `daemon.log` | daemon 日志（`sivtr serve logs`） |
@@ -105,10 +106,10 @@ sivtr hotkey stop
 ```bash
 sivtr serve status
 sivtr serve logs
-sivtr share list
+sivtr group list
 sivtr remote list
 sivtr peer list
 sivtr ws list
 ```
 
-远程访问是 opt-in。只有 `sivtr share`（或 `share add`）之后才会分享；邀请用 `share invite` 签发。remote 是用 `sivtr remote add` 登记的 workspace 本地名。功能指南见 [远程访问](/zh-cn/usage/remote-access/)。
+远程访问是 opt-in。只有 `sivtr share create` 或 `sivtr group`之后才会分享；邀请用 `sivtr group invite` 签发。remote 是用 `sivtr remote add` 登记的 workspace 本地名。功能指南见 [远程访问](/zh-cn/usage/remote-access/)。

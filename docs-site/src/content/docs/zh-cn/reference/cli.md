@@ -443,6 +443,30 @@ sivtr share attach <CAPABILITY_ID> [--remote <URL>] [--key-file <PATH>]
 sivtr share revoke <CAPABILITY_ID>
 ```
 
+托管链接和设备 capability 记录在 `shares.json`，Web 的 **Shares** 页面会列出并撤销两者。
+
+## group
+
+组是一组互相共享 workspace 记忆的设备。
+
+```bash
+sivtr group create <NAME> [--workspace <PATH>] [--share-name <NAME>]
+sivtr group invite <GROUP> [--expires <TTL>] [--max-uses <N>]
+sivtr group join <INVITE> [--workspace <PATH>] [--share-name <NAME>] [--no-redact]
+sivtr group list
+sivtr group members <GROUP>
+sivtr group remove <GROUP> <PEER>
+sivtr group rename <GROUP> <NEW_NAME>
+sivtr group leave <GROUP>
+sivtr group sync <GROUP>
+```
+
+`create` 分享当前 workspace 并让本机成为 roster owner；`invite` 输出加入链接；`join` 贡献选中的 workspace，换一个 workspace 再执行会追加贡献。组名就是 ref 前缀（`team:terminal/...`），成员可按普通 origin 查询：
+
+```bash
+sivtr s team:terminal --latest 5
+```
+
 scope 支持 `all`、`session:<id>` 和 `provider:<name>`。TUI 的 `s` 更细：标记的对话/内容块选择（可跨 session）会按记录级 bundle 上传。不带 `--to` 时，`share create` 把加密 bundle 上传到分享服务并输出仅浏览器可读的 `https://sivtr.pages.dev/s/cap-web-...` 链接，不能 attach；带 `--to` 时在云端远端创建设备 capability，接收方 attach 后拉取到本地缓存。撤销会停止后续拉取并删除托管链接，已经下载的副本仍保留在本地。
 
 ## remote
