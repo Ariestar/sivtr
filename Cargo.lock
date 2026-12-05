@@ -5179,9 +5179,7 @@ dependencies = [
  "fs2",
  "getrandom 0.4.3",
  "iroh",
- "keyring",
  "libc",
- "object_store",
  "portable-pty",
  "pulldown-cmark",
  "ratatui",
@@ -5194,6 +5192,7 @@ dependencies = [
  "serde_yaml",
  "sha2 0.11.2",
  "similar",
+ "sivtr-cloud",
  "sivtr-core",
  "tar",
  "tempfile",
@@ -5204,6 +5203,23 @@ dependencies = [
  "winapi",
  "x25519-dalek",
  "zip",
+]
+
+[[package]]
+name = "sivtr-cloud"
+version = "0.13.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "futures-util",
+ "keyring",
+ "object_store",
+ "serde",
+ "serde_json",
+ "sivtr-core",
+ "tempfile",
+ "tokio",
+ "toml",
 ]
 
 [[package]]
