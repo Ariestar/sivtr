@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 
 use super::{
-    claude, cmdc, codex, cursor, dsh, gemini, generic, goose, grok, hermes, openclaw, opencode, pi,
-    qoder, qwen, t3, zcode, AgentProvider, AgentSession, SessionListing,
+    acp, claude, cmdc, codex, cursor, dsh, gemini, generic, goose, grok, hermes, openclaw,
+    opencode, pi, qoder, qwen, t3, zcode, AgentProvider, AgentSession, SessionListing,
 };
 
 type ListFn = fn(AgentProvider, Option<&Path>) -> Result<SessionListing>;
@@ -23,6 +23,12 @@ struct NativeProfile {
 }
 
 const NATIVE: &[NativeProfile] = &[
+    NativeProfile {
+        provider: AgentProvider::Acp,
+        merge_siblings: false,
+        list: acp::list_outcome,
+        parse: acp::parse_file,
+    },
     NativeProfile {
         provider: AgentProvider::Claude,
         merge_siblings: false,
@@ -217,7 +223,7 @@ mod tests {
                 assert!(seen.insert(provider));
             }
         }
-        assert_eq!(NATIVE.len(), 17);
+        assert_eq!(NATIVE.len(), 18);
         assert!(merges_siblings(AgentProvider::Codex));
         assert!(!merges_siblings(AgentProvider::Claude));
         assert!(!is_registered(AgentProvider::Amp));

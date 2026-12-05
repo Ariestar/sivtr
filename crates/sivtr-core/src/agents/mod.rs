@@ -5,6 +5,7 @@
 //! - [`sqlite`]: readonly SQLite helpers (OpenCode/OpenClaw)
 //! - per-provider modules keep only storage paths + schema mapping
 
+pub mod acp;
 pub mod claude;
 pub mod cmdc;
 pub mod codex;
@@ -46,6 +47,13 @@ pub struct AgentProviderSpec {
 }
 
 const AGENT_PROVIDER_SPECS: &[AgentProviderSpec] = &[
+    AgentProviderSpec {
+        provider: AgentProvider::Acp,
+        name: "ACP",
+        command_name: "acp",
+        current_transcript_env: None,
+        current_session_id_env: None,
+    },
     AgentProviderSpec {
         provider: AgentProvider::Codex,
         name: "Codex",

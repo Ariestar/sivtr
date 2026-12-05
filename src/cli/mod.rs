@@ -9,10 +9,12 @@ use std::sync::LazyLock;
 
 use crate::commands::memory::show::WorkSetOutputFormat;
 
+mod acp;
 mod cloud;
 mod mcp;
 mod pty;
 mod remote;
+pub use acp::*;
 pub use cloud::*;
 pub use mcp::*;
 pub use pty::*;
@@ -369,6 +371,9 @@ pub enum Commands {
 
     /// Manage remotes for the current workspace (like `git remote`)
     Remote(RemoteCommand),
+
+    /// Capture any ACP agent session through a recording proxy
+    Acp(AcpCommand),
 
     /// Manage groups: a named set of devices that share memory with each other
     Group(GroupCommand),

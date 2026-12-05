@@ -101,6 +101,9 @@ fn run() -> Result<()> {
         Some(Commands::Group(cmd)) => {
             commands::remote::group::execute(cmd)?;
         }
+        Some(Commands::Acp(cmd)) => {
+            commands::system::acp::execute(cmd)?;
+        }
         Some(Commands::Origin(cmd)) => {
             commands::remote::origin::execute(cmd)?;
         }
