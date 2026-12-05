@@ -10,7 +10,7 @@ keywords = ["cloud", "s3", "r2", "storage"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
-sivtr-core = { version = "0.13.0", path = "../sivtr-core" }
+sivtr-core = { version = "0.14.0", path = "../sivtr-core" }
 anyhow = "1"
 object_store = { version = "0.14.2", features = ["aws"] }
 tokio = { version = "1", features = ["rt", "time"] }
