@@ -538,7 +538,7 @@ sivtr group leave <GROUP>
 sivtr group sync <GROUP>
 ```
 
-`create` shares the current workspace and makes this device the roster owner. `invite` prints a join link; `join` contributes the selected workspace(s), and re-running it in another workspace adds that contribution. The group name is the ref segment (`team:terminal/...`), so members can query it like any other origin:
+`create` shares the current workspace and makes this device the roster owner. `invite` prints the invite key on stdout (status goes to stderr); pass that key to `join`. `join --workspace <PATH>` and non-interactive joins append that workspace to the group's contributions, so running join again in another workspace adds it. A bare interactive join opens a picker whose final selection replaces the contribution set, so unchecking an already-contributed workspace withdraws it. The group name is the ref segment (`team:terminal/...`), so members can query it like any other origin:
 
 ```bash
 sivtr s team:terminal --latest 5

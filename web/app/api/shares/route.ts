@@ -16,7 +16,11 @@ export async function POST(request: Request) {
   const body = await readJsonObject(request);
   const scope = stringField(body, "scope");
   const recipient = stringField(body, "recipient");
-  const mode = stringField(body, "mode") ?? (recipient ? "device" : "hosted");
+  const rawMode = body?.mode;
+  if (rawMode !== undefined && typeof rawMode !== "string") {
+    return NextResponse.json({ error: "mode must be device or hosted" }, { status: 400 });
+  }
+  const mode = rawMode === undefined ? (recipient ? "device" : "hosted") : rawMode.trim();
   const expiresIn = stringField(body, "expiresIn");
   if (!scope || !/^(all|session:.+|provider:.+)$/.test(scope)) {
     return NextResponse.json({ error: "A valid scope is required" }, { status: 400 });

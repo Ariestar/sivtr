@@ -41,6 +41,30 @@ const session: SharedSession = {
 };
 
 describe("public share renderer", () => {
+  test("orders records by numeric index even when a bundle stored 10 before 2", () => {
+    const outOfOrder: SharedSession = {
+      ...session,
+      record_count: 2,
+      records: [
+        {
+          work_ref: "grok/demo/10",
+          title: "Tenth turn",
+          status: { outcome: "completed", exit_code: 0 },
+          parts: [message(1, "user", "tenth marker")],
+        },
+        {
+          work_ref: "grok/demo/2",
+          title: "Second turn",
+          status: { outcome: "completed", exit_code: 0 },
+          parts: [message(1, "user", "second marker")],
+        },
+      ],
+    };
+    const html = renderShare([outOfOrder], null);
+    expect(html.indexOf("Second turn")).toBeLessThan(html.indexOf("Tenth turn"));
+    expect(html.indexOf("#2")).toBeLessThan(html.indexOf("#10"));
+  });
+
   test("renders the shared conversation card structure and every part label", () => {
     const html = renderShare([session], "2026-12-11T10:00:00Z");
     for (const label of ["User", "Assistant", "Thinking", "Skill", "Tool", "Result", "Shell", "Error"]) {

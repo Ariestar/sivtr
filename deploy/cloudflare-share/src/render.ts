@@ -31,10 +31,21 @@ function escapeHtml(value: string): string {
     .replace(/"/g, "&quot;");
 }
 
+function recordIndex(record: DecodedRecord, fallback: number): number {
+  const match = record.work_ref?.match(/\/(\d+)$/);
+  // WorkRef indices are 1-based; the web view renders idx + 1.
+  return match ? Math.max(0, Number(match[1]) - 1) : fallback;
+}
+
 function renderSession(session: SharedSession): string {
-  const records = (session.records ?? []).map((record, index) =>
-    sessionRecordFromDecoded(session.provider, session.session_id, index, record),
-  );
+  // Older bundles were serialized with string ordering (10 before 2); sort by
+  // the numeric record index so existing links render in turn order.
+  const records = (session.records ?? [])
+    .map((record, position) => ({ record, idx: recordIndex(record, position) }))
+    .sort((left, right) => left.idx - right.idx)
+    .map(({ record, idx }) =>
+      sessionRecordFromDecoded(session.provider, session.session_id, idx, record),
+    );
   const title = session.title || records[0]?.title || session.session_id;
   const project = session.project || session.cwd || "";
   const recordWord = records.length === 1 ? "record" : "records";

@@ -134,7 +134,9 @@ fn select_contributions(
 ) -> Result<Vec<(String, String)>> {
     // Explicit workspace or non-interactive: append that workspace to the
     // current contributions (re-running join in another workspace adds it).
-    let picker = interactive::is_interactive() && path.is_none();
+    // An explicit workspace or share name is a single-workspace request;
+    // only a bare interactive join opens the contribution picker.
+    let picker = interactive::is_interactive() && path.is_none() && share_name.is_none();
     if !picker {
         // Reject a non-group ticket before `ensure_share` creates or enables
         // a share as a side effect.

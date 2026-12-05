@@ -87,8 +87,10 @@ pub(crate) fn ensure_share(
     share_name: Option<String>,
     redact: bool,
 ) -> Result<(ShareInfo, PathBuf)> {
-    let path =
-        path.unwrap_or(std::env::current_dir().context("Failed to resolve current directory")?);
+    let path = match path {
+        Some(path) => path,
+        None => std::env::current_dir().context("Failed to resolve current directory")?,
+    };
     let paths = workspace::ensure_workspace_for_dir(&path)?
         .with_context(|| format!("{} is not inside a git workspace", path.display()))?;
     let name = share_name.unwrap_or_else(|| default_share_name(&paths.root));
@@ -115,6 +117,12 @@ pub(crate) fn ensure_share(
             response => bail!("Unexpected daemon response: {response:?}"),
         },
     };
+    anyhow::ensure!(
+        share.redact == redact,
+        "workspace is already shared as `{}` with redaction {}; remove the share before changing redaction",
+        share.name,
+        if share.redact { "enabled" } else { "disabled" }
+    );
     Ok((share, paths.root))
 }
 

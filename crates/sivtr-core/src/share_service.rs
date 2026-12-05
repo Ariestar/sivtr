@@ -81,22 +81,29 @@ pub fn create_hosted(
 }
 
 /// Delete a hosted link. The revoke token is issued once at creation.
+/// A 404 means the service already removed it, so the local registry can
+/// still drop its record.
 pub fn revoke_hosted(service: &str, id: &str, token: &str) -> Result<()> {
-    let mut response = agent()
+    let response = agent()
         .delete(&format!(
             "{}/api/shares/{id}",
             service.trim_end_matches('/')
         ))
         .header("Authorization", format!("Bearer {token}"))
         .header("User-Agent", "sivtr-share")
-        .call()
-        .with_context(|| format!("failed to revoke hosted share {id}"))?;
-    let _ = response
-        .body_mut()
-        .with_config()
-        .limit(64 * 1024)
-        .read_to_vec();
-    Ok(())
+        .call();
+    match response {
+        Ok(mut response) => {
+            let _ = response
+                .body_mut()
+                .with_config()
+                .limit(64 * 1024)
+                .read_to_vec();
+            Ok(())
+        }
+        Err(ureq::Error::StatusCode(404)) => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("failed to revoke hosted share {id}")),
+    }
 }
 
 fn fetch_service_key(service: &str) -> Result<[u8; 32]> {

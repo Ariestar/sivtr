@@ -509,20 +509,19 @@ fn upload_hosted_selection(
     id: Option<String>,
 ) -> Result<(String, String)> {
     let share = sivtr_core::share_service::create_hosted(&selection, expires_at, id)?;
-    sivtr_core::share_registry::ShareStore::open().upsert(
-        sivtr_core::share_registry::ShareRecord {
-            id: share.id.clone(),
-            kind: sivtr_core::share_registry::ShareKind::Hosted,
-            scope: Some(selection.scope.label()),
-            recipient: None,
-            url: Some(share.url.clone()),
-            service: Some(share.service.clone()),
-            revoke_token: Some(share.revoke_token),
-            created_at: chrono::Utc::now().to_rfc3339(),
-            expires_at: expires_at
-                .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
-        },
-    )?;
+    let record = sivtr_core::share_registry::ShareRecord {
+        id: share.id.clone(),
+        kind: sivtr_core::share_registry::ShareKind::Hosted,
+        scope: Some(selection.scope.label()),
+        recipient: None,
+        url: Some(share.url.clone()),
+        service: Some(share.service.clone()),
+        revoke_token: Some(share.revoke_token.clone()),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        expires_at: expires_at
+            .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+    };
+    sivtr_core::share_registry::ShareStore::open().persist_hosted(&record)?;
     Ok((share.id, share.url))
 }
 

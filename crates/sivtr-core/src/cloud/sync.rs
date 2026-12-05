@@ -382,7 +382,9 @@ pub fn sync_push_excluding(
         compress(&serde_json::to_vec(&manifest).context("Failed to serialize cloud catalog")?)?;
     let envelope = encrypt(&plaintext, key, &manifest_aad())?;
     backend.put(CATALOG_KEY, &envelope)?;
-    mark_local_cloud_backed(conn, &manifest.sessions)?;
+    mark_local_cloud_backed(conn, &manifest.sessions).with_context(|| {
+        "catalog publication succeeded but the local cloud-backed marker update failed"
+    })?;
 
     Ok(SyncPushReport {
         generation,

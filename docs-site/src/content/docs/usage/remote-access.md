@@ -61,7 +61,7 @@ Revocation deletes the capability object from the remote. Unknown, revoked, and 
 
 ## Web UI
 
-The **Shares** page lists outgoing and incoming capabilities and lets you revoke them. Hosted read-only links are created with the TUI `s` shortcut or `sivtr share create`; the web session **Create** action creates a device capability for the `--to` flow. Scope, expiry, and revocation are the same in both places.
+The **Shares** page lists outgoing and incoming capabilities and lets you revoke them. The web session **Create** action defaults to a hosted web link; choose **Device capability** there to use the `--to` flow. Hosted links can also be created with the TUI `s` shortcut or `sivtr share create`. Scope, expiry, and revocation are the same in every surface.
 
 ## Safety defaults
 

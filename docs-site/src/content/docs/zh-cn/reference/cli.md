@@ -461,7 +461,7 @@ sivtr group leave <GROUP>
 sivtr group sync <GROUP>
 ```
 
-`create` 分享当前 workspace 并让本机成为 roster owner；`invite` 输出加入链接；`join` 贡献选中的 workspace，换一个 workspace 再执行会追加贡献。组名就是 ref 前缀（`team:terminal/...`），成员可按普通 origin 查询：
+`create` 分享当前 workspace 并让本机成为 roster owner；`invite` 在 stdout 输出加入密钥（状态在 stderr）；`join --workspace <PATH>` 和非交互 join 追加该 workspace；纯交互 join 的选择器替换贡献集合，取消勾选即撤回。
 
 ```bash
 sivtr s team:terminal --latest 5

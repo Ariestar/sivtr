@@ -368,20 +368,18 @@ pub fn hosted_share_create(
     let selection = sivtr_core::cloud::ShareSelection::from_scope(&conn, &parsed_scope)?;
     let share =
         sivtr_core::share_service::create_hosted(&selection, expires, id.map(str::to_string))?;
-    sivtr_core::share_registry::ShareStore::open().upsert(
-        sivtr_core::share_registry::ShareRecord {
-            id: share.id.clone(),
-            kind: sivtr_core::share_registry::ShareKind::Hosted,
-            scope: Some(selection.scope.label()),
-            recipient: None,
-            url: Some(share.url.clone()),
-            service: Some(share.service.clone()),
-            revoke_token: Some(share.revoke_token),
-            created_at: Utc::now().to_rfc3339(),
-            expires_at: expires
-                .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
-        },
-    )?;
+    let record = sivtr_core::share_registry::ShareRecord {
+        id: share.id.clone(),
+        kind: sivtr_core::share_registry::ShareKind::Hosted,
+        scope: Some(selection.scope.label()),
+        recipient: None,
+        url: Some(share.url.clone()),
+        service: Some(share.service.clone()),
+        revoke_token: Some(share.revoke_token.clone()),
+        created_at: Utc::now().to_rfc3339(),
+        expires_at: expires.map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+    };
+    sivtr_core::share_registry::ShareStore::open().persist_hosted(&record)?;
     Ok(json!({
         "capability_id": share.id,
         "url": share.url,
@@ -396,13 +394,13 @@ pub fn capability_revoke(id: &str, remote_override: Option<&str>) -> Result<Valu
         if record.kind == sivtr_core::share_registry::ShareKind::Hosted {
             let service = record
                 .service
-                .as_deref()
-                .unwrap_or(sivtr_core::share_service::DEFAULT_SERVICE);
+                .clone()
+                .unwrap_or_else(sivtr_core::share_service::service_url);
             let token = record
                 .revoke_token
                 .as_deref()
                 .context("hosted share has no revoke token")?;
-            sivtr_core::share_service::revoke_hosted(service, id, token)?;
+            sivtr_core::share_service::revoke_hosted(&service, id, token)?;
             store.remove(id)?;
             return Ok(json!({ "revoked": id, "mode": "hosted" }));
         }
