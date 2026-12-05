@@ -1,0 +1,1578 @@
+use super::*;
+use crate::archive::schema::init_schema;
+use crate::archive::store::SessionUpsert;
+use crate::record::model::MessageRole;
+use crate::test_fixtures::{message_part, terminal_record};
+use rusqlite::Connection;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+struct MemoryBackend {
+    objects: std::sync::Mutex<BTreeMap<String, Vec<u8>>>,
+}
+
+impl MemoryBackend {
+    fn new() -> Self {
+        Self {
+            objects: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl CloudBackend for MemoryBackend {
+    fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        self.objects
+            .lock()
+            .expect("mutex poisoned")
+            .insert(key.to_string(), bytes.to_vec());
+        Ok(())
+    }
+
+    fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<bool> {
+        let mut objects = self.objects.lock().expect("mutex poisoned");
+        if objects.contains_key(key) {
+            return Ok(false);
+        }
+        objects.insert(key.to_string(), bytes.to_vec());
+        Ok(true)
+    }
+
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .objects
+            .lock()
+            .expect("mutex poisoned")
+            .get(key)
+            .cloned())
+    }
+
+    fn delete(&self, key: &str) -> Result<()> {
+        self.objects.lock().expect("mutex poisoned").remove(key);
+        Ok(())
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<CloudObject>> {
+        Ok(self
+            .objects
+            .lock()
+            .expect("mutex poisoned")
+            .iter()
+            .filter(|(key, _)| key.starts_with(prefix))
+            .map(|(key, bytes)| CloudObject {
+                key: key.clone(),
+                modified: None,
+                size: bytes.len() as u64,
+            })
+            .collect())
+    }
+}
+
+#[test]
+fn envelope_round_trip_uses_aad() {
+    let key = [7_u8; 32];
+    let envelope = encrypt(b"payload", &key, "aad").expect("encrypt");
+    assert_eq!(
+        decrypt(&envelope, &key, "aad").expect("decrypt"),
+        b"payload"
+    );
+    assert!(decrypt(&envelope, &key, "other").is_err());
+}
+
+#[test]
+fn content_defined_chunks_cover_bytes_and_stay_bounded() {
+    let data = (0..(3 * 1024 * 1024u32))
+        .map(|index| (index.wrapping_mul(31) % 251) as u8)
+        .collect::<Vec<_>>();
+    let pieces = split_chunks(&data);
+    assert!(!pieces.is_empty());
+    assert_eq!(
+        pieces.iter().map(|piece| piece.len()).sum::<usize>(),
+        data.len()
+    );
+    assert!(pieces
+        .iter()
+        .all(|piece| !piece.is_empty() && piece.len() <= CHUNK_MAX_BYTES));
+}
+
+#[test]
+fn chunk_hash_is_content_addressed() {
+    let first = sha256_hex(b"same");
+    let second = sha256_hex(b"same");
+    assert_eq!(first, second);
+    assert_eq!(
+        chunk_key(&first, "scope").expect("key"),
+        format!("objects/scope/{}/{}", &first[..2], first)
+    );
+}
+
+#[test]
+fn sync_push_pull_and_verify_round_trip() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let records = vec![terminal_record("session-1", 1, "first", "cloud payload")];
+    store::upsert_session(
+        &conn,
+        &SessionUpsert {
+            provider: "terminal",
+            session_id: "session-1",
+            source_path: Path::new("memory://session-1"),
+            cwd: None,
+            workspace_key: "",
+            title: Some("first"),
+            stamp: (0, 0, 0),
+            fingerprint: 0,
+            records: &records,
+            usage_events: &[],
+        },
+    )
+    .expect("insert session");
+
+    let backend = MemoryBackend::new();
+    let key = [9_u8; 32];
+    let pushed = sync_push(&conn, &backend, &key, "test-device").expect("push");
+    assert_eq!(pushed.generation, 1);
+    assert_eq!(pushed.sessions_written, 1);
+    assert!(pushed.chunks_uploaded > 0);
+
+    let status = sync_status(&conn, &backend, &key).expect("status");
+    assert!(status.missing.is_empty());
+    assert!(status.changed.is_empty());
+
+    let verified = verify_remote(&backend, &key).expect("verify");
+    assert_eq!(verified.generation, 1);
+    assert_eq!(verified.sessions, 1);
+    assert!(verified.chunks_checked > 0);
+
+    conn.execute("UPDATE sessions SET cloud_backed = 0", [])
+        .expect("clear cloud-backed flag");
+    let pulled_identical = sync_pull(&conn, &backend, &key).expect("pull identical");
+    assert_eq!(pulled_identical.sessions_added, 0);
+    assert_eq!(pulled_identical.sessions_unchanged, 1);
+    let row = store::list_session_rows(&conn, Some("terminal"), Some("session-1"), None)
+        .expect("list sessions")
+        .into_iter()
+        .next()
+        .expect("local session");
+    assert!(row.cloud_backed, "identical pull marks the local row");
+
+    conn.execute_batch("DELETE FROM records; DELETE FROM sessions;")
+        .expect("clear archive");
+    let pulled = sync_pull(&conn, &backend, &key).expect("pull");
+    assert_eq!(pulled.sessions_added, 1);
+    assert_eq!(pulled.records_added, 1);
+    assert!(pulled.conflicts.is_empty());
+
+    let restored = store::load_records_by_key(&conn, "terminal", "session-1", BlobMode::Full)
+        .expect("load restored")
+        .expect("restored session exists");
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].title, "first");
+    assert_eq!(
+        store::remove_missing_sessions(&conn, "terminal", &[]).expect("source cleanup"),
+        0,
+        "cloud-restored sessions survive source reconciliation"
+    );
+}
+
+#[test]
+fn stale_local_state_refreshes_from_catalog() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let records = vec![terminal_record("stale-session", 1, "stale", "recover me")];
+    store::upsert_session(
+        &conn,
+        &SessionUpsert {
+            provider: "terminal",
+            session_id: "stale-session",
+            source_path: Path::new("memory://stale-session"),
+            cwd: None,
+            workspace_key: "",
+            title: None,
+            stamp: (0, 0, 0),
+            fingerprint: 0,
+            records: &records,
+            usage_events: &[],
+        },
+    )
+    .expect("insert session");
+    let backend = MemoryBackend::new();
+    let key = [17_u8; 32];
+    sync_push(&conn, &backend, &key, "device").expect("initial push");
+    conn.execute_batch("DELETE FROM records; DELETE FROM sessions;")
+        .expect("simulate stale local cache");
+    sync_push(&conn, &backend, &key, "device").expect("push with stale cache");
+    let pulled = sync_pull(&conn, &backend, &key).expect("refresh");
+    assert_eq!(pulled.sessions_added, 1);
+    assert!(
+        store::load_records_by_key(&conn, "terminal", "stale-session", BlobMode::Full)
+            .expect("load")
+            .is_some()
+    );
+}
+
+#[test]
+fn repeated_push_is_idempotent() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let records = vec![terminal_record("session-2", 1, "second", "stable payload")];
+    store::upsert_session(
+        &conn,
+        &SessionUpsert {
+            provider: "terminal",
+            session_id: "session-2",
+            source_path: Path::new("memory://session-2"),
+            cwd: None,
+            workspace_key: "",
+            title: Some("second"),
+            stamp: (0, 0, 0),
+            fingerprint: 0,
+            records: &records,
+            usage_events: &[],
+        },
+    )
+    .expect("insert session");
+    let backend = MemoryBackend::new();
+    let key = [3_u8; 32];
+    let first = sync_push(&conn, &backend, &key, "device").expect("first push");
+    let second = sync_push(&conn, &backend, &key, "device").expect("second push");
+    assert_eq!(first.generation, 1);
+    assert_eq!(second.generation, 1);
+    assert_eq!(second.sessions_written, 0);
+    assert_eq!(second.chunks_uploaded, 0);
+}
+
+#[test]
+fn cloud_hash_cache_invalidates_on_local_change() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let insert = |text: &str, stamp: (u64, u32, u64)| {
+        let records = vec![terminal_record("cached", 1, "cached", text)];
+        store::upsert_session(
+            &conn,
+            &SessionUpsert {
+                provider: "terminal",
+                session_id: "cached",
+                source_path: Path::new("memory://cached"),
+                cwd: None,
+                workspace_key: "",
+                title: None,
+                stamp,
+                fingerprint: 0,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("insert session");
+    };
+    insert("first payload", (1, 0, 13));
+    let backend = MemoryBackend::new();
+    let key = [51_u8; 32];
+    sync_push(&conn, &backend, &key, "device").expect("initial push");
+    let cached: i64 = conn
+        .query_row("SELECT COUNT(*) FROM cloud_session_cache", [], |row| {
+            row.get(0)
+        })
+        .expect("cache count");
+    assert_eq!(cached, 1);
+    assert!(sync_status(&conn, &backend, &key)
+        .expect("warm status")
+        .changed
+        .is_empty());
+
+    insert("other payload", (1, 0, 13));
+    assert_eq!(
+        sync_status(&conn, &backend, &key)
+            .expect("changed status")
+            .changed,
+        vec!["terminal/cached".to_string()]
+    );
+    let pushed = sync_push(&conn, &backend, &key, "device").expect("second push");
+    assert_eq!(pushed.generation, 2);
+    assert_eq!(pushed.sessions_written, 1);
+    assert!(sync_status(&conn, &backend, &key)
+        .expect("clean status")
+        .changed
+        .is_empty());
+}
+
+#[test]
+fn stale_revision_cannot_store_a_cloud_hash() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let records = vec![terminal_record("revision", 1, "revision", "first")];
+    let (_, first) = store::upsert_session_versioned(
+        &conn,
+        &SessionUpsert {
+            provider: "terminal",
+            session_id: "revision",
+            source_path: Path::new("memory://revision"),
+            cwd: None,
+            workspace_key: "",
+            title: None,
+            stamp: (1, 0, 5),
+            fingerprint: 0,
+            records: &records,
+            usage_events: &[],
+        },
+    )
+    .expect("first insert");
+    let changed = vec![terminal_record("revision", 1, "revision", "other")];
+    let (_, second) = store::upsert_session_versioned(
+        &conn,
+        &SessionUpsert {
+            provider: "terminal",
+            session_id: "revision",
+            source_path: Path::new("memory://revision"),
+            cwd: None,
+            workspace_key: "",
+            title: None,
+            stamp: (1, 0, 5),
+            fingerprint: 0,
+            records: &changed,
+            usage_events: &[],
+        },
+    )
+    .expect("second insert");
+    assert!(first.content_revision < second.content_revision);
+
+    store::store_cloud_hashes(&conn, &[(first, "stale".into())]).expect("stale cache");
+    assert!(store::cloud_hash_map(&conn).expect("cache").is_empty());
+    store::store_cloud_hashes(&conn, &[(second, "fresh".into())]).expect("fresh cache");
+    let cache = store::cloud_hash_map(&conn).expect("cache");
+    assert_eq!(cache.len(), 1);
+    assert_eq!(
+        cache.values().next().expect("row").content_hash.as_str(),
+        "fresh"
+    );
+}
+
+#[test]
+fn push_marks_local_sessions_as_cloud_backed() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let records = vec![terminal_record("backed", 1, "backed", "payload")];
+    store::upsert_session(
+        &conn,
+        &SessionUpsert {
+            provider: "terminal",
+            session_id: "backed",
+            source_path: Path::new("memory://backed"),
+            cwd: None,
+            workspace_key: "",
+            title: None,
+            stamp: (1, 0, 7),
+            fingerprint: 0,
+            records: &records,
+            usage_events: &[],
+        },
+    )
+    .expect("insert session");
+    let backend = MemoryBackend::new();
+    let key = [57_u8; 32];
+    sync_push(&conn, &backend, &key, "device").expect("push");
+    let row = store::session_row_by_key(&conn, "terminal", "backed")
+        .expect("row")
+        .expect("session");
+    assert!(row.cloud_backed);
+    assert_eq!(
+        store::remove_missing_sessions(&conn, "terminal", &[]).expect("cleanup"),
+        0
+    );
+}
+
+#[test]
+fn empty_remote_push_creates_an_initial_catalog() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let backend = MemoryBackend::new();
+    let key = [53_u8; 32];
+    let pushed = sync_push(&conn, &backend, &key, "device").expect("push");
+    assert_eq!(pushed.generation, 1);
+    assert_eq!(pushed.sessions_total, 0);
+    let catalog = read_catalog(&backend, &key).expect("catalog");
+    assert_eq!(catalog.generation, 1);
+    assert!(catalog.sessions.is_empty());
+    assert_eq!(
+        sync_pull(&conn, &backend, &key)
+            .expect("pull")
+            .sessions_added,
+        0
+    );
+}
+
+#[test]
+fn push_keeps_a_moved_session_and_the_new_path_owner() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let upsert = |session_id: &str, path: &str| {
+        let records = vec![terminal_record(session_id, 1, session_id, "payload")];
+        store::upsert_session(
+            &conn,
+            &SessionUpsert {
+                provider: "terminal",
+                session_id,
+                source_path: Path::new(path),
+                cwd: None,
+                workspace_key: "",
+                title: None,
+                stamp: (1, 0, 7),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("upsert session");
+    };
+    upsert("moved", "memory://old");
+    let backend = MemoryBackend::new();
+    let key = [54_u8; 32];
+    sync_push(&conn, &backend, &key, "device").expect("initial push");
+    upsert("moved", "memory://new");
+    upsert("new-owner", "memory://old");
+    let pushed = sync_push(&conn, &backend, &key, "device").expect("moved push");
+    assert_eq!(pushed.sessions_removed, 0);
+    let catalog = read_catalog(&backend, &key).expect("catalog");
+    let paths = catalog
+        .sessions
+        .iter()
+        .map(|entry| (entry.session_id.as_str(), entry.source_path.as_str()))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(paths.get("moved"), Some(&"memory://new"));
+    assert_eq!(paths.get("new-owner"), Some(&"memory://old"));
+}
+
+#[test]
+fn excluded_session_does_not_remove_a_stale_remote_path_owner() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let upsert = |session_id: &str| {
+        let records = vec![terminal_record(session_id, 1, session_id, "payload")];
+        store::upsert_session(
+            &conn,
+            &SessionUpsert {
+                provider: "terminal",
+                session_id,
+                source_path: Path::new("memory://shared-path"),
+                cwd: None,
+                workspace_key: "",
+                title: None,
+                stamp: (1, 0, 7),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("upsert session");
+    };
+    upsert("remote-owner");
+    let backend = MemoryBackend::new();
+    let key = [55_u8; 32];
+    sync_push(&conn, &backend, &key, "device").expect("initial push");
+    conn.execute(
+        "DELETE FROM sessions WHERE provider = 'terminal' AND session_id = 'remote-owner'",
+        [],
+    )
+    .expect("delete local owner");
+    upsert("attached");
+    let excluded = BTreeSet::from([("terminal".to_string(), "attached".to_string())]);
+    let pushed =
+        sync_push_excluding(&conn, &backend, &key, "device", &excluded).expect("excluded push");
+    assert_eq!(pushed.sessions_removed, 0);
+    let catalog = read_catalog(&backend, &key).expect("catalog");
+    assert_eq!(catalog.sessions.len(), 1);
+    assert_eq!(catalog.sessions[0].session_id, "remote-owner");
+}
+
+#[test]
+fn excluded_conflicting_session_is_not_marked_cloud_backed() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let upsert = |text: &str| {
+        let records = vec![terminal_record("attached", 1, text, "payload")];
+        store::upsert_session(
+            &conn,
+            &SessionUpsert {
+                provider: "terminal",
+                session_id: "attached",
+                source_path: Path::new("memory://attached"),
+                cwd: None,
+                workspace_key: "",
+                title: None,
+                stamp: (1, 0, 7),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("upsert session");
+    };
+    upsert("old");
+    let backend = MemoryBackend::new();
+    let key = [56_u8; 32];
+    sync_push(&conn, &backend, &key, "device").expect("initial push");
+    conn.execute("UPDATE sessions SET cloud_backed = 0", [])
+        .expect("clear marker");
+    upsert("new");
+
+    let excluded = BTreeSet::from([("terminal".to_string(), "attached".to_string())]);
+    sync_push_excluding(&conn, &backend, &key, "device", &excluded).expect("excluded push");
+    let rows = store::list_session_rows(&conn, Some("terminal"), Some("attached"), None)
+        .expect("list sessions");
+    assert!(!rows[0].cloud_backed);
+}
+
+#[test]
+fn push_replaces_remote_entry_for_reused_source_path() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let insert = |session_id: &str| {
+        let records = vec![terminal_record(session_id, 1, session_id, "payload")];
+        store::upsert_session(
+            &conn,
+            &SessionUpsert {
+                provider: "terminal",
+                session_id,
+                source_path: Path::new("memory://same-file"),
+                cwd: None,
+                workspace_key: "",
+                title: None,
+                stamp: (1, 0, 7),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("insert session");
+    };
+    insert("old-id");
+    let backend = MemoryBackend::new();
+    let key = [52_u8; 32];
+    sync_push(&conn, &backend, &key, "device").expect("initial push");
+    insert("new-id");
+    let pushed = sync_push(&conn, &backend, &key, "device").expect("replacement push");
+    assert_eq!(pushed.sessions_removed, 1);
+    assert_eq!(pushed.sessions_written, 1);
+    let catalog = read_catalog(&backend, &key).expect("catalog");
+    assert_eq!(catalog.sessions.len(), 1);
+    assert_eq!(catalog.sessions[0].session_id, "new-id");
+    assert!(
+        sync_pull(&conn, &backend, &key)
+            .expect("pull")
+            .sessions_added
+            == 0
+    );
+}
+
+#[test]
+fn capability_id_cannot_be_republished() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let records = vec![terminal_record("published", 1, "published", "payload")];
+    store::upsert_session(
+        &conn,
+        &SessionUpsert {
+            provider: "terminal",
+            session_id: "published",
+            source_path: Path::new("memory://published"),
+            cwd: None,
+            workspace_key: "",
+            title: None,
+            stamp: (1, 0, 7),
+            fingerprint: 0,
+            records: &records,
+            usage_events: &[],
+        },
+    )
+    .expect("insert session");
+    let backend = MemoryBackend::new();
+    let key = [63_u8; 32];
+    let recipient = [64_u8; 32];
+    sync_push(&conn, &backend, &key, "device").expect("push");
+    create_capability(
+        &backend,
+        &key,
+        &recipient_public_key(&recipient),
+        CapabilityScope::Session("published".into()),
+        "published-id",
+        None,
+    )
+    .expect("first capability");
+    assert!(create_capability(
+        &backend,
+        &key,
+        &recipient_public_key(&recipient),
+        CapabilityScope::Provider("terminal".into()),
+        "published-id",
+        None,
+    )
+    .is_err());
+    let capability = read_capability(&backend, "published-id")
+        .expect("read")
+        .expect("published");
+    assert_eq!(
+        capability.scope,
+        CapabilityScope::Session("published".into())
+    );
+}
+
+#[test]
+fn capability_pin_preserves_chunks_until_revoke() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let insert = |text: &str| {
+        let records = vec![terminal_record("pin-session", 1, "pin", text)];
+        store::upsert_session(
+            &conn,
+            &SessionUpsert {
+                provider: "terminal",
+                session_id: "pin-session",
+                source_path: Path::new("memory://pin-session"),
+                cwd: None,
+                workspace_key: "",
+                title: None,
+                stamp: (1, 0, text.len() as u64),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("insert session");
+    };
+    insert("old pinned payload");
+    let backend = MemoryBackend::new();
+    let library_key = [71_u8; 32];
+    let recipient = [72_u8; 32];
+    sync_push(&conn, &backend, &library_key, "device").expect("push");
+    create_capability(
+        &backend,
+        &library_key,
+        &recipient_public_key(&recipient),
+        CapabilityScope::Session("pin-session".into()),
+        "cap-pin",
+        None,
+    )
+    .expect("create capability");
+    insert("new payload");
+    sync_push(&conn, &backend, &library_key, "device").expect("second push");
+
+    let pinned = garbage_collect(&backend, &library_key, Duration::ZERO, false).expect("pinned gc");
+    assert_eq!(pinned.deleted, 0);
+    assert!(verify_remote(&backend, &library_key).is_ok());
+
+    revoke_capability(&backend, "cap-pin").expect("revoke");
+    let released =
+        garbage_collect(&backend, &library_key, Duration::ZERO, false).expect("released gc");
+    assert!(released.orphaned > 0);
+    assert!(released.deleted > 0);
+    assert!(verify_remote(&backend, &library_key).is_ok());
+}
+
+#[test]
+fn garbage_collect_refuses_while_capabilities_exist() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let records = vec![terminal_record("shared-gc", 1, "shared", "payload")];
+    store::upsert_session(
+        &conn,
+        &SessionUpsert {
+            provider: "terminal",
+            session_id: "shared-gc",
+            source_path: Path::new("memory://shared-gc"),
+            cwd: None,
+            workspace_key: "",
+            title: None,
+            stamp: (1, 0, 7),
+            fingerprint: 0,
+            records: &records,
+            usage_events: &[],
+        },
+    )
+    .expect("insert session");
+    let backend = MemoryBackend::new();
+    let key = [62_u8; 32];
+    sync_push(&conn, &backend, &key, "device").expect("push");
+    backend.put("caps/cap-1", b"encrypted").expect("capability");
+    assert!(garbage_collect(&backend, &key, Duration::ZERO, true).is_err());
+}
+
+#[test]
+fn local_backend_lists_objects_recursively() {
+    let directory = tempfile::tempdir().expect("temp cloud");
+    let backend = LocalDirBackend::new(directory.path().to_path_buf());
+    backend
+        .put("objects/scope/aa/one", b"one")
+        .expect("put one");
+    backend
+        .put("objects/scope/bb/two", b"two")
+        .expect("put two");
+    backend
+        .put("catalog.json.enc", b"catalog")
+        .expect("put catalog");
+    let mut objects = backend.list("objects/").expect("list");
+    objects.sort_by(|left, right| left.key.cmp(&right.key));
+    assert_eq!(
+        objects
+            .iter()
+            .map(|object| object.key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["objects/scope/aa/one", "objects/scope/bb/two"]
+    );
+    assert_eq!(objects.iter().map(|object| object.size).sum::<u64>(), 6);
+    assert!(objects.iter().all(|object| object.modified.is_some()));
+}
+
+#[test]
+fn sync_lock_excludes_push_and_gc() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let backend = MemoryBackend::new();
+    let key = [56_u8; 32];
+    let guard = acquire_cloud_lock(&backend).expect("lock");
+    assert!(sync_push(&conn, &backend, &key, "device").is_err());
+    assert!(garbage_collect(&backend, &key, Duration::ZERO, true).is_err());
+    drop(guard);
+    assert!(sync_push(&conn, &backend, &key, "device").is_ok());
+}
+
+#[test]
+fn garbage_collect_removes_orphaned_chunks() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let insert = |text: &str| {
+        let records = vec![terminal_record("gc-session", 1, "gc", text)];
+        store::upsert_session(
+            &conn,
+            &SessionUpsert {
+                provider: "terminal",
+                session_id: "gc-session",
+                source_path: Path::new("memory://gc-session"),
+                cwd: None,
+                workspace_key: "",
+                title: None,
+                stamp: (1, 0, text.len() as u64),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("insert session");
+    };
+    insert("old payload");
+    let backend = MemoryBackend::new();
+    let key = [61_u8; 32];
+    sync_push(&conn, &backend, &key, "device").expect("initial push");
+    insert("new payload");
+    sync_push(&conn, &backend, &key, "device").expect("replacement push");
+
+    let dry_run = garbage_collect(&backend, &key, Duration::ZERO, true).expect("dry run");
+    assert!(dry_run.orphaned > 0);
+    assert_eq!(dry_run.deleted, dry_run.orphaned);
+    assert_eq!(dry_run.retained, 0);
+    let scanned = backend.list("objects/").expect("objects").len();
+    assert_eq!(scanned, dry_run.scanned);
+
+    let collected = garbage_collect(&backend, &key, Duration::ZERO, false).expect("collect");
+    assert_eq!(collected.deleted, dry_run.deleted);
+    assert!(collected.bytes_deleted > 0);
+    assert_eq!(
+        backend.list("objects/").expect("objects").len(),
+        collected.scanned - collected.deleted
+    );
+    assert!(verify_remote(&backend, &key).is_ok());
+}
+
+#[test]
+fn catalog_search_spans_multiple_sessions() {
+    let mut catalog = Catalog::default();
+    catalog.sessions.push(SessionEntry {
+        provider: "terminal".into(),
+        session_id: "one".into(),
+        source_path: "memory://one".into(),
+        cwd: None,
+        workspace_key: String::new(),
+        title: None,
+        project: String::new(),
+        starred: false,
+        started_at: None,
+        ended_at: None,
+        content_hash: "a".repeat(64),
+        usage_events: Vec::new(),
+        record_count: 1,
+        preview: "alpha marker".into(),
+        chunks: Vec::new(),
+    });
+    catalog.sessions.push(SessionEntry {
+        provider: "terminal".into(),
+        session_id: "two".into(),
+        source_path: "memory://two".into(),
+        cwd: None,
+        workspace_key: String::new(),
+        title: None,
+        project: String::new(),
+        starred: false,
+        started_at: None,
+        ended_at: None,
+        content_hash: "b".repeat(64),
+        usage_events: Vec::new(),
+        record_count: 1,
+        preview: "beta marker".into(),
+        chunks: Vec::new(),
+    });
+    let matches = cross_session_matches(&catalog, "marker");
+    assert_eq!(matches.len(), 2);
+}
+
+#[test]
+fn capability_scope_and_revocation() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    for (session_id, text) in [
+        ("session-1", "scoped payload"),
+        ("session-2", "other payload"),
+    ] {
+        let records = vec![terminal_record(session_id, 1, session_id, text)];
+        store::upsert_session(
+            &conn,
+            &SessionUpsert {
+                provider: "terminal",
+                session_id,
+                source_path: Path::new(&format!("memory://{session_id}")),
+                cwd: None,
+                workspace_key: "",
+                title: None,
+                stamp: (0, 0, 0),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("insert session");
+    }
+
+    let backend = MemoryBackend::new();
+    let library_key = [11_u8; 32];
+    let recipient_secret = [12_u8; 32];
+    let recipient_public = recipient_public_key(&recipient_secret);
+    register_public_key(&backend, "alice", &recipient_public).expect("register");
+    let fetched = load_public_key(&backend, "alice").expect("load public");
+    assert_eq!(fetched, recipient_public);
+    sync_push(&conn, &backend, &library_key, "owner").expect("push");
+
+    let _capability = create_capability(
+        &backend,
+        &library_key,
+        &fetched,
+        CapabilityScope::Session("session-1".into()),
+        "cap-1",
+        None,
+    )
+    .expect("create capability");
+    let stored = read_capability(&backend, "cap-1")
+        .expect("read capability")
+        .expect("capability exists");
+    let payload = unwrap_capability(&stored, &recipient_secret).expect("unwrap");
+    assert_eq!(payload.sessions.len(), 1);
+    assert_eq!(payload.sessions[0].entry.session_id, "session-1");
+    assert_eq!(
+        payload.sessions[0].session_key,
+        session_key(&library_key, "terminal", "session-1")
+    );
+    assert!(unwrap_capability(&stored, &[13_u8; 32]).is_err());
+
+    let catalog = read_catalog(&backend, &library_key).expect("catalog");
+    let out_of_scope = catalog
+        .sessions
+        .iter()
+        .find(|entry| entry.session_id == "session-2")
+        .expect("out of scope session");
+    assert!(
+        download_session(&backend, &payload.sessions[0].session_key, out_of_scope).is_err(),
+        "scoped key must not decrypt another session"
+    );
+
+    revoke_capability(&backend, "cap-1").expect("revoke");
+    assert!(read_capability(&backend, "cap-1")
+        .expect("read revoked")
+        .is_none());
+}
+
+#[test]
+fn reclaim_cache_removes_sessions_outside_scope() {
+    let mut conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    for (session_id, text) in [("keep", "keep payload"), ("drop", "drop payload")] {
+        let records = vec![terminal_record(session_id, 1, session_id, text)];
+        store::upsert_session(
+            &conn,
+            &SessionUpsert {
+                provider: "terminal",
+                session_id,
+                source_path: Path::new(&format!("memory://{session_id}")),
+                cwd: None,
+                workspace_key: "",
+                title: None,
+                stamp: (0, 0, 0),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("insert session");
+    }
+    let backend = MemoryBackend::new();
+    let key = [5_u8; 32];
+    sync_push(&conn, &backend, &key, "device").expect("push");
+    let removed = reclaim_cache(
+        &mut conn,
+        &backend,
+        &key,
+        &CapabilityScope::Session("keep".into()),
+    )
+    .expect("reclaim");
+    assert_eq!(removed, 1);
+    assert!(
+        store::load_records_by_key(&conn, "terminal", "keep", BlobMode::Full)
+            .expect("load keep")
+            .is_some()
+    );
+    assert!(
+        store::load_records_by_key(&conn, "terminal", "drop", BlobMode::Full)
+            .expect("load drop")
+            .is_none()
+    );
+}
+
+#[test]
+fn identical_chunks_use_session_scoped_object_keys() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    for session_id in ["first", "second"] {
+        let records = vec![terminal_record("shared", 1, "shared", "shared payload")];
+        store::upsert_session(
+            &conn,
+            &SessionUpsert {
+                provider: "terminal",
+                session_id,
+                source_path: Path::new(&format!("memory://{session_id}")),
+                cwd: None,
+                workspace_key: "",
+                title: None,
+                stamp: (0, 0, 0),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("insert session");
+    }
+    let backend = MemoryBackend::new();
+    let library_key = [21_u8; 32];
+    sync_push(&conn, &backend, &library_key, "device").expect("push");
+    let catalog = read_catalog(&backend, &library_key).expect("catalog");
+    let first = &catalog.sessions[0];
+    let second = &catalog.sessions[1];
+    assert_eq!(first.chunks[0].hash, second.chunks[0].hash);
+
+    let first_key = session_key(&library_key, &first.provider, &first.session_id);
+    let second_key = session_key(&library_key, &second.provider, &second.session_id);
+    let first_object = chunk_key(
+        &first.chunks[0].hash,
+        &chunk_scope(&first_key, &first.session_id),
+    )
+    .expect("first object key");
+    let second_object = chunk_key(
+        &second.chunks[0].hash,
+        &chunk_scope(&second_key, &second.session_id),
+    )
+    .expect("second object key");
+    assert_ne!(first_object, second_object);
+    assert!(download_session(&backend, &first_key, first).is_ok());
+    assert!(download_session(&backend, &second_key, second).is_ok());
+    assert!(download_session(&backend, &first_key, second).is_err());
+}
+
+#[test]
+fn revocation_blocks_retained_payload_fetches() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let records = vec![terminal_record("target", 1, "target", "restricted payload")];
+    store::upsert_session(
+        &conn,
+        &SessionUpsert {
+            provider: "terminal",
+            session_id: "target",
+            source_path: Path::new("memory://target"),
+            cwd: None,
+            workspace_key: "",
+            title: None,
+            stamp: (0, 0, 0),
+            fingerprint: 0,
+            records: &records,
+            usage_events: &[],
+        },
+    )
+    .expect("insert session");
+    let backend = MemoryBackend::new();
+    let library_key = [31_u8; 32];
+    let recipient = [32_u8; 32];
+    register_public_key(&backend, "bob", &recipient_public_key(&recipient)).expect("register");
+    sync_push(&conn, &backend, &library_key, "owner").expect("push");
+    create_capability(
+        &backend,
+        &library_key,
+        &recipient_public_key(&recipient),
+        CapabilityScope::Session("target".into()),
+        "cap-revoke",
+        None,
+    )
+    .expect("create");
+    let capability = read_capability(&backend, "cap-revoke")
+        .expect("read")
+        .expect("exists");
+    let payload = unwrap_capability(&capability, &recipient).expect("unwrap");
+    revoke_capability(&backend, "cap-revoke").expect("revoke");
+
+    let empty = Connection::open_in_memory().expect("empty archive");
+    init_schema(&empty).expect("schema");
+    assert!(
+        sync_pull_capability(&empty, &backend, "cap-revoke", &payload).is_err(),
+        "revoked capability must stop retained-payload fetches"
+    );
+}
+
+#[test]
+fn ambiguous_session_scope_is_rejected() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    for provider in ["terminal", "codex"] {
+        let records = vec![terminal_record("review", 1, "review", "same id")];
+        store::upsert_session(
+            &conn,
+            &SessionUpsert {
+                provider,
+                session_id: "review",
+                source_path: Path::new("memory://review"),
+                cwd: None,
+                workspace_key: "",
+                title: None,
+                stamp: (0, 0, 0),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("insert session");
+    }
+    let backend = MemoryBackend::new();
+    let library_key = [41_u8; 32];
+    let recipient = [42_u8; 32];
+    register_public_key(&backend, "bob", &recipient_public_key(&recipient)).expect("register");
+    sync_push(&conn, &backend, &library_key, "owner").expect("push");
+    assert!(create_capability(
+        &backend,
+        &library_key,
+        &recipient_public_key(&recipient),
+        CapabilityScope::Session("review".into()),
+        "cap-ambiguous",
+        None,
+    )
+    .is_err());
+}
+
+#[test]
+fn offload_keeps_cloud_copy_and_restore_rehydrates_one_session() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    for session_id in ["keep", "offload"] {
+        let records = vec![terminal_record(
+            session_id,
+            1,
+            session_id,
+            "offload lifecycle payload",
+        )];
+        store::upsert_session(
+            &conn,
+            &SessionUpsert {
+                provider: "terminal",
+                session_id,
+                source_path: Path::new(&format!("memory://{session_id}")),
+                cwd: None,
+                workspace_key: "",
+                title: None,
+                stamp: (0, 0, 0),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("insert session");
+    }
+    conn.execute(
+        "INSERT INTO record_embeddings (record_ref, content_hash, vector)
+             VALUES ('terminal/offload/1', 'hash', X'00')",
+        [],
+    )
+    .expect("seed embedding");
+    let backend = MemoryBackend::new();
+    let library_key = [51_u8; 32];
+    sync_push(&conn, &backend, &library_key, "device").expect("push");
+
+    let offloaded =
+        store::offload_session(&conn, "terminal", "offload").expect("offload local row");
+    assert_eq!(offloaded.session_id, "offload");
+    let repeated = store::offload_session(&conn, "terminal", "offload")
+        .expect("repeated offload returns the tombstone");
+    assert_eq!(repeated.offloaded_at, offloaded.offloaded_at);
+    assert!(store::session_row_by_key(&conn, "terminal", "offload")
+        .expect("read row")
+        .is_none());
+    assert!(store::is_offloaded(&conn, "terminal", "offload").expect("tombstone"));
+    let embeddings: i64 = conn
+        .query_row("SELECT COUNT(*) FROM record_embeddings", [], |row| {
+            row.get(0)
+        })
+        .expect("count embeddings");
+    assert_eq!(embeddings, 0, "offload removes derived vectors");
+
+    let pulled = sync_pull(&conn, &backend, &library_key).expect("pull");
+    assert_eq!(pulled.sessions_added, 0, "tombstone blocks automatic pull");
+    assert!(store::session_row_by_key(&conn, "terminal", "offload")
+        .expect("read row")
+        .is_none());
+
+    let restored = sync_pull_session(&conn, &backend, &library_key, "terminal", "offload")
+        .expect("restore one session");
+    assert_eq!(restored.sessions_added, 1);
+    store::clear_offloaded(&conn, "terminal", "offload").expect("clear tombstone");
+    assert!(store::session_row_by_key(&conn, "terminal", "offload")
+        .expect("read row")
+        .is_some());
+    assert!(!store::is_offloaded(&conn, "terminal", "offload").expect("tombstone"));
+}
+
+fn seed_session_records(
+    conn: &Connection,
+    provider: &str,
+    session_id: &str,
+    records: &[WorkRecord],
+) {
+    store::upsert_session(
+        conn,
+        &SessionUpsert {
+            provider,
+            session_id,
+            source_path: Path::new(&format!("memory://{session_id}")),
+            cwd: None,
+            workspace_key: "",
+            title: None,
+            stamp: (0, 0, 1),
+            fingerprint: 1,
+            records,
+            usage_events: &[],
+        },
+    )
+    .expect("insert session");
+}
+
+fn seed_terminal_session(conn: &Connection, session_id: &str, payload: &str) {
+    let records = vec![terminal_record(session_id, 1, session_id, payload)];
+    seed_session_records(conn, "terminal", session_id, &records);
+}
+
+#[test]
+fn verify_remote_session_rejects_missing_chunk() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    seed_terminal_session(&conn, "verified", "remote verification payload");
+    let backend = MemoryBackend::new();
+    let library_key = [52_u8; 32];
+    sync_push(&conn, &backend, &library_key, "device").expect("push");
+    verify_remote_session(&conn, &backend, &library_key, "terminal", "verified")
+        .expect("uploaded copy verifies");
+
+    let manifest = read_catalog(&backend, &library_key).expect("catalog");
+    let entry = manifest
+        .sessions
+        .iter()
+        .find(|entry| entry.session_id == "verified")
+        .expect("session entry");
+    let session_key = session_key(&library_key, &entry.provider, &entry.session_id);
+    let scope_id = chunk_scope(&session_key, &entry.session_id);
+    let object_key = chunk_key(&entry.chunks[0].hash, &scope_id).expect("chunk key");
+    backend.delete(&object_key).expect("delete remote chunk");
+
+    let error = verify_remote_session(&conn, &backend, &library_key, "terminal", "verified")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("missing"), "{error}");
+}
+
+#[test]
+fn verify_remote_session_rejects_local_changes() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    seed_terminal_session(&conn, "changed", "first payload");
+    let backend = MemoryBackend::new();
+    let library_key = [53_u8; 32];
+    sync_push(&conn, &backend, &library_key, "device").expect("push");
+    seed_terminal_session(&conn, "changed", "second payload");
+
+    let error = verify_remote_session(&conn, &backend, &library_key, "terminal", "changed")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("local changes"), "{error}");
+}
+
+#[test]
+fn hosted_bundle_round_trips_and_hides_plaintext() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    seed_terminal_session(&conn, "visible", "hosted unique marker alpha");
+    seed_terminal_session(&conn, "hidden", "hosted out-of-scope marker beta");
+    let service_secret = [56_u8; 32];
+    let service_public = recipient_public_key(&service_secret);
+    let selection = ShareSelection::from_scope(&conn, &CapabilityScope::Session("visible".into()))
+        .expect("normalize scope");
+    let bundle = prepare_hosted_share(&selection, &service_public, "cap-hosted", None)
+        .expect("prepare hosted bundle");
+    let encoded = serde_json::to_vec(&bundle).expect("serialize bundle");
+    let text = String::from_utf8_lossy(&encoded);
+    assert!(!text.contains("hosted unique marker alpha"));
+    assert!(!text.contains("hosted out-of-scope marker beta"));
+
+    let sessions = open_hosted_share(&bundle, &service_secret).expect("open hosted bundle");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].session_id, "visible");
+    assert_eq!(sessions[0].records.len(), 1);
+}
+
+#[test]
+fn scope_and_anchor_selections_produce_the_same_payload() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let alpha: Vec<WorkRecord> = (1..=3)
+        .map(|index| {
+            terminal_record(
+                "alpha",
+                index,
+                &format!("alpha {index}"),
+                &format!("alpha marker {index}"),
+            )
+        })
+        .collect();
+    let beta: Vec<WorkRecord> = (1..=2)
+        .map(|index| {
+            terminal_record(
+                "beta",
+                index,
+                &format!("beta {index}"),
+                &format!("beta marker {index}"),
+            )
+        })
+        .collect();
+    let outside = vec![terminal_record(
+        "outside",
+        1,
+        "outside",
+        "outside unselected marker",
+    )];
+    seed_session_records(&conn, "terminal", "alpha", &alpha);
+    seed_session_records(&conn, "terminal", "beta", &beta);
+    seed_session_records(&conn, "terminal", "outside", &outside);
+
+    let scope_selection = ShareSelection::from_scope(
+        &conn,
+        &CapabilityScope::Selection(vec!["terminal/alpha".into(), "terminal/beta".into()]),
+    )
+    .expect("normalize multi-session scope");
+    let anchors: Vec<WorkRef> = alpha
+        .iter()
+        .chain(&beta)
+        .map(|record| record.work_ref.whole())
+        .collect();
+    let anchor_selection =
+        ShareSelection::from_anchors(&conn, &anchors).expect("normalize anchors");
+
+    let service_secret = [68_u8; 32];
+    let service_public = recipient_public_key(&service_secret);
+    let scope_bundle = prepare_hosted_share(
+        &scope_selection,
+        &service_public,
+        "cap-scope-equivalence",
+        None,
+    )
+    .expect("prepare scope bundle");
+    let anchor_bundle = prepare_hosted_share(
+        &anchor_selection,
+        &service_public,
+        "cap-anchor-equivalence",
+        None,
+    )
+    .expect("prepare anchor bundle");
+
+    let scope_view = open_hosted_share(&scope_bundle, &service_secret).expect("open scope bundle");
+    let anchor_view =
+        open_hosted_share(&anchor_bundle, &service_secret).expect("open anchor bundle");
+    let snapshot = |sessions: &[SharedSessionView]| {
+        sessions
+            .iter()
+            .map(|session| {
+                (
+                    session.session_id.clone(),
+                    session.record_count,
+                    session
+                        .records
+                        .iter()
+                        .map(|record| (record.work_ref.index(), record.combined_text()))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(snapshot(&scope_view), snapshot(&anchor_view));
+    assert!(scope_view.iter().all(|session| {
+        !session
+            .records
+            .iter()
+            .any(|record| record.combined_text().contains("outside unselected marker"))
+    }));
+    assert_eq!(scope_view.len(), 2);
+}
+
+#[test]
+fn hosted_selection_keeps_only_selected_records() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let alpha: Vec<WorkRecord> = (1..=3)
+        .map(|index| {
+            terminal_record(
+                "alpha",
+                index,
+                &format!("alpha {index}"),
+                &format!("alpha marker {index}"),
+            )
+        })
+        .collect();
+    let beta: Vec<WorkRecord> = (1..=3)
+        .map(|index| {
+            terminal_record(
+                "beta",
+                index,
+                &format!("beta {index}"),
+                &format!("beta marker {index}"),
+            )
+        })
+        .collect();
+    seed_session_records(&conn, "terminal", "alpha", &alpha);
+    seed_session_records(&conn, "terminal", "beta", &beta);
+
+    let service_secret = [64_u8; 32];
+    let selection = ShareSelection::from_anchors(
+        &conn,
+        &[
+            alpha[1].work_ref.whole(),
+            beta[0].work_ref.whole(),
+            beta[2].work_ref.whole(),
+        ],
+    )
+    .expect("normalize anchors");
+    let bundle = prepare_hosted_share(
+        &selection,
+        &recipient_public_key(&service_secret),
+        "cap-selection",
+        None,
+    )
+    .expect("prepare selection bundle");
+    let encoded = serde_json::to_string(&bundle).expect("serialize bundle");
+    for marker in ["alpha marker 1", "alpha marker 3", "beta marker 2"] {
+        assert!(!encoded.contains(marker), "unselected {marker} leaked");
+    }
+
+    let sessions = open_hosted_share(&bundle, &service_secret).expect("open selection bundle");
+    assert_eq!(sessions.len(), 2);
+    let alpha_view = sessions
+        .iter()
+        .find(|session| session.session_id == "alpha")
+        .expect("alpha session");
+    assert_eq!(alpha_view.record_count, 1);
+    assert_eq!(
+        alpha_view
+            .records
+            .iter()
+            .map(|record| record.work_ref.index())
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
+    assert!(alpha_view.records[0]
+        .combined_text()
+        .contains("alpha marker 2"));
+
+    let beta_view = sessions
+        .iter()
+        .find(|session| session.session_id == "beta")
+        .expect("beta session");
+    assert_eq!(beta_view.record_count, 2);
+    assert_eq!(
+        beta_view
+            .records
+            .iter()
+            .map(|record| record.work_ref.index())
+            .collect::<Vec<_>>(),
+        vec![1, 3]
+    );
+    assert!(beta_view
+        .records
+        .iter()
+        .all(|record| !record.combined_text().contains("beta marker 2")));
+    assert!(beta_view
+        .records
+        .iter()
+        .any(|record| record.combined_text().contains("beta marker 1")));
+    assert!(beta_view
+        .records
+        .iter()
+        .any(|record| record.combined_text().contains("beta marker 3")));
+}
+
+#[test]
+fn hosted_selection_keeps_only_selected_parts() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let mut record = terminal_record("parted", 1, "parted", "first part marker");
+    record.parts.push(message_part(
+        2,
+        MessageRole::Assistant,
+        "second part marker",
+    ));
+    seed_session_records(&conn, "terminal", "parted", &[record.clone()]);
+
+    let service_secret = [65_u8; 32];
+    let selection = ShareSelection::from_anchors(&conn, &[record.work_ref.with_part(2)])
+        .expect("normalize anchors");
+    let bundle = prepare_hosted_share(
+        &selection,
+        &recipient_public_key(&service_secret),
+        "cap-selection-parts",
+        None,
+    )
+    .expect("prepare part selection bundle");
+    let sessions = open_hosted_share(&bundle, &service_secret).expect("open part bundle");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].record_count, 1);
+    assert_eq!(sessions[0].records.len(), 1);
+    let parts = &sessions[0].records[0].parts;
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].seq, 2);
+    assert!(parts[0].text().contains("second part marker"));
+    assert!(!sessions[0].records[0]
+        .combined_text()
+        .contains("first part marker"));
+}
+
+#[test]
+fn hosted_bundle_resolves_display_id_against_source_path() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let session_path = "C:/grok/sessions/01a24017-a063-7bd1-8222-b6ced89e8137";
+    let records = vec![terminal_record(
+        "01a24017",
+        1,
+        "short id session",
+        "hosted path lookup payload",
+    )];
+    store::upsert_session(
+        &conn,
+        &SessionUpsert {
+            provider: "grok",
+            session_id: session_path,
+            source_path: Path::new(session_path),
+            cwd: None,
+            workspace_key: "",
+            title: None,
+            stamp: (0, 0, 1),
+            fingerprint: 1,
+            records: &records,
+            usage_events: &[],
+        },
+    )
+    .expect("insert session");
+
+    let service_secret = [59_u8; 32];
+    let selection = ShareSelection::from_scope(&conn, &CapabilityScope::Session("01a24017".into()))
+        .expect("normalize scope");
+    let bundle = prepare_hosted_share(
+        &selection,
+        &recipient_public_key(&service_secret),
+        "cap-hosted-prefix",
+        None,
+    )
+    .expect("prepare hosted bundle");
+    let sessions = open_hosted_share(&bundle, &service_secret).expect("open hosted bundle");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].session_id, session_path);
+    assert_eq!(sessions[0].records.len(), 1);
+}
+
+#[test]
+fn hosted_bundle_keeps_identical_chunks_per_session() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    seed_terminal_session(&conn, "first", "identical hosted payload");
+    seed_terminal_session(&conn, "second", "identical hosted payload");
+    let service_secret = [57_u8; 32];
+    let selection =
+        ShareSelection::from_scope(&conn, &CapabilityScope::All).expect("normalize scope");
+    let bundle = prepare_hosted_share(
+        &selection,
+        &recipient_public_key(&service_secret),
+        "cap-hosted-all",
+        None,
+    )
+    .expect("prepare all bundle");
+    let sessions = open_hosted_share(&bundle, &service_secret).expect("open all bundle");
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().all(|session| session.records.len() == 1));
+}
+
+#[test]
+fn hosted_bundle_keeps_identical_chunks_across_providers() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    for provider in ["alpha", "beta"] {
+        let records = vec![terminal_record(
+            "shared",
+            1,
+            "shared",
+            "identical hosted payload",
+        )];
+        store::upsert_session(
+            &conn,
+            &SessionUpsert {
+                provider,
+                session_id: "shared",
+                source_path: Path::new("memory://shared"),
+                cwd: None,
+                workspace_key: "",
+                title: None,
+                stamp: (0, 0, 1),
+                fingerprint: 1,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("insert session");
+    }
+    let service_secret = [58_u8; 32];
+    let selection =
+        ShareSelection::from_scope(&conn, &CapabilityScope::All).expect("normalize scope");
+    let bundle = prepare_hosted_share(
+        &selection,
+        &recipient_public_key(&service_secret),
+        "cap-hosted-providers",
+        None,
+    )
+    .expect("prepare all bundle");
+    let sessions = open_hosted_share(&bundle, &service_secret).expect("open all bundle");
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().all(|session| session.records.len() == 1));
+}

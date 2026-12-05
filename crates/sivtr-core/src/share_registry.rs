@@ -1,9 +1,7 @@
 //! One local registry for every share this device owns or created.
 //!
-//! Device capabilities and hosted web links used to live in separate files
-//! (`web-shares.json`, `shares/*.token`). This module is the single local
-//! record: listing, lookup, and revocation all read it, and each share
-//! creation path writes one [`ShareRecord`].
+//! This module is the single local record: listing, lookup, and revocation
+//! all read it, and each share creation path writes one [`ShareRecord`].
 //!
 //! Every operation holds an OS-backed exclusive file lock across the full
 //! read-modify-write sequence, so the CLI and daemon cannot drop each other's
@@ -123,7 +121,7 @@ impl ShareStore {
 
     pub fn list(&self) -> Result<Vec<ShareRecord>> {
         let _lock = self.lock()?;
-        self.load_or_migrate()
+        self.load()
     }
 
     pub fn get(&self, id: &str) -> Result<Option<ShareRecord>> {
@@ -132,7 +130,7 @@ impl ShareStore {
 
     pub fn upsert(&self, record: ShareRecord) -> Result<()> {
         let _lock = self.lock()?;
-        let mut shares = self.load_or_migrate()?;
+        let mut shares = self.load()?;
         match shares.iter_mut().find(|share| share.id == record.id) {
             Some(existing) => *existing = record,
             None => shares.push(record),
@@ -142,7 +140,7 @@ impl ShareStore {
 
     pub fn remove(&self, id: &str) -> Result<bool> {
         let _lock = self.lock()?;
-        let mut shares = self.load_or_migrate()?;
+        let mut shares = self.load()?;
         let before = shares.len();
         shares.retain(|share| share.id != id);
         let removed = shares.len() != before;
@@ -157,7 +155,7 @@ impl ShareStore {
     /// keeps its own record and token.
     pub fn remove_if_token(&self, id: &str, token: &str) -> Result<bool> {
         let _lock = self.lock()?;
-        let mut shares = self.load_or_migrate()?;
+        let mut shares = self.load()?;
         let before = shares.len();
         shares.retain(|share| !(share.id == id && share.revoke_token.as_deref() == Some(token)));
         let removed = shares.len() != before;
@@ -174,7 +172,7 @@ impl ShareStore {
     pub fn persist_hosted(&self, record: &ShareRecord) -> Result<()> {
         let persisted = (|| -> Result<()> {
             let _lock = self.lock()?;
-            let mut shares = self.load_or_migrate()?;
+            let mut shares = self.load()?;
             match shares.iter().find(|share| share.id == record.id) {
                 Some(existing) if existing.service != record.service => Err(anyhow::anyhow!(
                     "share id `{}` already belongs to a different share service",
@@ -282,17 +280,21 @@ impl ShareStore {
         self.path.parent().map(|parent| parent.join("shares"))
     }
 
-    fn load_or_migrate(&self) -> Result<Vec<ShareRecord>> {
-        if self.path.exists() {
-            let text = fs::read_to_string(&self.path)
-                .with_context(|| format!("failed to read {}", self.path.display()))?;
-            let file: RegistryFile = serde_json::from_str(&text)
-                .with_context(|| format!("invalid share registry {}", self.path.display()))?;
-            return Ok(file.shares);
+    fn load(&self) -> Result<Vec<ShareRecord>> {
+        if !self.path.exists() {
+            return Ok(Vec::new());
         }
-        let migrated = self.migrate_legacy()?;
-        self.save(&migrated)?;
-        Ok(migrated)
+        let text = fs::read_to_string(&self.path)
+            .with_context(|| format!("failed to read {}", self.path.display()))?;
+        let file: RegistryFile = serde_json::from_str(&text)
+            .with_context(|| format!("invalid share registry {}", self.path.display()))?;
+        anyhow::ensure!(
+            file.version == 1,
+            "unsupported share registry version {} in {}",
+            file.version,
+            self.path.display()
+        );
+        Ok(file.shares)
     }
 
     fn save(&self, shares: &[ShareRecord]) -> Result<()> {
@@ -341,118 +343,6 @@ impl ShareStore {
                 }
             }
         }
-    }
-
-    /// Import the two pre-registry stores exactly once: `web-shares.json`
-    /// (device capabilities created from the web app) and `shares/*.token`
-    /// (hosted revoke tokens). Legacy files are left in place. Any read error
-    /// aborts the migration so a later run can import the complete set.
-    fn migrate_legacy(&self) -> Result<Vec<ShareRecord>> {
-        let Some(home) = self.path.parent() else {
-            return Ok(Vec::new());
-        };
-        let mut shares: Vec<ShareRecord> = Vec::new();
-
-        let legacy = home.join("web-shares.json");
-        if let Some(text) = read_optional(&legacy)? {
-            let values: Vec<serde_json::Value> = serde_json::from_str(&text)
-                .with_context(|| format!("invalid legacy share file {}", legacy.display()))?;
-            for value in values {
-                let Some(id) = value.get("id").and_then(|id| id.as_str()) else {
-                    continue;
-                };
-                shares.push(ShareRecord {
-                    id: id.to_string(),
-                    kind: ShareKind::Device,
-                    scope: value
-                        .get("scope")
-                        .and_then(|scope| scope.as_str())
-                        .map(str::to_string),
-                    recipient: value
-                        .get("recipient")
-                        .and_then(|recipient| recipient.as_str())
-                        .map(str::to_string),
-                    url: None,
-                    service: None,
-                    revoke_token: None,
-                    size_bytes: None,
-                    created_at: value
-                        .get("createdAt")
-                        .and_then(|created| created.as_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                    expires_at: value
-                        .get("expiresAt")
-                        .and_then(|expires| expires.as_str())
-                        .map(str::to_string),
-                });
-            }
-        }
-
-        let tokens = home.join("shares");
-        match fs::read_dir(&tokens) {
-            Ok(entries) => {
-                for entry in entries {
-                    let entry =
-                        entry.with_context(|| format!("failed to read {}", tokens.display()))?;
-                    let path = entry.path();
-                    if path.extension().and_then(|value| value.to_str()) != Some("token") {
-                        continue;
-                    }
-                    let Some(id) = path.file_stem().and_then(|value| value.to_str()) else {
-                        continue;
-                    };
-                    let token = fs::read_to_string(&path)
-                        .with_context(|| format!("failed to read {}", path.display()))?;
-                    // The pre-registry CLI used the configured service; keep it
-                    // when the environment still provides one.
-                    let service = crate::share_service::service_url();
-                    let public_base = migration_public_base();
-                    shares.push(ShareRecord {
-                        id: id.to_string(),
-                        kind: ShareKind::Hosted,
-                        scope: None,
-                        recipient: None,
-                        url: Some(format!("{public_base}/s/{id}")),
-                        service: Some(service),
-                        revoke_token: Some(token.trim().to_string()),
-                        size_bytes: None,
-                        created_at: path
-                            .metadata()
-                            .ok()
-                            .and_then(|meta| meta.modified().ok())
-                            .map(DateTime::<Utc>::from)
-                            .map(|time| time.to_rfc3339())
-                            .unwrap_or_default(),
-                        expires_at: None,
-                    });
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to read {}", tokens.display()));
-            }
-        }
-
-        Ok(shares)
-    }
-}
-
-/// Public origin for migrated links: the explicit override when present,
-/// otherwise the default Pages address.
-fn migration_public_base() -> String {
-    std::env::var("SIVTR_SHARE_BASE_URL")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .map(|value| value.trim_end_matches('/').to_string())
-        .unwrap_or_else(|| crate::share_service::DEFAULT_PUBLIC_BASE.to_string())
-}
-
-fn read_optional(path: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
     }
 }
 
@@ -600,15 +490,6 @@ mod tests {
         assert!(error.contains("cap-web-triple"), "{error}");
         assert!(error.contains("--token token"), "{error}");
         assert!(error.contains("Manual revoke"), "{error}");
-    }
-
-    #[test]
-    fn invalid_legacy_share_file_aborts_migration() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("web-shares.json"), "{not json").unwrap();
-        let store = ShareStore::at(dir.path().join("shares.json"));
-        assert!(store.list().is_err());
-        assert!(!dir.path().join("shares.json").exists());
     }
 
     #[test]
