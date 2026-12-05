@@ -5,8 +5,8 @@ use std::time::UNIX_EPOCH;
 
 use crate::agents::{
     filter_sessions_by_workspace, open_readonly_db, pretty_json_string, pretty_json_value,
-    push_block, system_time_from_unix_secs, AgentBlockKind, AgentProvider, AgentSession,
-    SessionInfo, SessionListing,
+    push_block, system_time_from_unix_secs, AgentBlockKind, AgentDraft, AgentProvider, SessionInfo,
+    SessionListing,
 };
 
 const STATE_DB_NAME: &str = "state.db";
@@ -29,7 +29,7 @@ pub(crate) fn list_transcripts(
     ))
 }
 
-pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
     let session_id = session_id_from_sqlite_path(path).with_context(|| {
         format!(
             "Hermes session path `{}` is not a state.db session",
@@ -117,7 +117,7 @@ fn list_sqlite_sessions() -> Result<Vec<SessionInfo>> {
     Ok(sessions)
 }
 
-fn parse_sqlite_session(db_path: &Path, session_id: &str, path: &Path) -> Result<AgentSession> {
+fn parse_sqlite_session(db_path: &Path, session_id: &str, path: &Path) -> Result<AgentDraft> {
     let conn = open_readonly_db(db_path)?;
     let (source, model, cwd, title, _started_at): (
         Option<String>,
@@ -146,14 +146,14 @@ fn parse_sqlite_session(db_path: &Path, session_id: &str, path: &Path) -> Result
             )
         })?;
 
-    let mut session = AgentSession {
+    let mut session = AgentDraft {
         path: path.to_path_buf(),
         id: Some(session_id.to_string()),
         cwd: non_empty_opt(cwd),
         title: title
             .filter(|value| !value.trim().is_empty())
             .or_else(|| default_title(source.as_deref(), model.as_deref())),
-        blocks: Vec::new(),
+        events: Vec::new(),
     };
 
     let mut stmt = conn
@@ -196,7 +196,7 @@ fn parse_sqlite_session(db_path: &Path, session_id: &str, path: &Path) -> Result
 }
 
 fn apply_db_message(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     role: &str,
     content: Option<&str>,
     tool_calls: Option<&str>,
@@ -239,7 +239,7 @@ fn apply_db_message(
 }
 
 fn push_tool_calls_from_json(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     tool_calls: &str,
     timestamp: Option<String>,
 ) {
@@ -264,7 +264,7 @@ fn push_tool_calls_from_json(
     }
 }
 
-fn push_one_tool_call(session: &mut AgentSession, tool_call: &Value, timestamp: Option<String>) {
+fn push_one_tool_call(session: &mut AgentDraft, tool_call: &Value, timestamp: Option<String>) {
     let function = tool_call.get("function").unwrap_or(tool_call);
     let name = function
         .get("name")
@@ -438,24 +438,56 @@ mod tests {
 
         let _guard = EnvGuard::set("HERMES_HOME", home.path());
         let path = sqlite_session_path("sess1");
-        let session = parse_transcript(AgentProvider::Hermes, &path).expect("parse");
+        let session = crate::agents::test_parse(AgentProvider::Hermes, &path).expect("parse");
 
         assert_eq!(session.id.as_deref(), Some("sess1"));
         assert_eq!(
             session.title.as_deref(),
             Some("weixin · anthropic/claude-opus-4.6")
         );
-        assert_eq!(session.blocks.len(), 4);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert_eq!(session.blocks[0].text, "hello");
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[1].label.as_deref(), Some("terminal"));
-        assert!(session.blocks[1].text.contains("echo hi"));
-        assert_eq!(session.blocks[2].kind, AgentBlockKind::ToolOutput);
-        assert_eq!(session.blocks[2].label.as_deref(), Some("terminal"));
-        assert!(session.blocks[2].text.contains("hi"));
-        assert_eq!(session.blocks[3].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[3].text, "done");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 4);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].text,
+            "hello"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::ToolCall
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1]
+                .label
+                .as_deref(),
+            Some("terminal")
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[1]
+            .text
+            .contains("echo hi"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].kind,
+            AgentBlockKind::ToolOutput
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2]
+                .label
+                .as_deref(),
+            Some("terminal")
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[2]
+            .text
+            .contains("hi"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3].kind,
+            AgentBlockKind::Assistant
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3].text,
+            "done"
+        );
     }
 
     #[test]

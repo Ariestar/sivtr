@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::{
     extract_content_text, list_recent_jsonl_sessions_outcome, parse_jsonl_meta,
-    parse_jsonl_session, pretty_json_value, push_block, AgentBlockKind, AgentProvider,
-    AgentSession, AgentSessionMeta, SessionListing,
+    parse_jsonl_session, pretty_json_value, push_block, AgentBlockKind, AgentDraft, AgentProvider,
+    AgentSessionMeta, SessionListing,
 };
 
 const PROVIDER_NAME: &str = "Pi";
@@ -20,7 +20,7 @@ pub(crate) fn list_transcripts(
     list_recent_jsonl_sessions_outcome(PROVIDER_NAME, &pi_sessions_dir(), cwd, parse_session_meta)
 }
 
-pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
     parse_jsonl_session(path, PROVIDER_NAME, apply_event)
 }
 
@@ -90,7 +90,7 @@ fn update_meta(meta: &mut AgentSessionMeta, value: &Value) {
     }
 }
 
-fn apply_event(session: &mut AgentSession, value: &Value) {
+fn apply_event(session: &mut AgentDraft, value: &Value) {
     match value.get("type").and_then(Value::as_str) {
         Some("session") => update_session_meta(session, value),
         Some("message") => apply_message(session, value),
@@ -99,7 +99,7 @@ fn apply_event(session: &mut AgentSession, value: &Value) {
     }
 }
 
-fn update_session_meta(session: &mut AgentSession, value: &Value) {
+fn update_session_meta(session: &mut AgentDraft, value: &Value) {
     if session.id.is_none() {
         session.id = value.get("id").and_then(Value::as_str).map(str::to_string);
     }
@@ -108,7 +108,7 @@ fn update_session_meta(session: &mut AgentSession, value: &Value) {
     }
 }
 
-fn apply_message(session: &mut AgentSession, value: &Value) {
+fn apply_message(session: &mut AgentDraft, value: &Value) {
     let timestamp = value
         .get("timestamp")
         .and_then(Value::as_str)
@@ -137,7 +137,7 @@ fn apply_message(session: &mut AgentSession, value: &Value) {
     }
 }
 
-fn push_assistant_items(session: &mut AgentSession, timestamp: Option<String>, content: &Value) {
+fn push_assistant_items(session: &mut AgentDraft, timestamp: Option<String>, content: &Value) {
     match content {
         Value::Array(items) => {
             for item in items {
@@ -188,7 +188,7 @@ fn push_assistant_items(session: &mut AgentSession, timestamp: Option<String>, c
 }
 
 fn push_text_items(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     kind: AgentBlockKind,
     timestamp: Option<String>,
     content: &Value,
@@ -204,7 +204,7 @@ fn push_text_items(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_transcript;
+    use super::decode_transcript;
     use crate::agents::{AgentBlockKind, AgentProvider};
 
     #[test]
@@ -223,21 +223,55 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_transcript(AgentProvider::Pi, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Pi, &path).unwrap();
 
         assert_eq!(session.id.as_deref(), Some("pi-session"));
         assert_eq!(session.cwd.as_deref(), Some("D:\\sivtr"));
-        assert_eq!(session.blocks.len(), 5);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert_eq!(session.blocks[0].text, "hello");
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::Thinking);
-        assert_eq!(session.blocks[1].text, "hidden");
-        assert_eq!(session.blocks[2].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[2].label.as_deref(), Some("bash"));
-        assert!(session.blocks[2].text.contains("echo hi"));
-        assert_eq!(session.blocks[3].kind, AgentBlockKind::ToolOutput);
-        assert_eq!(session.blocks[3].text, "hi");
-        assert_eq!(session.blocks[4].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[4].text, "done");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 5);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].text,
+            "hello"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::Thinking
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].text,
+            "hidden"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].kind,
+            AgentBlockKind::ToolCall
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2]
+                .label
+                .as_deref(),
+            Some("bash")
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[2]
+            .text
+            .contains("echo hi"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3].kind,
+            AgentBlockKind::ToolOutput
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3].text,
+            "hi"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4].kind,
+            AgentBlockKind::Assistant
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4].text,
+            "done"
+        );
     }
 }

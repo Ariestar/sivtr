@@ -517,11 +517,26 @@ impl WorkRecord {
     }
 
     pub fn chat_turns(provider: AgentProvider, session: &AgentSession) -> Vec<Self> {
+        Self::chat_turns_starting_at(provider, session, 0)
+    }
+
+    /// Chat turns with WorkRef indices starting at `start_index` (1-based).
+    /// Incremental decoders append new turns without renumbering old ones.
+    pub fn chat_turns_starting_at(
+        provider: AgentProvider,
+        session: &AgentSession,
+        start_index: usize,
+    ) -> Vec<Self> {
         chat_turn_ranges(&session.blocks)
             .into_iter()
             .enumerate()
-            .filter_map(|(index, (start, end))| {
-                Self::chat_turn(provider, session, index, &session.blocks[start..end])
+            .filter_map(|(offset, (start, end))| {
+                Self::chat_turn(
+                    provider,
+                    session,
+                    start_index + offset,
+                    &session.blocks[start..end],
+                )
             })
             .collect()
     }
@@ -1611,7 +1626,10 @@ mod tests {
             ],
         };
 
-        let records = WorkRecord::chat_turns(AgentProvider::Pi, &session);
+        let records = WorkRecord::chat_turns(
+            AgentProvider::Pi,
+            &crate::agents::test_session(session.clone()),
+        );
 
         assert_eq!(records.len(), 1);
         let input = records[0].input_text().unwrap_or_default();
@@ -1675,7 +1693,10 @@ mod tests {
             ],
         };
 
-        let records = WorkRecord::chat_turns(AgentProvider::Pi, &session);
+        let records = WorkRecord::chat_turns(
+            AgentProvider::Pi,
+            &crate::agents::test_session(session.clone()),
+        );
         let output = records[0].output_text().unwrap_or_default();
         // The result carries the call's tool name instead of "unknown".
         assert!(output.contains("<:tool:read result:>"));
@@ -1719,7 +1740,10 @@ mod tests {
             ],
         };
 
-        let records = WorkRecord::chat_turns(AgentProvider::Pi, &session);
+        let records = WorkRecord::chat_turns(
+            AgentProvider::Pi,
+            &crate::agents::test_session(session.clone()),
+        );
         assert_eq!(records[0].parts.len(), 2, "call and result merge");
         let combined = records[0].combined_text();
         assert!(combined.contains("a.rs"), "call arguments kept");
@@ -1762,7 +1786,10 @@ mod tests {
             ],
         };
 
-        let records = WorkRecord::chat_turns(AgentProvider::Codex, &session);
+        let records = WorkRecord::chat_turns(
+            AgentProvider::Codex,
+            &crate::agents::test_session(session.clone()),
+        );
         assert_eq!(records.len(), 1);
         // The call and its result are one shell action with the full
         // lifecycle; the description is the context line.
@@ -1827,18 +1854,21 @@ mod tests {
             ],
         };
 
-        let records = WorkRecord::chat_turns(AgentProvider::Codex, &session);
+        let records = WorkRecord::chat_turns(
+            AgentProvider::Codex,
+            &crate::agents::test_session(session.clone()),
+        );
         assert_eq!(records[0].parts.len(), 3);
     }
 
     #[test]
     fn chat_turn_records_ignore_startup_user_blocks() {
-        let mut session = AgentSession {
+        let mut session = crate::agents::AgentDraft {
             path: PathBuf::from("pi-session.jsonl"),
             id: Some("abcdef123456".to_string()),
             cwd: Some("D:\\sivtr".to_string()),
             title: None,
-            blocks: Vec::new(),
+            events: Vec::new(),
         };
         for (kind, at, text) in [
             (
@@ -1857,12 +1887,15 @@ mod tests {
         }
 
         assert_eq!(
-            session.blocks.len(),
+            crate::agents::test_session(session.clone()).blocks.len(),
             2,
             "scaffolding is filtered at parse time"
         );
 
-        let records = WorkRecord::chat_turns(AgentProvider::Pi, &session);
+        let records = WorkRecord::chat_turns(
+            AgentProvider::Pi,
+            &crate::agents::test_session(session.clone()),
+        );
 
         assert_eq!(records.len(), 1);
         assert!(records[0].is_agent());
@@ -1916,9 +1949,13 @@ mod tests {
             title: None,
             blocks,
         };
-        assert_eq!(chat_turn_ranges(&session.blocks), [(0, 3), (3, 5)]);
+        assert_eq!(
+            chat_turn_ranges(&crate::agents::test_session(session.clone()).blocks),
+            [(0, 3), (3, 5)]
+        );
         for provider in AgentProvider::all().iter().map(|spec| spec.provider) {
-            let records = WorkRecord::chat_turns(provider, &session);
+            let records =
+                WorkRecord::chat_turns(provider, &crate::agents::test_session(session.clone()));
             assert_eq!(records.len(), 2, "{provider:?}");
             assert_eq!(records[0].work_ref.index(), 1, "{provider:?}");
             assert_eq!(records[1].work_ref.index(), 2, "{provider:?}");
@@ -1978,7 +2015,8 @@ mod tests {
                 .join("\n");
             std::fs::write(&path, transcript).unwrap();
             let session = crate::agents::profile::parse(provider, &path).unwrap();
-            let records = WorkRecord::chat_turns(provider, &session);
+            let records =
+                WorkRecord::chat_turns(provider, &crate::agents::test_session(session.clone()));
             assert_eq!(records.len(), 2, "{provider:?}");
             assert_eq!(
                 records[0].input_text().as_deref(),
@@ -2027,7 +2065,10 @@ mod tests {
             ],
         };
 
-        let records = WorkRecord::chat_turns(AgentProvider::Pi, &session);
+        let records = WorkRecord::chat_turns(
+            AgentProvider::Pi,
+            &crate::agents::test_session(session.clone()),
+        );
 
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].title, "real task");
@@ -2053,12 +2094,12 @@ mod tests {
         // The interrupted-turn noise is dropped at parse time (push_block
         // filters scaffolding), so post-parse this is a plain two-turn
         // session: an empty-scaffold start and a normal continuation.
-        let mut session = AgentSession {
+        let mut session = crate::agents::AgentDraft {
             path: PathBuf::from("claude-session.jsonl"),
             id: Some("abcdef123456".to_string()),
             cwd: Some("D:\\sivtr".to_string()),
             title: None,
-            blocks: Vec::new(),
+            events: Vec::new(),
         };
         for (kind, at, text) in [
             (
@@ -2074,9 +2115,12 @@ mod tests {
         }
 
         // Scaffolding never reaches the block list.
-        assert_eq!(session.blocks.len(), 3);
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 3);
 
-        let records = WorkRecord::chat_turns(AgentProvider::Claude, &session);
+        let records = WorkRecord::chat_turns(
+            AgentProvider::Claude,
+            &crate::agents::test_session(session.clone()),
+        );
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].input_text().as_deref(), Some("continue"));
         assert_eq!(records[0].output_text().as_deref(), Some("done"));
@@ -2088,12 +2132,12 @@ mod tests {
 
     #[test]
     fn chat_turn_records_ignore_system_and_command_noise() {
-        let mut session = AgentSession {
+        let mut session = crate::agents::AgentDraft {
             path: PathBuf::from("claude-session.jsonl"),
             id: Some("abcdef123456".to_string()),
             cwd: Some("D:\\sivtr".to_string()),
             title: None,
-            blocks: Vec::new(),
+            events: Vec::new(),
         };
         for (kind, at, text) in [
             (
@@ -2122,9 +2166,12 @@ mod tests {
         }
 
         // Scaffolding never reaches the block list.
-        assert_eq!(session.blocks.len(), 2);
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 2);
 
-        let records = WorkRecord::chat_turns(AgentProvider::Claude, &session);
+        let records = WorkRecord::chat_turns(
+            AgentProvider::Claude,
+            &crate::agents::test_session(session.clone()),
+        );
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].input_text().as_deref(), Some("real question"));
         assert_eq!(records[0].parts[1].text(), "answer");

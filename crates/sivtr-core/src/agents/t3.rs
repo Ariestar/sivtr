@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::agents::{
-    filter_sessions_by_workspace, open_readonly_db, push_block, AgentBlockKind, AgentProvider,
-    AgentSession, SessionInfo, SessionListing,
+    filter_sessions_by_workspace, open_readonly_db, push_block, AgentBlockKind, AgentDraft,
+    AgentProvider, SessionInfo, SessionListing,
 };
 
 const SESSION_PATH_PREFIX: &str = "t3code-session-";
@@ -31,7 +31,7 @@ pub(crate) fn list_transcripts(
     list_at(&db_path, cwd)
 }
 
-pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
     let thread_id = session_id_from_path(path)?;
     parse_at(&t3_db_path()?, &thread_id).with_context(|| {
         format!(
@@ -170,7 +170,7 @@ pub(crate) fn list_at(db_path: &Path, cwd: Option<&Path>) -> Result<SessionListi
     Ok((filter_sessions_by_workspace(sessions, cwd), Vec::new()))
 }
 
-pub(crate) fn parse_at(db_path: &Path, thread_id: &str) -> Result<AgentSession> {
+pub(crate) fn parse_at(db_path: &Path, thread_id: &str) -> Result<AgentDraft> {
     let conn = open_readonly_db(db_path)?;
     let header: Option<(Option<String>, Option<String>)> = conn
         .query_row(
@@ -187,12 +187,12 @@ pub(crate) fn parse_at(db_path: &Path, thread_id: &str) -> Result<AgentSession> 
         anyhow::bail!("no T3 Code thread row for id {thread_id}");
     };
 
-    let mut session = AgentSession {
+    let mut session = AgentDraft {
         path: session_path(thread_id),
         id: Some(encode_thread_id(thread_id)),
         cwd: cwd.filter(|value| !value.trim().is_empty()),
         title: title.filter(|value| !value.trim().is_empty()),
-        blocks: Vec::new(),
+        events: Vec::new(),
     };
 
     let mut stmt = conn
@@ -315,8 +315,14 @@ mod tests {
         let dir = fixture();
         let session = parse_at(&dir.path().join("statev2.sqlite"), "thread-1").unwrap();
         assert_eq!(session.title.as_deref(), Some("Imported thread"));
-        assert_eq!(session.blocks.len(), 2);
-        assert_eq!(session.blocks[0].text, "hello from t3");
-        assert_eq!(session.blocks[1].text, "answer from t3");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 2);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].text,
+            "hello from t3"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].text,
+            "answer from t3"
+        );
     }
 }

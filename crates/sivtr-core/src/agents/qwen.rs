@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::{
     list_chat_recording_sessions_outcome, parse_jsonl_session, pretty_json_value,
-    push_parts_blocks, push_tool_block, AgentBlockKind, AgentProvider, AgentSession,
+    push_parts_blocks, push_tool_block, AgentBlockKind, AgentDraft, AgentProvider,
     AgentSessionMeta, SessionListing,
 };
 
@@ -39,7 +39,7 @@ pub(crate) fn list_transcripts(
     list_chat_recording_sessions_outcome(PROVIDER_NAME, &qwen_tmp_dir(), cwd, parse_session_meta)
 }
 
-pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
     parse_jsonl_session(path, PROVIDER_NAME, apply_event)
 }
 
@@ -133,7 +133,7 @@ fn extract_identity(value: &Value) -> (Option<String>, Option<String>, Option<St
     (id, cwd, title)
 }
 
-fn apply_event(session: &mut AgentSession, value: &Value) {
+fn apply_event(session: &mut AgentDraft, value: &Value) {
     let (id, cwd, title) = extract_identity(value);
     if session.id.is_none() {
         session.id = id;
@@ -247,27 +247,72 @@ mod tests {
         )
         .unwrap();
 
-        let session = parse_transcript(AgentProvider::Qwen, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Qwen, &path).unwrap();
 
         assert_eq!(
             session.id.as_deref(),
             Some("9f8e7d6c-5b4a-4321-9abc-def012345678")
         );
         assert_eq!(session.cwd.as_deref(), Some("D:\\repo"));
-        assert_eq!(session.blocks.len(), 6);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert_eq!(session.blocks[0].text, "hello");
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::Thinking);
-        assert_eq!(session.blocks[1].text, "hidden");
-        assert_eq!(session.blocks[2].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[2].text, "thinking out loud");
-        assert_eq!(session.blocks[3].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[3].label.as_deref(), Some("bash"));
-        assert!(session.blocks[3].text.contains("echo hi"));
-        assert_eq!(session.blocks[4].kind, AgentBlockKind::ToolOutput);
-        assert_eq!(session.blocks[4].text, "hi");
-        assert_eq!(session.blocks[4].label.as_deref(), Some("bash"));
-        assert_eq!(session.blocks[5].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[5].text, "done");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 6);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].text,
+            "hello"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::Thinking
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].text,
+            "hidden"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].kind,
+            AgentBlockKind::Assistant
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].text,
+            "thinking out loud"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3].kind,
+            AgentBlockKind::ToolCall
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3]
+                .label
+                .as_deref(),
+            Some("bash")
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[3]
+            .text
+            .contains("echo hi"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4].kind,
+            AgentBlockKind::ToolOutput
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4].text,
+            "hi"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4]
+                .label
+                .as_deref(),
+            Some("bash")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[5].kind,
+            AgentBlockKind::Assistant
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[5].text,
+            "done"
+        );
     }
 }

@@ -9,11 +9,13 @@ use std::path::Path;
 
 use crate::agents::{
     acp, claude, cmdc, codex, cursor, dsh, gemini, generic, goose, grok, hermes, openclaw,
-    opencode, pi, qoder, qwen, t3, zcode, AgentProvider, AgentSession, SessionListing,
+    opencode, pi, qoder, qwen, t3, zcode, AgentDraft, AgentProvider, AgentSession, SessionListing,
 };
 
 pub(crate) type ListFn = fn(AgentProvider, Option<&Path>) -> Result<SessionListing>;
-pub(crate) type ParseFn = fn(AgentProvider, &Path) -> Result<AgentSession>;
+pub(crate) type ParseFn = fn(AgentProvider, &Path) -> Result<AgentDraft>;
+pub type DecodeFn = fn(&Path) -> Result<AgentDraft>;
+pub type ListSessionsFn = fn(&Path) -> Result<Vec<crate::agents::SessionInfo>>;
 
 /// Bump when a decoder changes how it consumes append-only sources; persisted
 /// offsets with another version are ignored.
@@ -37,92 +39,92 @@ pub(crate) fn source(provider: AgentProvider) -> Option<ProviderSource> {
         AgentProvider::Acp => Some(NativeSource {
             merge_siblings: false,
             list: acp::list_transcripts,
-            parse: acp::parse_transcript,
+            parse: acp::decode_transcript,
         }),
         AgentProvider::Claude => Some(NativeSource {
             merge_siblings: false,
             list: claude::list_transcripts,
-            parse: claude::parse_transcript,
+            parse: claude::decode_transcript,
         }),
         AgentProvider::Codex => Some(NativeSource {
             merge_siblings: true,
             list: codex::list_transcripts,
-            parse: codex::parse_transcript,
+            parse: codex::decode_transcript,
         }),
         AgentProvider::CommandCode => Some(NativeSource {
             merge_siblings: false,
             list: cmdc::list_transcripts,
-            parse: cmdc::parse_transcript,
+            parse: cmdc::decode_transcript,
         }),
         AgentProvider::Cursor => Some(NativeSource {
             merge_siblings: false,
             list: cursor::list_transcripts,
-            parse: cursor::parse_transcript,
+            parse: cursor::decode_transcript,
         }),
         AgentProvider::Dsh => Some(NativeSource {
             merge_siblings: false,
             list: dsh::list_transcripts,
-            parse: dsh::parse_transcript,
+            parse: dsh::decode_transcript,
         }),
         AgentProvider::Gemini => Some(NativeSource {
             merge_siblings: false,
             list: gemini::list_transcripts,
-            parse: gemini::parse_transcript,
+            parse: gemini::decode_transcript,
         }),
         AgentProvider::Goose => Some(NativeSource {
             merge_siblings: false,
             list: goose::list_transcripts,
-            parse: goose::parse_transcript,
+            parse: goose::decode_transcript,
         }),
         AgentProvider::Grok => Some(NativeSource {
             merge_siblings: false,
             list: grok::list_transcripts,
-            parse: grok::parse_transcript,
+            parse: grok::decode_transcript,
         }),
         AgentProvider::Hermes => Some(NativeSource {
             merge_siblings: false,
             list: hermes::list_transcripts,
-            parse: hermes::parse_transcript,
+            parse: hermes::decode_transcript,
         }),
         AgentProvider::OpenClaw => Some(NativeSource {
             merge_siblings: false,
             list: openclaw::list_transcripts,
-            parse: openclaw::parse_transcript,
+            parse: openclaw::decode_transcript,
         }),
         AgentProvider::OpenCode => Some(NativeSource {
             merge_siblings: false,
             list: opencode::list_transcripts,
-            parse: opencode::parse_transcript,
+            parse: opencode::decode_transcript,
         }),
         AgentProvider::Pi => Some(NativeSource {
             merge_siblings: false,
             list: pi::list_transcripts,
-            parse: pi::parse_transcript,
+            parse: pi::decode_transcript,
         }),
         AgentProvider::Qoder => Some(NativeSource {
             merge_siblings: false,
             list: qoder::list_transcripts,
-            parse: qoder::parse_transcript,
+            parse: qoder::decode_transcript,
         }),
         AgentProvider::QoderCn => Some(NativeSource {
             merge_siblings: false,
             list: qoder::list_cn_outcome,
-            parse: qoder::parse_transcript,
+            parse: qoder::decode_transcript,
         }),
         AgentProvider::Qwen => Some(NativeSource {
             merge_siblings: false,
             list: qwen::list_transcripts,
-            parse: qwen::parse_transcript,
+            parse: qwen::decode_transcript,
         }),
         AgentProvider::T3Code => Some(NativeSource {
             merge_siblings: false,
             list: t3::list_transcripts,
-            parse: t3::parse_transcript,
+            parse: t3::decode_transcript,
         }),
         AgentProvider::Zcode => Some(NativeSource {
             merge_siblings: false,
             list: zcode::list_transcripts,
-            parse: zcode::parse_transcript,
+            parse: zcode::decode_transcript,
         }),
         _ => None,
     };
@@ -145,26 +147,18 @@ pub(crate) fn parse(provider: AgentProvider, path: &Path) -> Result<AgentSession
         Some(ProviderSource::Generic(_)) => generic::parse_provider(provider, path)?,
         None => anyhow::bail!("{} has no registered decoder", provider.command_name()),
     };
-    Ok(through_assembler(parsed))
+    Ok(assemble(parsed))
 }
 
-/// Every provider output goes through the shared assembler. Native readers
-/// still materialize blocks internally; routing them through `NormalizedEvent`
-/// keeps final ordering/merging in one place while they are ported.
-fn through_assembler(session: AgentSession) -> AgentSession {
-    use crate::agents::assemble::AgentAssembler;
-    use crate::agents::events::NormalizedEvent;
+/// Every decoder emits events; this is the one place that turns them into an
+/// `AgentSession` with final block ordering.
+pub(crate) fn assemble(draft: AgentDraft) -> AgentSession {
+    draft.assemble()
+}
 
-    let mut assembler = AgentAssembler::new(session.path.clone());
-    assembler.apply(NormalizedEvent::SessionMeta {
-        id: session.id.clone(),
-        title: session.title.clone(),
-        cwd: session.cwd.clone(),
-    });
-    for block in session.blocks {
-        assembler.apply(NormalizedEvent::Block(block));
-    }
-    assembler.finish()
+#[cfg(test)]
+pub(crate) fn assemble_for_test(draft: AgentDraft) -> AgentSession {
+    assemble(draft)
 }
 
 pub(crate) fn merges_siblings(provider: AgentProvider) -> bool {

@@ -18,6 +18,54 @@ pub mod gemini;
 pub mod generic;
 #[cfg(test)]
 mod golden;
+
+#[cfg(test)]
+pub(crate) fn test_session<T: IntoTestSession>(value: T) -> AgentSession {
+    value.into_test_session()
+}
+
+#[cfg(test)]
+pub(crate) trait IntoTestSession {
+    fn into_test_session(self) -> AgentSession;
+}
+
+#[cfg(test)]
+impl IntoTestSession for AgentDraft {
+    fn into_test_session(self) -> AgentSession {
+        test_assemble(self)
+    }
+}
+
+#[cfg(test)]
+impl IntoTestSession for AgentSession {
+    fn into_test_session(self) -> AgentSession {
+        self
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_parse(
+    provider: AgentProvider,
+    path: &std::path::Path,
+) -> anyhow::Result<AgentSession> {
+    registry::parse(provider, path)
+}
+
+#[cfg(test)]
+pub(crate) fn test_assemble(draft: AgentDraft) -> AgentSession {
+    registry::assemble_for_test(draft)
+}
+
+#[cfg(test)]
+pub(crate) fn test_parse_updates(
+    path: &std::path::Path,
+    session_id: &str,
+    title: Option<String>,
+    cwd: Option<String>,
+    text: &str,
+) -> anyhow::Result<AgentSession> {
+    acp::parse_updates_text(path, session_id, title, cwd, text).map(test_assemble)
+}
 pub mod goose;
 pub mod grok;
 pub mod hermes;

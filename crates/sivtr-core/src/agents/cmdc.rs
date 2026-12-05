@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::{
     extract_content_text, list_sessions_matching_outcome, parse_jsonl_meta, parse_jsonl_session,
-    pretty_json_value, push_block, push_tool_block, AgentBlockKind, AgentProvider, AgentSession,
+    pretty_json_value, push_block, push_tool_block, AgentBlockKind, AgentDraft, AgentProvider,
     AgentSessionMeta, SessionListing,
 };
 
@@ -66,8 +66,8 @@ pub(crate) fn list_transcripts(
     )
 }
 
-pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
-    parse_transcript_inner(path)
+pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
+    decode_transcript_inner(path)
 }
 
 /// Command Code home: `$COMMANDCODE_HOME`, else `~/.commandcode`.
@@ -225,7 +225,7 @@ fn parse_session_meta(path: &Path) -> Result<AgentSessionMeta> {
 }
 
 /// Full parse of one transcript into blocks.
-fn parse_transcript_inner(path: &Path) -> Result<AgentSession> {
+fn decode_transcript_inner(path: &Path) -> Result<AgentDraft> {
     let mut head = Head::default();
     let mut tool_names: HashMap<String, String> = HashMap::new();
     let mut first_user = None;
@@ -250,7 +250,7 @@ fn parse_transcript_inner(path: &Path) -> Result<AgentSession> {
 /// ignored rather than rejected, so a newer transcript schema degrades instead
 /// of failing to load.
 fn apply_entry(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     tool_names: &mut HashMap<String, String>,
     first_user: &mut Option<String>,
     value: &Value,
@@ -395,12 +395,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = write_transcript(dir.path(), "C:\\repo");
 
-        let session = parse_transcript(AgentProvider::CommandCode, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::CommandCode, &path).unwrap();
 
         assert_eq!(session.id.as_deref(), Some(SESSION_ID));
         assert_eq!(session.cwd.as_deref(), Some("C:\\repo"));
         // The non-message entry adds nothing.
-        let kinds: Vec<_> = session.blocks.iter().map(|block| block.kind).collect();
+        let kinds: Vec<_> = crate::agents::test_session(session.clone())
+            .blocks
+            .iter()
+            .map(|block| block.kind)
+            .collect();
         assert_eq!(
             kinds,
             vec![
@@ -412,29 +416,51 @@ mod tests {
                 AgentBlockKind::Assistant,
             ]
         );
-        assert_eq!(session.blocks[0].text, "make sivtr support cmdc");
         assert_eq!(
-            session.blocks[0].timestamp.as_deref(),
+            crate::agents::test_session(session.clone()).blocks[0].text,
+            "make sivtr support cmdc"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0]
+                .timestamp
+                .as_deref(),
             Some("2026-09-16T02:58:10.867Z")
         );
         // The reasoning channel reads `thinking`, not `text`.
         assert_eq!(
-            session.blocks[1].text,
+            crate::agents::test_session(session.clone()).blocks[1].text,
             "I should read the provider registry first."
         );
-        assert_eq!(session.blocks[3].label.as_deref(), Some("read_file"));
         assert_eq!(
-            session.blocks[3].call_id.as_deref(),
+            crate::agents::test_session(session.clone()).blocks[3]
+                .label
+                .as_deref(),
+            Some("read_file")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3]
+                .call_id
+                .as_deref(),
             Some("call_00_jcJ08iy1tD0Scp2bR5vn5257")
         );
-        assert!(session.blocks[3]
+        assert!(crate::agents::test_session(session.clone()).blocks[3]
             .text
             .contains("\"file_path\": \"agents/mod.rs\""));
         // A tool result is plain text, labelled from the call that opened it.
-        assert_eq!(session.blocks[4].text, "Read 1/1 file, 620 lines");
-        assert_eq!(session.blocks[4].label.as_deref(), Some("read_file"));
         assert_eq!(
-            session.blocks[4].call_id.as_deref(),
+            crate::agents::test_session(session.clone()).blocks[4].text,
+            "Read 1/1 file, 620 lines"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4]
+                .label
+                .as_deref(),
+            Some("read_file")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4]
+                .call_id
+                .as_deref(),
             Some("call_00_jcJ08iy1tD0Scp2bR5vn5257")
         );
     }
@@ -450,7 +476,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            parse_transcript(AgentProvider::CommandCode, &path)
+            crate::agents::test_parse(AgentProvider::CommandCode, &path)
                 .unwrap()
                 .title
                 .as_deref(),
@@ -469,7 +495,7 @@ mod tests {
         let path = write_transcript(dir.path(), "C:\\repo");
 
         assert_eq!(
-            parse_transcript(AgentProvider::CommandCode, &path)
+            crate::agents::test_parse(AgentProvider::CommandCode, &path)
                 .unwrap()
                 .title
                 .as_deref(),
@@ -491,7 +517,7 @@ mod tests {
 
         for path in [&foreign, &empty] {
             for error in [
-                parse_transcript(AgentProvider::CommandCode, path).unwrap_err(),
+                crate::agents::test_parse(AgentProvider::CommandCode, path).unwrap_err(),
                 parse_session_meta(path).unwrap_err(),
             ] {
                 assert!(format!("{error:#}").contains("missing session header"));
@@ -519,7 +545,7 @@ mod tests {
         .unwrap();
 
         for error in [
-            parse_transcript(AgentProvider::CommandCode, &path).unwrap_err(),
+            crate::agents::test_parse(AgentProvider::CommandCode, &path).unwrap_err(),
             parse_session_meta(&path).unwrap_err(),
         ] {
             assert!(format!("{error:#}").contains("missing session header"));
@@ -618,7 +644,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = write_transcript(dir.path(), "C:\\repo");
 
-        let session = parse_transcript(AgentProvider::CommandCode, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::CommandCode, &path).unwrap();
         let records = crate::record::WorkRecord::chat_turns(AgentProvider::CommandCode, &session);
         assert!(!records.is_empty());
         assert_eq!(records[0].work_ref.to_string(), "cmdc/7f3c1a2e/1");

@@ -39,7 +39,10 @@ pub(crate) fn list_transcripts(
     )
 }
 
-pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn decode_transcript(
+    _provider: AgentProvider,
+    path: &Path,
+) -> Result<crate::agents::AgentDraft> {
     let session_dir = resolve_session_dir(path)?;
     let mut session = parse_updates_session(&session_dir)?;
     // Prefer summary.json for stable id/cwd/title; keep path as the session directory.
@@ -170,7 +173,7 @@ fn resolve_session_dir(path: &Path) -> Result<PathBuf> {
 /// Fill id/cwd/title from summary.json and give timestamp-less blocks the
 /// session's last activity time so records sort by recency like other
 /// providers instead of sinking below timestamped records.
-fn apply_summary_meta(session: &mut AgentSession, session_dir: &Path) -> Result<()> {
+fn apply_summary_meta(session: &mut crate::agents::AgentDraft, session_dir: &Path) -> Result<()> {
     if let Some(meta) = read_summary(&session_dir.join(SUMMARY_FILE))? {
         if session.id.is_none() {
             session.id = meta.id;
@@ -181,10 +184,14 @@ fn apply_summary_meta(session: &mut AgentSession, session_dir: &Path) -> Result<
         if session.title.is_none() {
             session.title = meta.title;
         }
-        if session.blocks.iter().all(|block| block.timestamp.is_none()) {
+        let all_untimed = session
+            .events
+            .iter()
+            .all(|event| event_timestamp_of(event).is_none());
+        if all_untimed {
             let stamp = rfc3339_from_system_time(meta.modified);
-            for block in &mut session.blocks {
-                block.timestamp = Some(stamp.clone());
+            for event in &mut session.events {
+                set_event_timestamp(event, stamp.clone());
             }
         }
     }
@@ -198,7 +205,7 @@ fn apply_summary_meta(session: &mut AgentSession, session_dir: &Path) -> Result<
 /// call/result blocks in stream order. Stream events that carry no record
 /// content (`hook_execution`, `plan`, `retry_state`, compaction markers, …)
 /// are ignored.
-fn parse_updates_session(session_dir: &Path) -> Result<AgentSession> {
+fn parse_updates_session(session_dir: &Path) -> Result<crate::agents::AgentDraft> {
     let updates = session_dir.join(UPDATES_FILE);
     let text = fs::read_to_string(&updates)
         .with_context(|| format!("Failed to read Grok updates {}", updates.display()))?;
@@ -209,6 +216,40 @@ fn parse_updates_session(session_dir: &Path) -> Result<AgentSession> {
         decoder.apply(&value);
     }
     Ok(decoder.finish())
+}
+
+fn event_timestamp_of(event: &crate::agents::events::NormalizedEvent) -> Option<&Option<String>> {
+    use crate::agents::events::NormalizedEvent;
+    match event {
+        NormalizedEvent::UserText { timestamp, .. }
+        | NormalizedEvent::AssistantText { timestamp, .. }
+        | NormalizedEvent::Thinking { timestamp, .. }
+        | NormalizedEvent::Skill { timestamp, .. }
+        | NormalizedEvent::TextBlock { timestamp, .. }
+        | NormalizedEvent::ToolCall { timestamp, .. }
+        | NormalizedEvent::ToolResult { timestamp, .. }
+        | NormalizedEvent::TurnEnd { timestamp } => Some(timestamp),
+        NormalizedEvent::SessionMeta { .. } => None,
+    }
+}
+
+fn set_event_timestamp(event: &mut crate::agents::events::NormalizedEvent, stamp: String) {
+    use crate::agents::events::NormalizedEvent;
+    match event {
+        NormalizedEvent::UserText { timestamp, .. }
+        | NormalizedEvent::AssistantText { timestamp, .. }
+        | NormalizedEvent::Thinking { timestamp, .. }
+        | NormalizedEvent::Skill { timestamp, .. }
+        | NormalizedEvent::TextBlock { timestamp, .. }
+        | NormalizedEvent::ToolCall { timestamp, .. }
+        | NormalizedEvent::ToolResult { timestamp, .. }
+        | NormalizedEvent::TurnEnd { timestamp } => {
+            if timestamp.is_none() {
+                *timestamp = Some(stamp);
+            }
+        }
+        NormalizedEvent::SessionMeta { .. } => {}
+    }
 }
 
 fn parse_rfc3339(value: Option<&str>) -> Option<SystemTime> {
@@ -272,36 +313,105 @@ mod tests {
         .unwrap();
 
         let _guard = EnvGuard::set("GROK_HOME", home.path());
-        let session = parse_transcript(AgentProvider::Grok, &dir).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Grok, &dir).unwrap();
 
         assert_eq!(session.id.as_deref(), Some(session_id));
-        assert_eq!(session.blocks.len(), 8);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert_eq!(session.blocks[0].text, "fix it");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 8);
         assert_eq!(
-            session.blocks[0].timestamp.as_deref(),
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].text,
+            "fix it"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0]
+                .timestamp
+                .as_deref(),
             Some("1970-01-01T00:16:40+00:00")
         );
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::Thinking);
-        assert_eq!(session.blocks[1].text, "Plan: inspect a.rs");
-        assert_eq!(session.blocks[2].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[2].text, "Looking at the file");
-        assert_eq!(session.blocks[3].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[3].label.as_deref(), Some("read_file"));
-        assert!(session.blocks[3].text.contains("a.rs"));
-        assert_eq!(session.blocks[4].kind, AgentBlockKind::ToolOutput);
-        assert_eq!(session.blocks[4].label.as_deref(), Some("read_file"));
-        assert_eq!(session.blocks[4].text, "fn main() {}");
-        assert_eq!(session.blocks[5].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[5].label.as_deref(), Some("use_tool"));
-        assert!(session.blocks[5].text.contains("sivtr__sivtr_search"));
-        assert_eq!(session.blocks[6].kind, AgentBlockKind::ToolOutput);
-        assert_eq!(session.blocks[6].label.as_deref(), Some("use_tool"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::Thinking
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].text,
+            "Plan: inspect a.rs"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].kind,
+            AgentBlockKind::Assistant
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].text,
+            "Looking at the file"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3].kind,
+            AgentBlockKind::ToolCall
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3]
+                .label
+                .as_deref(),
+            Some("read_file")
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[3]
+            .text
+            .contains("a.rs"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4].kind,
+            AgentBlockKind::ToolOutput
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4]
+                .label
+                .as_deref(),
+            Some("read_file")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4].text,
+            "fn main() {}"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[5].kind,
+            AgentBlockKind::ToolCall
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[5]
+                .label
+                .as_deref(),
+            Some("use_tool")
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[5]
+            .text
+            .contains("sivtr__sivtr_search"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[6].kind,
+            AgentBlockKind::ToolOutput
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[6]
+                .label
+                .as_deref(),
+            Some("use_tool")
+        );
         // Unknown rawOutput shapes keep the whole event verbatim.
-        assert!(session.blocks[6].text.contains("summary_for_prompt"));
-        assert!(session.blocks[6].text.contains("count 3"));
-        assert_eq!(session.blocks[7].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[7].text, "done\nnow");
+        assert!(crate::agents::test_session(session.clone()).blocks[6]
+            .text
+            .contains("summary_for_prompt"));
+        assert!(crate::agents::test_session(session.clone()).blocks[6]
+            .text
+            .contains("count 3"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[7].kind,
+            AgentBlockKind::Assistant
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[7].text,
+            "done\nnow"
+        );
     }
 
     #[test]
@@ -320,19 +430,37 @@ mod tests {
         );
         let _guard = EnvGuard::set("GROK_HOME", home.path());
         let path = home.path().join("sessions").join("bucket").join(session_id);
-        let session = parse_transcript(AgentProvider::Grok, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Grok, &path).unwrap();
 
         // Read result: the `N→` gutter is stripped, the start line kept as
         // generic metadata for the display layer.
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::ToolOutput);
-        assert_eq!(session.blocks[1].text, "line one\nline two");
-        assert_eq!(session.blocks[1].start_line, Some(775));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::ToolOutput
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].text,
+            "line one\nline two"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].start_line,
+            Some(775)
+        );
 
         // Grep result: the `<workspace_result …>` envelope drops, matches stay.
-        assert_eq!(session.blocks[3].kind, AgentBlockKind::ToolOutput);
-        assert!(!session.blocks[3].text.contains("<workspace_result"));
-        assert!(session.blocks[3].text.contains("Found 1 matching lines"));
-        assert!(session.blocks[3].text.contains("7:fn main()"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3].kind,
+            AgentBlockKind::ToolOutput
+        );
+        assert!(!crate::agents::test_session(session.clone()).blocks[3]
+            .text
+            .contains("<workspace_result"));
+        assert!(crate::agents::test_session(session.clone()).blocks[3]
+            .text
+            .contains("Found 1 matching lines"));
+        assert!(crate::agents::test_session(session.clone()).blocks[3]
+            .text
+            .contains("7:fn main()"));
     }
 
     #[test]
@@ -361,8 +489,10 @@ mod tests {
         .unwrap();
 
         let _guard = EnvGuard::set("GROK_HOME", home.path());
-        let session = parse_transcript(AgentProvider::Grok, &dir).unwrap();
-        assert!(session.blocks.is_empty());
+        let session = crate::agents::test_parse(AgentProvider::Grok, &dir).unwrap();
+        assert!(crate::agents::test_session(session.clone())
+            .blocks
+            .is_empty());
     }
 
     #[test]

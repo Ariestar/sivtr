@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::{
     extract_content_text, filter_sessions_by_workspace, open_readonly_db, pretty_json_value,
-    push_block, system_time_from_millis, AgentBlockKind, AgentProvider, AgentSession, SessionInfo,
+    push_block, system_time_from_millis, AgentBlockKind, AgentDraft, AgentProvider, SessionInfo,
     SessionListing,
 };
 
@@ -77,7 +77,7 @@ pub(crate) fn list_transcripts(
     list_with_db(cwd, None)
 }
 
-pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
     parse_at(None, path)
 }
 
@@ -118,7 +118,7 @@ fn list_with_db(cwd: Option<&Path>, db: Option<&Path>) -> Result<SessionListing>
     Ok((filter_sessions_by_workspace(sessions, cwd), Vec::new()))
 }
 
-fn parse_at(db: Option<&Path>, path: &Path) -> Result<AgentSession> {
+fn parse_at(db: Option<&Path>, path: &Path) -> Result<AgentDraft> {
     let session_id = session_id_from_path(path).with_context(|| {
         format!(
             "OpenCode session path `{}` does not contain a session id",
@@ -128,7 +128,7 @@ fn parse_at(db: Option<&Path>, path: &Path) -> Result<AgentSession> {
     parse_session_in(db, &session_id)
 }
 
-fn parse_session_in(db: Option<&Path>, session_id: &str) -> Result<AgentSession> {
+fn parse_session_in(db: Option<&Path>, session_id: &str) -> Result<AgentDraft> {
     let db_path = db.map(Path::to_path_buf).unwrap_or_else(opencode_db_path);
     let conn = open_readonly_db(&db_path)?;
     let Some(table) = session_table(&conn)? else {
@@ -149,12 +149,12 @@ fn parse_session_in(db: Option<&Path>, session_id: &str) -> Result<AgentSession>
         .optional()?
         .with_context(|| format!("OpenCode session `{session_id}` was not found"))?;
 
-    let mut session = AgentSession {
+    let mut session = AgentDraft {
         path: opencode_session_path(&meta.0),
         id: Some(meta.0),
         cwd: Some(meta.1),
         title: Some(meta.2).filter(|title| !title.trim().is_empty()),
-        blocks: Vec::new(),
+        events: Vec::new(),
     };
 
     if table == "session" {
@@ -198,7 +198,7 @@ fn session_id_from_path(path: &Path) -> Option<String> {
 fn apply_v2_message_rows(
     conn: &Connection,
     session_id: &str,
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
 ) -> Result<()> {
     if !has_table(conn, "session_message")? {
         return Ok(());
@@ -251,11 +251,7 @@ fn message_text(message: &Value) -> String {
         .unwrap_or_default()
 }
 
-fn apply_message_rows(
-    conn: &Connection,
-    session_id: &str,
-    session: &mut AgentSession,
-) -> Result<()> {
+fn apply_message_rows(conn: &Connection, session_id: &str, session: &mut AgentDraft) -> Result<()> {
     let mut stmt = conn.prepare(
         "select id, time_created, data from message where session_id = ?1 order by time_created, id",
     )?;
@@ -296,7 +292,7 @@ fn parse_json(text: &str) -> Result<Value> {
     serde_json::from_str(text).with_context(|| format!("Failed to parse {PROVIDER_NAME} JSON data"))
 }
 
-fn apply_message(session: &mut AgentSession, message: &Value, timestamp_ms: i64, parts: &[Value]) {
+fn apply_message(session: &mut AgentDraft, message: &Value, timestamp_ms: i64, parts: &[Value]) {
     let timestamp = Some(timestamp_ms.to_string());
     let Some(kind) = message_kind(message) else {
         return;
@@ -316,7 +312,7 @@ fn message_kind(message: &Value) -> Option<AgentBlockKind> {
 }
 
 fn apply_part(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     message_kind: AgentBlockKind,
     timestamp: Option<String>,
     part: &Value,
@@ -363,7 +359,7 @@ fn normalize_opencode_tool(tool: &str) -> String {
     }
 }
 
-fn push_tool_part(session: &mut AgentSession, timestamp: Option<String>, part: &Value) {
+fn push_tool_part(session: &mut AgentDraft, timestamp: Option<String>, part: &Value) {
     let state = part.get("state").unwrap_or(part);
     let label = part
         .get("tool")
@@ -561,15 +557,25 @@ mod tests {
             .expect("opencode mcp session exists");
         let session = parse_at(Some(&path), &session_path).expect("parse opencode mcp session");
 
-        assert_eq!(session.blocks.len(), 2);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::ToolCall);
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 2);
         assert_eq!(
-            session.blocks[0].label.as_deref(),
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::ToolCall
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0]
+                .label
+                .as_deref(),
             Some("mcp__sivtr__sivtr_search")
         );
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::ToolOutput);
         assert_eq!(
-            session.blocks[1].label.as_deref(),
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::ToolOutput
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1]
+                .label
+                .as_deref(),
             Some("mcp__sivtr__sivtr_search")
         );
     }
@@ -584,18 +590,52 @@ mod tests {
         assert_eq!(session.id.as_deref(), Some("open-session"));
         assert_eq!(session.cwd.as_deref(), Some("D:\\sivtr"));
         assert_eq!(session.title.as_deref(), Some("Greeting"));
-        assert_eq!(session.blocks.len(), 5);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert_eq!(session.blocks[0].text, "hello");
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::Thinking);
-        assert_eq!(session.blocks[1].text, "hidden");
-        assert_eq!(session.blocks[2].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[2].label.as_deref(), Some("bash"));
-        assert!(session.blocks[2].text.contains("echo hi"));
-        assert_eq!(session.blocks[3].kind, AgentBlockKind::ToolOutput);
-        assert_eq!(session.blocks[3].text, "hi");
-        assert_eq!(session.blocks[4].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[4].text, "done");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 5);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].text,
+            "hello"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::Thinking
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].text,
+            "hidden"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].kind,
+            AgentBlockKind::ToolCall
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2]
+                .label
+                .as_deref(),
+            Some("bash")
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[2]
+            .text
+            .contains("echo hi"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3].kind,
+            AgentBlockKind::ToolOutput
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3].text,
+            "hi"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4].kind,
+            AgentBlockKind::Assistant
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4].text,
+            "done"
+        );
     }
 
     #[test]
@@ -663,8 +703,14 @@ mod tests {
             &PathBuf::from("opencode-session-v2-session.json"),
         )
         .unwrap();
-        assert_eq!(session.blocks.len(), 2);
-        assert_eq!(session.blocks[0].text, "hello v2");
-        assert_eq!(session.blocks[1].text, "answer v2");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 2);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].text,
+            "hello v2"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].text,
+            "answer v2"
+        );
     }
 }

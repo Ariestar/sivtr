@@ -5,7 +5,7 @@
 //! `AgentSession` blocks, so chunk merging and tool ordering are identical for
 //! every provider.
 
-use crate::agents::AgentBlock;
+use crate::agents::AgentBlockKind;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum NormalizedEvent {
@@ -27,6 +27,20 @@ pub enum NormalizedEvent {
         text: String,
         timestamp: Option<String>,
     },
+    /// A complete block from a decoder that already segmented its transcript.
+    /// The assembler preserves this boundary instead of merging it with a
+    /// neighboring chunk.
+    TextBlock {
+        kind: AgentBlockKind,
+        text: String,
+        label: Option<String>,
+        timestamp: Option<String>,
+    },
+    Skill {
+        text: String,
+        label: Option<String>,
+        timestamp: Option<String>,
+    },
     ToolCall {
         id: Option<String>,
         label: Option<String>,
@@ -43,7 +57,4 @@ pub enum NormalizedEvent {
     TurnEnd {
         timestamp: Option<String>,
     },
-    /// Lossless escape hatch for formats whose parser already produced a
-    /// richer block than the semantic events above.
-    Block(AgentBlock),
 }

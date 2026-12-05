@@ -1,9 +1,9 @@
 //! Declared transcript formats for the providers without a dedicated module.
 //!
-//! Every provider here names one current on-disk FormatKind in [`FormatKind`] and one
-//! root list in [`profile_for`]. A provider whose format this build cannot
-//! declare is `None`: it stays registered for launching agents, but it has no
-//! native source, so nothing guesses its way into the archive.
+//! Every provider here names one decoder function in [`profile_for`] and one
+//! root list. A provider whose format this build cannot declare is `None`: it
+//! stays registered for launching agents, but it has no native source, so
+//! nothing guesses its way into the archive.
 
 use std::collections::HashSet;
 use std::fs;
@@ -17,34 +17,9 @@ use sha2::{Digest, Sha256};
 
 use super::{
     extract_content_text, filter_sessions_by_workspace, open_readonly_db, pretty_json_value,
-    push_block, push_tool_block, AgentBlockKind, AgentProvider, AgentSession, SessionInfo,
+    push_block, push_tool_block, AgentBlockKind, AgentDraft, AgentProvider, SessionInfo,
     SessionListing,
 };
-
-/// The transcript FormatKind a provider stores today.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FormatKind {
-    /// One markdown history file holding several `# aider chat started at` runs.
-    AiderMarkdown,
-    /// `wire.jsonl` events: `turn.prompt` / `content.part` / `tool.call` / `tool.result`.
-    KimiWire,
-    /// `<id>/base_state.json` plus ordered `events/*.json` event files.
-    OpenHandsEvents,
-    /// `<id>/history_item.json` plus `ui_messages.json` ask/say items.
-    RooCodeHistory,
-    /// `*.ndjson` events: `session.input` / `assistant_message.end` / `tool_call.*`.
-    PoolsideEvents,
-    /// `*.jsonl` events with `kind: Prompt | AssistantMessage | ToolResults`.
-    KiroEvents,
-    /// `*.json` session documents with `requests[].message` / `requests[].response`.
-    VSCodeSession,
-    /// Codex-compatible rollout JSONL.
-    CodexRollout,
-    /// `threads.db` rows holding one JSON (optionally zstd) conversation document.
-    ZedThreads,
-    /// VS Code `state.vscdb` `ItemTable` rows keyed by chat/session.
-    WindsurfState,
-}
 
 /// How a provider's sessions are discovered under one root. Directories and
 /// multi-run files are the exception; everything else is one file per session.
@@ -64,7 +39,8 @@ pub struct GenericProfile {
     /// Override root variable, read before `default_roots`.
     pub env: Option<&'static str>,
     pub default_roots: &'static [&'static str],
-    pub FormatKind: FormatKind,
+    pub decode: crate::agents::registry::DecodeFn,
+    pub list: Option<crate::agents::registry::ListSessionsFn>,
     pub discovery: Discovery,
     /// Which file names under a root are session leaves. Unused for
     /// directory discovery.
@@ -147,7 +123,8 @@ const GENERIC_SOURCES: &[GenericProfile] = &[
         provider: AgentProvider::Aider,
         env: Some("AIDER_DIR"),
         default_roots: &[],
-        FormatKind: FormatKind::AiderMarkdown,
+        decode: parse_aider,
+        list: None,
         discovery: Discovery::Runs,
         leaf: Some(Leaf::Named(".aider.chat.history.md")),
     },
@@ -155,7 +132,8 @@ const GENERIC_SOURCES: &[GenericProfile] = &[
         provider: AgentProvider::Kimi,
         env: Some("KIMI_DIR"),
         default_roots: &[".kimi/sessions", ".kimi-code/sessions"],
-        FormatKind: FormatKind::KimiWire,
+        decode: parse_kimi,
+        list: None,
         discovery: Discovery::File,
         leaf: Some(Leaf::WireLog),
     },
@@ -168,7 +146,8 @@ const GENERIC_SOURCES: &[GenericProfile] = &[
             ".local/share/kimi-desktop/daimon-share/daimon/runtime/kimi-code/home/sessions",
             "AppData/Roaming/kimi-desktop/daimon-share/daimon/runtime/kimi-code/home/sessions",
         ],
-        FormatKind: FormatKind::KimiWire,
+        decode: parse_kimi,
+        list: None,
         discovery: Discovery::File,
         leaf: Some(Leaf::WireLog),
     },
@@ -176,7 +155,8 @@ const GENERIC_SOURCES: &[GenericProfile] = &[
         provider: AgentProvider::Kiro,
         env: Some("KIRO_SESSIONS_DIR"),
         default_roots: &[".kiro/sessions", ".local/share/kiro-cli"],
-        FormatKind: FormatKind::KiroEvents,
+        decode: parse_kiro,
+        list: None,
         discovery: Discovery::File,
         leaf: Some(Leaf::Jsonl),
     },
@@ -184,7 +164,8 @@ const GENERIC_SOURCES: &[GenericProfile] = &[
         provider: AgentProvider::OpenHands,
         env: Some("OPENHANDS_CONVERSATIONS_DIR"),
         default_roots: &[".openhands/conversations"],
-        FormatKind: FormatKind::OpenHandsEvents,
+        decode: parse_openhands,
+        list: None,
         discovery: Discovery::Directory,
         leaf: None,
     },
@@ -196,7 +177,8 @@ const GENERIC_SOURCES: &[GenericProfile] = &[
             ".local/state/poolside",
             "AppData/Roaming/poolside",
         ],
-        FormatKind: FormatKind::PoolsideEvents,
+        decode: parse_poolside,
+        list: None,
         discovery: Discovery::File,
         leaf: Some(Leaf::Ndjson),
     },
@@ -208,7 +190,8 @@ const GENERIC_SOURCES: &[GenericProfile] = &[
             ".config/Code/User/globalStorage/rooveterinaryinc.roo-cline",
             "AppData/Roaming/Code/User/globalStorage/rooveterinaryinc.roo-cline",
         ],
-        FormatKind: FormatKind::RooCodeHistory,
+        decode: parse_roocode,
+        list: None,
         discovery: Discovery::Directory,
         leaf: None,
     },
@@ -221,7 +204,8 @@ const GENERIC_SOURCES: &[GenericProfile] = &[
             "Library/Application Support/Trae/User",
             ".config/Trae/User",
         ],
-        FormatKind: FormatKind::VSCodeSession,
+        decode: parse_vscode_session,
+        list: None,
         discovery: Discovery::File,
         leaf: Some(Leaf::ChatStorage),
     },
@@ -229,7 +213,8 @@ const GENERIC_SOURCES: &[GenericProfile] = &[
         provider: AgentProvider::TraeX,
         env: Some("TRAEX_SESSIONS_DIR"),
         default_roots: &[".trae/cli/sessions", ".trae/cli/archived_sessions"],
-        FormatKind: FormatKind::CodexRollout,
+        decode: parse_codex_rollout,
+        list: None,
         discovery: Discovery::File,
         leaf: Some(Leaf::Jsonl),
     },
@@ -242,7 +227,8 @@ const GENERIC_SOURCES: &[GenericProfile] = &[
             "Library/Application Support/Code/User",
             ".config/Code/User",
         ],
-        FormatKind: FormatKind::VSCodeSession,
+        decode: parse_vscode_session,
+        list: None,
         discovery: Discovery::File,
         leaf: Some(Leaf::ChatStorage),
     },
@@ -254,7 +240,8 @@ const GENERIC_SOURCES: &[GenericProfile] = &[
             "Library/Application Support/Windsurf/User",
             ".config/Windsurf/User",
         ],
-        FormatKind: FormatKind::WindsurfState,
+        decode: parse_windsurf,
+        list: Some(list_windsurf_sessions),
         discovery: Discovery::File,
         leaf: Some(Leaf::Named("state.vscdb")),
     },
@@ -268,7 +255,8 @@ const GENERIC_SOURCES: &[GenericProfile] = &[
             "AppData/Local/Zed",
             "AppData/Roaming/Zed",
         ],
-        FormatKind: FormatKind::ZedThreads,
+        decode: parse_zed,
+        list: Some(list_zed_sessions),
         discovery: Discovery::File,
         leaf: Some(Leaf::Named("threads.db")),
     },
@@ -358,22 +346,13 @@ pub(crate) fn list_provider(provider: AgentProvider, cwd: Option<&Path>) -> Resu
     Ok((filter_sessions_by_workspace(sessions, cwd), failures))
 }
 
-pub(crate) fn parse_provider(provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn parse_provider(provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
     let profile = GenericProvider::new(provider).profile()?;
-    match profile.FormatKind {
-        FormatKind::AiderMarkdown => parse_aider(path),
-        FormatKind::KimiWire => parse_kimi(path),
-        FormatKind::OpenHandsEvents => parse_openhands(path),
-        FormatKind::RooCodeHistory => parse_roocode(path),
-        FormatKind::PoolsideEvents => parse_poolside(path),
-        FormatKind::KiroEvents => parse_kiro(path),
-        FormatKind::VSCodeSession => parse_vscode_session(path),
-        FormatKind::CodexRollout => {
-            crate::agents::codex::parse_transcript(AgentProvider::Codex, path)
-        }
-        FormatKind::ZedThreads => parse_zed(path),
-        FormatKind::WindsurfState => parse_windsurf(path),
-    }
+    (profile.decode)(path)
+}
+
+fn parse_codex_rollout(path: &Path) -> Result<AgentDraft> {
+    crate::agents::codex::decode_transcript(AgentProvider::Codex, path)
 }
 
 impl GenericProvider {
@@ -389,20 +368,20 @@ impl GenericProvider {
                 let session = parse_provider(self.provider, path)?;
                 sessions.push(session_info(path, session, true)?);
             }
-            Discovery::File => match profile.FormatKind {
-                FormatKind::ZedThreads => sessions.extend(list_zed_sessions(path)?),
-                FormatKind::WindsurfState => sessions.extend(list_windsurf_sessions(path)?),
-                _ => {
+            Discovery::File => {
+                if let Some(list) = profile.list {
+                    sessions.extend(list(path)?);
+                } else {
                     let session = parse_provider(self.provider, path)?;
                     sessions.push(session_info(path, session, false)?);
                 }
-            },
+            }
         }
         Ok(())
     }
 }
 
-fn session_info(path: &Path, session: AgentSession, directory: bool) -> Result<SessionInfo> {
+fn session_info(path: &Path, session: AgentDraft, directory: bool) -> Result<SessionInfo> {
     let modified = fs::metadata(path)
         .with_context(|| format!("failed to stat {}", path.display()))?
         .modified()
@@ -467,7 +446,7 @@ fn collect_candidates(
     Ok(())
 }
 
-fn parse_aider(path: &Path) -> Result<AgentSession> {
+fn parse_aider(path: &Path) -> Result<AgentDraft> {
     let (physical, selected) = split_aider_virtual_path(path);
     let text = fs::read_to_string(&physical)
         .with_context(|| format!("failed to read Aider history {}", physical.display()))?;
@@ -545,12 +524,12 @@ fn list_aider_sessions(path: &Path) -> Result<Vec<SessionInfo>> {
     Ok(sessions)
 }
 
-fn parse_aider_run_body(session: &mut AgentSession, header: &str, body: &str) {
+fn parse_aider_run_body(session: &mut AgentDraft, header: &str, body: &str) {
     let mut current: Option<AgentBlockKind> = None;
     let mut content = String::new();
     let timestamp = aider_timestamp(header);
     let flush =
-        |session: &mut AgentSession, current: &mut Option<AgentBlockKind>, content: &mut String| {
+        |session: &mut AgentDraft, current: &mut Option<AgentBlockKind>, content: &mut String| {
             if let Some(kind) = *current {
                 push_block(session, kind, timestamp.clone(), None, content.as_str());
             }
@@ -606,7 +585,7 @@ fn aider_timestamp(value: &str) -> Option<String> {
 }
 
 /// `wire.jsonl`: one turn event per line, each carrying its own channel.
-fn parse_kimi(path: &Path) -> Result<AgentSession> {
+fn parse_kimi(path: &Path) -> Result<AgentDraft> {
     let mut session = empty_session(path);
     session.id = Some(kimi_id(path));
     for value in read_json_values(path)? {
@@ -654,7 +633,7 @@ fn parse_kimi(path: &Path) -> Result<AgentSession> {
     Ok(session)
 }
 
-fn apply_kimi_event(session: &mut AgentSession, event: &Value) {
+fn apply_kimi_event(session: &mut AgentDraft, event: &Value) {
     let timestamp = json_timestamp(event);
     match event
         .get("type")
@@ -707,7 +686,7 @@ fn kimi_id(path: &Path) -> String {
 }
 
 /// `<conversation>/base_state.json` plus ordered `events/*.json`.
-fn parse_openhands(path: &Path) -> Result<AgentSession> {
+fn parse_openhands(path: &Path) -> Result<AgentDraft> {
     let mut session = empty_session(path);
     let base = path.join("base_state.json");
     let value: Value = serde_json::from_str(
@@ -742,7 +721,7 @@ fn parse_openhands(path: &Path) -> Result<AgentSession> {
     Ok(session)
 }
 
-fn apply_openhands_event(session: &mut AgentSession, value: &Value) {
+fn apply_openhands_event(session: &mut AgentDraft, value: &Value) {
     let timestamp = json_timestamp(value);
     match value
         .get("kind")
@@ -783,7 +762,7 @@ fn apply_openhands_event(session: &mut AgentSession, value: &Value) {
 }
 
 /// `<task>/history_item.json` metadata plus `ui_messages.json` ask/say items.
-fn parse_roocode(path: &Path) -> Result<AgentSession> {
+fn parse_roocode(path: &Path) -> Result<AgentDraft> {
     let mut session = empty_session(path);
     let history = path.join("history_item.json");
     let metadata: Value = serde_json::from_str(
@@ -852,7 +831,7 @@ fn parse_roocode(path: &Path) -> Result<AgentSession> {
 
 /// `*.ndjson` events: `session.input`, `assistant_message.end`, `thought.end`,
 /// `tool_call.parsed`, `tool_call.result`.
-fn parse_poolside(path: &Path) -> Result<AgentSession> {
+fn parse_poolside(path: &Path) -> Result<AgentDraft> {
     let mut session = empty_session(path);
     for value in read_json_values(path)? {
         update_identity(&mut session, &value);
@@ -904,7 +883,7 @@ fn parse_poolside(path: &Path) -> Result<AgentSession> {
 }
 
 /// `*.jsonl` events with `kind: Prompt | AssistantMessage | ToolResults`.
-fn parse_kiro(path: &Path) -> Result<AgentSession> {
+fn parse_kiro(path: &Path) -> Result<AgentDraft> {
     let mut session = empty_session(path);
     for value in read_json_values(path)? {
         update_identity(&mut session, &value);
@@ -928,7 +907,7 @@ fn parse_kiro(path: &Path) -> Result<AgentSession> {
 }
 
 /// `*.json` session documents with `requests[].message` / `requests[].response`.
-fn parse_vscode_session(path: &Path) -> Result<AgentSession> {
+fn parse_vscode_session(path: &Path) -> Result<AgentDraft> {
     let mut session = empty_session(path);
     for value in read_json_values(path)? {
         update_identity(&mut session, &value);
@@ -954,7 +933,7 @@ fn parse_vscode_session(path: &Path) -> Result<AgentSession> {
     Ok(session)
 }
 
-fn push_vscode_response(session: &mut AgentSession, timestamp: Option<String>, response: &Value) {
+fn push_vscode_response(session: &mut AgentDraft, timestamp: Option<String>, response: &Value) {
     let Some(items) = response.as_array() else {
         push_text(
             session,
@@ -1022,7 +1001,7 @@ fn list_zed_sessions(path: &Path) -> Result<Vec<SessionInfo>> {
     Ok(sessions)
 }
 
-fn parse_zed(path: &Path) -> Result<AgentSession> {
+fn parse_zed(path: &Path) -> Result<AgentDraft> {
     let (physical, only_session) = split_sqlite_virtual_path(path);
     let conn = open_readonly_db(&physical)?;
     let mut session = empty_session(path);
@@ -1051,7 +1030,7 @@ fn parse_zed(path: &Path) -> Result<AgentSession> {
 }
 
 /// Consecutive `{"User": …}` / `{"Agent": …}` entries in a thread document.
-fn apply_thread_document(session: &mut AgentSession, value: &Value) {
+fn apply_thread_document(session: &mut AgentDraft, value: &Value) {
     let Some(messages) = value.get("messages").and_then(Value::as_array) else {
         return;
     };
@@ -1114,7 +1093,7 @@ fn list_windsurf_sessions(path: &Path) -> Result<Vec<SessionInfo>> {
     Ok(sessions)
 }
 
-fn parse_windsurf(path: &Path) -> Result<AgentSession> {
+fn parse_windsurf(path: &Path) -> Result<AgentDraft> {
     let (physical, only_session) = split_sqlite_virtual_path(path);
     let conn = open_readonly_db(&physical)?;
     let mut session = empty_session(path);
@@ -1220,17 +1199,17 @@ fn read_json_values(path: &Path) -> Result<Vec<Value>> {
     Ok(values)
 }
 
-fn empty_session(path: &Path) -> AgentSession {
-    AgentSession {
+fn empty_session(path: &Path) -> AgentDraft {
+    AgentDraft {
         path: path.to_path_buf(),
         id: None,
         cwd: None,
         title: None,
-        blocks: Vec::new(),
+        events: Vec::new(),
     }
 }
 
-fn finish_session(session: &mut AgentSession) {
+fn finish_session(session: &mut AgentDraft) {
     if session.id.is_none() {
         session.id = session
             .path
@@ -1243,19 +1222,23 @@ fn finish_session(session: &mut AgentSession) {
     }
 }
 
-fn title_from_blocks(session: &AgentSession) -> Option<String> {
-    let first_user = session
-        .blocks
-        .iter()
-        .find(|block| block.kind == AgentBlockKind::User)
-        .map(|block| block.text.as_str());
+fn title_from_blocks(session: &AgentDraft) -> Option<String> {
+    let first_user = session.events.iter().find_map(|event| match event {
+        crate::agents::events::NormalizedEvent::UserText { text, .. } => Some(text.as_str()),
+        crate::agents::events::NormalizedEvent::TextBlock { kind, text, .. }
+            if *kind == AgentBlockKind::User =>
+        {
+            Some(text.as_str())
+        }
+        _ => None,
+    });
     let mut meta = crate::agents::AgentSessionMeta::default();
     meta.fallback_title(first_user);
     meta.title
 }
 
 /// Session identity, cwd, and title from the fields these formats declare.
-fn update_identity(session: &mut AgentSession, value: &Value) {
+fn update_identity(session: &mut AgentDraft, value: &Value) {
     if session.id.is_none() {
         session.id = value
             .get("sessionId")
@@ -1283,7 +1266,7 @@ fn update_identity(session: &mut AgentSession, value: &Value) {
 }
 
 fn push_text(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     kind: AgentBlockKind,
     timestamp: Option<String>,
     content: Option<&Value>,
@@ -1301,7 +1284,7 @@ fn push_text(
 }
 
 fn push_declared_tool(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     kind: AgentBlockKind,
     timestamp: Option<String>,
     tool: Option<&Value>,
@@ -1428,10 +1411,19 @@ mod tests {
         )
         .unwrap();
         let session = parse_aider(path.path()).unwrap();
-        assert_eq!(session.blocks.len(), 3);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[2].kind, AgentBlockKind::ToolOutput);
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 3);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::Assistant
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].kind,
+            AgentBlockKind::ToolOutput
+        );
     }
 
     #[test]
@@ -1464,7 +1456,11 @@ mod tests {
         )
         .unwrap();
         let session = parse_kimi(path.path()).unwrap();
-        let kinds: Vec<_> = session.blocks.iter().map(|block| block.kind).collect();
+        let kinds: Vec<_> = crate::agents::test_session(session.clone())
+            .blocks
+            .iter()
+            .map(|block| block.kind)
+            .collect();
         assert_eq!(
             kinds,
             [
@@ -1474,15 +1470,20 @@ mod tests {
                 AgentBlockKind::ToolOutput
             ]
         );
-        assert_eq!(session.blocks[2].label.as_deref(), Some("shell"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2]
+                .label
+                .as_deref(),
+            Some("shell")
+        );
     }
 
     #[test]
     fn declared_formats_cover_the_kept_catalog() {
         assert!(profile_for(AgentProvider::Zed).is_some());
         assert_eq!(
-            profile_for(AgentProvider::TraeX).map(|profile| profile.FormatKind),
-            Some(FormatKind::CodexRollout)
+            profile_for(AgentProvider::TraeX).map(|profile| profile.decode as usize),
+            Some(parse_codex_rollout as usize)
         );
         // Undeclared formats stay registered but never sync.
         assert!(!is_supported(AgentProvider::Amp));
@@ -1530,7 +1531,7 @@ mod tests {
         for session in sessions {
             let parsed = parse_zed(&session.path).unwrap();
             assert_eq!(parsed.id, session.id);
-            assert_eq!(parsed.blocks.len(), 2);
+            assert_eq!(crate::agents::test_session(parsed.clone()).blocks.len(), 2);
         }
     }
 
@@ -1594,7 +1595,10 @@ mod tests {
         let parsed = parse_provider(AgentProvider::OpenHands, &conversation)
             .expect("parse OpenHands conversation");
         assert_eq!(parsed.id.as_deref(), Some("conv-1"));
-        assert_eq!(parsed.blocks.len(), 1);
-        assert_eq!(parsed.blocks[0].kind, AgentBlockKind::User);
+        assert_eq!(crate::agents::test_session(parsed.clone()).blocks.len(), 1);
+        assert_eq!(
+            crate::agents::test_session(parsed.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
     }
 }

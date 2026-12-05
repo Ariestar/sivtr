@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::{
     extract_content_text, filter_sessions_by_workspace, open_readonly_db, pretty_json_value,
-    push_block, push_tool_block, system_time_from_unix_secs, AgentBlockKind, AgentProvider,
-    AgentSession, SessionInfo, SessionListing,
+    push_block, push_tool_block, system_time_from_unix_secs, AgentBlockKind, AgentDraft,
+    AgentProvider, SessionInfo, SessionListing,
 };
 
 const SESSION_PATH_PREFIX: &str = "goose-session-";
@@ -100,7 +100,7 @@ pub(crate) fn list_transcripts(
     Ok((filter_sessions_by_workspace(sessions, cwd), Vec::new()))
 }
 
-pub(crate) fn parse_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
     let session_id = session_id_from_path(path).with_context(|| {
         format!(
             "Goose session path `{}` does not contain a session id",
@@ -160,7 +160,7 @@ fn session_id_from_path(path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-fn parse_session_by_id(session_id: &str) -> Result<AgentSession> {
+fn parse_session_by_id(session_id: &str) -> Result<AgentDraft> {
     let db_path = goose_db_path();
     if !db_path.exists() {
         anyhow::bail!("Goose database {} does not exist", db_path.display());
@@ -182,23 +182,19 @@ fn parse_session_by_id(session_id: &str) -> Result<AgentSession> {
         .optional()?
         .with_context(|| format!("Goose session `{session_id}` was not found"))?;
 
-    let mut session = AgentSession {
+    let mut session = AgentDraft {
         path: goose_session_path(&meta.0),
         id: Some(meta.0),
         cwd: Some(meta.1).filter(|value| !value.trim().is_empty()),
         title: Some(meta.2).filter(|name| !name.trim().is_empty()),
-        blocks: Vec::new(),
+        events: Vec::new(),
     };
 
     apply_message_rows(&conn, session_id, &mut session)?;
     Ok(session)
 }
 
-fn apply_message_rows(
-    conn: &Connection,
-    session_id: &str,
-    session: &mut AgentSession,
-) -> Result<()> {
+fn apply_message_rows(conn: &Connection, session_id: &str, session: &mut AgentDraft) -> Result<()> {
     let mut stmt = conn.prepare(
         "select role, content_json, created_timestamp from messages \
          where session_id = ?1 order by created_timestamp, id",
@@ -228,12 +224,7 @@ fn apply_message_rows(
     Ok(())
 }
 
-fn apply_content(
-    session: &mut AgentSession,
-    role: &str,
-    timestamp: Option<String>,
-    content: &Value,
-) {
+fn apply_content(session: &mut AgentDraft, role: &str, timestamp: Option<String>, content: &Value) {
     let dialogue_kind = match role {
         "user" => AgentBlockKind::User,
         "assistant" => AgentBlockKind::Assistant,
@@ -388,27 +379,77 @@ mod tests {
         let _guard = crate::test_env_lock();
         std::env::set_var("GOOSE_PATH_ROOT", dir.path());
         let path = goose_session_path("s1");
-        let session = parse_transcript(AgentProvider::Goose, &path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Goose, &path).unwrap();
 
         assert_eq!(session.id.as_deref(), Some("s1"));
         assert_eq!(session.cwd.as_deref(), Some("D:\\repo"));
         assert_eq!(session.title.as_deref(), Some("goose session"));
-        assert_eq!(session.blocks.len(), 6);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert_eq!(session.blocks[0].text, "hello");
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::Thinking);
-        assert_eq!(session.blocks[1].text, "hidden");
-        assert_eq!(session.blocks[2].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[2].text, "hi");
-        assert_eq!(session.blocks[3].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[3].label.as_deref(), Some("bash"));
-        assert_eq!(session.blocks[3].call_id.as_deref(), Some("t1"));
-        assert!(session.blocks[3].text.contains("ls"));
-        assert_eq!(session.blocks[4].kind, AgentBlockKind::ToolOutput);
-        assert_eq!(session.blocks[4].call_id.as_deref(), Some("t1"));
-        assert_eq!(session.blocks[4].text, "file.txt");
-        assert_eq!(session.blocks[5].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[5].text, "done");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 6);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].text,
+            "hello"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::Thinking
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].text,
+            "hidden"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].kind,
+            AgentBlockKind::Assistant
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].text,
+            "hi"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3].kind,
+            AgentBlockKind::ToolCall
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3]
+                .label
+                .as_deref(),
+            Some("bash")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3]
+                .call_id
+                .as_deref(),
+            Some("t1")
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[3]
+            .text
+            .contains("ls"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4].kind,
+            AgentBlockKind::ToolOutput
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4]
+                .call_id
+                .as_deref(),
+            Some("t1")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4].text,
+            "file.txt"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[5].kind,
+            AgentBlockKind::Assistant
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[5].text,
+            "done"
+        );
     }
 
     #[test]
