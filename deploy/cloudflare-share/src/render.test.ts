@@ -61,6 +61,10 @@ describe("public share renderer", () => {
       ],
     };
     const html = renderShare([outOfOrder], null);
+    expect(html).toContain("Second turn");
+    expect(html).toContain("Tenth turn");
+    expect(html).toContain("#2");
+    expect(html).toContain("#10");
     expect(html.indexOf("Second turn")).toBeLessThan(html.indexOf("Tenth turn"));
     expect(html.indexOf("#2")).toBeLessThan(html.indexOf("#10"));
   });

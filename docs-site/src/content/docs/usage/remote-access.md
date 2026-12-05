@@ -61,7 +61,7 @@ Revocation deletes the capability object from the remote. Unknown, revoked, and 
 
 ## Web UI
 
-The **Shares** page lists outgoing and incoming capabilities and lets you revoke them. The web session **Create** action defaults to a hosted web link; choose **Device capability** there to use the `--to` flow. Hosted links can also be created with the TUI `s` shortcut or `sivtr share create`. Scope, expiry, and revocation are the same in every surface.
+The **Shares** page lists outgoing and incoming capabilities and lets you revoke them. The web session **Create** action defaults to a hosted web link; choose **Device capability** there to use the `--to` flow. Hosted links can also be created with the TUI `s` shortcut or `sivtr share create`. The TUI shortcut fixes a seven-day expiry; `sivtr share create` accepts `--expires` or creates a link without an expiry. The web Shares page disables **Revoke** for expired records, while `sivtr share revoke` can still delete an expired hosted link.
 
 ## Safety defaults
 

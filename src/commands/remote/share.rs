@@ -95,16 +95,25 @@ pub(crate) fn ensure_share(
         .with_context(|| format!("{} is not inside a git workspace", path.display()))?;
     let name = share_name.unwrap_or_else(|| default_share_name(&paths.root));
     let share = match find_share_for_workspace(&paths.key) {
-        Ok(existing) if existing.enabled => existing,
         Ok(existing) => {
-            // Re-enable a disabled share: a contributed workspace must be
-            // queryable, or members' `authorize` would deny every read.
-            match ipc::call(LocalRequest::ShareSetEnabled {
-                share: existing.id,
-                enabled: true,
-            })? {
-                LocalResponse::Share(share) => share,
-                response => bail!("Unexpected daemon response: {response:?}"),
+            anyhow::ensure!(
+                existing.redact == redact,
+                "workspace is already shared as `{}` with redaction {}; remove the share before changing redaction",
+                existing.name,
+                if existing.redact { "enabled" } else { "disabled" }
+            );
+            if existing.enabled {
+                existing
+            } else {
+                // Re-enable a disabled share: a contributed workspace must be
+                // queryable, or members' `authorize` would deny every read.
+                match ipc::call(LocalRequest::ShareSetEnabled {
+                    share: existing.id,
+                    enabled: true,
+                })? {
+                    LocalResponse::Share(share) => share,
+                    response => bail!("Unexpected daemon response: {response:?}"),
+                }
             }
         }
         Err(_) => match ipc::call(LocalRequest::ShareAdd {
@@ -117,12 +126,6 @@ pub(crate) fn ensure_share(
             response => bail!("Unexpected daemon response: {response:?}"),
         },
     };
-    anyhow::ensure!(
-        share.redact == redact,
-        "workspace is already shared as `{}` with redaction {}; remove the share before changing redaction",
-        share.name,
-        if share.redact { "enabled" } else { "disabled" }
-    );
     Ok((share, paths.root))
 }
 

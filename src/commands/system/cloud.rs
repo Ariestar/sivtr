@@ -562,19 +562,50 @@ fn expiry_datetime(value: &str) -> Result<chrono::DateTime<chrono::Utc>> {
 
 fn revoke_hosted_share(id: &str) -> Result<()> {
     let store = sivtr_core::share_registry::ShareStore::open();
-    let record = store
-        .get(id)?
-        .with_context(|| format!("hosted share {id} is not recorded; cannot revoke"))?;
-    let service = record
-        .service
-        .clone()
-        .unwrap_or_else(sivtr_core::share_service::service_url);
-    let token = record
-        .revoke_token
-        .as_deref()
-        .context("hosted share has no revoke token")?;
-    sivtr_core::share_service::revoke_hosted(&service, id, token)?;
-    store.remove(id)?;
+    let mut revoked = false;
+    // A failed registry write during creation leaves a recovery file instead.
+    // Read those first so a corrupt registry cannot block recovery.
+    for (path, record) in store.recovery_records()? {
+        if record.id != id {
+            continue;
+        }
+        let service = record
+            .service
+            .clone()
+            .unwrap_or_else(sivtr_core::share_service::service_url);
+        let token = record
+            .revoke_token
+            .as_deref()
+            .context("recovered hosted share has no revoke token")?;
+        sivtr_core::share_service::revoke_hosted(&service, id, token)?;
+        store.remove_recovery(&path)?;
+        revoked = true;
+    }
+    match store.get(id) {
+        Ok(Some(record)) => {
+            let service = record
+                .service
+                .clone()
+                .unwrap_or_else(sivtr_core::share_service::service_url);
+            let token = record
+                .revoke_token
+                .as_deref()
+                .context("hosted share has no revoke token")?;
+            sivtr_core::share_service::revoke_hosted(&service, id, token)?;
+            store.remove(id)?;
+            revoked = true;
+        }
+        Ok(None) => {}
+        Err(_) if revoked => {
+            // The recovery record was enough; the registry itself stays broken.
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("hosted share {id} is not in the registry and no recovery file matched")
+            });
+        }
+    }
+    ensure!(revoked, "hosted share {id} is not recorded; cannot revoke");
     Ok(())
 }
 

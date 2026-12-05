@@ -333,19 +333,27 @@ pub fn capability_create(
         &id,
         expires,
     )?;
-    sivtr_core::share_registry::ShareStore::open().upsert(
-        sivtr_core::share_registry::ShareRecord {
-            id: id.clone(),
-            kind: sivtr_core::share_registry::ShareKind::Device,
-            scope: Some(scope.to_string()),
-            recipient: Some(recipient.to_string()),
-            url: None,
-            service: None,
-            revoke_token: None,
-            created_at: Utc::now().to_rfc3339(),
-            expires_at: expires_at.map(str::to_string),
-        },
-    )?;
+    let record = sivtr_core::share_registry::ShareRecord {
+        id: id.clone(),
+        kind: sivtr_core::share_registry::ShareKind::Device,
+        scope: Some(scope.to_string()),
+        recipient: Some(recipient.to_string()),
+        url: None,
+        service: None,
+        revoke_token: None,
+        created_at: Utc::now().to_rfc3339(),
+        expires_at: expires_at.map(str::to_string),
+    };
+    if let Err(error) = sivtr_core::share_registry::ShareStore::open().upsert(record) {
+        return match sivtr_core::cloud::revoke_capability(backend.as_ref(), &id) {
+            Ok(()) => Err(error.context(
+                "capability was revoked because the local share registry could not record it",
+            )),
+            Err(cleanup_error) => Err(error.context(format!(
+                "capability is live; the local registry write failed and the remote revoke also failed: {cleanup_error:#}"
+            ))),
+        };
+    }
     Ok(json!({ "capability_id": id, "expires_at": expires_at }))
 }
 
@@ -390,8 +398,13 @@ pub fn hosted_share_create(
 
 pub fn capability_revoke(id: &str, remote_override: Option<&str>) -> Result<Value> {
     let store = sivtr_core::share_registry::ShareStore::open();
-    if let Some(record) = store.get(id)? {
-        if record.kind == sivtr_core::share_registry::ShareKind::Hosted {
+    if id.starts_with("cap-web-") {
+        let mut revoked = false;
+        // Recovery files are readable even when the registry itself is broken.
+        for (path, record) in store.recovery_records()? {
+            if record.id != id {
+                continue;
+            }
             let service = record
                 .service
                 .clone()
@@ -399,11 +412,41 @@ pub fn capability_revoke(id: &str, remote_override: Option<&str>) -> Result<Valu
             let token = record
                 .revoke_token
                 .as_deref()
-                .context("hosted share has no revoke token")?;
+                .context("recovered hosted share has no revoke token")?;
             sivtr_core::share_service::revoke_hosted(&service, id, token)?;
-            store.remove(id)?;
-            return Ok(json!({ "revoked": id, "mode": "hosted" }));
+            store.remove_recovery(&path)?;
+            revoked = true;
         }
+        match store.get(id) {
+            Ok(Some(record)) => {
+                let service = record
+                    .service
+                    .clone()
+                    .unwrap_or_else(sivtr_core::share_service::service_url);
+                let token = record
+                    .revoke_token
+                    .as_deref()
+                    .context("hosted share has no revoke token")?;
+                sivtr_core::share_service::revoke_hosted(&service, id, token)?;
+                if let Err(error) = store.remove(id) {
+                    return Ok(json!({
+                        "revoked": id,
+                        "mode": "hosted",
+                        "local_cleanup_error": error.to_string(),
+                    }));
+                }
+                revoked = true;
+            }
+            Ok(None) => {}
+            Err(_) if revoked => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("hosted share {id} is not in the registry and no recovery file matched")
+                });
+            }
+        }
+        anyhow::ensure!(revoked, "hosted share {id} is not recorded");
+        return Ok(json!({ "revoked": id, "mode": "hosted" }));
     }
 
     let remote = match remote_override {
@@ -429,6 +472,7 @@ pub fn capability_revoke(id: &str, remote_override: Option<&str>) -> Result<Valu
     let backend = cloud::backend_for_settings(&settings)?;
     sivtr_core::cloud::revoke_capability(backend.as_ref(), id)?;
     cloud::web_forget_attached(id);
-    store.remove(id)?;
-    Ok(json!({ "revoked": id }))
+    // Remote revocation already succeeded; report local cleanup separately.
+    let cleanup_error = store.remove(id).err().map(|error| error.to_string());
+    Ok(json!({ "revoked": id, "local_cleanup_error": cleanup_error }))
 }

@@ -5,11 +5,13 @@
 //! record: listing, lookup, and revocation all read it, and each share
 //! creation path writes one [`ShareRecord`].
 //!
-//! Every operation holds an exclusive file lock across the full
+//! Every operation holds an OS-backed exclusive file lock across the full
 //! read-modify-write sequence, so the CLI and daemon cannot drop each other's
-//! records.
+//! records. The lock is released automatically if the process dies.
 
-use std::fs::{self, OpenOptions};
+use std::collections::hash_map::DefaultHasher;
+use std::fs::{self, File, OpenOptions};
+use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -18,7 +20,6 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-const LOCK_TTL: Duration = Duration::from_secs(10);
 const LOCK_WAIT: Duration = Duration::from_secs(15);
 
 /// Which transport backs a share.
@@ -88,16 +89,17 @@ struct RegistryFile {
 }
 
 struct ShareLock {
-    path: PathBuf,
+    file: File,
 }
 
 impl Drop for ShareLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = self.file.unlock();
     }
 }
 
-/// File-backed share registry. Writes are atomic (unique temp file + rename).
+/// File-backed share registry. Writes are atomic (unique private temp file
+/// + rename).
 pub struct ShareStore {
     path: PathBuf,
 }
@@ -147,49 +149,115 @@ impl ShareStore {
         Ok(removed)
     }
 
-    /// Persist a freshly uploaded hosted share. When the registry cannot be
-    /// written, revoke the live link; if revocation also fails, keep the
-    /// revoke token in `shares/<id>.recovery.json` so it is not lost.
+    /// Persist a freshly uploaded hosted share. A second create with the same
+    /// ID on a different service is refused, and the new upload is revoked.
+    /// If the registry write fails, the live link is revoked; when that also
+    /// fails, the token is kept in a recovery file that `share revoke` reads.
     pub fn persist_hosted(&self, record: &ShareRecord) -> Result<()> {
-        let Err(persist_error) = self.upsert(record.clone()) else {
-            return Ok(());
+        let persisted = {
+            let _lock = self.lock()?;
+            let mut shares = self.load_or_migrate()?;
+            match shares.iter().find(|share| share.id == record.id) {
+                Some(existing) if existing.service != record.service => Err(anyhow::anyhow!(
+                    "share id `{}` already belongs to a different share service",
+                    record.id
+                )),
+                Some(_) => {
+                    let mut replacement = shares;
+                    if let Some(existing) =
+                        replacement.iter_mut().find(|share| share.id == record.id)
+                    {
+                        *existing = record.clone();
+                    }
+                    self.save(&replacement)
+                }
+                None => {
+                    shares.push(record.clone());
+                    self.save(&shares)
+                }
+            }
         };
-        let service = record
-            .service
-            .clone()
-            .unwrap_or_else(crate::share_service::service_url);
-        if let Some(token) = record.revoke_token.as_deref() {
-            if crate::share_service::revoke_hosted(&service, &record.id, token).is_ok() {
-                return Err(persist_error.context(
-                    "hosted share was revoked because the registry could not be updated",
-                ));
+
+        match persisted {
+            Ok(()) => Ok(()),
+            Err(persist_error) => {
+                let service = record
+                    .service
+                    .clone()
+                    .unwrap_or_else(crate::share_service::service_url);
+                if let Some(token) = record.revoke_token.as_deref() {
+                    if crate::share_service::revoke_hosted(&service, &record.id, token).is_ok() {
+                        return Err(persist_error.context(
+                            "hosted share was revoked because the registry could not record it",
+                        ));
+                    }
+                }
+                match self.write_recovery(record) {
+                    Ok(path) => Err(persist_error.context(format!(
+                        "hosted share is live but the registry update failed; revoke token saved to {} (run `sivtr share revoke {}` to clear it)",
+                        path.display(),
+                        record.id
+                    ))),
+                    Err(recovery_error) => Err(persist_error.context(format!(
+                        "hosted share is live and the recovery file could not be written: {recovery_error:#}"
+                    ))),
+                }
             }
         }
-        match self.write_recovery(record) {
-            Ok(path) => Err(persist_error.context(format!(
-                "hosted share is live but the registry update failed; revoke token saved to {}",
-                path.display()
-            ))),
-            Err(recovery_error) => Err(persist_error.context(format!(
-                "hosted share is live and the recovery file could not be written: {recovery_error:#}"
-            ))),
+    }
+
+    /// Recovery records left behind when a hosted share could not be written
+    /// to the registry. Calling `share revoke <id>` drains matching files.
+    pub fn recovery_records(&self) -> Result<Vec<(PathBuf, ShareRecord)>> {
+        let Some(directory) = self.recovery_dir() else {
+            return Ok(Vec::new());
+        };
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to read {}", directory.display()));
+            }
+        };
+        let mut records = Vec::new();
+        for entry in entries {
+            let entry = entry.with_context(|| format!("failed to read {}", directory.display()))?;
+            let path = entry.path();
+            if !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".recovery.json"))
+            {
+                continue;
+            }
+            let text = fs::read_to_string(&path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            let record: ShareRecord = serde_json::from_str(&text)
+                .with_context(|| format!("invalid recovery file {}", path.display()))?;
+            records.push((path, record));
         }
+        Ok(records)
+    }
+
+    pub fn remove_recovery(&self, path: &Path) -> Result<()> {
+        fs::remove_file(path).with_context(|| format!("failed to remove {}", path.display()))
     }
 
     fn write_recovery(&self, record: &ShareRecord) -> Result<PathBuf> {
         let directory = self
-            .path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("shares");
-        fs::create_dir_all(&directory)
-            .with_context(|| format!("failed to create {}", directory.display()))?;
-        let path = directory.join(format!("{}.recovery.json", record.id));
-        restrict_permissions_dir(&directory)?;
-        fs::write(&path, serde_json::to_vec_pretty(record)?)
-            .with_context(|| format!("failed to write {}", path.display()))?;
-        restrict_permissions(&path)?;
+            .recovery_dir()
+            .context("share registry has no parent directory")?;
+        create_private_dir(&directory)?;
+        let mut hasher = DefaultHasher::new();
+        record.service.hash(&mut hasher);
+        let path = directory.join(format!("{}-{:x}.recovery.json", record.id, hasher.finish()));
+        write_private(&path, &serde_json::to_vec_pretty(record)?)?;
         Ok(path)
+    }
+
+    fn recovery_dir(&self) -> Option<PathBuf> {
+        self.path.parent().map(|parent| parent.join("shares"))
     }
 
     fn load_or_migrate(&self) -> Result<Vec<ShareRecord>> {
@@ -217,10 +285,7 @@ impl ShareStore {
         let temporary = self
             .path
             .with_extension(format!("json.{}.tmp", std::process::id()));
-        let bytes = serde_json::to_vec_pretty(&file)?;
-        fs::write(&temporary, bytes)
-            .with_context(|| format!("failed to write {}", temporary.display()))?;
-        restrict_permissions(&temporary)?;
+        write_private(&temporary, &serde_json::to_vec_pretty(&file)?)?;
         fs::rename(&temporary, &self.path)
             .with_context(|| format!("failed to replace {}", self.path.display()))
     }
@@ -231,24 +296,24 @@ impl ShareStore {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("failed to open {}", path.display()))?;
         let started = Instant::now();
         loop {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut file) => {
-                    let _ = writeln!(file, "{}", std::process::id());
-                    return Ok(ShareLock { path });
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if lock_is_stale(&path) {
-                        let _ = fs::remove_file(&path);
-                        continue;
-                    }
+            match file.try_lock() {
+                Ok(()) => return Ok(ShareLock { file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
                     if started.elapsed() >= LOCK_WAIT {
                         bail!("timed out waiting for the share registry lock");
                     }
                     std::thread::sleep(Duration::from_millis(25));
                 }
-                Err(error) => {
+                Err(std::fs::TryLockError::Error(error)) => {
                     return Err(error)
                         .with_context(|| format!("failed to lock {}", path.display()));
                 }
@@ -367,36 +432,38 @@ fn read_optional(path: &Path) -> Result<Option<String>> {
     }
 }
 
-fn lock_is_stale(path: &Path) -> bool {
-    fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age > LOCK_TTL)
-}
-
 #[cfg(unix)]
-fn restrict_permissions_dir(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("failed to restrict {}", path.display()))
+fn create_private_dir(path: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .with_context(|| format!("failed to create {}", path.display()))
 }
 
 #[cfg(not(unix))]
-fn restrict_permissions_dir(_path: &Path) -> Result<()> {
-    Ok(())
+fn create_private_dir(path: &Path) -> Result<()> {
+    fs::create_dir_all(path).with_context(|| format!("failed to create {}", path.display()))
 }
 
 #[cfg(unix)]
-fn restrict_permissions(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed to restrict {}", path.display()))
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("failed to write {}", path.display()))
 }
 
 #[cfg(not(unix))]
-fn restrict_permissions(_path: &Path) -> Result<()> {
-    Ok(())
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    fs::write(path, bytes).with_context(|| format!("failed to write {}", path.display()))
 }
 
 #[cfg(test)]
@@ -454,6 +521,18 @@ mod tests {
             handle.join().unwrap();
         }
         assert_eq!(ShareStore::at(path).list().unwrap().len(), 20);
+    }
+
+    #[test]
+    fn recovery_records_are_discoverable_and_removable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ShareStore::at(dir.path().join("shares.json"));
+        let path = store.write_recovery(&record("cap-web-r")).unwrap();
+        let found = store.recovery_records().unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1.id, "cap-web-r");
+        store.remove_recovery(&path).unwrap();
+        assert!(store.recovery_records().unwrap().is_empty());
     }
 
     #[test]

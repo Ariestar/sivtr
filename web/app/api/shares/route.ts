@@ -15,7 +15,11 @@ export async function POST(request: Request) {
   if (rejection) return rejection;
   const body = await readJsonObject(request);
   const scope = stringField(body, "scope");
-  const recipient = stringField(body, "recipient");
+  const rawRecipient = body?.recipient;
+  if (rawRecipient !== undefined && (typeof rawRecipient !== "string" || !rawRecipient.trim())) {
+    return NextResponse.json({ error: "recipient must be a non-empty string" }, { status: 400 });
+  }
+  const recipient = typeof rawRecipient === "string" ? rawRecipient.trim() : null;
   const rawMode = body?.mode;
   if (rawMode !== undefined && typeof rawMode !== "string") {
     return NextResponse.json({ error: "mode must be device or hosted" }, { status: 400 });
@@ -31,17 +35,19 @@ export async function POST(request: Request) {
   if (mode !== "device" && mode !== "hosted") {
     return NextResponse.json({ error: "mode must be device or hosted" }, { status: 400 });
   }
-  const expiryMs: Record<string, number> = {
-    "2h": 2 * 60 * 60 * 1000,
-    "1d": 24 * 60 * 60 * 1000,
-    "3d": 3 * 24 * 60 * 60 * 1000,
-    "7d": 7 * 24 * 60 * 60 * 1000,
-    "30d": 30 * 24 * 60 * 60 * 1000,
-  };
-  if (expiresIn && !expiryMs[expiresIn]) {
+  const expiryMs = new Map<string, number>([
+    ["2h", 2 * 60 * 60 * 1000],
+    ["1d", 24 * 60 * 60 * 1000],
+    ["3d", 3 * 24 * 60 * 60 * 1000],
+    ["7d", 7 * 24 * 60 * 60 * 1000],
+    ["30d", 30 * 24 * 60 * 60 * 1000],
+  ]);
+  if (expiresIn && !expiryMs.has(expiresIn)) {
     return NextResponse.json({ error: "expiresIn must be one of 2h, 1d, 3d, 7d, 30d" }, { status: 400 });
   }
-  const expiresAt = expiresIn ? new Date(Date.now() + expiryMs[expiresIn]).toISOString() : undefined;
+  const expiresAt = expiresIn
+    ? new Date(Date.now() + expiryMs.get(expiresIn)!).toISOString()
+    : undefined;
   try {
     return NextResponse.json(
       mode === "hosted"
