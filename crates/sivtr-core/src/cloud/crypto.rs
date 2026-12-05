@@ -165,6 +165,25 @@ pub(crate) fn decompress(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(output)
 }
 
+/// Decrypt, decompress, and verify one stored chunk. Every read path uses this
+/// helper so the integrity checks cannot drift between sync, verify, and
+/// hosted bundles.
+pub(crate) fn decode_chunk(
+    envelope: &[u8],
+    key: &[u8; 32],
+    session_id: &str,
+    hash: &str,
+) -> Result<Vec<u8>> {
+    let plaintext = decrypt(envelope, key, &chunk_aad(session_id, hash))?;
+    let bytes = decompress(&plaintext)
+        .with_context(|| format!("Failed to decompress cloud chunk {hash}"))?;
+    ensure!(
+        sha256_hex(&bytes) == hash,
+        "cloud chunk {hash} hash mismatch"
+    );
+    Ok(bytes)
+}
+
 pub(crate) fn encrypt(plaintext: &[u8], key: &[u8; 32], aad: &str) -> Result<Vec<u8>> {
     let mut nonce_bytes = [0_u8; 12];
     getrandom::fill(&mut nonce_bytes).context("OS random source unavailable")?;
