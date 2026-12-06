@@ -134,6 +134,8 @@ pub struct CaptureConfig {
     pub interval_secs: u64,
     /// Push changed sessions to the configured cloud remote after each pass.
     pub cloud_push: bool,
+    /// Pull remote sessions that are not offloaded after each push.
+    pub cloud_pull: bool,
 }
 
 impl Default for CaptureConfig {
@@ -142,6 +144,7 @@ impl Default for CaptureConfig {
             enabled: true,
             interval_secs: 60,
             cloud_push: true,
+            cloud_pull: true,
         }
     }
 }

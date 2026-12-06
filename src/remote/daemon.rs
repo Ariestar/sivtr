@@ -160,30 +160,47 @@ fn spawn_capture(mut shutdown: watch::Receiver<bool>) {
         let interval_secs = sivtr_core::config::SivtrConfig::load()
             .map(|config| config.capture.interval_secs.max(5))
             .unwrap_or(60);
-        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Skip the immediate tick: a daemon started only to serve one saved-set
-        // query should not import native transcripts before it exits.
-        ticker.tick().await;
+        let interval = std::time::Duration::from_secs(interval_secs);
+        let max_retry = std::time::Duration::from_secs(15 * 60);
+        let mut delay = interval;
         let mut reported: std::collections::HashSet<String> = std::collections::HashSet::new();
         loop {
             tokio::select! {
-                _ = ticker.tick() => {
-                    match tokio::task::spawn_blocking(capture_once).await {
-                        Ok(Ok(warnings)) => {
-                            for warning in warnings {
-                                if reported.insert(warning.clone()) {
-                                    crate::output::warning(format!("capture: {warning}"));
-                                }
-                            }
-                        }
-                        Ok(Err(error)) => {
-                            crate::output::warning(format!("capture pass failed: {error:#}"));
-                        }
-                        Err(error) => {
-                            crate::output::warning(format!("capture task failed: {error}"));
+                _ = tokio::time::sleep(delay) => {
+                    let outcome = tokio::task::spawn_blocking(capture_once).await;
+                    let (warnings, error, cloud_synced) = match outcome {
+                        Ok(Ok(outcome)) => (outcome.warnings, None, outcome.cloud_synced),
+                        Ok(Err(error)) => (Vec::new(), Some(format!("{error:#}")), true),
+                        Err(error) => (Vec::new(), Some(format!("capture task failed: {error}")), true),
+                    };
+                    for warning in warnings {
+                        if reported.insert(warning.clone()) {
+                            crate::output::warning(format!("capture: {warning}"));
                         }
                     }
+                    if let Some(error) = &error {
+                        crate::output::warning(format!("capture pass failed: {error}"));
+                    }
+                    let next_delay = if error.is_some() {
+                        (delay.saturating_mul(2)).min(max_retry)
+                    } else {
+                        interval
+                    };
+                    if cloud_synced || error.is_some() {
+                        let next_retry = error.as_ref().map(|_| {
+                            (Utc::now()
+                                + chrono::Duration::from_std(next_delay)
+                                    .unwrap_or_else(|_| chrono::Duration::zero()))
+                            .to_rfc3339()
+                        });
+                        let error = error.clone();
+                        tokio::task::spawn_blocking(move || {
+                            record_auto_sync_status(error.as_deref(), next_retry.as_deref())
+                        })
+                        .await
+                        .ok();
+                    }
+                    delay = next_delay;
                 }
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
@@ -195,11 +212,15 @@ fn spawn_capture(mut shutdown: watch::Receiver<bool>) {
     });
 }
 
-/// One background pass: ingest new provider sessions, then push when cloud
-/// sync is configured. Runs on the blocking pool because both sides use SQLite.
-/// Returns provider warnings (listing errors and parse failures) for the caller
-/// to report once.
-fn capture_once() -> Result<Vec<String>> {
+struct CaptureOutcome {
+    warnings: Vec<String>,
+    cloud_synced: bool,
+}
+
+/// One background pass: ingest new provider sessions, then push and pull when
+/// cloud sync is configured. Runs on the blocking pool because both sides use
+/// SQLite.
+fn capture_once() -> Result<CaptureOutcome> {
     let report = sivtr_core::archive::sync::sync_all(false)?;
     let mut warnings = Vec::new();
     for source in report.sources {
@@ -211,24 +232,51 @@ fn capture_once() -> Result<Vec<String>> {
         }
     }
     let config = sivtr_core::config::SivtrConfig::load()?;
-    if !config.capture.cloud_push {
-        return Ok(warnings);
+    if !config.capture.cloud_push && !config.capture.cloud_pull {
+        return Ok(CaptureOutcome {
+            warnings,
+            cloud_synced: false,
+        });
     }
     let Some(settings) = sivtr_core::cloud::load_settings()? else {
-        return Ok(warnings);
+        return Ok(CaptureOutcome {
+            warnings,
+            cloud_synced: false,
+        });
     };
     let backend = sivtr_cloud::backend_for_settings(&settings)?;
     let key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
-    let attached = sivtr_core::share::attached::load_sessions()?;
     let conn = sivtr_core::archive::open()?;
-    sivtr_core::cloud::sync_push_excluding(
-        &conn,
-        backend.as_ref(),
-        &key,
-        &sivtr_core::cloud::device_id()?,
-        &attached,
-    )?;
-    Ok(warnings)
+    if config.capture.cloud_push {
+        let attached = sivtr_core::share::attached::load_sessions()?;
+        sivtr_core::cloud::sync_push_excluding(
+            &conn,
+            backend.as_ref(),
+            &key,
+            &sivtr_core::cloud::device_id()?,
+            &attached,
+        )?;
+    }
+    if config.capture.cloud_pull {
+        let pull = sivtr_core::cloud::sync_pull(&conn, backend.as_ref(), &key)?;
+        warnings.extend(
+            pull.conflicts
+                .into_iter()
+                .map(|conflict| format!("cloud conflict: {conflict}")),
+        );
+    }
+    Ok(CaptureOutcome {
+        warnings,
+        cloud_synced: true,
+    })
+}
+
+fn record_auto_sync_status(error: Option<&str>, next_retry: Option<&str>) {
+    let result = sivtr_core::archive::open()
+        .and_then(|conn| sivtr_core::cloud::record_auto_sync(&conn, error, next_retry));
+    if let Err(error) = result {
+        crate::output::warning(format!("failed to record automatic sync state: {error:#}"));
+    }
 }
 
 async fn handle_local(

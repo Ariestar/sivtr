@@ -15,6 +15,10 @@ pub enum ServeAction {
     Stop,
     /// Restart the daemon
     Restart,
+    /// Start the daemon automatically at login
+    Enable,
+    /// Stop starting the daemon at login
+    Disable,
     /// Show daemon identity and runtime state
     Status,
     /// Print the daemon log path
