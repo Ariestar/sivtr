@@ -393,10 +393,6 @@ pub enum LocalRequest {
         id: String,
         remote: Option<String>,
     },
-    McpState {
-        tool: String,
-        params: serde_json::Value,
-    },
     ShareAdd {
         workspace_key: String,
         root: String,

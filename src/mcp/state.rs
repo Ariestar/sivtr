@@ -1,3 +1,8 @@
+//! MCP tool execution in the stdio server process.
+//!
+//! The MCP server is a front-end like the CLI: it calls the same command
+//! handlers directly instead of forwarding work through the daemon.
+
 use crate::commands::memory::{filter, search, show, zoom};
 use crate::mcp::server::collect_status;
 use crate::mcp::types::*;
@@ -60,14 +65,7 @@ pub fn run(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json::
                 since: params.since,
                 until: params.until,
             };
-            query.validate()?;
-            let conn = sivtr_core::archive::open()?;
-            let skipped = sivtr_core::archive::sync::ensure_fresh_with_conn(&conn)?;
-            let summary = sivtr_core::usage::summarize(&conn, &query)?;
-            Ok(serde_json::to_value(sivtr_core::usage::UsageResult {
-                summary,
-                warnings: sivtr_core::usage::warnings_from_sync(&skipped),
-            })?)
+            Ok(serde_json::to_value(sivtr_core::usage::report(&query)?)?)
         }
         "stats" => {
             let params: StatsParams = serde_json::from_value(params)?;
@@ -76,14 +74,9 @@ pub fn run(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json::
                 since: params.since,
                 until: params.until,
             };
-            query.validate()?;
-            let conn = sivtr_core::archive::open()?;
-            let skipped = sivtr_core::archive::sync::ensure_fresh_with_conn(&conn)?;
-            let report = sivtr_core::archive::stats::compute(&conn, &query)?;
-            Ok(serde_json::json!({
-                "stats": report,
-                "warnings": sivtr_core::usage::warnings_from_sync(&skipped),
-            }))
+            Ok(serde_json::to_value(sivtr_core::archive::stats::report(
+                &query,
+            )?)?)
         }
         other => anyhow::bail!("Unknown MCP state tool `{other}`"),
     }

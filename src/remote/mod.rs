@@ -4,7 +4,6 @@ pub mod fanout;
 pub mod groups;
 pub mod identity;
 pub mod ipc;
-pub mod mcp_state;
 pub mod net;
 pub mod protocol;
 pub mod state;
