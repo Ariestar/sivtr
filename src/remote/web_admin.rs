@@ -133,6 +133,14 @@ pub fn session_restore(provider: &str, session_id: &str) -> Result<Value> {
     Ok(serde_json::to_value(report)?)
 }
 
+pub fn cloud_catalog(query: Option<&str>, limit: usize) -> Result<Value> {
+    let settings = sivtr_core::cloud::settings_with_overrides(None, None)?;
+    let backend = backend_for_settings(&settings)?;
+    let sessions =
+        sivtr_core::cloud::catalog_sessions(&settings, backend.as_ref(), query, limit)?;
+    Ok(serde_json::to_value(sessions)?)
+}
+
 pub fn cloud_status(remote_override: Option<&str>, key_file: Option<&str>) -> Result<Value> {
     let Some(settings) =
         sivtr_core::cloud::settings_with_optional_overrides(remote_override, key_file)?
