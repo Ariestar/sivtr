@@ -12,6 +12,7 @@ categories = ["command-line-utilities", "development-tools"]
 [dependencies]
 sivtr-core = { version = "0.13.0", path = "../sivtr-core" }
 anyhow = "1"
+chrono = { version = "0.4", features = ["clock"] }
 object_store = { version = "0.14.2", features = ["aws"] }
 tokio = { version = "1", features = ["rt", "time"] }
 futures-util = "0.3"

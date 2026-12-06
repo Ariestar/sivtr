@@ -9,11 +9,10 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use super::{
-    create_library_key, delete_remote_session, device_id, garbage_collect, load_library_key,
-    load_settings, now_rfc3339, read_catalog, recipient_public_key, reclaim_cache,
-    register_public_key, save_settings, settings_path, sync_pull, sync_push_excluding, sync_status,
-    take_remote_session, verify_remote_session, CapabilityScope, CloudBackend, CloudSettings,
-    GcReport, SyncPullReport, SyncPushReport, SyncStatus, CATALOG_KEY,
+    create_library_key, garbage_collect, load_library_key, load_settings, now_rfc3339,
+    read_catalog, recipient_public_key, reclaim_cache, register_public_key, save_settings,
+    settings_path, sync_pull, sync_push_excluding, verify_remote_session, CapabilityScope,
+    CloudBackend, CloudSettings, GcReport, SyncPullReport, SyncPushReport, SyncStatus, CATALOG_KEY,
 };
 use crate::share::service::{load_or_create_recipient_key, recipient_key_path};
 
@@ -152,11 +151,6 @@ pub fn init(settings: &CloudSettings, backend: &dyn CloudBackend, device_id: &st
     save_settings(settings)
 }
 
-/// Initialize with settings already resolved by the adapter.
-pub fn init_with_settings(settings: &CloudSettings, backend: &dyn CloudBackend) -> Result<()> {
-    init(settings, backend, &device_id()?)
-}
-
 pub fn sync_now(
     conn: &mut Connection,
     backend: &dyn CloudBackend,
@@ -176,40 +170,6 @@ pub fn sync_now(
         pushed,
         pulled,
         reclaimed,
-    })
-}
-
-/// Run one sync pass with settings already resolved by the adapter.
-pub fn sync_now_with_settings(
-    settings: &CloudSettings,
-    backend: &dyn CloudBackend,
-    prune: bool,
-) -> Result<SyncNowReport> {
-    let key = load_library_key(&settings.key_file)?;
-    let mut conn = crate::archive::open()?;
-    let attached = crate::share::attached::load_sessions()?;
-    let report = sync_now(&mut conn, backend, &key, &device_id()?, &attached, prune)?;
-    super::audit::record_best_effort(
-        "sync.now",
-        &settings.remote,
-        Some(format!(
-            "pushed {} / pulled {}",
-            report.pushed.sessions_written, report.pulled.sessions_added
-        )),
-    );
-    Ok(report)
-}
-
-pub fn sync_status_with_settings(
-    settings: &CloudSettings,
-    backend: &dyn CloudBackend,
-) -> Result<SyncStatusView> {
-    let key = load_library_key(&settings.key_file)?;
-    let conn = crate::archive::open()?;
-    Ok(SyncStatusView {
-        remote: settings.remote.clone(),
-        status: sync_status(&conn, backend, &key)?,
-        auto_sync: auto_sync_status(&conn)?,
     })
 }
 
@@ -277,41 +237,6 @@ pub fn offload_older_than_days(
     Ok(report)
 }
 
-/// Delete one session remotely and locally, recording a tombstone.
-pub fn delete_session_with_settings(
-    settings: &CloudSettings,
-    backend: &dyn CloudBackend,
-    provider: &str,
-    session_id: &str,
-) -> Result<bool> {
-    let key = load_library_key(&settings.key_file)?;
-    let conn = crate::archive::open()?;
-    let removed = delete_remote_session(&conn, backend, &key, provider, session_id)?;
-    if removed {
-        super::audit::record_best_effort("sync.delete", &format!("{provider}/{session_id}"), None);
-    }
-    Ok(removed)
-}
-
-/// Overwrite one local session with the remote catalog copy.
-pub fn take_remote_session_with_settings(
-    settings: &CloudSettings,
-    backend: &dyn CloudBackend,
-    provider: &str,
-    session_id: &str,
-) -> Result<SyncPullReport> {
-    let key = load_library_key(&settings.key_file)?;
-    let conn = crate::archive::open()?;
-    let report = take_remote_session(&conn, backend, &key, provider, session_id)?;
-    crate::archive::store::clear_offloaded(&conn, provider, session_id)?;
-    super::audit::record_best_effort(
-        "sync.resolve",
-        &format!("{provider}/{session_id}"),
-        Some("take-remote".to_string()),
-    );
-    Ok(report)
-}
-
 pub fn gc(
     backend: &dyn CloudBackend,
     key: &[u8; 32],
@@ -324,20 +249,4 @@ pub fn gc(
         std::time::Duration::from_secs(grace_hours.saturating_mul(3600)),
         dry_run,
     )
-}
-
-pub fn gc_with_settings(
-    settings: &CloudSettings,
-    backend: &dyn CloudBackend,
-    grace_hours: u64,
-    dry_run: bool,
-) -> Result<GcReport> {
-    let key = load_library_key(&settings.key_file)?;
-    let report = gc(backend, &key, grace_hours, dry_run)?;
-    super::audit::record_best_effort(
-        "sync.gc",
-        &settings.remote,
-        Some(format!("deleted {} objects", report.deleted)),
-    );
-    Ok(report)
 }

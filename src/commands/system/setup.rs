@@ -176,7 +176,7 @@ fn ensure_cloud_backup() -> Result<String> {
     }
     let settings = sivtr_cloud::settings_for_init(&remote, None, None, None, None)?;
     let runtime = sivtr_cloud::CloudRuntime::new(settings)?;
-    sivtr_core::cloud::init_with_settings(&runtime.settings, runtime.backend())?;
+    runtime.init()?;
     Ok(format!("initialized at {}", runtime.settings.remote))
 }
 

@@ -169,12 +169,7 @@ pub fn share_attach(
 ) -> Result<Value> {
     let remote = remote.map(sivtr_cloud::normalize_remote).transpose()?;
     let runtime = CloudRuntime::for_share(remote.as_deref())?;
-    let report = share::attach_capability_with_settings(
-        &runtime.settings,
-        runtime.backend(),
-        capability_id,
-        key_file.map(Path::new),
-    )?;
+    let report = runtime.attach_capability(capability_id, key_file.map(Path::new))?;
     Ok(serde_json::to_value(report)?)
 }
 
@@ -195,7 +190,7 @@ pub fn sync_init(
     let runtime = CloudRuntime::new(settings)?;
     sivtr_core::cloud::probe_backend(runtime.backend())
         .context("cloud target validation failed")?;
-    sivtr_core::cloud::init_with_settings(&runtime.settings, runtime.backend())?;
+    runtime.init()?;
     Ok(serde_json::to_value(&runtime.settings)?)
 }
 
@@ -271,14 +266,7 @@ pub fn capability_create(
     let runtime = CloudRuntime::for_share(None)?;
     let parsed_scope = CapabilityScope::parse(scope)?;
     let expires = expires_at.map(share::parse_share_expiry).transpose()?;
-    let id = share::create_device_share_with_settings(
-        &runtime.settings,
-        runtime.backend(),
-        recipient,
-        parsed_scope,
-        id,
-        expires,
-    )?;
+    let id = runtime.create_device_share(recipient, parsed_scope, id, expires)?;
     Ok(json!({ "capability_id": id, "expires_at": expires_at }))
 }
 

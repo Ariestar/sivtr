@@ -272,7 +272,7 @@ fn sync_init(args: &SyncInitArgs) -> Result<()> {
     )?;
     let runtime = CloudRuntime::new(settings)?;
     cloud::probe_backend(runtime.backend()).context("cloud target validation failed")?;
-    cloud::init_with_settings(&runtime.settings, runtime.backend())?;
+    runtime.init()?;
     if args.json {
         print_json(&runtime.settings)
     } else {
@@ -596,14 +596,7 @@ fn device_share_create(
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<()> {
     let runtime = CloudRuntime::with_overrides(None, None)?;
-    let id = share::create_device_share_with_settings(
-        &runtime.settings,
-        runtime.backend(),
-        recipient,
-        scope,
-        args.id.as_deref(),
-        expires_at,
-    )?;
+    let id = runtime.create_device_share(recipient, scope, args.id.as_deref(), expires_at)?;
     if args.json {
         print_json(&serde_json::json!({
             "capability_id": id,
@@ -680,12 +673,8 @@ fn share_expiry() -> Result<(chrono::DateTime<chrono::Utc>, String)> {
 fn share_attach(args: &ShareAttachArgs) -> Result<()> {
     let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
     let runtime = CloudRuntime::for_share(remote.as_deref())?;
-    let report = share::attach_capability_with_settings(
-        &runtime.settings,
-        runtime.backend(),
-        &args.capability_id,
-        args.key_file.as_deref().map(Path::new),
-    )?;
+    let report =
+        runtime.attach_capability(&args.capability_id, args.key_file.as_deref().map(Path::new))?;
     let value = serde_json::to_value(report)?;
     if args.json {
         print_json(&value)

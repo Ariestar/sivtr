@@ -132,12 +132,7 @@ fn delete(
     );
     let (provider, session_id) = super::parse_provider_session_address(source)?;
     let runtime = cloud_runtime(remote, key_file)?;
-    let removed = sivtr_core::cloud::delete_session_with_settings(
-        &runtime.settings,
-        runtime.backend(),
-        provider,
-        session_id,
-    )?;
+    let removed = runtime.delete_session(provider, session_id)?;
     if json {
         println!(
             "{}",
@@ -167,12 +162,7 @@ fn resolve(
     let runtime = cloud_runtime(remote, key_file)?;
     match policy {
         "take-remote" => {
-            let report = sivtr_core::cloud::take_remote_session_with_settings(
-                &runtime.settings,
-                runtime.backend(),
-                provider,
-                session_id,
-            )?;
+            let report = runtime.take_remote_session(provider, session_id)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
