@@ -20,12 +20,11 @@ pub fn execute(command: &StorageCommand) -> Result<()> {
 }
 
 fn status(args: &StorageStatusArgs) -> Result<()> {
-    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebStorage)?;
+    let report = sivtr_core::storage::report(&home_dir())?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
-    let report: StorageReport = serde_json::from_value(value)?;
     print_report(&report);
     Ok(())
 }
@@ -103,13 +102,8 @@ fn print_size(label: &str, bytes: u64, note: Option<&str>) {
 }
 
 fn vacuum(args: &StorageVacuumArgs) -> Result<()> {
-    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebStorageAction {
-        action: "vacuum".to_string(),
-        dry_run: args.dry_run,
-        include_bm25: false,
-        apply: true,
-    })?;
-    let report: VacuumReport = serde_json::from_value(value)?;
+    let report: VacuumReport =
+        sivtr_core::storage::vacuum(&sivtr_core::archive::db_path(), args.dry_run)?;
     if !report.exists {
         output::info("archive database does not exist; nothing to compact");
         return Ok(());
@@ -143,13 +137,8 @@ fn print_vacuum(report: &VacuumReport) {
 
 fn prune_cache(args: &StoragePruneCacheArgs) -> Result<()> {
     let cache_dir = home_dir().join("cache");
-    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebStorageAction {
-        action: "prune-cache".to_string(),
-        dry_run: false,
-        include_bm25: args.include_bm25,
-        apply: args.apply,
-    })?;
-    let mut entries: Vec<CacheEntry> = serde_json::from_value(value["entries"].clone())?;
+    let mut entries: Vec<CacheEntry> =
+        sivtr_core::storage::prune_cache_files(&cache_dir, args.include_bm25)?;
     entries.sort_by(|left, right| {
         right
             .bytes
@@ -157,8 +146,11 @@ fn prune_cache(args: &StoragePruneCacheArgs) -> Result<()> {
             .then_with(|| left.name.cmp(&right.name))
     });
     let total_bytes: u64 = entries.iter().map(|entry| entry.bytes).sum();
-    let removed_files = value["removed"].as_u64().unwrap_or(0);
-    let freed_bytes = value["freed_bytes"].as_u64().unwrap_or(0);
+    let (removed_files, freed_bytes) = if args.apply {
+        sivtr_core::storage::remove_cache_files(&cache_dir, &entries)?
+    } else {
+        (0, 0)
+    };
 
     if args.json {
         let report = serde_json::json!({

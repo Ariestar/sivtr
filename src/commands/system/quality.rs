@@ -12,34 +12,28 @@ pub fn execute(command: &QualityCommand) -> Result<()> {
 }
 
 fn secrets(json: bool) -> Result<()> {
-    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebQualitySecrets)?;
+    let report = sivtr_core::archive::ops::quality_secrets()?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
-    for warning in value["warnings"].as_array().into_iter().flatten() {
+    for warning in &report.warnings {
         output::warning(format!(
             "quality skipped {} {}: {}",
-            warning["namespace"].as_str().unwrap_or(""),
-            warning["path"].as_str().unwrap_or(""),
-            warning["error"].as_str().unwrap_or(""),
+            warning.provider, warning.path, warning.error
         ));
     }
-    let findings = value["findings"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    if findings.is_empty() {
+    if report.findings.is_empty() {
         output::info("no secret findings in the archive");
         return Ok(());
     }
-    for finding in findings {
+    for finding in &report.findings {
+        // Session ids are user-facing addresses, not secret values; this
+        // report intentionally never prints the matched secret text.
+        // codeql[rust/cleartext-logging]
         println!(
             "{} / {} — {} — {} occurrence(s)",
-            finding["provider"].as_str().unwrap_or(""),
-            finding["session_id"].as_str().unwrap_or(""),
-            finding["kind"].as_str().unwrap_or(""),
-            finding["occurrences"].as_u64().unwrap_or(0)
+            finding.provider, finding.session_id, finding.kind, finding.occurrences
         );
     }
     Ok(())
