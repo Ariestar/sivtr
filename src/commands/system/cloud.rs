@@ -13,10 +13,11 @@ use sivtr_core::share;
 use crate::cli::{
     ShareAction, ShareAttachArgs, ShareCommand, ShareCreateArgs, ShareDeviceAction,
     ShareDeviceCommand, ShareDeviceListArgs, ShareDeviceRevokeArgs, ShareListArgs,
-    ShareRegisterArgs, ShareRevokeArgs, SyncAction, SyncCommand, SyncCredentialsAction,
-    SyncCredentialsCommand, SyncCredentialsDeleteArgs, SyncCredentialsSetArgs,
-    SyncCredentialsStatusArgs, SyncGcArgs, SyncInitArgs, SyncKeyAction, SyncKeyCommand,
-    SyncKeyExportArgs, SyncKeyImportArgs, SyncRekeyArgs, SyncRemoteArgs,
+    ShareRegisterArgs, ShareRevokeArgs, SyncAction, SyncCatalogArgs, SyncCommand,
+    SyncCredentialsAction, SyncCredentialsCommand, SyncCredentialsDeleteArgs,
+    SyncCredentialsSetArgs, SyncCredentialsStatusArgs, SyncGcArgs, SyncInitArgs, SyncKeyAction,
+    SyncKeyCommand, SyncKeyExportArgs, SyncKeyImportArgs, SyncPullArgs, SyncRekeyArgs,
+    SyncRemoteArgs,
 };
 
 pub fn execute_sync(command: &SyncCommand) -> Result<()> {
@@ -25,6 +26,8 @@ pub fn execute_sync(command: &SyncCommand) -> Result<()> {
         SyncAction::Now(args) => sync_now(args),
         SyncAction::Status(args) => sync_status(args),
         SyncAction::Doctor(args) => sync_doctor(args),
+        SyncAction::Catalog(args) => sync_catalog(args),
+        SyncAction::Pull(args) => sync_pull_session(args),
         SyncAction::Key(command) => sync_key(command),
         SyncAction::Rekey(args) => sync_rekey(args),
         SyncAction::Gc(args) => sync_gc(args),
@@ -89,6 +92,68 @@ fn credentials_delete(args: &SyncCredentialsDeleteArgs) -> Result<()> {
         println!("credentials deleted from OS keychain: {}", args.profile);
     }
     Ok(())
+}
+
+fn sync_catalog(args: &SyncCatalogArgs) -> Result<()> {
+    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
+    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
+    let settings = cloud::settings_with_overrides(remote.as_deref(), key_file.as_deref())?;
+    let backend = backend_for_settings(&settings)?;
+    let sessions = cloud::catalog_sessions(
+        &settings,
+        backend.as_ref(),
+        args.query.as_deref(),
+        args.limit,
+    )?;
+    if args.json {
+        print_json(&serde_json::json!({ "sessions": sessions }))
+    } else if sessions.is_empty() {
+        println!("no catalog sessions matched");
+        Ok(())
+    } else {
+        for session in sessions {
+            println!(
+                "{}\t{}/{}\t{} records\t{}\t{}",
+                session.state,
+                session.provider,
+                session.session_id,
+                session.record_count,
+                session.project,
+                session.title.unwrap_or_default()
+            );
+        }
+        Ok(())
+    }
+}
+
+fn sync_pull_session(args: &SyncPullArgs) -> Result<()> {
+    let (provider, session_id) = super::parse_provider_session_address(&args.source)?;
+    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
+    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
+    let settings = cloud::settings_with_overrides(remote.as_deref(), key_file.as_deref())?;
+    let backend = backend_for_settings(&settings)?;
+    let report =
+        cloud::pull_session_with_settings(&settings, backend.as_ref(), provider, session_id)?;
+    let value = serde_json::to_value(report)?;
+    if args.json {
+        print_json(&value)
+    } else {
+        println!(
+            "pulled {}/{}: {} added, {} unchanged",
+            provider,
+            session_id,
+            value["sessions_added"].as_u64().unwrap_or(0),
+            value["sessions_unchanged"].as_u64().unwrap_or(0)
+        );
+        if let Some(conflicts) = value["conflicts"].as_array() {
+            for conflict in conflicts {
+                if let Some(conflict) = conflict.as_str() {
+                    println!("conflict: {conflict}");
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn sync_key(command: &SyncKeyCommand) -> Result<()> {

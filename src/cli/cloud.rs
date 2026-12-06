@@ -18,6 +18,10 @@ pub enum SyncAction {
     Status(SyncRemoteArgs),
     /// Verify the remote backend and show capacity
     Doctor(SyncRemoteArgs),
+    /// Browse or search the remote catalog without downloading bodies
+    Catalog(SyncCatalogArgs),
+    /// Download one catalog session into the local archive
+    Pull(SyncPullArgs),
     /// Export or import the library key
     Key(SyncKeyCommand),
     /// Re-encrypt the whole cloud library under a new library key
@@ -72,6 +76,45 @@ pub struct SyncCredentialsStatusArgs {
 pub struct SyncCredentialsDeleteArgs {
     #[arg(long, default_value = "default")]
     pub profile: String,
+
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SyncCatalogArgs {
+    /// Override the saved remote URL
+    #[arg(long)]
+    pub remote: Option<String>,
+
+    /// Override the saved library key path
+    #[arg(long)]
+    pub key_file: Option<PathBuf>,
+
+    /// Match provider, session id, title, project, or preview
+    #[arg(long)]
+    pub query: Option<String>,
+
+    /// Maximum sessions to print
+    #[arg(long, default_value_t = 50)]
+    pub limit: usize,
+
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SyncPullArgs {
+    /// Session address: provider/session
+    pub source: String,
+
+    /// Override the saved remote URL
+    #[arg(long)]
+    pub remote: Option<String>,
+
+    /// Override the saved library key path
+    #[arg(long)]
+    pub key_file: Option<PathBuf>,
 
     #[arg(long)]
     pub json: bool,
