@@ -18,7 +18,7 @@ pub enum LocalListener {
     Unix(UnixListener),
     #[cfg(windows)]
     Pipe {
-        server: std::sync::Mutex<NamedPipeServer>,
+        server: tokio::sync::Mutex<NamedPipeServer>,
         name: String,
     },
 }
@@ -32,7 +32,7 @@ impl LocalListener {
                 Ok(server) => {
                     return Ok((
                         Self::Pipe {
-                            server: std::sync::Mutex::new(server),
+                            server: tokio::sync::Mutex::new(server),
                             name: name.clone(),
                         },
                         0,
@@ -84,9 +84,7 @@ impl LocalListener {
                 .map(|(stream, _)| LocalStream::Unix(stream)),
             #[cfg(windows)]
             Self::Pipe { server, name } => {
-                let mut server = server
-                    .lock()
-                    .map_err(|_| io::Error::other("named pipe listener lock poisoned"))?;
+                let mut server = server.lock().await;
                 server.connect().await?;
                 let next = pipe_server(name, false)?;
                 let connected = std::mem::replace(&mut *server, next);
