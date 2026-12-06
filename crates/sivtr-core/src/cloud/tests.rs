@@ -1601,3 +1601,41 @@ fn rekey_reencrypts_catalog_and_chunks() {
         .expect("row")
         .is_some());
 }
+
+#[test]
+fn catalog_view_and_pull_work_without_a_local_session() {
+    let _guard = crate::test_env_lock();
+    let source_home = tempfile::tempdir().expect("source home");
+    let previous = std::env::var_os("SIVTR_HOME");
+    std::env::set_var("SIVTR_HOME", source_home.path());
+    let conn = crate::archive::open().expect("source archive");
+    seed_terminal_session(&conn, "catalogued", "catalog payload");
+    let backend = MemoryBackend::new();
+    let key = [71_u8; 32];
+    sync_push(&conn, &backend, &key, "device").expect("push");
+    drop(conn);
+
+    let target_home = tempfile::tempdir().expect("target home");
+    std::env::set_var("SIVTR_HOME", target_home.path());
+    let settings = CloudSettings {
+        remote: "memory://".into(),
+        key_file: target_home.path().join("cloud.key"),
+        credential_profile: None,
+        s3_region: None,
+        s3_endpoint: None,
+    };
+    std::fs::write(&settings.key_file, key).expect("write library key");
+    let sessions = catalog_sessions(&settings, &backend, Some("catalog"), 10).expect("catalog");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].state, "cloud");
+    let report =
+        pull_session_with_settings(&settings, &backend, "terminal", "catalogued").expect("pull");
+    assert_eq!(report.sessions_added, 1);
+    let sessions = catalog_sessions(&settings, &backend, None, 10).expect("catalog");
+    assert_eq!(sessions[0].state, "local");
+
+    match previous {
+        Some(value) => std::env::set_var("SIVTR_HOME", value),
+        None => std::env::remove_var("SIVTR_HOME"),
+    }
+}
