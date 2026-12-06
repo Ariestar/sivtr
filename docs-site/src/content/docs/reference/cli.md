@@ -523,13 +523,12 @@ sivtr share revoke <CAPABILITY_ID> [--service <URL> --token <TOKEN>]
 sivtr share list [--json]
 sivtr share device list [--remote <URL>] [--json]
 sivtr share device revoke <DEVICE> [--remote <URL>] [--force] [--json]
-sivtr share audit [--limit <N>] [--json]
 sivtr share prune-expired [--json]
 ```
 
 Scopes are `all`, `session:<id>`, or `provider:<name>`. `--refs` accepts one or more WorkRefs or a saved `@workset`; hosted links keep the exact record/part selection, device shares keep the selected sessions. Use either `--scope` or `--refs`. The TUI `s` shortcut goes finer: a marked dialogue/block selection, including marks across sessions, is uploaded as a record-level bundle. Without `--to`, `share create` uploads an encrypted bundle to the share service and prints a browser-only `https://sivtr.pages.dev/s/cap-web-...` link; that link cannot be attached. With `--to`, it creates a device capability on the configured cloud remote, which the recipient attaches and fetches into its local cache. Revocation stops new fetches and removes hosted links; copies already downloaded remain local.
 
-Hosted links and device capabilities are recorded in `shares.json`; the web **Shares** page lists and revokes both. `share device list` shows recipient keys registered on the remote; `share device revoke` removes one and refuses live capabilities unless `--force` is passed. `share audit` reads the local cloud/share audit log. `share prune-expired` revokes locally expired hosted links and device capabilities.
+Hosted links and device capabilities are recorded in `shares.json`; the web **Shares** page lists and revokes both. `share device list` shows recipient keys registered on the remote; `share device revoke` removes one and refuses live capabilities unless `--force` is passed. `share prune-expired` revokes locally expired hosted links and device capabilities.
 
 ## acp
 
@@ -904,17 +903,13 @@ sivtr sync init --remote <URL> [--key-file <PATH>]
 sivtr sync now [--remote <URL>] [--key-file <PATH>] [--prune]
 sivtr sync status [--remote <URL>] [--key-file <PATH>]
 sivtr sync doctor [--remote <URL>] [--key-file <PATH>]
-sivtr sync catalog [--query <TEXT>] [--limit <N>] [--json]
-sivtr sync pull <PROVIDER/SESSION> [--json]
 sivtr sync retention --days <N> [--apply] [--json]
-sivtr sync resolve <PROVIDER/SESSION> [--policy take-remote|keep-local]
-sivtr sync delete <PROVIDER/SESSION> --yes
 sivtr sync key export <PATH> [--key-file <PATH>]
 sivtr sync key import <PATH> [--key-file <PATH>]
 sivtr sync rekey [--key-file <PATH>] --yes
 ```
 
-Synchronizes the local archive with an encrypted cloud library. The remote URL is `file://<path>` or `s3://<bucket>/<prefix>`. `init` creates the library key and registers this device key. `now` pushes changed sessions, refreshes missing sessions from the remote catalog, and optionally reclaims cached sessions that are absent from the remote. `status` compares local and remote session state and prints the last automatic sync outcome. `doctor` writes, reads, lists, and deletes a real probe object at `<remote-prefix>/_sivtr/probe-<16 hex digits>`; the bucket policy must allow list, get, put, and delete under the configured prefix. It reports backend reachability, object count, and stored bytes. `catalog` browses or searches the remote catalog metadata without downloading bodies; each row is marked `local`, `cloud`, or `offloaded`. `pull` hydrates one catalog session on demand. `retention` lists or offloads local sessions older than `--days` after verifying their remote copy; without `--apply` it only reports candidates. `resolve` handles a reported conflict: `take-remote` overwrites the local session with the catalog copy; `keep-local` leaves it and the conflict is reported again on the next pull. `delete` removes the session locally and from the catalog, records a tombstone, and prevents an unchanged local copy from resurrecting it. `init` runs the same probe before saving settings. `sync key export` writes an offline backup of the 32-byte library key; `sync key import` installs one into a new home. Both refuse to overwrite an existing key file. `sync rekey` re-encrypts every remote session and chunk under a freshly generated library key, keeps the old key as `<key>.bak`, and rolls the catalog back if the new key cannot be installed.
+Synchronizes the local archive with an encrypted cloud library. The remote URL is `file://<path>` or `s3://<bucket>/<prefix>`. `init` creates the library key and registers this device key. `now` pushes changed sessions, refreshes missing sessions from the remote catalog, and optionally reclaims cached sessions that are absent from the remote. `status` compares local and remote session state and prints the last automatic sync outcome. `doctor` writes, reads, lists, and deletes a real probe object at `<remote-prefix>/_sivtr/probe-<16 hex digits>`; the bucket policy must allow list, get, put, and delete under the configured prefix. It reports backend reachability, object count, and stored bytes. `retention` lists or offloads local sessions older than `--days` after verifying their remote copy; without `--apply` it only reports candidates. `init` runs the same probe before saving settings. `sync key export` writes an offline backup of the 32-byte library key; `sync key import` installs one into a new home. Both refuse to overwrite an existing key file. `sync rekey` re-encrypts every remote session and chunk under a freshly generated library key, keeps the old key as `<key>.bak`, and rolls the catalog back if the new key cannot be installed.
 
 History is exported as canonical JSONL, chunked, compressed, encrypted with AES-256-GCM, and stored under content hashes. The encrypted catalog is written last, so an interrupted sync leaves the previous generation readable.
 
@@ -924,9 +919,15 @@ History is exported as canonical JSONL, chunked, compressed, encrypted with AES-
 sivtr session star <PROVIDER/SESSION>
 sivtr session unstar <PROVIDER/SESSION>
 sivtr session list [--starred] [--json]
+sivtr session list --cloud [--query <TEXT>] [--limit <N>] [--json]
+sivtr session offload <PROVIDER/SESSION> [--json]
+sivtr session restore <PROVIDER/SESSION> [--json]
+sivtr session resolve <PROVIDER/SESSION> [--policy take-remote|keep-local]
+sivtr session delete <PROVIDER/SESSION> --yes
+sivtr session offloaded [--json]
 ```
 
-Star labels are stored in the archive and survive subsequent source syncs.
+Star labels are stored in the archive and survive subsequent source syncs. `--cloud` browses the remote catalog without downloading bodies and marks each row `local`, `cloud`, or `offloaded`. `restore` hydrates any catalog session on demand. `resolve` handles a conflict reported by pull: `take-remote` overwrites the local copy; `keep-local` leaves it. `delete` removes the session locally and from the catalog, records a tombstone, and prevents an unchanged local copy from resurrecting it.
 
 ## export
 
@@ -937,6 +938,14 @@ sivtr export sessions --jsonl --output sessions.jsonl
 
 Exports one session or the archive without including secret values outside the
 records already stored locally. HTML output escapes transcript text.
+
+## audit
+
+```bash
+sivtr audit [--limit <N>] [--json]
+```
+
+Shows the local cloud/share audit trail: share create/revoke/attach, device registration, sync passes, retention offloads, and expired-share pruning.
 
 ## quality
 

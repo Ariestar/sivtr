@@ -11,13 +11,12 @@ use sivtr_core::cloud::{self, CapabilityScope};
 use sivtr_core::share;
 
 use crate::cli::{
-    ShareAction, ShareAttachArgs, ShareAuditArgs, ShareCommand, ShareCreateArgs, ShareDeviceAction,
+    ShareAction, ShareAttachArgs, ShareCommand, ShareCreateArgs, ShareDeviceAction,
     ShareDeviceCommand, ShareDeviceListArgs, ShareDeviceRevokeArgs, ShareListArgs, SharePruneArgs,
-    ShareRegisterArgs, ShareRevokeArgs, SyncAction, SyncCatalogArgs, SyncCommand,
-    SyncCredentialsAction, SyncCredentialsCommand, SyncCredentialsDeleteArgs,
-    SyncCredentialsSetArgs, SyncCredentialsStatusArgs, SyncDeleteArgs, SyncGcArgs, SyncInitArgs,
-    SyncKeyAction, SyncKeyCommand, SyncKeyExportArgs, SyncKeyImportArgs, SyncPullArgs,
-    SyncRekeyArgs, SyncRemoteArgs, SyncResolveArgs, SyncRetentionArgs,
+    ShareRegisterArgs, ShareRevokeArgs, SyncAction, SyncCommand, SyncCredentialsAction,
+    SyncCredentialsCommand, SyncCredentialsDeleteArgs, SyncCredentialsSetArgs,
+    SyncCredentialsStatusArgs, SyncGcArgs, SyncInitArgs, SyncKeyAction, SyncKeyCommand,
+    SyncKeyExportArgs, SyncKeyImportArgs, SyncRekeyArgs, SyncRemoteArgs, SyncRetentionArgs,
 };
 
 pub fn execute_sync(command: &SyncCommand) -> Result<()> {
@@ -26,11 +25,7 @@ pub fn execute_sync(command: &SyncCommand) -> Result<()> {
         SyncAction::Now(args) => sync_now(args),
         SyncAction::Status(args) => sync_status(args),
         SyncAction::Doctor(args) => sync_doctor(args),
-        SyncAction::Catalog(args) => sync_catalog(args),
-        SyncAction::Pull(args) => sync_pull_session(args),
         SyncAction::Retention(args) => sync_retention(args),
-        SyncAction::Resolve(args) => sync_resolve(args),
-        SyncAction::Delete(args) => sync_delete(args),
         SyncAction::Key(command) => sync_key(command),
         SyncAction::Rekey(args) => sync_rekey(args),
         SyncAction::Gc(args) => sync_gc(args),
@@ -97,68 +92,6 @@ fn credentials_delete(args: &SyncCredentialsDeleteArgs) -> Result<()> {
     Ok(())
 }
 
-fn sync_catalog(args: &SyncCatalogArgs) -> Result<()> {
-    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
-    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
-    let settings = cloud::settings_with_overrides(remote.as_deref(), key_file.as_deref())?;
-    let backend = backend_for_settings(&settings)?;
-    let sessions = cloud::catalog_sessions(
-        &settings,
-        backend.as_ref(),
-        args.query.as_deref(),
-        args.limit,
-    )?;
-    if args.json {
-        print_json(&serde_json::json!({ "sessions": sessions }))
-    } else if sessions.is_empty() {
-        println!("no catalog sessions matched");
-        Ok(())
-    } else {
-        for session in sessions {
-            println!(
-                "{}\t{}/{}\t{} records\t{}\t{}",
-                session.state,
-                session.provider,
-                session.session_id,
-                session.record_count,
-                session.project,
-                session.title.unwrap_or_default()
-            );
-        }
-        Ok(())
-    }
-}
-
-fn sync_pull_session(args: &SyncPullArgs) -> Result<()> {
-    let (provider, session_id) = super::parse_provider_session_address(&args.source)?;
-    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
-    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
-    let settings = cloud::settings_with_overrides(remote.as_deref(), key_file.as_deref())?;
-    let backend = backend_for_settings(&settings)?;
-    let report =
-        cloud::pull_session_with_settings(&settings, backend.as_ref(), provider, session_id)?;
-    let value = serde_json::to_value(report)?;
-    if args.json {
-        print_json(&value)
-    } else {
-        println!(
-            "pulled {}/{}: {} added, {} unchanged",
-            provider,
-            session_id,
-            value["sessions_added"].as_u64().unwrap_or(0),
-            value["sessions_unchanged"].as_u64().unwrap_or(0)
-        );
-        if let Some(conflicts) = value["conflicts"].as_array() {
-            for conflict in conflicts {
-                if let Some(conflict) = conflict.as_str() {
-                    println!("conflict: {conflict}");
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 fn sync_retention(args: &SyncRetentionArgs) -> Result<()> {
     let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
     let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
@@ -180,72 +113,6 @@ fn sync_retention(args: &SyncRetentionArgs) -> Result<()> {
             println!("re-run with --apply to offload candidates");
         }
         Ok(())
-    }
-}
-
-fn sync_resolve(args: &SyncResolveArgs) -> Result<()> {
-    let (provider, session_id) = super::parse_provider_session_address(&args.source)?;
-    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
-    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
-    let settings = cloud::settings_with_overrides(remote.as_deref(), key_file.as_deref())?;
-    let backend = backend_for_settings(&settings)?;
-    match args.policy.as_str() {
-        "take-remote" => {
-            let report = cloud::take_remote_session_with_settings(
-                &settings,
-                backend.as_ref(),
-                provider,
-                session_id,
-            )?;
-            if args.json {
-                print_json(&report)
-            } else {
-                println!("took remote {}/{}", provider, session_id);
-                Ok(())
-            }
-        }
-        "keep-local" => {
-            let value = serde_json::json!({
-                "provider": provider,
-                "session_id": session_id,
-                "policy": "keep-local",
-            });
-            if args.json {
-                print_json(&value)
-            } else {
-                println!(
-                    "kept local {}/{}; the next pull will report the conflict again",
-                    provider, session_id
-                );
-                Ok(())
-            }
-        }
-        other => anyhow::bail!("unknown conflict policy `{other}`; use take-remote or keep-local"),
-    }
-}
-
-fn sync_delete(args: &SyncDeleteArgs) -> Result<()> {
-    ensure!(
-        args.yes,
-        "delete removes the session from this device and the cloud catalog; pass --yes to confirm"
-    );
-    let (provider, session_id) = super::parse_provider_session_address(&args.source)?;
-    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
-    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
-    let settings = cloud::settings_with_overrides(remote.as_deref(), key_file.as_deref())?;
-    let backend = backend_for_settings(&settings)?;
-    let removed =
-        cloud::delete_session_with_settings(&settings, backend.as_ref(), provider, session_id)?;
-    if args.json {
-        print_json(&serde_json::json!({
-            "session": format!("{provider}/{session_id}"),
-            "deleted": removed,
-        }))
-    } else if removed {
-        println!("deleted {provider}/{session_id}");
-        Ok(())
-    } else {
-        anyhow::bail!("{provider}/{session_id} is not in the cloud catalog")
     }
 }
 
@@ -367,29 +234,7 @@ pub fn execute_share(command: &ShareCommand) -> Result<()> {
         ShareAction::Revoke(args) => share_revoke(args),
         ShareAction::List(args) => share_list(args),
         ShareAction::Device(command) => share_device(command),
-        ShareAction::Audit(args) => share_audit(args),
         ShareAction::PruneExpired(args) => share_prune_expired(args),
-    }
-}
-
-fn share_audit(args: &ShareAuditArgs) -> Result<()> {
-    let events = cloud::audit::read(args.limit)?;
-    if args.json {
-        print_json(&serde_json::json!({ "events": events }))
-    } else if events.is_empty() {
-        println!("no audit events");
-        Ok(())
-    } else {
-        for event in events {
-            println!(
-                "{}\t{}\t{}\t{}",
-                event.at,
-                event.kind,
-                event.subject,
-                event.detail.unwrap_or_default()
-            );
-        }
-        Ok(())
     }
 }
 

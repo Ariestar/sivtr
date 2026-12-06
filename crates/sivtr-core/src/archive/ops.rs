@@ -110,6 +110,7 @@ pub fn session_restore(
         );
     }
     let cleared = store::clear_offloaded(&conn, provider, session_id)?;
+    crate::cloud::audit::record_best_effort("sync.pull", &format!("{provider}/{session_id}"), None);
     Ok(RestoreReport {
         provider: provider.to_string(),
         session_id: session_id.to_string(),

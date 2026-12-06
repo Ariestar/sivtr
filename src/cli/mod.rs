@@ -450,6 +450,9 @@ pub enum Commands {
     /// Inspect archive quality findings
     Quality(QualityCommand),
 
+    /// Show cloud and share audit events
+    Audit(AuditArgs),
+
     /// Show version and build diagnostics
     Version(VersionArgs),
 
@@ -1401,6 +1404,26 @@ pub enum SessionAction {
         #[arg(long)]
         starred: bool,
 
+        /// Browse the cloud catalog instead of the local archive
+        #[arg(long)]
+        cloud: bool,
+
+        /// Match provider, session id, title, project, or preview
+        #[arg(long)]
+        query: Option<String>,
+
+        /// Maximum rows to print for --cloud
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+
+        /// Override the saved cloud remote URL
+        #[arg(long)]
+        remote: Option<String>,
+
+        /// Override the saved library key path
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+
         /// Emit JSON
         #[arg(long)]
         json: bool,
@@ -1416,7 +1439,7 @@ pub enum SessionAction {
         json: bool,
     },
 
-    /// Restore one offloaded session from the cloud catalog
+    /// Restore one session from the cloud catalog
     Restore {
         /// Session address in provider/session form
         source: String,
@@ -1428,6 +1451,50 @@ pub enum SessionAction {
 
     /// List sessions removed from the local archive but kept in the cloud
     Offloaded {
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Delete one session locally and from the cloud catalog
+    Delete {
+        /// Session address in provider/session form
+        source: String,
+
+        /// Confirm deleting the local and remote session
+        #[arg(long)]
+        yes: bool,
+
+        /// Override the saved cloud remote URL
+        #[arg(long)]
+        remote: Option<String>,
+
+        /// Override the saved library key path
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Resolve a local/remote session conflict
+    Resolve {
+        /// Session address in provider/session form
+        source: String,
+
+        /// Resolution policy: take-remote or keep-local
+        #[arg(long, default_value = "take-remote")]
+        policy: String,
+
+        /// Override the saved cloud remote URL
+        #[arg(long)]
+        remote: Option<String>,
+
+        /// Override the saved library key path
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+
         /// Emit JSON
         #[arg(long)]
         json: bool,
@@ -1491,6 +1558,17 @@ pub enum QualityAction {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Args, Debug)]
+pub struct AuditArgs {
+    /// Number of newest events to show
+    #[arg(long, default_value_t = 50)]
+    pub limit: usize,
+
+    /// Emit JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[cfg(test)]
@@ -2797,4 +2875,59 @@ pub enum ConfigAction {
     Init,
     /// Open config file in editor
     Edit,
+}
+
+#[cfg(test)]
+mod lifecycle_cli_tests {
+    use super::*;
+
+    #[test]
+    fn session_cloud_list_and_resolve_parse() {
+        let cli = Cli::try_parse_from([
+            "sivtr", "session", "list", "--cloud", "--query", "panic", "--limit", "10",
+        ])
+        .expect("parse cloud session list");
+        match cli.command {
+            Some(Commands::Session(command)) => match command.action {
+                SessionAction::List {
+                    cloud,
+                    query,
+                    limit,
+                    ..
+                } => {
+                    assert!(cloud);
+                    assert_eq!(query.as_deref(), Some("panic"));
+                    assert_eq!(limit, 10);
+                }
+                _ => panic!("expected session list"),
+            },
+            _ => panic!("expected session command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sivtr",
+            "session",
+            "resolve",
+            "terminal/abc",
+            "--policy",
+            "keep-local",
+        ])
+        .expect("parse session resolve");
+        match cli.command {
+            Some(Commands::Session(command)) => match command.action {
+                SessionAction::Resolve { policy, .. } => assert_eq!(policy, "keep-local"),
+                _ => panic!("expected session resolve"),
+            },
+            _ => panic!("expected session command"),
+        }
+    }
+
+    #[test]
+    fn audit_parses_as_a_top_level_command() {
+        let cli = Cli::try_parse_from(["sivtr", "audit", "--limit", "5"]).expect("parse audit");
+        match cli.command {
+            Some(Commands::Audit(args)) => assert_eq!(args.limit, 5),
+            _ => panic!("expected audit"),
+        }
+    }
 }

@@ -135,6 +135,9 @@ fn run() -> Result<()> {
         Some(Commands::Quality(command)) => {
             commands::system::quality::execute(&command)?;
         }
+        Some(Commands::Audit(args)) => {
+            commands::system::audit::execute(&args)?;
+        }
         Some(Commands::Config(cfg_cmd)) => {
             commands::system::config::execute(cfg_cmd)?;
         }

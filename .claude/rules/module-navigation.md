@@ -38,7 +38,7 @@ src/
 │   │   └── help.rs / nav.rs / vim.rs / visual.rs / text.rs / publish_overlay.rs
 │   ├── remote/                ← Device daemon CLI surface
 │   │   └── serve.rs / share.rs / mounts.rs / peer.rs / group.rs / origin.rs / workspace.rs
-│   └── system/                ← config, doctor, export, hotkey, import, mcp, quality,
+│   └── system/                ← audit, config, doctor, export, hotkey, import, mcp, quality,
 │                                session, setup, skill, stats, sync, update, usage, version
 ├── mcp/                       ← MCP server (server.rs = tool handlers, types.rs)
 ├── pty/                       ← Capture proxy: owns the pty, records OSC 133 blocks
