@@ -136,45 +136,35 @@ fn print_vacuum(report: &VacuumReport) {
 }
 
 fn prune_cache(args: &StoragePruneCacheArgs) -> Result<()> {
-    let cache_dir = home_dir().join("cache");
-    let mut entries: Vec<CacheEntry> =
-        sivtr_core::storage::prune_cache_files(&cache_dir, args.include_bm25)?;
-    entries.sort_by(|left, right| {
-        right
-            .bytes
-            .cmp(&left.bytes)
-            .then_with(|| left.name.cmp(&right.name))
-    });
-    let total_bytes: u64 = entries.iter().map(|entry| entry.bytes).sum();
-    let (removed_files, freed_bytes) = if args.apply {
-        sivtr_core::storage::remove_cache_files(&cache_dir, &entries)?
-    } else {
-        (0, 0)
-    };
-
+    let prune = sivtr_core::storage::prune_cache(&home_dir(), args.include_bm25, args.apply)?;
     if args.json {
         let report = serde_json::json!({
-            "directory": cache_dir.display().to_string(),
+            "directory": &prune.directory,
             "include_bm25": args.include_bm25,
-            "files": &entries,
-            "total_bytes": total_bytes,
-            "applied": args.apply,
-            "removed_files": removed_files,
-            "freed_bytes": freed_bytes,
+            "files": &prune.entries,
+            "total_bytes": prune.total_bytes,
+            "applied": prune.applied,
+            "removed_files": prune.removed_files,
+            "freed_bytes": prune.freed_bytes,
         });
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        print_cache(&cache_dir, &entries, total_bytes);
+        print_cache(
+            Path::new(&prune.directory),
+            &prune.entries,
+            prune.total_bytes,
+        );
     }
 
-    if removed_files > 0 {
+    if prune.removed_files > 0 {
         output::success(format!(
-            "removed {removed_files} cache files ({})",
-            format_bytes(freed_bytes)
+            "removed {} cache files ({})",
+            prune.removed_files,
+            format_bytes(prune.freed_bytes)
         ));
     } else if args.apply {
         // Nothing to delete.
-    } else if !entries.is_empty() {
+    } else if !prune.entries.is_empty() {
         output::hint("re-run with --apply to delete these files");
     }
     Ok(())
