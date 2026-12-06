@@ -898,9 +898,10 @@ that path is free.
 sivtr sync init --remote <URL> [--key-file <PATH>]
 sivtr sync now [--remote <URL>] [--key-file <PATH>] [--prune]
 sivtr sync status [--remote <URL>] [--key-file <PATH>]
+sivtr sync doctor [--remote <URL>] [--key-file <PATH>]
 ```
 
-Synchronizes the local archive with an encrypted cloud library. The remote URL is `file://<path>` or `s3://<bucket>/<prefix>`. `init` creates the library key and registers this device key. `now` pushes changed sessions, refreshes missing sessions from the remote catalog, and optionally reclaims cached sessions that are absent from the remote. `status` compares local and remote session state.
+Synchronizes the local archive with an encrypted cloud library. The remote URL is `file://<path>` or `s3://<bucket>/<prefix>`. `init` creates the library key and registers this device key. `now` pushes changed sessions, refreshes missing sessions from the remote catalog, and optionally reclaims cached sessions that are absent from the remote. `status` compares local and remote session state and prints the last automatic sync outcome. `doctor` writes, reads, lists, and deletes a real probe object at `<remote-prefix>/_sivtr/probe-<16 hex digits>`; the bucket policy must allow list, get, put, and delete under the configured prefix. It reports backend reachability, object count, and stored bytes. `init` runs the same probe before saving settings.
 
 History is exported as canonical JSONL, chunked, compressed, encrypted with AES-256-GCM, and stored under content hashes. The encrypted catalog is written last, so an interrupted sync leaves the previous generation readable.
 

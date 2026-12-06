@@ -16,6 +16,8 @@ pub enum SyncAction {
     Now(SyncRemoteArgs),
     /// Show cloud sync state
     Status(SyncRemoteArgs),
+    /// Verify the remote backend and show capacity
+    Doctor(SyncRemoteArgs),
     /// Remove unreferenced encrypted objects from the remote
     Gc(SyncGcArgs),
     /// Manage S3 credentials in the OS keychain
