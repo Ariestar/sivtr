@@ -79,6 +79,60 @@ pub struct CacheEntry {
     pub bytes: u64,
 }
 
+/// Storage report plus archive rows that are offloaded to cloud storage.
+#[derive(Debug, Serialize)]
+pub struct StorageView {
+    #[serde(flatten)]
+    pub report: StorageReport,
+    pub offloaded_sessions: Vec<crate::archive::store::OffloadedSession>,
+}
+
+/// Cache files selected for pruning and what `apply` actually removed.
+#[derive(Debug, Serialize)]
+pub struct CachePrune {
+    pub directory: String,
+    pub entries: Vec<CacheEntry>,
+    pub total_bytes: u64,
+    pub applied: bool,
+    pub removed_files: usize,
+    pub freed_bytes: u64,
+}
+
+pub fn report_with_offloaded(home: &Path) -> Result<StorageView> {
+    let report = report(home)?;
+    let conn = crate::archive::open_at(&home.join("cache").join("archive.db"))?;
+    let offloaded_sessions = crate::archive::store::list_offloaded(&conn)?;
+    Ok(StorageView {
+        report,
+        offloaded_sessions,
+    })
+}
+
+pub fn prune_cache(home: &Path, include_bm25: bool, apply: bool) -> Result<CachePrune> {
+    let directory = home.join("cache");
+    let mut entries = prune_cache_files(&directory, include_bm25)?;
+    entries.sort_by(|left, right| {
+        right
+            .bytes
+            .cmp(&left.bytes)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    let total_bytes = entries.iter().map(|entry| entry.bytes).sum();
+    let (removed_files, freed_bytes) = if apply {
+        remove_cache_files(&directory, &entries)?
+    } else {
+        (0, 0)
+    };
+    Ok(CachePrune {
+        directory: directory.display().to_string(),
+        entries,
+        total_bytes,
+        applied: apply,
+        removed_files,
+        freed_bytes,
+    })
+}
+
 /// Measure the sivtr home without mutating it.
 pub fn report(home: &Path) -> Result<StorageReport> {
     let archive = archive_footprint(&home.join("cache").join("archive.db"))?;
