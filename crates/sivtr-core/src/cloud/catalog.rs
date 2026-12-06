@@ -29,12 +29,24 @@ pub struct SessionEntry {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tombstone {
+    pub provider: String,
+    pub session_id: String,
+    pub content_hash: String,
+    pub removed_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
     pub schema_version: u32,
     pub device_id: String,
     pub generation: u64,
     pub created_at: String,
     pub sessions: Vec<SessionEntry>,
+    /// Sessions removed from the catalog. A local cache that still holds the
+    /// same content must not re-upload them on the next push.
+    #[serde(default)]
+    pub tombstones: Vec<Tombstone>,
 }
 
 pub fn read_catalog(backend: &dyn CloudBackend, key: &[u8; 32]) -> Result<Catalog> {

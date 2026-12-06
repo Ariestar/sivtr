@@ -24,6 +24,10 @@ pub enum SyncAction {
     Pull(SyncPullArgs),
     /// Offload local sessions older than a retention window
     Retention(SyncRetentionArgs),
+    /// Resolve one local/remote conflict
+    Resolve(SyncResolveArgs),
+    /// Delete one session locally and from the cloud catalog
+    Delete(SyncDeleteArgs),
     /// Export or import the library key
     Key(SyncKeyCommand),
     /// Re-encrypt the whole cloud library under a new library key
@@ -131,6 +135,48 @@ pub struct SyncRetentionArgs {
     /// Offload candidates; without this flag, only report them
     #[arg(long)]
     pub apply: bool,
+
+    /// Override the saved remote URL
+    #[arg(long)]
+    pub remote: Option<String>,
+
+    /// Override the saved library key path
+    #[arg(long)]
+    pub key_file: Option<PathBuf>,
+
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SyncResolveArgs {
+    /// Session address: provider/session
+    pub source: String,
+
+    /// Resolution policy: take-remote or keep-local
+    #[arg(long, default_value = "take-remote")]
+    pub policy: String,
+
+    /// Override the saved remote URL
+    #[arg(long)]
+    pub remote: Option<String>,
+
+    /// Override the saved library key path
+    #[arg(long)]
+    pub key_file: Option<PathBuf>,
+
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SyncDeleteArgs {
+    /// Session address: provider/session
+    pub source: String,
+
+    /// Confirm deleting the local and remote session
+    #[arg(long)]
+    pub yes: bool,
 
     /// Override the saved remote URL
     #[arg(long)]

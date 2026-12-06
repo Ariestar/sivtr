@@ -9,11 +9,11 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use super::{
-    create_library_key, device_id, garbage_collect, load_library_key, load_settings, now_rfc3339,
-    recipient_public_key, reclaim_cache, register_public_key, save_settings, settings_path,
-    sync_pull, sync_pull_session, sync_push_excluding, sync_status, verify_remote_session,
-    CapabilityScope, CloudBackend, CloudSettings, GcReport, SyncPullReport, SyncPushReport,
-    SyncStatus,
+    create_library_key, delete_remote_session, device_id, garbage_collect, load_library_key,
+    load_settings, now_rfc3339, recipient_public_key, reclaim_cache, register_public_key,
+    save_settings, settings_path, sync_pull, sync_pull_session, sync_push_excluding, sync_status,
+    take_remote_session, verify_remote_session, CapabilityScope, CloudBackend, CloudSettings,
+    GcReport, SyncPullReport, SyncPushReport, SyncStatus,
 };
 use crate::share::service::{load_or_create_recipient_key, recipient_key_path};
 
@@ -268,6 +268,41 @@ pub fn offload_older_than_days(
             }
         }
     }
+    Ok(report)
+}
+
+/// Delete one session remotely and locally, recording a tombstone.
+pub fn delete_session_with_settings(
+    settings: &CloudSettings,
+    backend: &dyn CloudBackend,
+    provider: &str,
+    session_id: &str,
+) -> Result<bool> {
+    let key = load_library_key(&settings.key_file)?;
+    let conn = crate::archive::open()?;
+    let removed = delete_remote_session(&conn, backend, &key, provider, session_id)?;
+    if removed {
+        super::audit::record_best_effort("sync.delete", &format!("{provider}/{session_id}"), None);
+    }
+    Ok(removed)
+}
+
+/// Overwrite one local session with the remote catalog copy.
+pub fn take_remote_session_with_settings(
+    settings: &CloudSettings,
+    backend: &dyn CloudBackend,
+    provider: &str,
+    session_id: &str,
+) -> Result<SyncPullReport> {
+    let key = load_library_key(&settings.key_file)?;
+    let conn = crate::archive::open()?;
+    let report = take_remote_session(&conn, backend, &key, provider, session_id)?;
+    crate::archive::store::clear_offloaded(&conn, provider, session_id)?;
+    super::audit::record_best_effort(
+        "sync.resolve",
+        &format!("{provider}/{session_id}"),
+        Some("take-remote".to_string()),
+    );
     Ok(report)
 }
 
