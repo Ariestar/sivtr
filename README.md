@@ -224,7 +224,7 @@ sivtr import sessions --provider chatgpt conversations.json
 **远程与协同**
 
 ```bash
-sivtr remote invite --expires 10m        # 为当前 workspace 建 share 并签发单次 invite
+sivtr share peer invite --expires 10m        # 为当前 workspace 建 share 并签发单次 invite
 sivtr remote add desk <invite-key>       # 把队友的 share 挂成本机 remote `desk`
 sivtr group create <name>                  # 建组并贡献当前 workspace（如 create team）
 sivtr group invite <name> --expires 1d --max-uses 10   # 签发多设备 join 链接
@@ -249,14 +249,14 @@ alice/sivtr:hermes/...  # device/workspace 坐标
 在持有 workspace 的设备上：
 
 ```bash
-sivtr remote invite           # 当前 workspace 建/复用 peer share；stdout = bare invite key
+sivtr share peer invite           # 当前 workspace 建/复用 peer share；stdout = bare invite key
 sivtr ws list                 # 查看本机 workspace origin 标签
 ```
 
 在另一台设备上：
 
 ```bash
-sivtr remote add desk <invite>   # 粘贴 `sivtr remote invite` 输出的 bare key
+sivtr remote add desk <invite>   # 粘贴 `sivtr share peer invite` 输出的 bare key
 sivtr s desk:terminal --status failure --latest 5 --refs
 sivtr show desk:terminal/session_42/3
 sivtr zoom desk:terminal/session_42/3 -C 2

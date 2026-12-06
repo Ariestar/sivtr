@@ -524,11 +524,14 @@ sivtr share list [--json]
 sivtr share device list [--remote <URL>] [--json]
 sivtr share device revoke <DEVICE> [--remote <URL>] [--force] [--json]
 sivtr share prune-expired [--json]
+sivtr share peer invite [--expires <TTL>] [--refs <REF...|@workset>]
+sivtr share peer grants
+sivtr share peer revoke <PEER>
 ```
 
 Scopes are `all`, `session:<id>`, or `provider:<name>`. `--refs` accepts one or more WorkRefs or a saved `@workset`; hosted links keep the exact record/part selection, and device shares receive a synthetic `cap-*` excerpt containing only those records/parts. Use either `--scope` or `--refs`. The TUI `s` shortcut goes finer: a marked dialogue/block selection, including marks across sessions, is uploaded as a record-level bundle. Without `--to`, `share create` uploads an encrypted bundle to the share service and prints a browser-only `https://sivtr.pages.dev/s/cap-web-...` link; that link cannot be attached. With `--to`, it creates a device capability on the configured cloud remote, which the recipient attaches and fetches into its local cache. Revocation stops new fetches and removes hosted links; copies already downloaded remain local.
 
-Hosted links and device capabilities are recorded in `shares.json`; the web **Shares** page lists and revokes both. `share device list` shows recipient keys registered on the remote; `share device revoke` removes one and refuses live capabilities unless `--force` is passed. `share prune-expired` revokes locally expired hosted links and device capabilities.
+Hosted links and device capabilities are recorded in `shares.json`; the web **Shares** page lists and revokes both. `share device list` shows recipient keys registered on the remote; `share device revoke` removes one and refuses live capabilities unless `--force` is passed. `share prune-expired` revokes locally expired hosted links and device capabilities. `share peer invite/grants/revoke` own the P2P workspace share; `remote` only manages mounts.
 
 ## acp
 
@@ -588,25 +591,18 @@ Names a peer share in the current git workspace (like `git remote`). The name is
 | Command | Meaning |
 | --- | --- |
 | `list` | List remotes in the current workspace |
-| `invite [--expires <TTL>] [--refs <REF...|@workset>]` | Create/reuse this workspace's peer share and print a single-use invite; refs restrict the share to those records/parts |
-| `grants` | List peers granted access to this workspace's peer share |
-| `revoke <PEER>` | Revoke a peer's grant on this workspace's peer share |
 | `add <NAME> <INVITE>` | Redeem an invite and add the remote |
 | `remove <NAME>` | Remove a local remote name (grant remains until the owner revokes it) |
 | `rename <NAME> <NEW>` | Rename a remote in this workspace |
 | `test <NAME>` | Reachability + authorization probe |
 
 ```bash
-sivtr remote invite --expires 1d
-sivtr remote invite --refs @review --expires 2h
 sivtr remote add desk <invite-key>
-sivtr remote grants
 sivtr remote test desk
 sivtr remote list
 sivtr s desk:terminal --status failure --latest 5 --refs
 sivtr show desk:agent/<session>/3 --full
 sivtr remote rename desk bob-desk
-sivtr remote revoke <peer>
 sivtr remote remove desk
 ```
 
