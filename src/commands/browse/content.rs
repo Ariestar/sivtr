@@ -9,7 +9,7 @@ use crate::tui::search::{WorkspaceSearchMatch, WorkspaceSearchOutput};
 use crate::tui::workspace::{WorkspaceDialogue, WorkspaceSession, WorkspaceSource};
 use sivtr_core::record::{WorkAt, WorkRecord, WorkRef};
 
-use crate::commands::memory::workset::{WorkSelectionAction, WorkSelectionTarget, WorkSet};
+use crate::app::workset::{WorkSelectionAction, WorkSelectionTarget, WorkSet};
 
 use super::text::filter_lines_by_spec;
 use super::vim::{VimBlock, VimView};

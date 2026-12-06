@@ -1,14 +1,12 @@
-use std::path::PathBuf;
-
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
-use sivtr_core::record::{WorkOutcome, WorkRecord, WorkRef};
+use sivtr_core::record::WorkOutcome;
 use sivtr_core::search::{Field, FilterMode, PartKind, Sort};
 
+use crate::app::workset::{self, WorkSet};
 use crate::cli::{FilterArgs, SearchArgs, WorkPartsArgs};
 use crate::commands::memory::show;
 use crate::commands::memory::time_filter::build_time_range;
-use crate::commands::memory::workset::{self, WorkSet};
 
 pub use sivtr_core::search::Filter;
 
@@ -162,17 +160,6 @@ pub fn run(args: &FilterArgs) -> Result<WorkSet> {
     let mut set = workset::query(&args.source, from_filter_args(args)?, args.cwd.as_deref())?;
     workset::persist(&mut set, args.save.as_deref()).context("persist filter WorkSet")?;
     Ok(set)
-}
-
-/// Apply the filter pipeline over loaded records: metadata bounds → per-line
-/// pattern → exclude → dedup → `latest` window → final sort → `limit`.
-pub(crate) fn apply(
-    cwd: PathBuf,
-    records: Vec<WorkRecord>,
-    anchors: Vec<WorkRef>,
-    filter: Filter,
-) -> Result<WorkSet> {
-    sivtr_core::workset::apply_filter(cwd, records, anchors, filter)
 }
 
 fn validate_duration_bounds(min: Option<u64>, max: Option<u64>) -> Result<()> {

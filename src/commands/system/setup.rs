@@ -174,19 +174,9 @@ fn ensure_cloud_backup() -> Result<String> {
     )? {
         return Ok("skipped".to_string());
     }
-    let settings = sivtr_core::cloud::CloudSettings {
-        remote,
-        key_file: workspace::home_dir().join("cloud.key"),
-        credential_profile: None,
-        s3_region: None,
-        s3_endpoint: None,
-    };
+    let settings = sivtr_cloud::settings_for_init(&remote, None, None, None, None)?;
     let backend = sivtr_cloud::backend_for_settings(&settings)?;
-    sivtr_core::cloud::init(
-        &settings,
-        backend.as_ref(),
-        &sivtr_core::cloud::device_id()?,
-    )?;
+    sivtr_core::cloud::init_with_settings(&settings, backend.as_ref())?;
     Ok(format!("initialized at {}", settings.remote))
 }
 

@@ -11,8 +11,8 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::app::workset::{self, QuerySource, QuerySourceResult};
 use crate::commands::memory::filter::Filter;
-use crate::commands::memory::workset::{self, QuerySource, QuerySourceResult};
 use crate::pane::{
     keep_keys, MetaNeed, Pane, PaneInput, SlidingPane, StorePhase, Viewport, WindowRow,
     FETCH_CEILING, FETCH_FLOOR,

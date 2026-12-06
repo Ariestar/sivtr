@@ -149,21 +149,7 @@ pub(crate) fn default_share_name(root: &Path) -> String {
 
 /// Parse an invitation lifetime such as `10m`, `2h`, or `1d`.
 pub(crate) fn parse_duration(value: &str) -> Result<i64> {
-    let split = value
-        .find(|character: char| !character.is_ascii_digit())
-        .context("Duration must include a unit, such as 10m, 2h, or 1d")?;
-    let amount: i64 = value[..split].parse().context("Invalid duration amount")?;
-    let multiplier = match &value[split..] {
-        "s" => 1,
-        "m" => 60,
-        "h" => 60 * 60,
-        "d" => 24 * 60 * 60,
-        _ => bail!("Unsupported duration unit; use s, m, h, or d"),
-    };
-    amount
-        .checked_mul(multiplier)
-        .filter(|seconds| *seconds > 0)
-        .context("Invitation duration must be positive")
+    sivtr_core::share::parse_duration_secs(value).context("Invitation duration must be positive")
 }
 
 #[cfg(test)]

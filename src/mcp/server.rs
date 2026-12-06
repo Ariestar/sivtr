@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::commands::memory::workset;
+use crate::app::workset;
 use crate::remote::ipc;
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},

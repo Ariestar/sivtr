@@ -5,13 +5,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use sivtr_core::origin::{Entry, Reach};
-use sivtr_core::query::{load_workspace_source, LoadMode, NO_RECORD_FOR_SELECTOR};
+use sivtr_core::query::{load_workspace_source, warn_skipped, LoadMode, NO_RECORD_FOR_SELECTOR};
 use sivtr_core::record::{expand_source, WorkPath, WorkRecord, WorkRef};
+use sivtr_core::search::Filter;
 
-use crate::commands::memory::filter::{self, Filter};
-use crate::commands::memory::records::warn_skipped;
-use crate::commands::remote::serve;
 use crate::output;
+use crate::remote::launch;
 
 use super::WorkSet;
 
@@ -187,7 +186,7 @@ fn resolve_source(source: &str, cwd: &Path) -> Result<Vec<QuerySource>> {
             // running, so a passive miss is retried once with the daemon up
             // — a cold `desk:terminal` query must still resolve its mount.
             if registry.resolve(scope)?.is_none() {
-                serve::ensure_running()?;
+                launch::ensure_running()?;
                 registry = crate::origins::collect(cwd)?;
             }
             match registry.resolve(scope)? {
@@ -368,7 +367,7 @@ fn query_remote_bounded(
     let workspace_key = match workspace_key {
         Some(key) => key.to_string(),
         None => {
-            serve::ensure_running()?;
+            launch::ensure_running()?;
             let registry = crate::origins::collect(cwd)?;
             let Some(entry) = registry.resolve(scope)? else {
                 anyhow::bail!("unknown remote alias `{scope}`; use `sivtr remote list`");
@@ -421,7 +420,7 @@ fn run_local(source: &str, root: &Path, filter: Filter, mode: LoadMode) -> Resul
 fn apply_loaded(set: WorkSet, filter: Filter) -> Result<WorkSet> {
     let cwd = PathBuf::from(&set.cwd);
     let (records, anchors) = set.into_parts();
-    filter::apply(cwd, records, anchors, filter)
+    sivtr_core::workset::apply_filter(cwd, records, anchors, filter)
 }
 
 fn try_remote_timed(
@@ -437,7 +436,7 @@ fn try_remote_timed(
 
     // The registry already confirmed the mount; ensure the daemon is up so a
     // stale socket yields a clear error instead of a confusing one.
-    crate::commands::remote::serve::ensure_running()?;
+    launch::ensure_running()?;
     match ipc::call_with_read_timeout(
         LocalRequest::RemoteQuery {
             workspace_key: workspace_key.to_string(),
@@ -478,8 +477,7 @@ fn group_query(
             "`{scope}` is not a group scope; use `team:`, `team/alice:`, or `team/alice/proj-b:`"
         );
     };
-    crate::commands::remote::serve::ensure_running()
-        .context("failed to start the sivtr daemon for a group query")?;
+    launch::ensure_running().context("failed to start the sivtr daemon for a group query")?;
     // The daemon answers `None` for an unknown group; the fan-out happens
     // inside it (parallel per-member dials), so the socket read gets enough
     // headroom beyond the daemon's per-peer budget.
@@ -605,7 +603,7 @@ mod tests {
         local_load_mode, merge_and_apply, normalize_source_result, resolve_source,
         split_group_scope, QueryTransport,
     };
-    use crate::commands::memory::workset::{QuerySourceResult, WorkSet};
+    use crate::app::workset::{QuerySourceResult, WorkSet};
     use sivtr_core::query::LoadMode;
     use sivtr_core::record::{MessageRole, WorkRecord, WorkSessionRef, WorkTime};
     use sivtr_core::search::Filter;
@@ -750,7 +748,11 @@ mod tests {
         const CHILD: &str = "SIVTR_SHARE_SCOPE_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["commands::memory::workset::source::tests::shared_queries_require_workspace_membership", "--exact", "--nocapture"])
+                .args([
+                    "app::workset::source::tests::shared_queries_require_workspace_membership",
+                    "--exact",
+                    "--nocapture",
+                ])
                 .env(CHILD, "1")
                 .output()
                 .unwrap();
