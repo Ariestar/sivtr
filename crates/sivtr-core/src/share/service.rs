@@ -270,20 +270,30 @@ pub fn parse_share_expiry(value: &str) -> Result<DateTime<Utc>> {
 pub fn revoke_hosted_with_token(service: &str, id: &str, token: &str) -> Result<RevokeReport> {
     hosted::revoke_hosted(service, id, token)?;
     let store = ShareStore::open();
-    let local_cleanup_error = (|| -> Result<()> {
-        store.remove_if_token(id, token)?;
-        for (path, record) in store.recovery_records()? {
-            if record.id == id {
-                store.remove_recovery(&path)?;
+    let mut errors = Vec::new();
+    if let Err(error) = store.remove_if_token(id, token) {
+        errors.push(format!("registry: {error}"));
+    }
+    match store.recovery_records() {
+        Ok(records) => {
+            for (path, record) in records {
+                // The same id may exist on another service; only drop the
+                // recovery credential that belongs to this revoke.
+                if record.id == id
+                    && record.revoke_token.as_deref() == Some(token)
+                    && record.service.as_deref() == Some(service)
+                {
+                    if let Err(error) = store.remove_recovery(&path) {
+                        errors.push(format!("recovery: {error}"));
+                    }
+                }
             }
         }
-        Ok(())
-    })()
-    .err()
-    .map(|error| error.to_string());
+        Err(error) => errors.push(format!("recovery: {error}")),
+    }
     Ok(RevokeReport {
         mode: "hosted",
-        local_cleanup_error,
+        local_cleanup_error: (!errors.is_empty()).then(|| errors.join("; ")),
     })
 }
 
