@@ -175,8 +175,8 @@ pub enum ShareAction {
     List(ShareListArgs),
     /// Manage registered recipient devices
     Device(ShareDeviceCommand),
-    /// Manage peer shares and grants
-    Peer(SharePeerCommand),
+    /// List peers granted access to this workspace's peer share
+    Grants,
     /// Revoke locally expired hosted links and device capabilities
     PruneExpired(SharePruneArgs),
 }
@@ -185,35 +185,6 @@ pub enum ShareAction {
 pub struct SharePruneArgs {
     #[arg(long)]
     pub json: bool,
-}
-
-#[derive(Parser, Debug)]
-pub struct SharePeerCommand {
-    #[command(subcommand)]
-    pub action: SharePeerAction,
-}
-
-#[derive(Subcommand, Debug)]
-pub enum SharePeerAction {
-    /// Create/reuse this workspace's peer share and print a single-use invite
-    Invite(SharePeerInviteArgs),
-    /// List peers granted access to this workspace's peer share
-    Grants,
-    /// Revoke a peer's grant on this workspace's peer share
-    Revoke { peer: String },
-}
-
-#[derive(Args, Debug)]
-pub struct SharePeerInviteArgs {
-    /// Invitation lifetime, such as 10m, 2h, or 1d
-    #[arg(long, default_value = "1d")]
-    pub expires: String,
-    /// Share name; defaults to the workspace directory name
-    #[arg(long)]
-    pub share_name: Option<String>,
-    /// WorkRefs or a saved WorkSet (`@name`) to share instead of the whole workspace
-    #[arg(long = "refs", num_args = 1..)]
-    pub refs: Vec<String>,
 }
 
 #[derive(Parser, Debug)]
@@ -362,9 +333,13 @@ pub struct ShareCreateArgs {
     #[arg(long = "refs", num_args = 1..)]
     pub refs: Vec<String>,
 
-    /// Recipient device name registered on the remote; omit for a hosted web link
+    /// Delivery: link, peer, or device:<name>; omit for a hosted link
     #[arg(long)]
     pub to: Option<String>,
+
+    /// Peer share name; defaults to the workspace directory name
+    #[arg(long)]
+    pub share_name: Option<String>,
 
     /// Capability id; generated when omitted
     #[arg(long)]
@@ -400,7 +375,11 @@ pub struct ShareAttachArgs {
 #[derive(Args, Debug)]
 pub struct ShareRevokeArgs {
     /// Capability id to remove from the remote
-    pub capability_id: String,
+    pub capability_id: Option<String>,
+
+    /// Peer name whose grant should be revoked
+    #[arg(long)]
+    pub peer: Option<String>,
 
     /// Remote URL override; defaults to the attached or configured remote
     #[arg(long)]

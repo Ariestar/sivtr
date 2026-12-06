@@ -12,12 +12,11 @@ use sivtr_core::share;
 
 use crate::cli::{
     ShareAction, ShareAttachArgs, ShareCommand, ShareCreateArgs, ShareDeviceAction,
-    ShareDeviceCommand, ShareDeviceListArgs, ShareDeviceRevokeArgs, ShareListArgs, SharePeerAction,
-    SharePeerCommand, SharePruneArgs, ShareRegisterArgs, ShareRevokeArgs, SyncAction, SyncCommand,
-    SyncCredentialsAction, SyncCredentialsCommand, SyncCredentialsDeleteArgs,
-    SyncCredentialsSetArgs, SyncCredentialsStatusArgs, SyncGcArgs, SyncInitArgs, SyncKeyAction,
-    SyncKeyCommand, SyncKeyExportArgs, SyncKeyImportArgs, SyncRekeyArgs, SyncRemoteArgs,
-    SyncRetentionArgs,
+    ShareDeviceCommand, ShareDeviceListArgs, ShareDeviceRevokeArgs, ShareListArgs, SharePruneArgs,
+    ShareRegisterArgs, ShareRevokeArgs, SyncAction, SyncCommand, SyncCredentialsAction,
+    SyncCredentialsCommand, SyncCredentialsDeleteArgs, SyncCredentialsSetArgs,
+    SyncCredentialsStatusArgs, SyncGcArgs, SyncInitArgs, SyncKeyAction, SyncKeyCommand,
+    SyncKeyExportArgs, SyncKeyImportArgs, SyncRekeyArgs, SyncRemoteArgs, SyncRetentionArgs,
 };
 
 pub fn execute_sync(command: &SyncCommand) -> Result<()> {
@@ -235,7 +234,7 @@ pub fn execute_share(command: &ShareCommand) -> Result<()> {
         ShareAction::Revoke(args) => share_revoke(args),
         ShareAction::List(args) => share_list(args),
         ShareAction::Device(command) => share_device(command),
-        ShareAction::Peer(command) => share_peer(command),
+        ShareAction::Grants => crate::commands::remote::share::grants_peer(),
         ShareAction::PruneExpired(args) => share_prune_expired(args),
     }
 }
@@ -470,18 +469,6 @@ fn share_register(args: &ShareRegisterArgs) -> Result<()> {
     }
 }
 
-fn share_peer(command: &SharePeerCommand) -> Result<()> {
-    match &command.action {
-        SharePeerAction::Invite(args) => crate::commands::remote::share::invite_peer(
-            &args.expires,
-            args.share_name.clone(),
-            &args.refs,
-        ),
-        SharePeerAction::Grants => crate::commands::remote::share::grants_peer(),
-        SharePeerAction::Revoke { peer } => crate::commands::remote::share::revoke_peer(peer),
-    }
-}
-
 fn share_device(command: &ShareDeviceCommand) -> Result<()> {
     match &command.action {
         ShareDeviceAction::List(args) => device_list(args),
@@ -536,6 +523,22 @@ fn device_revoke(args: &ShareDeviceRevokeArgs) -> Result<()> {
 }
 
 fn share_create(args: &ShareCreateArgs) -> Result<()> {
+    if args.to.as_deref() == Some("peer") {
+        return crate::commands::remote::share::invite_peer(
+            args.expires.as_deref().unwrap_or("1d"),
+            args.share_name.clone(),
+            &args.refs,
+        );
+    }
+    let recipient = match args.to.as_deref() {
+        None | Some("link") => None,
+        Some(value) => Some(
+            value
+                .strip_prefix("device:")
+                .filter(|name| !name.is_empty())
+                .with_context(|| format!("--to `{value}` must be link, peer, or device:<name>"))?,
+        ),
+    };
     let expires_at = args
         .expires
         .as_deref()
@@ -543,7 +546,7 @@ fn share_create(args: &ShareCreateArgs) -> Result<()> {
         .transpose()?;
     let anchors = resolve_share_anchors(&args.refs)?;
     if !anchors.is_empty() {
-        if let Some(recipient) = &args.to {
+        if let Some(recipient) = recipient {
             return device_selection_create(args, recipient, &anchors, expires_at);
         }
         let conn = sivtr_core::archive::open()?;
@@ -553,7 +556,7 @@ fn share_create(args: &ShareCreateArgs) -> Result<()> {
     }
     let scope =
         CapabilityScope::parse(args.scope.as_deref().context("provide --scope or --refs")?)?;
-    if let Some(recipient) = &args.to {
+    if let Some(recipient) = recipient {
         return device_share_create(args, recipient, scope, expires_at);
     }
     let conn = sivtr_core::archive::open()?;
@@ -782,40 +785,51 @@ fn share_list(args: &ShareListArgs) -> Result<()> {
 }
 
 fn share_revoke(args: &ShareRevokeArgs) -> Result<()> {
+    if let Some(peer) = args.peer.as_deref() {
+        ensure!(
+            args.capability_id.is_none(),
+            "provide either a capability id or --peer, not both"
+        );
+        return crate::commands::remote::share::revoke_peer(peer);
+    }
+    let capability_id = args
+        .capability_id
+        .as_deref()
+        .context("provide a capability id or --peer")?;
     if let Some(token) = args.token.as_deref() {
         let service = args.service.clone().unwrap_or_else(share::service_url);
-        let report = share::revoke_hosted_with_token(&service, &args.capability_id, token)?;
+        let report = share::revoke_hosted_with_token(&service, capability_id, token)?;
         if args.json {
             print_json(&serde_json::json!({
-                "capability_id": args.capability_id,
+                "capability_id": capability_id,
                 "revoked": true,
                 "mode": report.mode,
                 "local_cleanup_error": report.local_cleanup_error,
             }))?;
         } else {
-            println!("revoked capability: {}", args.capability_id);
+            println!("revoked capability: {capability_id}");
             if let Some(error) = report.local_cleanup_error {
                 eprintln!("warning: local share cleanup failed: {error}");
             }
         }
         return Ok(());
     }
-    let backend = if args.capability_id.starts_with("cap-web-") {
+    let backend = if capability_id.starts_with("cap-web-") {
         None
     } else {
         let settings = cloud::settings_with_overrides(args.remote.as_deref(), None)?;
         Some(backend_for_settings(&settings)?)
     };
-    let report = share::revoke_share(&args.capability_id, backend.as_deref())?;
+    let report = share::revoke_share(capability_id, backend.as_deref())?;
     if args.json {
         print_json(&serde_json::json!({
-            "capability_id": args.capability_id,
+            "capability_id": capability_id,
             "revoked": true,
             "mode": report.mode,
             "local_cleanup_error": report.local_cleanup_error,
         }))
     } else {
-        println!("revoked capability: {}", args.capability_id);
+        println!("revoked capability: {capability_id}");
         Ok(())
     }
 }

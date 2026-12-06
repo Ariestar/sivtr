@@ -524,14 +524,14 @@ sivtr share list [--json]
 sivtr share device list [--remote <URL>] [--json]
 sivtr share device revoke <DEVICE> [--remote <URL>] [--force] [--json]
 sivtr share prune-expired [--json]
-sivtr share peer invite [--expires <TTL>] [--refs <REF...|@workset>]
-sivtr share peer grants
-sivtr share peer revoke <PEER>
+sivtr share create --to peer [--expires <TTL>] [--refs <REF...|@workset>]
+sivtr share grants
+sivtr share revoke --peer <PEER>
 ```
 
 Scopes are `all`, `session:<id>`, or `provider:<name>`. `--refs` accepts one or more WorkRefs or a saved `@workset`; hosted links keep the exact record/part selection, and device shares receive a synthetic `cap-*` excerpt containing only those records/parts. Use either `--scope` or `--refs`. The TUI `s` shortcut goes finer: a marked dialogue/block selection, including marks across sessions, is uploaded as a record-level bundle. Without `--to`, `share create` uploads an encrypted bundle to the share service and prints a browser-only `https://sivtr.pages.dev/s/cap-web-...` link; that link cannot be attached. With `--to`, it creates a device capability on the configured cloud remote, which the recipient attaches and fetches into its local cache. Revocation stops new fetches and removes hosted links; copies already downloaded remain local.
 
-Hosted links and device capabilities are recorded in `shares.json`; the web **Shares** page lists and revokes both. `share device list` shows recipient keys registered on the remote; `share device revoke` removes one and refuses live capabilities unless `--force` is passed. `share prune-expired` revokes locally expired hosted links and device capabilities. `share peer invite/grants/revoke` own the P2P workspace share; `remote` only manages mounts.
+Hosted links and device capabilities are recorded in `shares.json`; the web **Shares** page lists and revokes both. `share device list` shows recipient keys registered on the remote; `share device revoke` removes one and refuses live capabilities unless `--force` is passed. `share prune-expired` revokes locally expired hosted links and device capabilities. `share create --to peer`, `share grants`, and `share revoke --peer` own the P2P workspace share; `remote` only manages mounts.
 
 ## acp
 
