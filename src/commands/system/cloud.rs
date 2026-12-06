@@ -2,13 +2,13 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use sivtr_cloud::{
-    backend_for_settings, normalize_remote, web_credentials_delete, web_credentials_set,
-    web_credentials_status, StoredCredentials,
+    backend_for_settings, normalize_remote, settings_for_init, web_credentials_delete,
+    web_credentials_set, web_credentials_status, StoredCredentials,
 };
-use sivtr_core::cloud::{self, CapabilityScope, CloudSettings};
-use sivtr_core::share::{self, attached};
+use sivtr_core::cloud::{self, CapabilityScope};
+use sivtr_core::share;
 
 use crate::cli::{
     ShareAction, ShareAttachArgs, ShareCommand, ShareCreateArgs, ShareListArgs, ShareRegisterArgs,
@@ -97,18 +97,15 @@ pub fn execute_share(command: &ShareCommand) -> Result<()> {
 }
 
 fn sync_init(args: &SyncInitArgs) -> Result<()> {
-    let settings = CloudSettings {
-        remote: normalize_remote(&args.remote)?,
-        key_file: args
-            .key_file
-            .clone()
-            .unwrap_or_else(|| sivtr_core::workspace::home_dir().join("cloud.key")),
-        credential_profile: args.credential_profile.clone(),
-        s3_region: args.s3_region.clone(),
-        s3_endpoint: args.s3_endpoint.clone(),
-    };
+    let settings = settings_for_init(
+        &args.remote,
+        args.key_file.clone(),
+        args.credential_profile.clone(),
+        args.s3_region.clone(),
+        args.s3_endpoint.clone(),
+    )?;
     let backend = backend_for_settings(&settings)?;
-    cloud::init(&settings, backend.as_ref(), &cloud::device_id()?)?;
+    cloud::init_with_settings(&settings, backend.as_ref())?;
     if args.json {
         print_json(&settings)
     } else {
@@ -130,7 +127,10 @@ fn absolute_cli_path(path: &PathBuf) -> Result<String> {
 fn sync_now(args: &SyncRemoteArgs) -> Result<()> {
     let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
     let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
-    let value = web_sync_now(remote.as_deref(), key_file.as_deref(), args.prune)?;
+    let settings = cloud::settings_with_overrides(remote.as_deref(), key_file.as_deref())?;
+    let backend = backend_for_settings(&settings)?;
+    let report = cloud::sync_now_with_settings(&settings, backend.as_ref(), args.prune)?;
+    let value = serde_json::to_value(report)?;
     if args.json {
         print_json(&value)?;
         return Ok(());
@@ -155,48 +155,13 @@ fn sync_now(args: &SyncRemoteArgs) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn web_sync_now(
-    remote_override: Option<&str>,
-    key_file: Option<&str>,
-    prune: bool,
-) -> Result<serde_json::Value> {
-    let settings = cloud::settings_with_overrides(remote_override, key_file)?;
-    let backend = backend_for_settings(&settings)?;
-    let key = cloud::load_library_key(&settings.key_file)?;
-    let mut conn = crate::remote::state_access::open_archive()?;
-    let attached = attached::load_sessions()?;
-    let report = cloud::sync_now(
-        &mut conn,
-        backend.as_ref(),
-        &key,
-        &cloud::device_id()?,
-        &attached,
-        prune,
-    )?;
-    Ok(serde_json::to_value(report)?)
-}
-
 fn sync_status(args: &SyncRemoteArgs) -> Result<()> {
     let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
     let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
     let settings = cloud::settings_with_overrides(remote.as_deref(), key_file.as_deref())?;
     let backend = backend_for_settings(&settings)?;
-    let key = cloud::load_library_key(&settings.key_file)?;
-    let conn = crate::remote::state_access::open_archive()?;
-    let report = cloud::sync_status(&conn, backend.as_ref(), &key)?;
-    let value = serde_json::json!({
-        "generation": report.generation,
-        "local_sessions": report.local_sessions,
-        "remote_sessions": report.remote_sessions,
-        "missing": report.missing,
-        "changed": report.changed,
-        "device_id": report.device_id,
-        "created_at": report.created_at,
-        "remote": settings.remote,
-        "logical_bytes": report.logical_bytes,
-        "stored_bytes": report.stored_bytes,
-        "unique_chunks": report.unique_chunks,
-    });
+    let view = cloud::sync_status_with_settings(&settings, backend.as_ref())?;
+    let value = serde_json::to_value(view)?;
     if args.json {
         print_json(&value)?;
         return Ok(());
@@ -234,8 +199,8 @@ fn sync_gc(args: &SyncGcArgs) -> Result<()> {
     let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
     let settings = cloud::settings_with_overrides(remote.as_deref(), key_file.as_deref())?;
     let backend = backend_for_settings(&settings)?;
-    let key = cloud::load_library_key(&settings.key_file)?;
-    let report = cloud::gc(backend.as_ref(), &key, args.grace_hours, args.dry_run)?;
+    let report =
+        cloud::gc_with_settings(&settings, backend.as_ref(), args.grace_hours, args.dry_run)?;
     let value = serde_json::to_value(report)?;
     if args.json {
         print_json(&value)
@@ -265,35 +230,15 @@ fn sync_gc(args: &SyncGcArgs) -> Result<()> {
     }
 }
 
-fn resolve_share_settings(
-    remote_override: Option<&str>,
-    missing_message: &str,
-) -> Result<CloudSettings> {
-    let mut settings = cloud::load_settings()?.unwrap_or(CloudSettings {
-        remote: String::new(),
-        key_file: PathBuf::new(),
-        credential_profile: None,
-        s3_region: None,
-        s3_endpoint: None,
-    });
-    if let Some(remote) = remote_override {
-        settings.remote = remote.to_string();
-    }
-    ensure!(!settings.remote.is_empty(), "{missing_message}");
-    Ok(settings)
-}
-
 fn share_register(args: &ShareRegisterArgs) -> Result<()> {
     let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
-    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
-    let settings = resolve_share_settings(
-        remote.as_deref(),
-        "fresh home requires --remote when registering a device",
-    )?;
+    let settings = cloud::settings_for_share(remote.as_deref())?;
     let backend = backend_for_settings(&settings)?;
-    let path = share::recipient_key_path(key_file.as_deref().map(Path::new));
-    let secret = share::load_or_create_recipient_key(&path)?;
-    share::register_device(backend.as_ref(), &args.device, &secret)?;
+    share::register_device_with_key(
+        backend.as_ref(),
+        &args.device,
+        args.key_file.as_deref().map(Path::new),
+    )?;
     if args.json {
         print_json(&serde_json::json!({ "device": args.device }))
     } else {
@@ -303,21 +248,41 @@ fn share_register(args: &ShareRegisterArgs) -> Result<()> {
 }
 
 fn share_create(args: &ShareCreateArgs) -> Result<()> {
+    let scope = CapabilityScope::parse(&args.scope)?;
+    let expires_at = args
+        .expires
+        .as_deref()
+        .map(share::parse_share_expiry)
+        .transpose()?;
     if let Some(recipient) = &args.to {
-        return device_share_create(args, recipient);
+        return device_share_create(args, recipient, scope, expires_at);
     }
-    hosted_share_create(args)
+    let conn = crate::remote::state_access::open_archive()?;
+    let share = share::create_hosted_share_with_scope(&conn, &scope, expires_at, args.id.clone())?;
+    if args.json {
+        print_json(&serde_json::json!({
+            "capability_id": share.id,
+            "url": share.url,
+            "mode": "hosted",
+        }))
+    } else {
+        println!("capability created: {}", share.id);
+        println!("url: {}", share.url);
+        Ok(())
+    }
 }
 
-fn device_share_create(args: &ShareCreateArgs, recipient: &str) -> Result<()> {
-    let scope = CapabilityScope::parse(&args.scope)?;
-    let expires_at = args.expires.as_deref().map(expiry_datetime).transpose()?;
+fn device_share_create(
+    args: &ShareCreateArgs,
+    recipient: &str,
+    scope: CapabilityScope,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<()> {
     let settings = cloud::settings_with_overrides(None, None)?;
     let backend = backend_for_settings(&settings)?;
-    let library_key = cloud::load_library_key(&settings.key_file)?;
-    let id = share::create_device_share(
+    let id = share::create_device_share_with_settings(
+        &settings,
         backend.as_ref(),
-        &library_key,
         recipient,
         scope,
         args.id.as_deref(),
@@ -335,45 +300,19 @@ fn device_share_create(args: &ShareCreateArgs, recipient: &str) -> Result<()> {
     Ok(())
 }
 
-fn hosted_share_create(args: &ShareCreateArgs) -> Result<()> {
-    let scope = CapabilityScope::parse(&args.scope)?;
-    let expires_at = args.expires.as_deref().map(expiry_datetime).transpose()?;
-    let (id, url) = create_hosted_share(&scope, expires_at, args.id.clone())?;
-    if args.json {
-        print_json(&serde_json::json!({
-            "capability_id": id,
-            "url": url,
-            "mode": "hosted",
-        }))?;
-    } else {
-        println!("capability created: {id}");
-        println!("url: {url}");
-    }
-    Ok(())
-}
-
-fn create_hosted_share(
-    scope: &CapabilityScope,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
-    id: Option<String>,
-) -> Result<(String, String)> {
-    let conn = crate::remote::state_access::open_archive()?;
-    let selection = cloud::ShareSelection::from_scope(&conn, scope)?;
-    let share = share::create_hosted_share(&selection, expires_at, id)?;
-    Ok((share.id, share.url))
-}
-
 /// Create a hosted read-only web link for one archived session using the
 /// configured TUI default lifetime.
 pub(crate) fn share_session_to_web(session_id: &str) -> Result<(String, String, String)> {
     ensure!(!session_id.is_empty(), "session id is required");
     let (expires_at, label) = share_expiry()?;
-    let (id, url) = create_hosted_share(
+    let conn = crate::remote::state_access::open_archive()?;
+    let share = share::create_hosted_share_with_scope(
+        &conn,
         &CapabilityScope::Session(session_id.to_string()),
         Some(expires_at),
         None,
     )?;
-    Ok((id, url, label))
+    Ok((share.id, share.url, label))
 }
 
 /// Create a hosted read-only web link for an explicit record/part selection.
@@ -383,62 +322,29 @@ pub(crate) fn share_selection_to_web(
     ensure!(!anchors.is_empty(), "share selection is empty");
     let (expires_at, label) = share_expiry()?;
     let conn = crate::remote::state_access::open_archive()?;
-    let selection = cloud::ShareSelection::from_anchors(&conn, anchors)?;
-    let share = share::create_hosted_share(&selection, Some(expires_at), None)?;
+    let share = share::create_hosted_share_with_anchors(&conn, anchors, Some(expires_at), None)?;
     Ok((share.id, share.url, label))
 }
 
 fn share_expiry() -> Result<(chrono::DateTime<chrono::Utc>, String)> {
     let config = sivtr_core::config::SivtrConfig::load()?;
     let label = config.share.expires;
-    let expires_at = expiry_datetime(&label)
+    let expires_at = share::parse_share_expiry(&label)
         .with_context(|| format!("invalid share.expires `{label}` in config.toml"))?;
     Ok((expires_at, label))
 }
 
-fn expiry_datetime(value: &str) -> Result<chrono::DateTime<chrono::Utc>> {
-    let duration = match value {
-        "2h" => chrono::Duration::hours(2),
-        "1d" => chrono::Duration::days(1),
-        "3d" => chrono::Duration::days(3),
-        "7d" => chrono::Duration::days(7),
-        "30d" => chrono::Duration::days(30),
-        _ => bail!("--expires must be one of 2h, 1d, 3d, 7d, 30d"),
-    };
-    Ok(chrono::Utc::now() + duration)
-}
-
-pub(crate) fn web_share_attach(
-    remote: Option<&str>,
-    capability_id: &str,
-    key_file: Option<&str>,
-) -> Result<serde_json::Value> {
-    let settings = resolve_share_settings(
-        remote,
-        "fresh home requires --remote when attaching a capability",
-    )?;
-    let backend = backend_for_settings(&settings)?;
-    let recipient_path = share::recipient_key_path(key_file.map(Path::new));
-    ensure!(
-        recipient_path.exists(),
-        "recipient key is missing; run `sivtr share register` first"
-    );
-    let secret = cloud::load_recipient_key(&recipient_path)?;
-    let conn = crate::remote::state_access::open_archive()?;
-    let report = share::attach_capability(
-        &conn,
-        backend.as_ref(),
-        &settings.remote,
-        capability_id,
-        &secret,
-    )?;
-    Ok(serde_json::to_value(report)?)
-}
-
 fn share_attach(args: &ShareAttachArgs) -> Result<()> {
     let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
-    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
-    let value = web_share_attach(remote.as_deref(), &args.capability_id, key_file.as_deref())?;
+    let settings = cloud::settings_for_share(remote.as_deref())?;
+    let backend = backend_for_settings(&settings)?;
+    let report = share::attach_capability_with_settings(
+        &settings,
+        backend.as_ref(),
+        &args.capability_id,
+        args.key_file.as_deref().map(Path::new),
+    )?;
+    let value = serde_json::to_value(report)?;
     if args.json {
         print_json(&value)
     } else {
@@ -514,24 +420,19 @@ fn share_list(args: &ShareListArgs) -> Result<()> {
 fn share_revoke(args: &ShareRevokeArgs) -> Result<()> {
     if let Some(token) = args.token.as_deref() {
         let service = args.service.clone().unwrap_or_else(share::service_url);
-        share::revoke_hosted(&service, &args.capability_id, token)?;
-        let store = share::ShareStore::open();
-        let _ = store.remove_if_token(&args.capability_id, token);
-        if let Ok(recovered) = store.recovery_records() {
-            for (path, record) in recovered {
-                if record.id == args.capability_id {
-                    let _ = store.remove_recovery(&path);
-                }
-            }
-        }
+        let report = share::revoke_hosted_with_token(&service, &args.capability_id, token)?;
         if args.json {
             print_json(&serde_json::json!({
                 "capability_id": args.capability_id,
                 "revoked": true,
-                "mode": "hosted",
+                "mode": report.mode,
+                "local_cleanup_error": report.local_cleanup_error,
             }))?;
         } else {
             println!("revoked capability: {}", args.capability_id);
+            if let Some(error) = report.local_cleanup_error {
+                eprintln!("warning: local share cleanup failed: {error}");
+            }
         }
         return Ok(());
     }

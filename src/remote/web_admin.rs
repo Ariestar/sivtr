@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sivtr_cloud::{
-    backend_for_settings, web_credentials_delete, web_credentials_set, web_credentials_status,
+    backend_for_settings, settings_for_init, web_credentials_delete, web_credentials_set,
+    web_credentials_status,
 };
 use sivtr_core::archive::{db_path, store};
 use sivtr_core::cloud::CapabilityScope;
@@ -25,6 +25,8 @@ pub fn system_info() -> Result<Value> {
     .sum::<u64>();
     let config = home.join("config.toml");
     let cloud = home.join("cloud.toml");
+    // Diagnostics must still render when cloud.toml is incomplete or invalid;
+    // strict `CloudSettings` loading is for cloud operations, not this view.
     let cloud_table = std::fs::read_to_string(&cloud)
         .ok()
         .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
@@ -62,26 +64,6 @@ pub fn system_info() -> Result<Value> {
 
 fn config_path() -> PathBuf {
     home_dir().join("config.toml")
-}
-
-fn share_settings(remote_override: Option<&str>) -> Result<sivtr_core::cloud::CloudSettings> {
-    let mut settings =
-        sivtr_core::cloud::load_settings()?.context("cloud sync is not initialized")?;
-    if let Some(remote) = remote_override {
-        settings.remote = remote.to_string();
-    }
-    anyhow::ensure!(!settings.remote.is_empty(), "cloud sync is not initialized");
-    Ok(settings)
-}
-
-fn parse_expiry(value: Option<&str>) -> Result<Option<DateTime<Utc>>> {
-    value
-        .map(|value| {
-            DateTime::parse_from_rfc3339(value)
-                .map(|value| value.with_timezone(&Utc))
-                .with_context(|| format!("invalid share expiry `{value}`"))
-        })
-        .transpose()
 }
 
 pub fn config_read() -> Result<Value> {
@@ -166,32 +148,14 @@ pub fn storage_action(
 }
 
 pub fn cloud_status(remote_override: Option<&str>, key_file: Option<&str>) -> Result<Value> {
-    let Some(mut settings) = sivtr_core::cloud::load_settings()? else {
+    let Some(settings) =
+        sivtr_core::cloud::settings_with_optional_overrides(remote_override, key_file)?
+    else {
         return Ok(Value::Null);
     };
-    if let Some(remote) = remote_override {
-        settings.remote = remote.to_string();
-    }
-    if let Some(key_file) = key_file {
-        settings.key_file = PathBuf::from(key_file);
-    }
     let backend = backend_for_settings(&settings)?;
-    let key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
-    let connection = sivtr_core::archive::open()?;
-    let report = sivtr_core::cloud::sync_status(&connection, backend.as_ref(), &key)?;
-    Ok(json!({
-        "generation": report.generation,
-        "local_sessions": report.local_sessions,
-        "remote_sessions": report.remote_sessions,
-        "missing": report.missing,
-        "changed": report.changed,
-        "device_id": report.device_id,
-        "created_at": report.created_at,
-        "remote": settings.remote,
-        "logical_bytes": report.logical_bytes,
-        "stored_bytes": report.stored_bytes,
-        "unique_chunks": report.unique_chunks,
-    }))
+    let view = sivtr_core::cloud::sync_status_with_settings(&settings, backend.as_ref())?;
+    Ok(serde_json::to_value(view)?)
 }
 
 pub fn cloud_sync(
@@ -201,17 +165,7 @@ pub fn cloud_sync(
 ) -> Result<Value> {
     let settings = sivtr_core::cloud::settings_with_overrides(remote_override, key_file)?;
     let backend = backend_for_settings(&settings)?;
-    let key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
-    let mut connection = sivtr_core::archive::open()?;
-    let attached = share::attached::load_sessions()?;
-    let report = sivtr_core::cloud::sync_now(
-        &mut connection,
-        backend.as_ref(),
-        &key,
-        &sivtr_core::cloud::device_id()?,
-        &attached,
-        prune,
-    )?;
+    let report = sivtr_core::cloud::sync_now_with_settings(&settings, backend.as_ref(), prune)?;
     Ok(serde_json::to_value(report)?)
 }
 
@@ -223,17 +177,16 @@ pub fn cloud_gc(
 ) -> Result<Value> {
     let settings = sivtr_core::cloud::settings_with_overrides(remote_override, key_file)?;
     let backend = backend_for_settings(&settings)?;
-    let key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
-    let report = sivtr_core::cloud::gc(backend.as_ref(), &key, grace_hours, dry_run)?;
+    let report =
+        sivtr_core::cloud::gc_with_settings(&settings, backend.as_ref(), grace_hours, dry_run)?;
     Ok(serde_json::to_value(report)?)
 }
 
 pub fn share_register(remote: Option<&str>, device: &str, key_file: Option<&str>) -> Result<Value> {
-    let settings = share_settings(remote)?;
+    let remote = remote.map(sivtr_cloud::normalize_remote).transpose()?;
+    let settings = sivtr_core::cloud::settings_for_share(remote.as_deref())?;
     let backend = backend_for_settings(&settings)?;
-    let path = share::recipient_key_path(key_file.map(Path::new));
-    let secret = share::load_or_create_recipient_key(&path)?;
-    share::register_device(backend.as_ref(), device, &secret)?;
+    share::register_device_with_key(backend.as_ref(), device, key_file.map(Path::new))?;
     Ok(json!({ "device": device }))
 }
 
@@ -242,21 +195,14 @@ pub fn share_attach(
     capability_id: &str,
     key_file: Option<&str>,
 ) -> Result<Value> {
-    let settings = share_settings(remote)?;
+    let remote = remote.map(sivtr_cloud::normalize_remote).transpose()?;
+    let settings = sivtr_core::cloud::settings_for_share(remote.as_deref())?;
     let backend = backend_for_settings(&settings)?;
-    let path = share::recipient_key_path(key_file.map(Path::new));
-    anyhow::ensure!(
-        path.exists(),
-        "recipient key is missing; run `sivtr share register` first"
-    );
-    let secret = sivtr_core::cloud::load_recipient_key(&path)?;
-    let conn = sivtr_core::archive::open()?;
-    let report = share::attach_capability(
-        &conn,
+    let report = share::attach_capability_with_settings(
+        &settings,
         backend.as_ref(),
-        &settings.remote,
         capability_id,
-        &secret,
+        key_file.map(Path::new),
     )?;
     Ok(serde_json::to_value(report)?)
 }
@@ -268,21 +214,15 @@ pub fn sync_init(
     s3_region: Option<&str>,
     s3_endpoint: Option<&str>,
 ) -> Result<Value> {
-    let settings = sivtr_core::cloud::CloudSettings {
-        remote: sivtr_cloud::normalize_remote(remote)?,
-        key_file: key_file
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home_dir().join("cloud.key")),
-        credential_profile: credential_profile.map(str::to_string),
-        s3_region: s3_region.map(str::to_string),
-        s3_endpoint: s3_endpoint.map(str::to_string),
-    };
-    let backend = backend_for_settings(&settings)?;
-    sivtr_core::cloud::init(
-        &settings,
-        backend.as_ref(),
-        &sivtr_core::cloud::device_id()?,
+    let settings = settings_for_init(
+        remote,
+        key_file.map(PathBuf::from),
+        credential_profile.map(str::to_string),
+        s3_region.map(str::to_string),
+        s3_endpoint.map(str::to_string),
     )?;
+    let backend = backend_for_settings(&settings)?;
+    sivtr_core::cloud::init_with_settings(&settings, backend.as_ref())?;
     Ok(serde_json::to_value(settings)?)
 }
 
@@ -355,14 +295,13 @@ pub fn capability_create(
     id: Option<&str>,
     expires_at: Option<&str>,
 ) -> Result<Value> {
-    let settings = share_settings(None)?;
+    let settings = sivtr_core::cloud::settings_for_share(None)?;
     let backend = backend_for_settings(&settings)?;
-    let library_key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
     let parsed_scope = CapabilityScope::parse(scope)?;
-    let expires = parse_expiry(expires_at)?;
-    let id = share::create_device_share(
+    let expires = expires_at.map(share::parse_share_expiry).transpose()?;
+    let id = share::create_device_share_with_settings(
+        &settings,
         backend.as_ref(),
-        &library_key,
         recipient,
         parsed_scope,
         id,
@@ -379,10 +318,14 @@ pub fn hosted_share_create(
     expires_at: Option<&str>,
 ) -> Result<Value> {
     let parsed_scope = CapabilityScope::parse(scope)?;
-    let expires = parse_expiry(expires_at)?;
+    let expires = expires_at.map(share::parse_share_expiry).transpose()?;
     let conn = sivtr_core::archive::open()?;
-    let selection = sivtr_core::cloud::ShareSelection::from_scope(&conn, &parsed_scope)?;
-    let share = share::create_hosted_share(&selection, expires, id.map(str::to_string))?;
+    let share = share::create_hosted_share_with_scope(
+        &conn,
+        &parsed_scope,
+        expires,
+        id.map(str::to_string),
+    )?;
     Ok(json!({
         "capability_id": share.id,
         "url": share.url,
@@ -396,10 +339,10 @@ pub fn capability_revoke(id: &str, remote_override: Option<&str>) -> Result<Valu
         None
     } else {
         let remote = match remote_override {
-            Some(remote) => Some(remote.to_string()),
+            Some(remote) => Some(sivtr_cloud::normalize_remote(remote)?),
             None => attached::attached_remote(id).ok().flatten(),
         };
-        let settings = share_settings(remote.as_deref())?;
+        let settings = sivtr_core::cloud::settings_for_share(remote.as_deref())?;
         Some(backend_for_settings(&settings)?)
     };
     let report = share::revoke_share(id, backend.as_deref())?;
