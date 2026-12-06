@@ -29,11 +29,7 @@ fn set(name: &str, source: Option<&str>) -> Result<()> {
             );
         }
     };
-    let mut set = workset::query(
-        source,
-        crate::commands::memory::filter::Filter::none(),
-        None,
-    )?;
+    let mut set = workset::query(source, crate::app::memory::filter::Filter::none(), None)?;
     set = dedup(set);
     workset::save_as(&mut set, name)?;
     output::success(format!("saved @{name} ({} items)", set.anchors().len()));
@@ -65,11 +61,7 @@ fn merge(name: &str, sources: &[String]) -> Result<()> {
     let before_len = before.anchors().len();
     let mut result = before;
     for source in sources {
-        let addition = workset::query(
-            source,
-            crate::commands::memory::filter::Filter::none(),
-            None,
-        )?;
+        let addition = workset::query(source, crate::app::memory::filter::Filter::none(), None)?;
         result = merge_sets(result, addition);
     }
     result.name = Some(name.to_string());
@@ -87,11 +79,7 @@ fn drop(name: &str, sources: &[String]) -> Result<()> {
     let before_len = before.anchors().len();
     let mut remove = HashSet::new();
     for source in sources {
-        let set = workset::query(
-            source,
-            crate::commands::memory::filter::Filter::none(),
-            None,
-        )?;
+        let set = workset::query(source, crate::app::memory::filter::Filter::none(), None)?;
         remove.extend(set.anchors().iter().map(ToString::to_string));
     }
     let mut result = remove_anchors(before, &remove);

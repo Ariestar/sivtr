@@ -95,7 +95,7 @@ pub fn execute(args: &ShowArgs) -> Result<()> {
 pub fn run(args: &ShowArgs) -> Result<workset::WorkSet> {
     workset::query(
         &args.source,
-        crate::commands::memory::filter::Filter::none(),
+        crate::app::memory::filter::Filter::none(),
         args.cwd.as_deref(),
     )
 }
