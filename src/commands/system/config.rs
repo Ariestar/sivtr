@@ -11,10 +11,9 @@ pub fn execute(cmd: ConfigCommand) -> Result<()> {
             println!("Config file: {}", path.display());
             println!();
 
-            let value =
-                crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebConfigRead)?;
-            let content = value["text"].as_str().unwrap_or_default();
-            if !value["exists"].as_bool().unwrap_or(false) {
+            let value = sivtr_core::config::read_text()?;
+            let content = value.text;
+            if !value.exists {
                 println!("(file does not exist - using defaults)");
                 println!();
                 let config = SivtrConfig::default();
@@ -29,11 +28,7 @@ pub fn execute(cmd: ConfigCommand) -> Result<()> {
         Some(ConfigAction::Init) => {
             let path = SivtrConfig::config_path()?;
             let content = sivtr_core::config::to_toml_string(&SivtrConfig::default())?;
-            let result =
-                crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebConfigCreate {
-                    text: content,
-                })?;
-            if result["created"].as_bool().unwrap_or(false) {
+            if sivtr_core::config::create_text(&content)? {
                 println!("Config file created: {}", path.display());
             } else {
                 println!("Config file already exists: {}", path.display());

@@ -1,29 +1,71 @@
+//! Local archive use cases shared by the CLI and the daemon web adapter:
+//! session labels, cloud offload/restore, quality findings, and export/import.
+
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Utc};
-use serde_json::Value;
-use sivtr_core::agents::{
-    extract_content_text, push_block, AgentBlockKind, AgentDraft, AgentProvider, AgentSession,
-};
-use sivtr_core::archive::store::{self, BlobMode, SessionUpsert};
-use sivtr_core::archive::sync::ensure_fresh_with_conn;
-use sivtr_core::cache;
-use sivtr_core::cloud;
-use sivtr_core::record::WorkRecord;
+use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
-pub fn session_star(provider: &str, session_id: &str, starred: bool) -> Result<Value> {
-    let conn = sivtr_core::archive::open()?;
-    ensure_fresh_with_conn(&conn)?;
-    store::set_session_starred(&conn, provider, session_id, starred)?;
-    Ok(serde_json::json!({ "provider": provider, "session_id": session_id, "starred": starred }))
+use crate::agents::{
+    extract_content_text, push_block, AgentBlockKind, AgentDraft, AgentProvider, AgentSession,
+};
+use crate::archive::store::{self, BlobMode, SessionMeta, SessionUpsert};
+use crate::archive::sync::ensure_fresh_with_conn;
+use crate::cache;
+use crate::cloud::{self, CloudBackend, CloudSettings};
+use crate::record::WorkRecord;
+use crate::usage::UsageWarning;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionStarReport {
+    pub provider: String,
+    pub session_id: String,
+    pub starred: bool,
 }
 
-pub fn session_list(starred: bool) -> Result<Value> {
-    let conn = sivtr_core::archive::open()?;
+#[derive(Debug, Clone, Serialize)]
+pub struct RestoreReport {
+    pub provider: String,
+    pub session_id: String,
+    pub restored: usize,
+    pub unchanged: usize,
+    pub tombstone_cleared: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QualityReport {
+    pub findings: Vec<store::SecretFinding>,
+    pub warnings: Vec<UsageWarning>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportReport {
+    pub provider: String,
+    pub imported: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportSession {
+    pub session: SessionMeta,
+    pub records: Vec<WorkRecord>,
+}
+
+pub fn session_star(provider: &str, session_id: &str, starred: bool) -> Result<SessionStarReport> {
+    let conn = crate::archive::open()?;
+    ensure_fresh_with_conn(&conn)?;
+    store::set_session_starred(&conn, provider, session_id, starred)?;
+    Ok(SessionStarReport {
+        provider: provider.to_string(),
+        session_id: session_id.to_string(),
+        starred,
+    })
+}
+
+pub fn session_list(starred: bool) -> Result<Vec<SessionMeta>> {
+    let conn = crate::archive::open()?;
     ensure_fresh_with_conn(&conn)?;
     let rows = store::list_session_rows(&conn, None, None, starred.then_some(true))?;
     let mut sessions = Vec::new();
@@ -32,32 +74,35 @@ pub fn session_list(starred: bool) -> Result<Value> {
             sessions.push(session);
         }
     }
-    Ok(serde_json::to_value(sessions)?)
+    Ok(sessions)
 }
 
-pub fn session_offload(provider: &str, session_id: &str) -> Result<Value> {
-    let settings =
-        cloud::load_settings()?.context("cloud sync is not initialized; run `sivtr sync init`")?;
-    let backend = sivtr_cloud::backend_for_settings(&settings)?;
+pub fn session_offload(
+    settings: &CloudSettings,
+    backend: &dyn CloudBackend,
+    provider: &str,
+    session_id: &str,
+) -> Result<store::OffloadedSession> {
     let key = cloud::load_library_key(&settings.key_file)?;
-    let conn = sivtr_core::archive::open()?;
+    let conn = crate::archive::open()?;
     if store::session_row_by_key(&conn, provider, session_id)?.is_none() {
         if let Some(offloaded) = store::offloaded_session(&conn, provider, session_id)? {
-            return Ok(serde_json::json!({ "offloaded": offloaded }));
+            return Ok(offloaded);
         }
     }
-    cloud::verify_remote_session(&conn, backend.as_ref(), &key, provider, session_id)?;
-    let offloaded = store::offload_session(&conn, provider, session_id)?;
-    Ok(serde_json::json!({ "offloaded": offloaded }))
+    cloud::verify_remote_session(&conn, backend, &key, provider, session_id)?;
+    store::offload_session(&conn, provider, session_id)
 }
 
-pub fn session_restore(provider: &str, session_id: &str) -> Result<Value> {
-    let settings =
-        cloud::load_settings()?.context("cloud sync is not initialized; run `sivtr sync init`")?;
-    let backend = sivtr_cloud::backend_for_settings(&settings)?;
+pub fn session_restore(
+    settings: &CloudSettings,
+    backend: &dyn CloudBackend,
+    provider: &str,
+    session_id: &str,
+) -> Result<RestoreReport> {
     let key = cloud::load_library_key(&settings.key_file)?;
-    let conn = sivtr_core::archive::open()?;
-    let report = cloud::sync_pull_session(&conn, backend.as_ref(), &key, provider, session_id)?;
+    let conn = crate::archive::open()?;
+    let report = cloud::sync_pull_session(&conn, backend, &key, provider, session_id)?;
     if !report.conflicts.is_empty() {
         bail!(
             "session {provider}/{session_id} was not restored: {}",
@@ -65,31 +110,30 @@ pub fn session_restore(provider: &str, session_id: &str) -> Result<Value> {
         );
     }
     let cleared = store::clear_offloaded(&conn, provider, session_id)?;
-    Ok(serde_json::json!({
-        "provider": provider,
-        "session_id": session_id,
-        "restored": report.sessions_added,
-        "unchanged": report.sessions_unchanged,
-        "tombstone_cleared": cleared,
-    }))
+    Ok(RestoreReport {
+        provider: provider.to_string(),
+        session_id: session_id.to_string(),
+        restored: report.sessions_added,
+        unchanged: report.sessions_unchanged,
+        tombstone_cleared: cleared,
+    })
 }
 
-pub fn quality_secrets() -> Result<Value> {
-    let conn = sivtr_core::archive::open()?;
+pub fn quality_secrets() -> Result<QualityReport> {
+    let conn = crate::archive::open()?;
     let skipped = ensure_fresh_with_conn(&conn)?;
-    let findings = store::list_secret_findings(&conn)?;
-    Ok(serde_json::json!({
-        "findings": findings,
-        "warnings": sivtr_core::usage::warnings_from_sync(&skipped),
-    }))
+    Ok(QualityReport {
+        findings: store::list_secret_findings(&conn)?,
+        warnings: crate::usage::warnings_from_sync(&skipped),
+    })
 }
 
 pub fn export_sessions(
     provider: Option<&str>,
     session_id: Option<&str>,
     starred: bool,
-) -> Result<Value> {
-    let conn = sivtr_core::archive::open()?;
+) -> Result<Vec<ExportSession>> {
+    let conn = crate::archive::open()?;
     ensure_fresh_with_conn(&conn)?;
     let rows = store::list_session_rows(&conn, provider, session_id, starred.then_some(true))?;
     if provider.is_some() && rows.is_empty() {
@@ -108,12 +152,12 @@ pub fn export_sessions(
                 )
             })?;
         let records = store::load_records_by_row(&conn, row.row_id, BlobMode::Full)?;
-        sessions.push(serde_json::json!({ "session": session, "records": records }));
+        sessions.push(ExportSession { session, records });
     }
-    Ok(Value::Array(sessions))
+    Ok(sessions)
 }
 
-pub fn import_sessions(provider: &str, path: &str) -> Result<Value> {
+pub fn import_sessions(provider: &str, path: &str) -> Result<ImportReport> {
     let provider = match provider {
         "claude-ai" => AgentProvider::ClaudeAi,
         "chatgpt" => AgentProvider::ChatGpt,
@@ -124,7 +168,7 @@ pub fn import_sessions(provider: &str, path: &str) -> Result<Value> {
     let sessions = parse_export(provider, &text)?;
     let stamp = cache::file_stamp(path)
         .ok_or_else(|| anyhow::anyhow!("cannot stat import file {}", path.display()))?;
-    let conn = sivtr_core::archive::open()?;
+    let conn = crate::archive::open()?;
     let mut imported = 0usize;
     for session in sessions {
         let session_id = session
@@ -153,7 +197,10 @@ pub fn import_sessions(provider: &str, path: &str) -> Result<Value> {
         )?;
         imported += 1;
     }
-    Ok(serde_json::json!({ "provider": provider.command_name(), "imported": imported }))
+    Ok(ImportReport {
+        provider: provider.command_name().to_string(),
+        imported,
+    })
 }
 
 fn read_export(path: &Path) -> Result<String> {
@@ -190,10 +237,14 @@ fn read_export(path: &Path) -> Result<String> {
 }
 
 fn parse_export(provider: AgentProvider, text: &str) -> Result<Vec<AgentSession>> {
-    let root: Value = serde_json::from_str(text).context("conversation export is not JSON")?;
+    let root: serde_json::Value =
+        serde_json::from_str(text).context("conversation export is not JSON")?;
     let conversations = root
         .as_array()
-        .or_else(|| root.get("conversations").and_then(Value::as_array))
+        .or_else(|| {
+            root.get("conversations")
+                .and_then(serde_json::Value::as_array)
+        })
         .context("conversation export must contain a conversations array")?;
     match provider {
         AgentProvider::ClaudeAi => parse_claude(conversations),
@@ -202,20 +253,23 @@ fn parse_export(provider: AgentProvider, text: &str) -> Result<Vec<AgentSession>
     }
 }
 
-fn parse_claude(conversations: &[Value]) -> Result<Vec<AgentSession>> {
+fn parse_claude(conversations: &[serde_json::Value]) -> Result<Vec<AgentSession>> {
     let mut sessions = Vec::new();
     for conversation in conversations {
         let id = conversation
             .get("uuid")
             .or_else(|| conversation.get("id"))
-            .and_then(Value::as_str)
+            .and_then(serde_json::Value::as_str)
             .map(addressable_id)
             .filter(|id| !id.is_empty())
             .context("Claude.ai conversation has no uuid")?;
-        let mut session = imported_session(id, conversation.get("name").and_then(Value::as_str));
-        if let Some(messages) = conversation.get("chat_messages").and_then(Value::as_array) {
+        let mut session = imported_session(id, conversation.get("name").and_then(|v| v.as_str()));
+        if let Some(messages) = conversation
+            .get("chat_messages")
+            .and_then(serde_json::Value::as_array)
+        {
             for message in messages {
-                let kind = match message.get("sender").and_then(Value::as_str) {
+                let kind = match message.get("sender").and_then(serde_json::Value::as_str) {
                     Some("human") | Some("user") => AgentBlockKind::User,
                     Some("assistant") => AgentBlockKind::Assistant,
                     _ => continue,
@@ -237,26 +291,31 @@ fn parse_claude(conversations: &[Value]) -> Result<Vec<AgentSession>> {
     Ok(sessions)
 }
 
-fn parse_chatgpt(conversations: &[Value]) -> Result<Vec<AgentSession>> {
+fn parse_chatgpt(conversations: &[serde_json::Value]) -> Result<Vec<AgentSession>> {
     let mut sessions = Vec::new();
     for conversation in conversations {
         let id = conversation
             .get("conversation_id")
             .or_else(|| conversation.get("id"))
-            .and_then(Value::as_str)
+            .and_then(serde_json::Value::as_str)
             .map(addressable_id)
             .filter(|id| !id.is_empty())
             .context("ChatGPT conversation has no conversation_id")?;
-        let mut session = imported_session(id, conversation.get("title").and_then(Value::as_str));
+        let mut session = imported_session(
+            id,
+            conversation
+                .get("title")
+                .and_then(serde_json::Value::as_str),
+        );
         let mapping = conversation
             .get("mapping")
-            .and_then(Value::as_object)
+            .and_then(serde_json::Value::as_object)
             .context("ChatGPT conversation has no mapping object")?;
         let mut messages = mapping
             .values()
             .filter_map(|node| node.get("message"))
             .filter_map(|message| {
-                let role = message.pointer("/author/role").and_then(Value::as_str)?;
+                let role = message.pointer("/author/role")?.as_str()?;
                 let kind = match role {
                     "user" => AgentBlockKind::User,
                     "assistant" => AgentBlockKind::Assistant,
@@ -290,7 +349,7 @@ fn imported_session(id: String, title: Option<&str>) -> AgentDraft {
     }
 }
 
-fn timestamp(value: &Value) -> Option<String> {
+fn timestamp(value: &serde_json::Value) -> Option<String> {
     let value = value
         .get("created_at")
         .or_else(|| value.get("create_time"))
@@ -304,7 +363,7 @@ fn timestamp(value: &Value) -> Option<String> {
     } else {
         (number * 1_000.0) as i64
     };
-    DateTime::<Utc>::from_timestamp_millis(millis).map(|time| time.to_rfc3339())
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(millis).map(|time| time.to_rfc3339())
 }
 
 fn addressable_id(value: &str) -> String {

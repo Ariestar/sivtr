@@ -33,6 +33,7 @@ rmp-serde = "1"
 tempfile = "3"
 toml = "1"
 ruzstd = "0.9"
+zip = { version = "9.0.0", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["processenv", "winbase", "wincon", "handleapi", "processthreadsapi", "shellapi", "winuser"] }

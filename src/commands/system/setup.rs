@@ -7,8 +7,6 @@ use crate::commands::interactive;
 use crate::commands::system::doctor;
 use crate::commands::system::skill;
 use crate::output;
-use crate::remote::ipc;
-use crate::remote::protocol::LocalRequest;
 
 pub fn execute() -> Result<()> {
     output::info("sivtr setup — get from zero to working in one command");
@@ -176,17 +174,20 @@ fn ensure_cloud_backup() -> Result<String> {
     )? {
         return Ok("skipped".to_string());
     }
-    let value = ipc::web(LocalRequest::WebSyncInit {
+    let settings = sivtr_core::cloud::CloudSettings {
         remote,
-        key_file: None,
+        key_file: workspace::home_dir().join("cloud.key"),
         credential_profile: None,
         s3_region: None,
         s3_endpoint: None,
-    })?;
-    Ok(format!(
-        "initialized at {}",
-        value["remote"].as_str().unwrap_or("")
-    ))
+    };
+    let backend = sivtr_cloud::backend_for_settings(&settings)?;
+    sivtr_core::cloud::init(
+        &settings,
+        backend.as_ref(),
+        &sivtr_core::cloud::device_id()?,
+    )?;
+    Ok(format!("initialized at {}", settings.remote))
 }
 
 fn run_step(msg: &str, action: impl FnOnce() -> Result<String>) -> Result<()> {

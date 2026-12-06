@@ -60,10 +60,6 @@ pub fn system_info() -> Result<Value> {
     }))
 }
 
-fn config_path() -> PathBuf {
-    home_dir().join("config.toml")
-}
-
 fn share_settings(remote_override: Option<&str>) -> Result<sivtr_core::cloud::CloudSettings> {
     let mut settings =
         sivtr_core::cloud::load_settings()?.context("cloud sync is not initialized")?;
@@ -85,49 +81,15 @@ fn parse_expiry(value: Option<&str>) -> Result<Option<DateTime<Utc>>> {
 }
 
 pub fn config_read() -> Result<Value> {
-    let path = config_path();
-    match std::fs::read_to_string(&path) {
-        Ok(text) => Ok(json!({ "text": text, "exists": true })),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(json!({ "text": "", "exists": false }))
-        }
-        Err(error) => Err(error).with_context(|| format!("Failed to read {}", path.display())),
-    }
+    Ok(serde_json::to_value(sivtr_core::config::read_text()?)?)
 }
 
 pub fn config_create(text: &str) -> Result<Value> {
-    use std::io::Write;
-    let path = config_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-    {
-        Ok(mut file) => {
-            file.write_all(text.as_bytes())
-                .with_context(|| format!("Failed to write {}", path.display()))?;
-            Ok(json!({ "created": true }))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            Ok(json!({ "created": false }))
-        }
-        Err(error) => Err(error).with_context(|| format!("Failed to create {}", path.display())),
-    }
+    Ok(json!({ "created": sivtr_core::config::create_text(text)? }))
 }
 
 pub fn config_write(text: &str) -> Result<Value> {
-    let path = config_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create {}", parent.display()))?;
-    }
-    let temporary = format!("{}.web.tmp", path.display());
-    std::fs::write(&temporary, text).with_context(|| format!("Failed to write {}", temporary))?;
-    std::fs::rename(&temporary, &path)
-        .with_context(|| format!("Failed to replace {}", path.display()))?;
+    sivtr_core::config::write_text(text)?;
     Ok(json!({ "saved": true }))
 }
 
@@ -163,6 +125,30 @@ pub fn storage_action(
         }
         other => anyhow::bail!("Unsupported storage action `{other}`"),
     }
+}
+
+pub fn session_offload(provider: &str, session_id: &str) -> Result<Value> {
+    let settings = sivtr_core::cloud::settings_with_overrides(None, None)?;
+    let backend = backend_for_settings(&settings)?;
+    let report = sivtr_core::archive::ops::session_offload(
+        &settings,
+        backend.as_ref(),
+        provider,
+        session_id,
+    )?;
+    Ok(serde_json::to_value(report)?)
+}
+
+pub fn session_restore(provider: &str, session_id: &str) -> Result<Value> {
+    let settings = sivtr_core::cloud::settings_with_overrides(None, None)?;
+    let backend = backend_for_settings(&settings)?;
+    let report = sivtr_core::archive::ops::session_restore(
+        &settings,
+        backend.as_ref(),
+        provider,
+        session_id,
+    )?;
+    Ok(serde_json::to_value(report)?)
 }
 
 pub fn cloud_status(remote_override: Option<&str>, key_file: Option<&str>) -> Result<Value> {
