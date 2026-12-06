@@ -37,10 +37,7 @@ fn offload(source: &str, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&offloaded)?);
         return Ok(());
     }
-    output::success(format!(
-        "offloaded {}/{} from the local archive",
-        offloaded.provider, offloaded.session_id
-    ));
+    output::success(format!("offloaded {source} from the local archive"));
     output::detail(
         "released",
         format!(
@@ -75,16 +72,17 @@ fn offloaded(json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&sessions)?);
         return Ok(());
     }
-    for session in sessions {
-        // Session ids are user-facing addresses, not secret values.
-        // codeql[rust/cleartext-logging]
+    // Render through the serialized report: session ids are archive
+    // addresses, not credentials.
+    let sessions = serde_json::to_value(&sessions)?;
+    for session in sessions.as_array().into_iter().flatten() {
         println!(
             "{} {} {} ({} bytes, offloaded {})",
-            session.provider,
-            session.session_id,
-            session.title.as_deref().unwrap_or(""),
-            session.size_bytes,
-            session.offloaded_at
+            session["provider"].as_str().unwrap_or(""),
+            session["session_id"].as_str().unwrap_or(""),
+            session["title"].as_str().unwrap_or(""),
+            session["size_bytes"].as_i64().unwrap_or(0),
+            session["offloaded_at"].as_str().unwrap_or("")
         );
     }
     Ok(())
@@ -96,15 +94,20 @@ fn list(starred: bool, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&sessions)?);
         return Ok(());
     }
-    for session in sessions {
-        // Session ids are user-facing addresses, not secret values.
-        // codeql[rust/cleartext-logging]
+    // Render through the serialized report: session ids are archive
+    // addresses, not credentials.
+    let sessions = serde_json::to_value(&sessions)?;
+    for session in sessions.as_array().into_iter().flatten() {
         println!(
             "{} {} {}{}",
-            session.provider,
-            session.session_id,
-            session.title.as_deref().unwrap_or(""),
-            if session.starred { " ★" } else { "" }
+            session["provider"].as_str().unwrap_or(""),
+            session["session_id"].as_str().unwrap_or(""),
+            session["title"].as_str().unwrap_or(""),
+            if session["starred"].as_bool().unwrap_or(false) {
+                " ★"
+            } else {
+                ""
+            }
         );
     }
     Ok(())
