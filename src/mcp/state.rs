@@ -3,7 +3,7 @@
 //! The MCP server is a front-end like the CLI: it calls the same command
 //! handlers directly instead of forwarding work through the daemon.
 
-use crate::commands::memory::{filter, search, show, zoom};
+use crate::app::memory::{filter, search, show, zoom};
 use crate::mcp::server::collect_status;
 use crate::mcp::types::*;
 pub fn run(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json::Value> {

@@ -2,9 +2,9 @@ use anyhow::{bail, Context, Result};
 use sivtr_core::record::{WorkAt, WorkRecord, WorkRef};
 use std::path::PathBuf;
 
+use crate::app::memory::show;
 use crate::app::workset::{self, WorkSet};
 use crate::cli::NavArgs;
-use crate::commands::memory::show;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -18,7 +18,7 @@ enum Step {
 pub fn execute(args: &NavArgs) -> Result<()> {
     let source = workset::query(
         &args.source,
-        crate::commands::memory::filter::Filter::none(),
+        crate::app::memory::filter::Filter::none(),
         args.cwd.as_deref(),
     )?;
     let cwd = PathBuf::from(&source.cwd);

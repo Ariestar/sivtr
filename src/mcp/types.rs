@@ -9,7 +9,7 @@ use sivtr_core::record::WorkOutcome;
 use sivtr_core::search::{Field, PartKind};
 
 // MCP JSON schema exposes these as strings; serde still uses FromStr aliases.
-use crate::commands::memory::show::{self, WorkSetOutputFormat};
+use crate::app::memory::show::{self, WorkSetOutputFormat};
 use sivtr_core::workset::WorkSet;
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
