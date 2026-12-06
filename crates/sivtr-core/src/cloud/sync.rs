@@ -137,8 +137,14 @@ pub(crate) fn session_hash_for_row(conn: &Connection, row: &store::SessionRow) -
     Ok(session_hash(&parts.canonical, &parts.usage_json))
 }
 
+pub(crate) struct SessionTarget<'a> {
+    pub session_id: &'a str,
+    pub source_path: &'a str,
+}
+
 pub(crate) fn session_entry(
     row: &store::SessionRow,
+    target: SessionTarget<'_>,
     content_hash: String,
     usage_events: Vec<crate::usage::UsageEvent>,
     preview: String,
@@ -147,8 +153,8 @@ pub(crate) fn session_entry(
 ) -> Result<SessionEntry> {
     Ok(SessionEntry {
         provider: row.provider.clone(),
-        session_id: row.session_id.clone(),
-        source_path: row.source_path.clone(),
+        session_id: target.session_id.to_string(),
+        source_path: target.source_path.to_string(),
         cwd: row.cwd.clone(),
         workspace_key: row.workspace_key.clone(),
         title: row.title.clone(),
@@ -366,6 +372,10 @@ pub fn sync_push_excluding(
             map_key,
             session_entry(
                 &row,
+                SessionTarget {
+                    session_id: &row.session_id,
+                    source_path: &row.source_path,
+                },
                 content_hash,
                 usage_events,
                 preview,

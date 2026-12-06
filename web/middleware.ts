@@ -2,32 +2,46 @@ import { NextResponse, type NextRequest } from "next/server";
 
 const COOKIE = "sivtr_token";
 
-function tenants(): Record<string, string> {
+type TenantMap = { entries: Record<string, string>; invalid: boolean };
+
+function tenants(): TenantMap {
   const raw = process.env.SIVTR_WEB_TENANTS;
-  if (!raw) return {};
+  if (raw === undefined || raw.trim() === "") {
+    return { entries: {}, invalid: false };
+  }
   try {
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return {};
-    return Object.fromEntries(
-      Object.entries(parsed).filter(
-        (entry): entry is [string, string] =>
-          typeof entry[0] === "string" && typeof entry[1] === "string",
-      ),
-    );
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { entries: {}, invalid: true };
+    }
+    const pairs = Object.entries(parsed);
+    if (pairs.length === 0) {
+      return { entries: {}, invalid: true };
+    }
+    if (pairs.some(([, value]) => typeof value !== "string" || value.trim() === "")) {
+      return { entries: {}, invalid: true };
+    }
+    return {
+      entries: Object.fromEntries(pairs as [string, string][]),
+      invalid: false,
+    };
   } catch {
-    return {};
+    return { entries: {}, invalid: true };
   }
 }
 
 export function middleware(request: NextRequest) {
-  const map = tenants();
+  const { entries, invalid } = tenants();
+  if (invalid) {
+    return new NextResponse("invalid SIVTR_WEB_TENANTS configuration", { status: 500 });
+  }
   const queryToken = request.nextUrl.searchParams.get("token");
   const headerToken = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
   const cookieToken = request.cookies.get(COOKIE)?.value;
   const token = queryToken ?? headerToken ?? cookieToken ?? "";
-  const scopedHome = map[token];
+  const scopedHome = entries[token];
 
-  if (Object.keys(map).length > 0 && !scopedHome) {
+  if (Object.keys(entries).length > 0 && !scopedHome) {
     return new NextResponse("unauthorized", { status: 401 });
   }
 
