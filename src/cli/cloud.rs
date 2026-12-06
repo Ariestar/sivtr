@@ -426,7 +426,11 @@ pub struct ShareRegisterArgs {
 pub struct ShareCreateArgs {
     /// Scope: all, session:<id>, or provider:<name>
     #[arg(long)]
-    pub scope: String,
+    pub scope: Option<String>,
+
+    /// WorkRefs or a saved WorkSet (`@name`) to share instead of a scope
+    #[arg(long = "refs", num_args = 1..)]
+    pub refs: Vec<String>,
 
     /// Recipient device name registered on the remote; omit for a hosted web link
     #[arg(long)]

@@ -517,6 +517,7 @@ Capability-based sharing of encrypted session history.
 ```bash
 sivtr share register --device <NAME> [--remote <URL>] [--key-file <PATH>]
 sivtr share create --scope <SCOPE> [--to <DEVICE>] [--expires <TTL>] [--id <ID>]
+sivtr share create --refs <REF...|@workset> [--to <DEVICE>] [--expires <TTL>]
 sivtr share attach <CAPABILITY_ID> [--remote <URL>] [--key-file <PATH>]
 sivtr share revoke <CAPABILITY_ID> [--service <URL> --token <TOKEN>]
 sivtr share list [--json]
@@ -526,7 +527,7 @@ sivtr share audit [--limit <N>] [--json]
 sivtr share prune-expired [--json]
 ```
 
-Scopes are `all`, `session:<id>`, or `provider:<name>`. The TUI `s` shortcut goes finer: a marked dialogue/block selection, including marks across sessions, is uploaded as a record-level bundle. Without `--to`, `share create` uploads an encrypted bundle to the share service and prints a browser-only `https://sivtr.pages.dev/s/cap-web-...` link; that link cannot be attached. With `--to`, it creates a device capability on the configured cloud remote, which the recipient attaches and fetches into its local cache. Revocation stops new fetches and removes hosted links; copies already downloaded remain local.
+Scopes are `all`, `session:<id>`, or `provider:<name>`. `--refs` accepts one or more WorkRefs or a saved `@workset`; hosted links keep the exact record/part selection, device shares keep the selected sessions. Use either `--scope` or `--refs`. The TUI `s` shortcut goes finer: a marked dialogue/block selection, including marks across sessions, is uploaded as a record-level bundle. Without `--to`, `share create` uploads an encrypted bundle to the share service and prints a browser-only `https://sivtr.pages.dev/s/cap-web-...` link; that link cannot be attached. With `--to`, it creates a device capability on the configured cloud remote, which the recipient attaches and fetches into its local cache. Revocation stops new fetches and removes hosted links; copies already downloaded remain local.
 
 Hosted links and device capabilities are recorded in `shares.json`; the web **Shares** page lists and revokes both. `share device list` shows recipient keys registered on the remote; `share device revoke` removes one and refuses live capabilities unless `--force` is passed. `share audit` reads the local cloud/share audit log. `share prune-expired` revokes locally expired hosted links and device capabilities.
 

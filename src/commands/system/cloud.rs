@@ -677,17 +677,54 @@ fn device_revoke(args: &ShareDeviceRevokeArgs) -> Result<()> {
 }
 
 fn share_create(args: &ShareCreateArgs) -> Result<()> {
-    let scope = CapabilityScope::parse(&args.scope)?;
     let expires_at = args
         .expires
         .as_deref()
         .map(share::parse_share_expiry)
         .transpose()?;
+    let anchors = resolve_share_anchors(&args.refs)?;
+    if !anchors.is_empty() {
+        if let Some(recipient) = &args.to {
+            let sessions: std::collections::BTreeSet<String> = anchors
+                .iter()
+                .map(|anchor| format!("{}/{}", anchor.path.namespace(), anchor.session()))
+                .collect();
+            let scope = CapabilityScope::Selection(sessions.into_iter().collect());
+            return device_share_create(args, recipient, scope, expires_at);
+        }
+        let conn = sivtr_core::archive::open()?;
+        let share =
+            share::create_hosted_share_with_anchors(&conn, &anchors, expires_at, args.id.clone())?;
+        return print_hosted_share(args, &share);
+    }
+    let scope =
+        CapabilityScope::parse(args.scope.as_deref().context("provide --scope or --refs")?)?;
     if let Some(recipient) = &args.to {
         return device_share_create(args, recipient, scope, expires_at);
     }
     let conn = sivtr_core::archive::open()?;
     let share = share::create_hosted_share_with_scope(&conn, &scope, expires_at, args.id.clone())?;
+    print_hosted_share(args, &share)
+}
+
+fn resolve_share_anchors(refs: &[String]) -> Result<Vec<sivtr_core::record::WorkRef>> {
+    let mut anchors = Vec::new();
+    for reference in refs {
+        if reference.starts_with('@') {
+            let set = crate::app::workset::load_reference(reference)?;
+            anchors.extend(set.anchors().iter().cloned());
+        } else {
+            anchors.push(
+                reference
+                    .parse()
+                    .with_context(|| format!("invalid WorkRef `{reference}`"))?,
+            );
+        }
+    }
+    Ok(crate::app::workset::unique_anchors(anchors))
+}
+
+fn print_hosted_share(args: &ShareCreateArgs, share: &share::HostedShare) -> Result<()> {
     if args.json {
         print_json(&serde_json::json!({
             "capability_id": share.id,
