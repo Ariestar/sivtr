@@ -143,6 +143,12 @@ pub(crate) async fn group_fan_out(
             continue;
         }
         let share = context.store.share(&target.share_id)?;
+        let selection = share.selection_refs()?;
+        let selection = if selection.is_empty() {
+            None
+        } else {
+            Some(selection)
+        };
         let query = tokio::task::spawn_blocking({
             let root = share.root.clone();
             let redact = share.redact;
@@ -154,6 +160,7 @@ pub(crate) async fn group_fan_out(
                     &source,
                     filter,
                     redact,
+                    selection.as_deref(),
                 )?;
                 Ok::<_, anyhow::Error>(QueryResponse { records, anchors })
             }

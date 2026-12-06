@@ -86,6 +86,7 @@ pub(crate) fn ensure_share(
     path: Option<PathBuf>,
     share_name: Option<String>,
     redact: bool,
+    selection: Option<&str>,
 ) -> Result<(ShareInfo, PathBuf)> {
     let path = match path {
         Some(path) => path,
@@ -101,6 +102,11 @@ pub(crate) fn ensure_share(
                 "workspace is already shared as `{}` with redaction {}; remove the share before changing redaction",
                 existing.name,
                 if existing.redact { "enabled" } else { "disabled" }
+            );
+            anyhow::ensure!(
+                existing.selection.as_deref() == selection,
+                "workspace is already shared as `{}` with a different selection; remove the share before changing it",
+                existing.name
             );
             if existing.enabled {
                 existing
@@ -121,6 +127,7 @@ pub(crate) fn ensure_share(
             root: paths.root.display().to_string(),
             name,
             redact,
+            selection: selection.map(str::to_string),
         })? {
             LocalResponse::Share(share) => share,
             response => bail!("Unexpected daemon response: {response:?}"),
