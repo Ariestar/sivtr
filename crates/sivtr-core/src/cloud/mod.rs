@@ -5,29 +5,29 @@
 //! plaintext content hash. The encrypted manifest is written last so a crash
 //! during sync leaves the previous generation readable.
 
+mod bundle;
 mod capability;
 mod catalog;
 mod crypto;
-mod hosted;
 mod service;
 mod sync;
 
+pub use bundle::*;
 pub use capability::*;
 pub use catalog::*;
 pub use crypto::*;
-pub use hosted::*;
 pub use service::*;
 pub use sync::*;
 
 // Sibling modules resolve private helpers through the crate-visible glob.
+#[allow(unused_imports)]
+pub(crate) use bundle::*;
 #[allow(unused_imports)]
 pub(crate) use capability::*;
 #[allow(unused_imports)]
 pub(crate) use catalog::*;
 #[allow(unused_imports)]
 pub(crate) use crypto::*;
-#[allow(unused_imports)]
-pub(crate) use hosted::*;
 #[allow(unused_imports)]
 pub(crate) use service::*;
 #[allow(unused_imports)]

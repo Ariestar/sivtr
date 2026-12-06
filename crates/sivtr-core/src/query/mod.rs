@@ -33,6 +33,19 @@ pub struct SkippedSession {
     pub error: String,
 }
 
+/// Report parse failures through the process diagnostics sink. Front-ends
+/// should not each reimplement the same warning text.
+pub fn warn_skipped(skipped: &[SkippedSession]) {
+    for skipped in skipped {
+        crate::diagnostics::warn(format!(
+            "failed to parse {} session {}: {:#}",
+            skipped.namespace,
+            skipped.path.display(),
+            skipped.error,
+        ));
+    }
+}
+
 /// The outcome of building a workspace record index.
 #[derive(Debug, Default)]
 pub struct QueryResult {

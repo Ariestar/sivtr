@@ -3,6 +3,7 @@
 #![allow(private_interfaces)]
 #![allow(private_bounds)]
 
+pub mod app;
 pub mod cli;
 pub mod commands;
 pub mod mcp;

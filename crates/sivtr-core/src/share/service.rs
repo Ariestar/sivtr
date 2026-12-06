@@ -5,7 +5,6 @@
 //! effects and local bookkeeping.
 
 use anyhow::{bail, ensure, Context, Result};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
@@ -16,6 +15,7 @@ use crate::workspace;
 
 use super::attached::{self, AttachedCapability};
 use super::hosted::{self, HostedShare};
+use super::random_id;
 use super::registry::{ShareKind, ShareRecord, ShareStore};
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -248,21 +248,35 @@ pub fn attach_capability_with_settings(
     attach_capability(&conn, backend, &settings.remote, capability_id, &secret)
 }
 
-/// Parse a share lifetime. Accepts RFC3339 timestamps (web) and the CLI
-/// presets `2h`, `1d`, `3d`, `7d`, `30d`.
+/// Parse a positive duration such as `10m`, `2h`, or `1d` into seconds.
+pub fn parse_duration_secs(value: &str) -> Result<i64> {
+    let split = value
+        .find(|character: char| !character.is_ascii_digit())
+        .context("Duration must include a unit, such as 10m, 2h, or 1d")?;
+    let amount: i64 = value[..split].parse().context("Invalid duration amount")?;
+    let multiplier = match &value[split..] {
+        "s" => 1,
+        "m" => 60,
+        "h" => 60 * 60,
+        "d" => 24 * 60 * 60,
+        _ => bail!("Unsupported duration unit; use s, m, h, or d"),
+    };
+    amount
+        .checked_mul(multiplier)
+        .filter(|seconds| *seconds > 0)
+        .context("Duration must be positive")
+}
+
+/// Parse a share lifetime. Accepts RFC3339 timestamps (web) and CLI presets
+/// such as `2h`, `1d`, `3d`, `7d`, `30d`.
 pub fn parse_share_expiry(value: &str) -> Result<DateTime<Utc>> {
     if let Ok(parsed) = DateTime::parse_from_rfc3339(value) {
         return Ok(parsed.with_timezone(&Utc));
     }
-    let duration = match value {
-        "2h" => Duration::hours(2),
-        "1d" => Duration::days(1),
-        "3d" => Duration::days(3),
-        "7d" => Duration::days(7),
-        "30d" => Duration::days(30),
-        _ => bail!("share expiry must be RFC3339 or one of 2h, 1d, 3d, 7d, 30d"),
-    };
-    Ok(Utc::now() + duration)
+    let seconds = parse_duration_secs(value).with_context(|| {
+        "share expiry must be RFC3339 or a duration such as 2h, 1d, 3d, 7d, 30d"
+    })?;
+    Ok(Utc::now() + Duration::seconds(seconds))
 }
 
 /// Revoke a hosted link with a caller-supplied token, then drop matching
@@ -344,14 +358,6 @@ fn format_expiry(value: DateTime<Utc>) -> String {
     value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-fn random_id(prefix: &str) -> String {
-    let mut data = [0_u8; 12];
-    if getrandom::fill(&mut data).is_err() {
-        return format!("{prefix}{}", uuid::Uuid::new_v4().simple());
-    }
-    format!("{prefix}{}", URL_SAFE_NO_PAD.encode(data))
-}
-
 #[cfg(test)]
 mod tests {
     use super::parse_share_expiry;
@@ -366,6 +372,7 @@ mod tests {
                 .timestamp()
         );
         assert!(parse_share_expiry("2h").is_ok());
-        assert!(parse_share_expiry("10m").is_err());
+        assert!(parse_share_expiry("10m").is_ok());
+        assert!(parse_share_expiry("10").is_err());
     }
 }

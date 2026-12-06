@@ -7,10 +7,10 @@ use crate::output;
 use crate::remote::ipc;
 use crate::remote::protocol::{LocalRequest, LocalResponse};
 
-use super::serve;
+use crate::remote::launch;
 
 pub fn execute(command: RemoteCommand) -> Result<()> {
-    serve::ensure_running()?;
+    launch::ensure_running()?;
     let workspace_key = current_workspace_key()?;
     match command.action {
         RemoteAction::List => list(&workspace_key),

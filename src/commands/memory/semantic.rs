@@ -12,8 +12,9 @@ use sivtr_core::record::{WorkRecord, WorkRef};
 use sivtr_core::search::{Field, Filter, Searcher, Sort};
 use sivtr_core::workset::WorkSet;
 
+use crate::app::workset;
 use crate::cli::SearchArgs;
-use crate::commands::memory::{filter, workset};
+use crate::commands::memory::filter;
 
 const DEFAULT_RRF_K: f64 = 60.0;
 const EMBEDDING_RESPONSE_LIMIT: u64 = 64 * 1024 * 1024;
@@ -50,7 +51,7 @@ pub fn run(args: &SearchArgs) -> Result<WorkSet> {
     let query_vector = query_vectors
         .pop()
         .context("embedding service returned no query vector")?;
-    let conn = crate::remote::state_access::open_archive()?;
+    let conn = sivtr_core::archive::open()?;
     embedding_store::ensure_index(&conn, &client.model, query_vector.len())?;
     let mut embeddings = embedding_store::load_embeddings(&conn)?;
 

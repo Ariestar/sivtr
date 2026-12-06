@@ -1,7 +1,7 @@
 //! Retrieval quality benchmark: runs labeled queries through the real search
 //! pipeline against a frozen snapshot of real records.
 //!
-//! Single-pipeline by design: [`filter::apply`] is the same search path
+//! Single-pipeline by design: `sivtr_core::workset::apply_filter` is the same search path
 //! `sivtr search` uses. Nothing here reimplements matching or ranking.
 
 use std::fs;
@@ -13,8 +13,9 @@ use sivtr_core::search::{
     evaluate_with_ranked, EvalReport, EvalSnapshot, Filter, GoldenQuery, Searcher, Sort,
 };
 
+use crate::app::workset;
 use crate::cli::{EvalArgs, EvalMethod};
-use crate::commands::memory::{filter, workset};
+use crate::commands::memory::filter;
 
 pub fn execute(args: &EvalArgs) -> Result<()> {
     if let Some(path) = args.create_snapshot.as_deref() {

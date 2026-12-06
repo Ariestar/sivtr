@@ -4,8 +4,8 @@ use std::str::FromStr;
 use anyhow::{Context, Result};
 use sivtr_core::record::{WorkAt, WorkPart, WorkRecord, WorkRef};
 
+use crate::app::workset;
 use crate::cli::ShowArgs;
-use crate::commands::memory::workset;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkSetOutputFormat {

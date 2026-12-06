@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 
+use crate::app::workset;
 use crate::cli::{WorkCommand, WorkPartsArgs, WorkRecordsArgs, WorkSessionsArgs};
 use crate::commands::memory::filter;
 use crate::commands::memory::records::current_work_record_index;
 use crate::commands::memory::show;
 use crate::commands::memory::work_json::{session_meta, WorkJsonSessionMeta};
-use crate::commands::memory::workset;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WorkSessionMarker {

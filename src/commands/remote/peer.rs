@@ -5,10 +5,10 @@ use crate::output;
 use crate::remote::ipc;
 use crate::remote::protocol::{LocalRequest, LocalResponse};
 
-use super::serve;
+use crate::remote::launch;
 
 pub fn execute(command: PeerCommand) -> Result<()> {
-    serve::ensure_running()?;
+    launch::ensure_running()?;
     match command.action {
         PeerAction::List => list(),
         PeerAction::Forget { peer } => forget(&peer),

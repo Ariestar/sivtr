@@ -257,7 +257,7 @@ fn share_create(args: &ShareCreateArgs) -> Result<()> {
     if let Some(recipient) = &args.to {
         return device_share_create(args, recipient, scope, expires_at);
     }
-    let conn = crate::remote::state_access::open_archive()?;
+    let conn = sivtr_core::archive::open()?;
     let share = share::create_hosted_share_with_scope(&conn, &scope, expires_at, args.id.clone())?;
     if args.json {
         print_json(&serde_json::json!({
@@ -305,7 +305,7 @@ fn device_share_create(
 pub(crate) fn share_session_to_web(session_id: &str) -> Result<(String, String, String)> {
     ensure!(!session_id.is_empty(), "session id is required");
     let (expires_at, label) = share_expiry()?;
-    let conn = crate::remote::state_access::open_archive()?;
+    let conn = sivtr_core::archive::open()?;
     let share = share::create_hosted_share_with_scope(
         &conn,
         &CapabilityScope::Session(session_id.to_string()),
@@ -321,7 +321,7 @@ pub(crate) fn share_selection_to_web(
 ) -> Result<(String, String, String)> {
     ensure!(!anchors.is_empty(), "share selection is empty");
     let (expires_at, label) = share_expiry()?;
-    let conn = crate::remote::state_access::open_archive()?;
+    let conn = sivtr_core::archive::open()?;
     let share = share::create_hosted_share_with_anchors(&conn, anchors, Some(expires_at), None)?;
     Ok((share.id, share.url, label))
 }

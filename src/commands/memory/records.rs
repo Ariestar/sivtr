@@ -2,6 +2,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use sivtr_core::agents::AgentProvider;
+pub(crate) use sivtr_core::query::warn_skipped;
 use sivtr_core::query::{load_workspace_records, LoadMode};
 use sivtr_core::record::WorkRecordIndex;
 
@@ -10,7 +11,7 @@ use sivtr_core::record::WorkRecordIndex;
 /// Thin wrapper over [`sivtr_core::query::load_workspace_records`] that keeps
 /// the CLI behavior of warning about session files that failed to parse.
 /// Loads metadata only (no part text); full-record callers use
-/// [`crate::commands::memory::workset::query`] instead.
+/// [`crate::app::workset::query`] instead.
 pub(crate) fn current_work_record_index(
     providers: &[AgentProvider],
     cwd: &Path,
@@ -19,20 +20,6 @@ pub(crate) fn current_work_record_index(
     let result = load_workspace_records(providers, cwd, recent_sessions, LoadMode::Light)?;
     warn_skipped(&result.skipped);
     Ok(result.into_index())
-}
-
-/// Report session files that failed to parse through the shared diagnostics
-/// sink, not straight to stderr: the browse TUI loads through this path too,
-/// and a direct write lands on top of its alternate screen.
-pub(crate) fn warn_skipped(skipped_sessions: &[sivtr_core::query::SkippedSession]) {
-    for skipped in skipped_sessions {
-        sivtr_core::diagnostics::warn(format!(
-            "failed to parse {} session {}: {:#}",
-            skipped.namespace,
-            skipped.path.display(),
-            skipped.error,
-        ));
-    }
 }
 
 #[cfg(test)]
