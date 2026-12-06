@@ -104,7 +104,7 @@ Cross-device remote memory uses a device-scoped daemon. Files live under the sin
 | `identity.key` | Stable device identity for iroh |
 | `remote-state.db` | SQLite peers, shares, grants, invites, mounts, groups, audit |
 | `shares.json` | Local registry of hosted links and device capabilities (scope, URL, expiry, revoke token) |
-| `daemon.json` | Running daemon control info (port, token, node id) |
+| `daemon.json` | Running daemon control info (transport, socket/pipe, token, node id) |
 | `daemon.lock` | Single-instance lock |
 | `daemon.log` | Daemon log file (`sivtr serve logs`) |
 
