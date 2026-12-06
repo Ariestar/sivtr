@@ -138,7 +138,7 @@ TUI 应保持快速和键盘优先,但需要从单个输出浏览扩展到多 so
 - [x] 数据离开本机前默认脱敏。
 - [x] 本机 workspace origin 标签（`sivtr ws list`）。
 - [ ] Identity CLI（`identity show|rotate|export`）。
-- [ ] share audit log 与按 share 的 redact 开关 CLI。
+- [ ] 审计日志（`sivtr audit`）与按 share 的 redact 开关 CLI。
 - [ ] 登录时自动启动 daemon（`serve enable|disable`）。
 - [ ] peer rename / verify / disconnect 辅助命令。
 - [x] 用 UDS 或 named-pipe 替换 localhost TCP 控制面。
