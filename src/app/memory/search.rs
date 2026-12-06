@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 
+use crate::app::memory::args::SearchArgs;
 use crate::app::memory::{filter, show};
 use crate::app::workset;
 use crate::app::workset::WorkSet;
-use crate::cli::SearchArgs;
 
 pub fn execute(args: &SearchArgs) -> Result<()> {
     let mut workset = run(args)?;

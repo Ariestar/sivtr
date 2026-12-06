@@ -3,9 +3,9 @@ use std::collections::HashSet;
 use anyhow::{Context, Result};
 use sivtr_core::record::{WorkRecord, WorkRef};
 
+use crate::app::memory::args::ZoomArgs;
 use crate::app::memory::show;
 use crate::app::workset::{self, WorkSet};
-use crate::cli::ZoomArgs;
 
 pub fn execute(args: &ZoomArgs) -> Result<()> {
     let mut workset = run(args)?;

@@ -12,9 +12,9 @@ use sivtr_core::record::{WorkRecord, WorkRef};
 use sivtr_core::search::{Field, Filter, Searcher, Sort};
 use sivtr_core::workset::WorkSet;
 
+use crate::app::memory::args::SearchArgs;
 use crate::app::memory::filter;
 use crate::app::workset;
-use crate::cli::SearchArgs;
 
 const DEFAULT_RRF_K: f64 = 60.0;
 const EMBEDDING_RESPONSE_LIMIT: u64 = 64 * 1024 * 1024;

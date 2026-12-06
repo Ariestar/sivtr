@@ -6,10 +6,11 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 
+use crate::app::memory::args::WorkPartsArgs;
 use crate::app::memory::filter;
 use crate::app::memory::show;
 use crate::app::workset;
-use crate::cli::{WorkCommand, WorkPartsArgs, WorkRecordsArgs, WorkSessionsArgs};
+use crate::cli::{WorkCommand, WorkRecordsArgs, WorkSessionsArgs};
 use crate::commands::memory::records::current_work_record_index;
 use crate::commands::memory::work_json::{session_meta, WorkJsonSessionMeta};
 

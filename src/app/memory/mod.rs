@@ -1,5 +1,7 @@
 //! Shared WorkSet search, filtering, zooming, and rendering.
 
+pub mod args;
+
 pub mod filter;
 pub mod search;
 pub mod semantic;
