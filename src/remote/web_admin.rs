@@ -25,14 +25,17 @@ pub fn system_info() -> Result<Value> {
     .sum::<u64>();
     let config = home.join("config.toml");
     let cloud = home.join("cloud.toml");
-    let cloud_settings = sivtr_core::cloud::load_settings()?;
-    let setting = |key: &str| match key {
-        "s3_region" => cloud_settings.as_ref().and_then(|s| s.s3_region.clone()),
-        "s3_endpoint" => cloud_settings.as_ref().and_then(|s| s.s3_endpoint.clone()),
-        "credential_profile" => cloud_settings
-            .as_ref()
-            .and_then(|s| s.credential_profile.clone()),
-        _ => None,
+    // Diagnostics must still render when cloud.toml is incomplete or invalid;
+    // strict `CloudSettings` loading is for cloud operations, not this view.
+    let cloud_table = std::fs::read_to_string(&cloud)
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+        .unwrap_or_default();
+    let setting = |key: &str| {
+        cloud_table
+            .get(key)
+            .and_then(toml::Value::as_str)
+            .map(str::to_string)
     };
     let env = |key: &str| std::env::var(key).ok();
     Ok(json!({
