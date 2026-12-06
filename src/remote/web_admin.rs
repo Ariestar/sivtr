@@ -263,10 +263,17 @@ pub fn capability_create(
     id: Option<&str>,
     expires_at: Option<&str>,
 ) -> Result<Value> {
-    let runtime = CloudRuntime::for_share(None)?;
     let parsed_scope = CapabilityScope::parse(scope)?;
     let expires = expires_at.map(share::parse_share_expiry).transpose()?;
-    let id = runtime.create_device_share(recipient, parsed_scope, id, expires)?;
+    let created = crate::app::share::create(
+        crate::app::share::SelectionInput::Scope(parsed_scope),
+        crate::app::share::Delivery::Device(recipient.to_string()),
+        expires,
+        id.map(str::to_string),
+    )?;
+    let crate::app::share::Created::Device(id) = created else {
+        anyhow::bail!("device share returned a hosted link");
+    };
     Ok(json!({ "capability_id": id, "expires_at": expires_at }))
 }
 
@@ -279,13 +286,15 @@ pub fn hosted_share_create(
 ) -> Result<Value> {
     let parsed_scope = CapabilityScope::parse(scope)?;
     let expires = expires_at.map(share::parse_share_expiry).transpose()?;
-    let conn = sivtr_core::archive::open()?;
-    let share = share::create_hosted_share_with_scope(
-        &conn,
-        &parsed_scope,
+    let created = crate::app::share::create(
+        crate::app::share::SelectionInput::Scope(parsed_scope),
+        crate::app::share::Delivery::Hosted,
         expires,
         id.map(str::to_string),
     )?;
+    let crate::app::share::Created::Hosted(share) = created else {
+        anyhow::bail!("hosted share returned a device capability");
+    };
     Ok(json!({
         "capability_id": share.id,
         "url": share.url,

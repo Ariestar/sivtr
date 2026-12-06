@@ -78,28 +78,6 @@ pub fn create_hosted_share(
     Ok(share)
 }
 
-/// Build a hosted link from a capability scope against the local archive.
-pub fn create_hosted_share_with_scope(
-    conn: &Connection,
-    scope: &CapabilityScope,
-    expires_at: Option<DateTime<Utc>>,
-    id: Option<String>,
-) -> Result<HostedShare> {
-    let selection = ShareSelection::from_scope(conn, scope)?;
-    create_hosted_share(&selection, expires_at, id)
-}
-
-/// Build a hosted link from explicit record/part anchors.
-pub fn create_hosted_share_with_anchors(
-    conn: &Connection,
-    anchors: &[WorkRef],
-    expires_at: Option<DateTime<Utc>>,
-    id: Option<String>,
-) -> Result<HostedShare> {
-    let selection = ShareSelection::from_anchors(conn, anchors)?;
-    create_hosted_share(&selection, expires_at, id)
-}
-
 fn persist_device_share(
     backend: &dyn CloudBackend,
     id: &str,
