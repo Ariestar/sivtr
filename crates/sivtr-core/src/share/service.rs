@@ -167,19 +167,6 @@ pub fn create_device_share(
     Ok(id)
 }
 
-/// Create a device capability using the library key from `settings`.
-pub fn create_device_share_with_settings(
-    settings: &CloudSettings,
-    backend: &dyn CloudBackend,
-    recipient: &str,
-    scope: CapabilityScope,
-    id: Option<&str>,
-    expires_at: Option<DateTime<Utc>>,
-) -> Result<String> {
-    let library_key = cloud::load_library_key(&settings.key_file)?;
-    create_device_share(backend, &library_key, recipient, scope, id, expires_at)
-}
-
 #[derive(Debug, Default, serde::Serialize)]
 pub struct PruneExpiredReport {
     pub hosted: usize,
@@ -397,24 +384,6 @@ pub fn attach_capability(
         },
     )?;
     Ok(report)
-}
-
-/// Attach a capability using the recipient key at `override_path` and the
-/// configured remote from `settings`.
-pub fn attach_capability_with_settings(
-    settings: &CloudSettings,
-    backend: &dyn CloudBackend,
-    capability_id: &str,
-    override_path: Option<&Path>,
-) -> Result<cloud::SyncPullReport> {
-    let path = recipient_key_path(override_path);
-    ensure!(
-        path.exists(),
-        "recipient key is missing; run `sivtr share register` first"
-    );
-    let secret = cloud::load_recipient_key(&path)?;
-    let conn = crate::archive::open()?;
-    attach_capability(&conn, backend, &settings.remote, capability_id, &secret)
 }
 
 /// Parse a positive duration such as `10m`, `2h`, or `1d` into seconds.
