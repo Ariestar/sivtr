@@ -1,15 +1,17 @@
 //! Cloud application services shared by the CLI and daemon/web adapters.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 use anyhow::{ensure, Context, Result};
 use rusqlite::Connection;
 use serde::Serialize;
 
 use super::{
-    create_library_key, garbage_collect, load_settings, recipient_public_key, reclaim_cache,
-    register_public_key, save_settings, settings_path, sync_pull, sync_push_excluding,
-    CapabilityScope, CloudBackend, CloudSettings, GcReport, SyncPullReport, SyncPushReport,
+    create_library_key, device_id, garbage_collect, load_library_key, load_settings,
+    recipient_public_key, reclaim_cache, register_public_key, save_settings, settings_path,
+    sync_pull, sync_push_excluding, sync_status, CapabilityScope, CloudBackend, CloudSettings,
+    GcReport, SyncPullReport, SyncPushReport, SyncStatus,
 };
 use crate::share::service::{load_or_create_recipient_key, recipient_key_path};
 
@@ -20,21 +22,60 @@ pub struct SyncNowReport {
     pub reclaimed: Option<usize>,
 }
 
-/// Resolve cloud settings with optional CLI/web overrides. A missing
-/// `cloud.toml` is an error; callers deciding whether cloud sync is optional
-/// should call [`load_settings`] themselves.
-pub fn settings_with_overrides(
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncStatusView {
+    pub remote: String,
+    #[serde(flatten)]
+    pub status: SyncStatus,
+}
+
+/// Resolve settings with optional CLI/web overrides. Returns `None` when this
+/// home has no `cloud.toml`, letting read-only callers render an uninitialized
+/// state instead of failing.
+pub fn settings_with_optional_overrides(
     remote_override: Option<&str>,
     key_file: Option<&str>,
-) -> Result<CloudSettings> {
-    let mut settings =
-        load_settings()?.context("cloud sync is not initialized; run `sivtr sync init`")?;
+) -> Result<Option<CloudSettings>> {
+    let Some(mut settings) = load_settings()? else {
+        return Ok(None);
+    };
     if let Some(remote) = remote_override {
         settings.remote = remote.to_string();
     }
     if let Some(key_file) = key_file {
         settings.key_file = key_file.into();
     }
+    Ok(Some(settings))
+}
+
+/// Resolve cloud settings with optional CLI/web overrides. A missing
+/// `cloud.toml` is an error; callers deciding whether cloud sync is optional
+/// should call [`settings_with_optional_overrides`] or [`load_settings`].
+pub fn settings_with_overrides(
+    remote_override: Option<&str>,
+    key_file: Option<&str>,
+) -> Result<CloudSettings> {
+    settings_with_optional_overrides(remote_override, key_file)?
+        .context("cloud sync is not initialized; run `sivtr sync init`")
+}
+
+/// Resolve settings for a share command. A fresh home may pass `--remote`
+/// without running `sync init`; share register/attach only need the remote.
+pub fn settings_for_share(remote_override: Option<&str>) -> Result<CloudSettings> {
+    let mut settings = load_settings()?.unwrap_or(CloudSettings {
+        remote: String::new(),
+        key_file: PathBuf::new(),
+        credential_profile: None,
+        s3_region: None,
+        s3_endpoint: None,
+    });
+    if let Some(remote) = remote_override {
+        settings.remote = remote.to_string();
+    }
+    ensure!(
+        !settings.remote.is_empty(),
+        "cloud sync is not initialized; run `sivtr sync init` or pass --remote"
+    );
     Ok(settings)
 }
 
@@ -51,6 +92,11 @@ pub fn init(settings: &CloudSettings, backend: &dyn CloudBackend, device_id: &st
     let recipient_secret = load_or_create_recipient_key(&recipient_path)?;
     register_public_key(backend, device_id, &recipient_public_key(&recipient_secret))?;
     save_settings(settings)
+}
+
+/// Initialize with settings already resolved by the adapter.
+pub fn init_with_settings(settings: &CloudSettings, backend: &dyn CloudBackend) -> Result<()> {
+    init(settings, backend, &device_id()?)
 }
 
 pub fn sync_now(
@@ -75,6 +121,30 @@ pub fn sync_now(
     })
 }
 
+/// Run one sync pass with settings already resolved by the adapter.
+pub fn sync_now_with_settings(
+    settings: &CloudSettings,
+    backend: &dyn CloudBackend,
+    prune: bool,
+) -> Result<SyncNowReport> {
+    let key = load_library_key(&settings.key_file)?;
+    let mut conn = crate::archive::open()?;
+    let attached = crate::share::attached::load_sessions()?;
+    sync_now(&mut conn, backend, &key, &device_id()?, &attached, prune)
+}
+
+pub fn sync_status_with_settings(
+    settings: &CloudSettings,
+    backend: &dyn CloudBackend,
+) -> Result<SyncStatusView> {
+    let key = load_library_key(&settings.key_file)?;
+    let conn = crate::archive::open()?;
+    Ok(SyncStatusView {
+        remote: settings.remote.clone(),
+        status: sync_status(&conn, backend, &key)?,
+    })
+}
+
 pub fn gc(
     backend: &dyn CloudBackend,
     key: &[u8; 32],
@@ -87,4 +157,14 @@ pub fn gc(
         std::time::Duration::from_secs(grace_hours.saturating_mul(3600)),
         dry_run,
     )
+}
+
+pub fn gc_with_settings(
+    settings: &CloudSettings,
+    backend: &dyn CloudBackend,
+    grace_hours: u64,
+    dry_run: bool,
+) -> Result<GcReport> {
+    let key = load_library_key(&settings.key_file)?;
+    gc(backend, &key, grace_hours, dry_run)
 }

@@ -443,7 +443,7 @@ mod tests {
             WorkspaceFocus::Sessions,
             0,
             &mut rows,
-            &[source.clone()],
+            std::slice::from_ref(&source),
             &sessions,
             &session_records,
             &[],
@@ -452,7 +452,7 @@ mod tests {
             WorkspaceFocus::Sessions,
             1,
             &mut rows,
-            &[source.clone()],
+            std::slice::from_ref(&source),
             &sessions,
             &session_records,
             &[],
@@ -524,7 +524,7 @@ mod tests {
             WorkspaceFocus::Dialogues,
             0,
             &mut rows,
-            &[source.clone()],
+            std::slice::from_ref(&source),
             &sessions,
             &[],
             &alpha_dialogues,
@@ -533,7 +533,7 @@ mod tests {
             WorkspaceFocus::Dialogues,
             0,
             &mut rows,
-            &[source.clone()],
+            std::slice::from_ref(&source),
             &sessions,
             &[],
             &beta_dialogues,
@@ -591,7 +591,6 @@ mod tests {
             MessageRole::Assistant,
             "part-only marker",
         ));
-        let source = WorkspaceSource::terminal();
         let sessions = vec![session("parted", &[record.clone()])];
         let mut rows = Rows::default();
         rows.selection.apply_target(
