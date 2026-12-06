@@ -28,6 +28,22 @@ pub struct ShareInfo {
     pub created_at: String,
 }
 
+impl ShareInfo {
+    pub fn summary(&self) -> sivtr_core::share::ShareSummary {
+        sivtr_core::share::ShareSummary {
+            id: self.id.clone(),
+            transport: sivtr_core::share::ShareTransport::Peer,
+            name: Some(self.name.clone()),
+            scope: Some(self.root.clone()),
+            target: None,
+            status: if self.enabled { "active" } else { "disabled" }.to_string(),
+            expires_at: None,
+            created_at: self.created_at.clone(),
+            size_bytes: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerInfo {
     pub id: String,
