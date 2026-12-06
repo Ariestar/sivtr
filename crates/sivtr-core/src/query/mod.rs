@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::agents::AgentProvider;
-use crate::record::{WorkRecord, WorkRecordIndex, WorkRef, WorkRefSelector};
+use crate::record::{WorkAt, WorkRecord, WorkRecordIndex, WorkRef, WorkRefSelector};
 #[cfg(test)]
 use crate::session_source::SessionSource;
 
@@ -455,11 +455,50 @@ fn rewrite_record_session_display_id(record: &mut WorkRecord, display_id: &str) 
 /// Query one share root for the live peer transport. Records are always
 /// loaded in full because the peer renders the response; redaction is applied
 /// after filtering and before the records leave the owner.
+fn select_share_records(
+    records: Vec<WorkRecord>,
+    selection: &[WorkRef],
+) -> (Vec<WorkRecord>, Vec<WorkRef>) {
+    use std::collections::{HashMap, HashSet};
+    let mut whole = HashSet::new();
+    let mut parts: HashMap<String, HashSet<usize>> = HashMap::new();
+    for anchor in selection {
+        match anchor.at {
+            WorkAt::Whole => {
+                whole.insert(anchor.whole().to_string());
+            }
+            WorkAt::Part(seq) => {
+                parts
+                    .entry(anchor.whole().to_string())
+                    .or_default()
+                    .insert(seq);
+            }
+        }
+    }
+    let mut kept = Vec::new();
+    for mut record in records {
+        let key = record.work_ref.whole().to_string();
+        if whole.contains(&key) {
+            kept.push(record);
+            continue;
+        }
+        if let Some(seqs) = parts.get(&key) {
+            record.parts.retain(|part| seqs.contains(&part.seq));
+            if !record.parts.is_empty() {
+                kept.push(record);
+            }
+        }
+    }
+    let anchors = kept.iter().map(|record| record.work_ref.whole()).collect();
+    (kept, anchors)
+}
+
 pub fn run_on_share(
     root: &Path,
     source: &str,
     filter: crate::search::Filter,
     redact: bool,
+    selection: Option<&[WorkRef]>,
 ) -> Result<(Vec<WorkRecord>, Vec<WorkRef>)> {
     let result = match load_workspace_source(root, source, LoadMode::Full) {
         Ok(result) => result,
@@ -471,10 +510,14 @@ pub fn run_on_share(
         }
         Err(error) => return Err(error),
     };
+    let (records, anchors) = match selection {
+        Some(selection) => select_share_records(result.records, selection),
+        None => (result.records, result.anchors),
+    };
     let set = crate::workset::apply_filter(
         root.to_path_buf(),
-        result.records,
-        result.anchors,
+        records,
+        anchors,
         filter.for_remote_peer(),
     )?;
     let (mut records, anchors) = set.into_parts();
@@ -1072,5 +1115,36 @@ mod tests {
         );
         assert_eq!(record.project(Projection::Input).len(), 3);
         assert_eq!(record.project(Projection::Commands).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod share_selection_tests {
+    use super::select_share_records;
+    use crate::record::{MessageRole, WorkRef};
+    use crate::test_fixtures::{message_part, terminal_record};
+
+    #[test]
+    fn part_selection_keeps_only_selected_parts() {
+        let mut record = terminal_record("sel", 1, "sel", "payload");
+        record
+            .parts
+            .push(message_part(2, MessageRole::Assistant, "second part"));
+        let part: WorkRef = "terminal/sel/1/p2".parse().expect("part ref");
+        let (records, anchors) = select_share_records(vec![record], &[part]);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].parts.len(), 1);
+        assert_eq!(records[0].parts[0].seq, 2);
+        assert_eq!(anchors.len(), 1);
+        assert_eq!(anchors[0].to_string(), "terminal/sel/1");
+    }
+
+    #[test]
+    fn whole_selection_keeps_every_part() {
+        let record = terminal_record("sel", 1, "sel", "payload");
+        let whole: WorkRef = "terminal/sel/1".parse().expect("whole ref");
+        let (records, _) = select_share_records(vec![record], &[whole]);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].parts.len(), 1);
     }
 }

@@ -59,6 +59,9 @@ pub enum RemoteAction {
         /// Share name; defaults to the workspace directory name
         #[arg(long)]
         share_name: Option<String>,
+        /// WorkRefs or a saved WorkSet (`@name`) to share instead of the whole workspace
+        #[arg(long = "refs", num_args = 1..)]
+        refs: Vec<String>,
     },
     /// List peers granted access to this workspace's peer share
     Grants,

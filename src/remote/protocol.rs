@@ -398,6 +398,7 @@ pub enum LocalRequest {
         root: String,
         name: String,
         redact: bool,
+        selection: Option<String>,
     },
     ShareList,
     ShareSetEnabled {

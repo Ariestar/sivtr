@@ -588,7 +588,7 @@ Names a peer share in the current git workspace (like `git remote`). The name is
 | Command | Meaning |
 | --- | --- |
 | `list` | List remotes in the current workspace |
-| `invite [--expires <TTL>]` | Create/reuse this workspace's peer share and print a single-use invite |
+| `invite [--expires <TTL>] [--refs <REF...|@workset>]` | Create/reuse this workspace's peer share and print a single-use invite; refs restrict the share to those records/parts |
 | `grants` | List peers granted access to this workspace's peer share |
 | `revoke <PEER>` | Revoke a peer's grant on this workspace's peer share |
 | `add <NAME> <INVITE>` | Redeem an invite and add the remote |
@@ -598,6 +598,7 @@ Names a peer share in the current git workspace (like `git remote`). The name is
 
 ```bash
 sivtr remote invite --expires 1d
+sivtr remote invite --refs @review --expires 2h
 sivtr remote add desk <invite-key>
 sivtr remote grants
 sivtr remote test desk

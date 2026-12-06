@@ -17,7 +17,8 @@ pub fn execute(command: RemoteCommand) -> Result<()> {
         RemoteAction::Invite {
             expires,
             share_name,
-        } => invite(&expires, share_name),
+            refs,
+        } => invite(&expires, share_name, &refs),
         RemoteAction::Grants => grants(&workspace_key),
         RemoteAction::Revoke { peer } => revoke(&workspace_key, &peer),
         RemoteAction::Add { alias, invite } => add(&workspace_key, &alias, &invite),
@@ -33,9 +34,10 @@ fn current_workspace_key() -> Result<String> {
         .context("Remotes require a git workspace")
 }
 
-fn invite(expires: &str, share_name: Option<String>) -> Result<()> {
+fn invite(expires: &str, share_name: Option<String>, refs: &[String]) -> Result<()> {
     let valid_for_seconds = super::share::parse_duration(expires)?;
-    let (share, root) = super::share::ensure_share(None, share_name, true)?;
+    let selection = resolve_selection(refs)?;
+    let (share, root) = super::share::ensure_share(None, share_name, true, selection.as_deref())?;
     match ipc::call(LocalRequest::ShareInvite {
         share: share.id,
         valid_for_seconds,
@@ -60,6 +62,29 @@ fn invite(expires: &str, share_name: Option<String>) -> Result<()> {
         }
         response => bail!("Unexpected daemon response: {response:?}"),
     }
+}
+
+fn resolve_selection(refs: &[String]) -> Result<Option<String>> {
+    if refs.is_empty() {
+        return Ok(None);
+    }
+    let mut anchors = Vec::new();
+    for reference in refs {
+        if reference.starts_with('@') {
+            let set = crate::app::workset::load_reference(reference)?;
+            anchors.extend(set.anchors().iter().cloned());
+        } else {
+            anchors.push(
+                reference
+                    .parse()
+                    .with_context(|| format!("invalid WorkRef `{reference}`"))?,
+            );
+        }
+    }
+    let anchors = crate::app::workset::unique_anchors(anchors);
+    Ok(Some(serde_json::to_string(
+        &anchors.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    )?))
 }
 
 fn grants(workspace_key: &str) -> Result<()> {

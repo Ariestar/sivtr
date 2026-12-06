@@ -579,11 +579,13 @@ async fn process_local(
             root,
             name,
             redact,
-        } => LocalResponse::Share(context.store.add_share(
+            selection,
+        } => LocalResponse::Share(context.store.add_share_with_selection(
             &workspace_key,
             &PathBuf::from(root),
             &name,
             redact,
+            selection.as_deref(),
         )?),
         LocalRequest::ShareList => LocalResponse::Shares(context.store.shares()?),
         LocalRequest::ShareSetEnabled { share, enabled } => {
@@ -845,12 +847,19 @@ async fn process_remote(
             filter,
         } => {
             let share = context.store.authorize(peer_id, &share_id, "query")?;
+            let selection = share.selection_refs()?;
+            let selection = if selection.is_empty() {
+                None
+            } else {
+                Some(selection)
+            };
             let response = tokio::task::spawn_blocking(move || {
                 let (records, anchors) = sivtr_core::query::run_on_share(
                     std::path::Path::new(&share.root),
                     &source,
                     filter,
                     share.redact,
+                    selection.as_deref(),
                 )?;
                 Ok::<_, anyhow::Error>(QueryResponse { records, anchors })
             })
