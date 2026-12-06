@@ -8,12 +8,14 @@
 //! `[sync] max_age_secs` config so rapid successive searches skip the sweep.
 
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, TryLockError};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
+use fs2::FileExt;
 use rusqlite::Connection;
 use serde::Serialize;
 
@@ -103,7 +105,51 @@ pub fn sync_all_with_conn(conn: &Connection, full: bool) -> Result<SyncReport> {
         Ok(gate) => gate,
         Err(poison) => poison.into_inner(),
     };
+    let Some(_file_lock) = acquire_sync_file_lock(true)? else {
+        anyhow::bail!("archive sync lock was not acquired");
+    };
     sync_sources_gated(conn, full)
+}
+
+/// Cross-process single-flight for archive writes. [`SYNC_GATE`] only covers
+/// this process; the CLI, MCP server, and daemon each run their own copy, so
+/// the cursor read and the upsert must be protected by a shared file lock.
+fn sync_lock_path() -> PathBuf {
+    workspace::home_dir()
+        .join("cache")
+        .join("archive.sync.lock")
+}
+
+fn acquire_sync_file_lock(blocking: bool) -> Result<Option<File>> {
+    let path = sync_lock_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!("Failed to create sync lock directory {}", parent.display())
+        })?;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("Failed to open sync lock {}", path.display()))?;
+    let result = if blocking {
+        file.lock_exclusive()
+    } else {
+        file.try_lock_exclusive()
+    };
+    match result {
+        Ok(()) => Ok(Some(file)),
+        // Another process owns the pass: query callers read the archive as-is
+        // instead of queuing behind a sweep.
+        Err(error) if !blocking && is_lock_contended(&error) => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Failed to lock {}", path.display())),
+    }
+}
+
+fn is_lock_contended(error: &std::io::Error) -> bool {
+    error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
 }
 
 fn sync_sources_gated(conn: &Connection, full: bool) -> Result<SyncReport> {
@@ -790,8 +836,11 @@ pub fn ensure_fresh_with_conn(conn: &Connection) -> Result<Vec<SkippedSession>> 
         // A panicked pass leaves the gate poisoned; keep syncing.
         Err(TryLockError::Poisoned(poison)) => poison.into_inner(),
     };
+    let Some(_file_lock) = acquire_sync_file_lock(false)? else {
+        return Ok(Vec::new());
+    };
 
-    // Re-check the TTL under the gate: a concurrent process may have just
+    // Re-check the TTL under both gates: a concurrent process may have just
     // completed a pass, making ours redundant.
     let max_age_secs = sync_max_age_secs()?;
     if max_age_secs > 0 {
@@ -934,6 +983,32 @@ mod tests {
         let skipped = ensure_fresh_with_conn(&conn).expect("fail-open read succeeds");
         assert!(skipped.is_empty(), "blocked reader reads as-is");
         drop(held);
+        match previous {
+            Some(value) => std::env::set_var("SIVTR_HOME", value),
+            None => std::env::remove_var("SIVTR_HOME"),
+        }
+    }
+
+    #[test]
+    fn sync_file_lock_is_exclusive_across_handles() {
+        let _guard = crate::test_env_lock();
+        let dir = tempfile::tempdir().expect("create temporary data directory");
+        let previous = std::env::var_os("SIVTR_HOME");
+        std::env::set_var("SIVTR_HOME", dir.path());
+        let first = acquire_sync_file_lock(false)
+            .expect("acquire first lock")
+            .expect("first lock handle");
+        assert!(
+            acquire_sync_file_lock(false)
+                .expect("try second lock")
+                .is_none(),
+            "a second handle must not acquire the same pass"
+        );
+        drop(first);
+        let again = acquire_sync_file_lock(false)
+            .expect("reacquire lock")
+            .expect("lock is released with the handle");
+        drop(again);
         match previous {
             Some(value) => std::env::set_var("SIVTR_HOME", value),
             None => std::env::remove_var("SIVTR_HOME"),

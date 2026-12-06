@@ -305,6 +305,18 @@ pub fn warnings_from_sync(skipped: &[crate::query::SkippedSession]) -> Vec<Usage
         .collect()
 }
 
+/// Refresh the archive, then summarize one usage query with any sync
+/// warnings that explain missing source data.
+pub fn report(query: &UsageQuery) -> Result<UsageResult> {
+    query.validate()?;
+    let conn = crate::archive::open()?;
+    let skipped = crate::archive::sync::ensure_fresh_with_conn(&conn)?;
+    Ok(UsageResult {
+        summary: summarize(&conn, query)?,
+        warnings: warnings_from_sync(&skipped),
+    })
+}
+
 /// Load and price raw archive events. The archive remains the sole source of
 /// token data; the pricing catalog is the sole cost authority.
 pub fn summarize(conn: &Connection, query: &UsageQuery) -> Result<UsageSummary> {

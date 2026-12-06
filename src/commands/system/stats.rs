@@ -1,39 +1,28 @@
 //! Archive activity and usage analytics.
 
 use anyhow::Result;
-use sivtr_core::archive::stats::StatsSummary;
+use sivtr_core::archive::stats::{StatsQuery, StatsSummary};
 
 use crate::cli::StatsArgs;
 use crate::output;
 
 pub fn execute(args: &StatsArgs) -> Result<()> {
-    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::McpState {
-        tool: "stats".to_string(),
-        params: serde_json::json!({
-            "provider": args.window.provider,
-            "since": args.window.since,
-            "until": args.window.until,
-        }),
+    let report = sivtr_core::archive::stats::report(&StatsQuery {
+        provider: args.window.provider.clone(),
+        since: args.window.since.clone(),
+        until: args.window.until.clone(),
     })?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
-    let report: StatsSummary = serde_json::from_value(value["stats"].clone())?;
-    for warning in value["warnings"].as_array().into_iter().flatten() {
-        if let Some(warning) = warning.as_object() {
-            output::warning(format!(
-                "stats skipped {} {}: {}",
-                warning
-                    .get("provider")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(""),
-                warning.get("path").and_then(|v| v.as_str()).unwrap_or(""),
-                warning.get("error").and_then(|v| v.as_str()).unwrap_or(""),
-            ));
-        }
+    for warning in &report.warnings {
+        output::warning(format!(
+            "stats skipped {} {}: {}",
+            warning.provider, warning.path, warning.error
+        ));
     }
-    print_report(&report);
+    print_report(&report.stats);
     Ok(())
 }
 
