@@ -636,6 +636,108 @@ pub fn sync_pull_capability(
     pull_entries(conn, backend, 0, entries)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RekeyReport {
+    pub sessions: usize,
+    pub chunks_uploaded: usize,
+    pub chunks_reused: usize,
+    pub bytes_uploaded: u64,
+    pub generation: u64,
+}
+
+pub struct RekeyOutcome {
+    pub report: RekeyReport,
+    /// Previous encrypted catalog, for rollback if the caller cannot install
+    /// the new key file.
+    pub previous_catalog: Option<Vec<u8>>,
+}
+
+/// Re-encrypt every catalog session and chunk under `new_key`. The old catalog
+/// stays in place until the new catalog is published; the caller owns the key
+/// file swap and can roll back with [`restore_catalog`].
+pub fn rekey(
+    backend: &dyn CloudBackend,
+    old_key: &[u8; 32],
+    new_key: &[u8; 32],
+) -> Result<RekeyOutcome> {
+    let _lock = acquire_cloud_lock(backend)?;
+    let catalog = read_catalog(backend, old_key)?;
+    let previous_catalog = backend.get(CATALOG_KEY)?;
+    let mut chunks_uploaded = 0usize;
+    let mut chunks_reused = 0usize;
+    let mut bytes_uploaded = 0u64;
+    let mut entries = Vec::with_capacity(catalog.sessions.len());
+
+    for mut entry in catalog.sessions {
+        let old_session_key = session_key(old_key, &entry.provider, &entry.session_id);
+        let new_session_key = session_key(new_key, &entry.provider, &entry.session_id);
+        let mut jsonl = Vec::new();
+        for chunk in &entry.chunks {
+            let object_key = chunk_key(
+                &chunk.hash,
+                &chunk_scope(&old_session_key, &entry.session_id),
+            )?;
+            let envelope = backend
+                .get(&object_key)?
+                .with_context(|| format!("cloud chunk {} is missing", chunk.hash))?;
+            jsonl.extend_from_slice(&decode_chunk(
+                &envelope,
+                &old_session_key,
+                &entry.session_id,
+                &chunk.hash,
+            )?);
+        }
+        let usage_json = serde_json::to_vec(&entry.usage_events)?;
+        ensure!(
+            session_hash(&jsonl, &usage_json) == entry.content_hash,
+            "cloud session {}/{} failed its content hash before rekey",
+            entry.provider,
+            entry.session_id
+        );
+        entry.chunks = upload_chunks(
+            backend,
+            &new_session_key,
+            &entry.session_id,
+            &jsonl,
+            &mut chunks_uploaded,
+            &mut chunks_reused,
+            &mut bytes_uploaded,
+        )?;
+        entries.push(entry);
+    }
+
+    let manifest = Catalog {
+        schema_version: SCHEMA_VERSION,
+        device_id: catalog.device_id,
+        generation: catalog.generation.saturating_add(1),
+        created_at: now_rfc3339(),
+        sessions: entries,
+    };
+    let plaintext =
+        compress(&serde_json::to_vec(&manifest).context("Failed to serialize rekeyed catalog")?)?;
+    let envelope = encrypt(&plaintext, new_key, &manifest_aad())?;
+    backend.put(CATALOG_KEY, &envelope)?;
+    Ok(RekeyOutcome {
+        report: RekeyReport {
+            sessions: manifest.sessions.len(),
+            chunks_uploaded,
+            chunks_reused,
+            bytes_uploaded,
+            generation: manifest.generation,
+        },
+        previous_catalog,
+    })
+}
+
+/// Restore the catalog captured before [`rekey`]. Used when the new key file
+/// cannot be installed.
+pub fn restore_catalog(backend: &dyn CloudBackend, previous: Option<&[u8]>) -> Result<()> {
+    match previous {
+        Some(bytes) => backend.put(CATALOG_KEY, bytes),
+        None => backend.delete(CATALOG_KEY),
+    }
+}
+
 pub fn reclaim_cache(
     conn: &mut Connection,
     backend: &dyn CloudBackend,

@@ -79,6 +79,27 @@ pub fn create_library_key(path: &Path) -> Result<[u8; 32]> {
     Ok(key)
 }
 
+/// Copy the library key to a new path, refusing to overwrite an existing file.
+pub fn export_library_key(source: &Path, destination: &Path) -> Result<()> {
+    let key = load_library_key(source)?;
+    write_new_secret(destination, &key)
+        .with_context(|| format!("Failed to export library key to {}", destination.display()))
+}
+
+/// Import a 32-byte library key, refusing to overwrite an existing key file.
+pub fn import_library_key(source: &Path, destination: &Path) -> Result<()> {
+    let bytes = fs::read(source)
+        .with_context(|| format!("Failed to read imported key {}", source.display()))?;
+    let key: [u8; 32] = bytes.try_into().map_err(|_| {
+        anyhow::anyhow!(
+            "imported key at {} must contain exactly 32 bytes",
+            source.display()
+        )
+    })?;
+    write_new_secret(destination, &key)
+        .with_context(|| format!("Failed to install library key at {}", destination.display()))
+}
+
 pub fn load_library_key(path: &Path) -> Result<[u8; 32]> {
     let bytes =
         fs::read(path).with_context(|| format!("Failed to read library key {}", path.display()))?;
@@ -284,4 +305,22 @@ pub(crate) fn hex_digest(digest: &[u8]) -> String {
 
 pub(crate) fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{export_library_key, import_library_key, load_library_key};
+
+    #[test]
+    fn library_key_export_import_round_trips() {
+        let directory = tempfile::tempdir().expect("create temporary directory");
+        let source = directory.path().join("cloud.key");
+        let backup = directory.path().join("backup.key");
+        let restored = directory.path().join("restored.key");
+        std::fs::write(&source, [7_u8; 32]).expect("seed key");
+        export_library_key(&source, &backup).expect("export key");
+        import_library_key(&backup, &restored).expect("import key");
+        assert_eq!(load_library_key(&restored).expect("load key"), [7_u8; 32]);
+        assert!(import_library_key(&backup, &restored).is_err());
+    }
 }
