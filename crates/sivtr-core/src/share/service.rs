@@ -206,6 +206,65 @@ pub fn prune_expired(backend: Option<&dyn CloudBackend>) -> Result<PruneExpiredR
     Ok(report)
 }
 
+/// Create a device capability whose payload contains only the selected
+/// records/parts. The recipient sees synthetic `cap-*` session ids so the
+/// excerpt cannot overwrite a full local session.
+pub fn create_device_selection_share(
+    settings: &CloudSettings,
+    backend: &dyn CloudBackend,
+    recipient: &str,
+    anchors: &[WorkRef],
+    id: Option<&str>,
+    expires_at: Option<DateTime<Utc>>,
+) -> Result<String> {
+    ensure!(!anchors.is_empty(), "share selection is empty");
+    let recipient_key = cloud::load_public_key(backend, recipient)?;
+    let library_key = cloud::load_library_key(&settings.key_file)?;
+    let id = id.map(str::to_string).unwrap_or_else(|| random_id("cap-"));
+    ensure!(
+        !id.starts_with("cap-web-"),
+        "the `cap-web-` prefix is reserved for hosted links"
+    );
+    let conn = crate::archive::open()?;
+    let selection = ShareSelection::from_anchors(&conn, anchors)?;
+    cloud::create_selection_capability(
+        backend,
+        &library_key,
+        &recipient_key,
+        &selection,
+        &id,
+        expires_at,
+    )?;
+    let record = ShareRecord {
+        id: id.clone(),
+        kind: ShareKind::Device,
+        scope: Some(selection.scope.label()),
+        recipient: Some(recipient.to_string()),
+        url: None,
+        service: None,
+        revoke_token: None,
+        size_bytes: None,
+        created_at: Utc::now().to_rfc3339(),
+        expires_at: expires_at.map(format_expiry),
+    };
+    if let Err(error) = ShareStore::open().upsert(record) {
+        return match cloud::revoke_capability(backend, &id) {
+            Ok(()) => Err(error.context(
+                "capability was revoked because the local share registry could not record it",
+            )),
+            Err(cleanup_error) => Err(error.context(format!(
+                "capability is live; the local registry write failed and the remote revoke also failed: {cleanup_error:#}"
+            ))),
+        };
+    }
+    cloud::audit::record_best_effort(
+        "share.create",
+        &id,
+        Some(format!("device selection {recipient}")),
+    );
+    Ok(id)
+}
+
 pub fn revoke_share(id: &str, backend: Option<&dyn CloudBackend>) -> Result<RevokeReport> {
     if id.starts_with("cap-web-") {
         revoke_hosted(id)?;

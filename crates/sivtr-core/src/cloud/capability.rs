@@ -321,6 +321,90 @@ pub(crate) fn read_capability_pin(
     Ok(Some(pin))
 }
 
+/// Build a device capability for an explicit record/part selection. The
+/// selected records are rewritten under synthetic session ids so attaching
+/// the capability cannot overwrite the recipient's full local session.
+pub fn create_selection_capability(
+    backend: &dyn CloudBackend,
+    library_key: &[u8; 32],
+    recipient_public: &[u8; 32],
+    selection: &ShareSelection,
+    id: &str,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Capability> {
+    let _lock = acquire_cloud_lock(backend)?;
+    ensure!(
+        read_capability(backend, id)?.is_none(),
+        "capability `{id}` already exists; revoke it before republishing"
+    );
+    let mut sessions = Vec::with_capacity(selection.sessions.len());
+    for (index, selected) in selection.sessions.iter().enumerate() {
+        let row = &selected.row;
+        let session_id = format!("{id}-{}", index + 1);
+        let mut records = selected.records.clone();
+        for (record_index, record) in records.iter_mut().enumerate() {
+            record.work_ref = format!("{}/{}/{}", row.provider, session_id, record_index + 1)
+                .parse()
+                .context("Failed to rewrite selected WorkRef")?;
+            record.session = crate::record::WorkSessionRef {
+                id: session_id.clone(),
+                canonical_id: Some(session_id.clone()),
+                path: None,
+            };
+        }
+        let canonical = canonical_jsonl_ordered(&records)?;
+        let key = session_key(library_key, &row.provider, &session_id);
+        let mut uploaded = 0usize;
+        let mut reused = 0usize;
+        let mut bytes = 0u64;
+        let chunks = upload_chunks(
+            backend,
+            &key,
+            &session_id,
+            &canonical,
+            &mut uploaded,
+            &mut reused,
+            &mut bytes,
+        )?;
+        let entry = SessionEntry {
+            provider: row.provider.clone(),
+            session_id,
+            source_path: String::new(),
+            cwd: row.cwd.clone(),
+            workspace_key: row.workspace_key.clone(),
+            title: row.title.clone(),
+            project: row.project.clone(),
+            starred: row.starred,
+            started_at: row.started_at.clone(),
+            ended_at: row.ended_at.clone(),
+            content_hash: session_hash(&canonical, b"[]"),
+            usage_events: Vec::new(),
+            record_count: records.len(),
+            preview: session_preview(&records),
+            chunks,
+        };
+        sessions.push(ScopedSession {
+            entry,
+            session_key: key,
+        });
+    }
+    let payload = CapabilityPayload { sessions };
+    let capability = wrap_capability_payload(
+        &payload,
+        recipient_public,
+        selection.scope.clone(),
+        id,
+        expires_at,
+    )?;
+    write_capability_pin(backend, library_key, id, &payload)?;
+    let bytes = serde_json::to_vec(&capability).context("Failed to serialize capability")?;
+    if let Err(error) = backend.put(&format!("caps/{id}.enc"), &bytes) {
+        let _ = backend.delete(&capability_pin_key(id));
+        return Err(error);
+    }
+    Ok(capability)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ensure_capability_active, Capability, CapabilityScope};
