@@ -74,7 +74,16 @@ async fn run_async() -> Result<()> {
         endpoint: endpoint.addr(),
         started_at: started_at.clone(),
         protocol_version: PROTOCOL_VERSION,
-        transport: if socket.is_some() { "unix" } else { "tcp" }.to_string(),
+        transport: if socket.is_some() {
+            if cfg!(windows) {
+                "pipe"
+            } else {
+                "unix"
+            }
+        } else {
+            "tcp"
+        }
+        .to_string(),
         socket: socket.as_ref().map(|path| path.display().to_string()),
         env_fingerprint: crate::remote::protocol::env_fingerprint(),
     };

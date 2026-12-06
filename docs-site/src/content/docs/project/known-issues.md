@@ -67,5 +67,5 @@ Not necessarily open bugs; watchpoints for future hardening:
 - Remote protocol is one request/response per bi-stream connection (no multiplexing). Fine for current use; chatty clients pay connect cost each time.
 - Invite redeem stores peer endpoint JSON from the ticket; if the peer’s dialable addresses change, remount / re-invite may be needed.
 - `Source` responses can be large; `MAX_MESSAGE_SIZE` is 64 MiB — still a blast radius if a share root is huge.
-- Local control is localhost + token in `daemon.json`; file permissions on Windows are not restricted the same way as Unix `0600`.
+- Local control uses a Unix socket or Windows named pipe plus the token in `daemon.json`. Windows pipe security relies on the default owner ACL; the token remains the application-level check.
 - Redaction is best-effort regex, not a security boundary (documented in code).

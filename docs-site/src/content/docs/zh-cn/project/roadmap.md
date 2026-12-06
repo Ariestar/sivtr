@@ -141,7 +141,7 @@ TUI 应保持快速和键盘优先,但需要从单个输出浏览扩展到多 so
 - [ ] share audit log 与按 share 的 redact 开关 CLI。
 - [ ] 登录时自动启动 daemon（`serve enable|disable`）。
 - [ ] peer rename / verify / disconnect 辅助命令。
-- [ ] 用 UDS 或 named-pipe 替换 localhost TCP 控制面。
+- [x] 用 UDS 或 named-pipe 替换 localhost TCP 控制面。
 - [ ] 旧服务端协议版本协商。
 - [x] 带明确范围和过期/撤销的 capability 只读共享。
 
