@@ -4,14 +4,16 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use anyhow::{ensure, Context, Result};
+use chrono::Utc;
 use rusqlite::Connection;
 use serde::Serialize;
 
 use super::{
     create_library_key, device_id, garbage_collect, load_library_key, load_settings, now_rfc3339,
     recipient_public_key, reclaim_cache, register_public_key, save_settings, settings_path,
-    sync_pull, sync_pull_session, sync_push_excluding, sync_status, CapabilityScope, CloudBackend,
-    CloudSettings, GcReport, SyncPullReport, SyncPushReport, SyncStatus,
+    sync_pull, sync_pull_session, sync_push_excluding, sync_status, verify_remote_session,
+    CapabilityScope, CloudBackend, CloudSettings, GcReport, SyncPullReport, SyncPushReport,
+    SyncStatus,
 };
 use crate::share::service::{load_or_create_recipient_key, recipient_key_path};
 
@@ -180,7 +182,16 @@ pub fn sync_now_with_settings(
     let key = load_library_key(&settings.key_file)?;
     let mut conn = crate::archive::open()?;
     let attached = crate::share::attached::load_sessions()?;
-    sync_now(&mut conn, backend, &key, &device_id()?, &attached, prune)
+    let report = sync_now(&mut conn, backend, &key, &device_id()?, &attached, prune)?;
+    super::audit::record_best_effort(
+        "sync.now",
+        &settings.remote,
+        Some(format!(
+            "pushed {} / pulled {}",
+            report.pushed.sessions_written, report.pulled.sessions_added
+        )),
+    );
+    Ok(report)
 }
 
 pub fn sync_status_with_settings(
@@ -196,6 +207,70 @@ pub fn sync_status_with_settings(
     })
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct RetentionReport {
+    pub candidates: usize,
+    pub offloaded: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+}
+
+/// Offload local sessions older than `days` after verifying their remote copy.
+/// With `apply == false`, only count candidates.
+pub fn offload_older_than_days(
+    settings: &CloudSettings,
+    backend: &dyn CloudBackend,
+    days: u64,
+    apply: bool,
+) -> Result<RetentionReport> {
+    ensure!(days > 0, "retention days must be positive");
+    let cutoff = Utc::now() - chrono::Duration::days(i64::try_from(days).unwrap_or(i64::MAX));
+    let key = load_library_key(&settings.key_file)?;
+    let conn = crate::archive::open()?;
+    let offloaded = crate::archive::store::offloaded_keys(&conn, None)?;
+    let mut report = RetentionReport::default();
+    for row in crate::archive::store::list_session_rows(&conn, None, None, None)? {
+        if offloaded.contains(&(row.provider.clone(), row.session_id.clone())) {
+            continue;
+        }
+        let timestamp = row.ended_at.as_deref().or(row.started_at.as_deref());
+        let Some(timestamp) = timestamp else {
+            continue;
+        };
+        let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(timestamp) else {
+            continue;
+        };
+        if timestamp.with_timezone(&Utc) >= cutoff {
+            continue;
+        }
+        report.candidates += 1;
+        if !apply {
+            continue;
+        }
+        let result = verify_remote_session(&conn, backend, &key, &row.provider, &row.session_id)
+            .and_then(|()| {
+                crate::archive::store::offload_session(&conn, &row.provider, &row.session_id)
+            });
+        match result {
+            Ok(_) => {
+                report.offloaded += 1;
+                super::audit::record_best_effort(
+                    "retention.offload",
+                    &format!("{}/{}", row.provider, row.session_id),
+                    Some(format!("older than {days}d")),
+                );
+            }
+            Err(error) => {
+                report.skipped += 1;
+                report
+                    .errors
+                    .push(format!("{}/{}: {error:#}", row.provider, row.session_id));
+            }
+        }
+    }
+    Ok(report)
+}
+
 /// Hydrate one catalog session even when it was never offloaded. Clears the
 /// offload tombstone only when the pull has no conflicts.
 pub fn pull_session_with_settings(
@@ -207,6 +282,7 @@ pub fn pull_session_with_settings(
     let key = load_library_key(&settings.key_file)?;
     let conn = crate::archive::open()?;
     let report = sync_pull_session(&conn, backend, &key, provider, session_id)?;
+    super::audit::record_best_effort("sync.pull", &format!("{provider}/{session_id}"), None);
     if report.conflicts.is_empty() {
         crate::archive::store::clear_offloaded(&conn, provider, session_id)?;
     }
@@ -234,5 +310,11 @@ pub fn gc_with_settings(
     dry_run: bool,
 ) -> Result<GcReport> {
     let key = load_library_key(&settings.key_file)?;
-    gc(backend, &key, grace_hours, dry_run)
+    let report = gc(backend, &key, grace_hours, dry_run)?;
+    super::audit::record_best_effort(
+        "sync.gc",
+        &settings.remote,
+        Some(format!("deleted {} objects", report.deleted)),
+    );
+    Ok(report)
 }

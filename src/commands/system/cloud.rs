@@ -11,13 +11,13 @@ use sivtr_core::cloud::{self, CapabilityScope};
 use sivtr_core::share;
 
 use crate::cli::{
-    ShareAction, ShareAttachArgs, ShareCommand, ShareCreateArgs, ShareDeviceAction,
-    ShareDeviceCommand, ShareDeviceListArgs, ShareDeviceRevokeArgs, ShareListArgs,
+    ShareAction, ShareAttachArgs, ShareAuditArgs, ShareCommand, ShareCreateArgs, ShareDeviceAction,
+    ShareDeviceCommand, ShareDeviceListArgs, ShareDeviceRevokeArgs, ShareListArgs, SharePruneArgs,
     ShareRegisterArgs, ShareRevokeArgs, SyncAction, SyncCatalogArgs, SyncCommand,
     SyncCredentialsAction, SyncCredentialsCommand, SyncCredentialsDeleteArgs,
     SyncCredentialsSetArgs, SyncCredentialsStatusArgs, SyncGcArgs, SyncInitArgs, SyncKeyAction,
     SyncKeyCommand, SyncKeyExportArgs, SyncKeyImportArgs, SyncPullArgs, SyncRekeyArgs,
-    SyncRemoteArgs,
+    SyncRemoteArgs, SyncRetentionArgs,
 };
 
 pub fn execute_sync(command: &SyncCommand) -> Result<()> {
@@ -28,6 +28,7 @@ pub fn execute_sync(command: &SyncCommand) -> Result<()> {
         SyncAction::Doctor(args) => sync_doctor(args),
         SyncAction::Catalog(args) => sync_catalog(args),
         SyncAction::Pull(args) => sync_pull_session(args),
+        SyncAction::Retention(args) => sync_retention(args),
         SyncAction::Key(command) => sync_key(command),
         SyncAction::Rekey(args) => sync_rekey(args),
         SyncAction::Gc(args) => sync_gc(args),
@@ -156,6 +157,30 @@ fn sync_pull_session(args: &SyncPullArgs) -> Result<()> {
     }
 }
 
+fn sync_retention(args: &SyncRetentionArgs) -> Result<()> {
+    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
+    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
+    let settings = cloud::settings_with_overrides(remote.as_deref(), key_file.as_deref())?;
+    let backend = backend_for_settings(&settings)?;
+    let report =
+        cloud::offload_older_than_days(&settings, backend.as_ref(), args.days, args.apply)?;
+    if args.json {
+        print_json(&report)
+    } else {
+        println!(
+            "retention ({} days): {} candidates, {} offloaded, {} skipped",
+            args.days, report.candidates, report.offloaded, report.skipped
+        );
+        for error in report.errors {
+            eprintln!("error: {error}");
+        }
+        if !args.apply && report.candidates > 0 {
+            println!("re-run with --apply to offload candidates");
+        }
+        Ok(())
+    }
+}
+
 fn sync_key(command: &SyncKeyCommand) -> Result<()> {
     match &command.action {
         SyncKeyAction::Export(args) => key_export(args),
@@ -274,6 +299,51 @@ pub fn execute_share(command: &ShareCommand) -> Result<()> {
         ShareAction::Revoke(args) => share_revoke(args),
         ShareAction::List(args) => share_list(args),
         ShareAction::Device(command) => share_device(command),
+        ShareAction::Audit(args) => share_audit(args),
+        ShareAction::PruneExpired(args) => share_prune_expired(args),
+    }
+}
+
+fn share_audit(args: &ShareAuditArgs) -> Result<()> {
+    let events = cloud::audit::read(args.limit)?;
+    if args.json {
+        print_json(&serde_json::json!({ "events": events }))
+    } else if events.is_empty() {
+        println!("no audit events");
+        Ok(())
+    } else {
+        for event in events {
+            println!(
+                "{}\t{}\t{}\t{}",
+                event.at,
+                event.kind,
+                event.subject,
+                event.detail.unwrap_or_default()
+            );
+        }
+        Ok(())
+    }
+}
+
+fn share_prune_expired(args: &SharePruneArgs) -> Result<()> {
+    let backend = match cloud::load_settings()? {
+        Some(settings) => Some(backend_for_settings(&settings)?),
+        None => None,
+    };
+    let report = share::prune_expired(backend.as_deref())?;
+    if args.json {
+        print_json(&report)
+    } else {
+        println!(
+            "pruned expired shares: {} hosted, {} device, {} errors",
+            report.hosted,
+            report.device,
+            report.errors.len()
+        );
+        for error in report.errors {
+            eprintln!("error: {error}");
+        }
+        Ok(())
     }
 }
 
