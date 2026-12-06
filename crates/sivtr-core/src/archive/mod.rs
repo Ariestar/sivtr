@@ -9,6 +9,7 @@
 //! stat-stamp comparison, so record refs and ordering stay stable across
 //! incremental re-syncs.
 
+pub mod ops;
 pub mod schema;
 pub mod semantic;
 pub mod stats;

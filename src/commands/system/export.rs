@@ -1,17 +1,9 @@
 //! Portable exports from the unified archive.
 
-use anyhow::{bail, Context, Result};
-use serde::{Deserialize, Serialize};
-use sivtr_core::archive::store::SessionMeta;
-use sivtr_core::record::WorkRecord;
+use anyhow::{Context, Result};
+use sivtr_core::archive::ops::{self, ExportSession};
 
 use crate::cli::{ExportAction, ExportCommand, ExportFormat, ExportSessionsArgs};
-
-#[derive(Debug, Deserialize, Serialize)]
-struct ExportSession {
-    session: SessionMeta,
-    records: Vec<WorkRecord>,
-}
 
 pub fn execute(command: &ExportCommand) -> Result<()> {
     match &command.action {
@@ -27,19 +19,7 @@ fn sessions(args: &ExportSessionsArgs) -> Result<()> {
         }
         None => (None, None),
     };
-    let value =
-        crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebExportSessions {
-            provider,
-            session_id,
-            starred: args.starred,
-        })?;
-    if args.source.is_some() && value.as_array().is_some_and(Vec::is_empty) {
-        bail!(
-            "no archived session matched `{}`",
-            args.source.as_deref().unwrap_or_default()
-        );
-    }
-    let sessions: Vec<ExportSession> = serde_json::from_value(value)?;
+    let sessions = ops::export_sessions(provider.as_deref(), session_id.as_deref(), args.starred)?;
     let format = if args.jsonl {
         ExportFormat::Jsonl
     } else {
