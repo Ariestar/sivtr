@@ -55,7 +55,7 @@ pub enum RemoteAction {
     Add {
         /// Local remote name used in refs, e.g. `desk:terminal/...`
         alias: String,
-        /// Single-use invite key from `sivtr remote invite` (bare key only)
+        /// Single-use invite key from `sivtr share peer invite` (bare key only)
         invite: String,
     },
     /// Remove a remote name from the current workspace
