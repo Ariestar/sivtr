@@ -727,7 +727,23 @@ fn share_attach(args: &ShareAttachArgs) -> Result<()> {
 }
 
 fn share_list(args: &ShareListArgs) -> Result<()> {
-    let mut shares = share::list_shares()?;
+    let mut shares: Vec<share::ShareSummary> = share::list_shares()?
+        .iter()
+        .map(share::ShareRecord::summary)
+        .collect();
+    if crate::remote::ipc::running() {
+        match crate::remote::ipc::call(crate::remote::protocol::LocalRequest::ShareList) {
+            Ok(crate::remote::protocol::LocalResponse::Shares(peers)) => {
+                shares.extend(peers.iter().map(|peer| peer.summary()));
+            }
+            Ok(response) => {
+                eprintln!("warning: unexpected daemon share response: {response:?}");
+            }
+            Err(error) => {
+                eprintln!("warning: could not read peer shares: {error:#}");
+            }
+        }
+    }
     shares.sort_by(|left, right| right.created_at.cmp(&left.created_at));
     if args.json {
         print_json(&serde_json::json!({
@@ -748,9 +764,9 @@ fn share_list(args: &ShareListArgs) -> Result<()> {
     }
     for share in shares {
         let target = share
-            .url
+            .target
             .as_deref()
-            .or(share.recipient.as_deref())
+            .or(share.name.as_deref())
             .unwrap_or("-");
         let size = share
             .size_bytes
@@ -759,10 +775,10 @@ fn share_list(args: &ShareListArgs) -> Result<()> {
         println!(
             "{}\t{}\t{}\t{}\t{}\t{}\t{}",
             share.id,
-            share.kind.as_str(),
+            share.transport.as_str(),
             share.scope.as_deref().unwrap_or("-"),
             target,
-            share.status(),
+            share.status,
             share.expires_at.as_deref().unwrap_or("-"),
             size
         );
