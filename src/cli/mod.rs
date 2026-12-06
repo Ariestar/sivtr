@@ -2931,3 +2931,51 @@ mod lifecycle_cli_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod share_cli_tests {
+    use super::*;
+
+    #[test]
+    fn peer_share_lifecycle_uses_the_main_share_commands() {
+        let cli = Cli::try_parse_from([
+            "sivtr",
+            "share",
+            "create",
+            "--to",
+            "peer",
+            "--refs",
+            "@review",
+            "--expires",
+            "2h",
+        ])
+        .expect("parse peer create");
+        match cli.command {
+            Some(Commands::Share(command)) => match command.action {
+                ShareAction::Create(args) => {
+                    assert_eq!(args.to.as_deref(), Some("peer"));
+                    assert_eq!(args.refs, vec!["@review"]);
+                    assert_eq!(args.expires.as_deref(), Some("2h"));
+                }
+                _ => panic!("expected share create"),
+            },
+            _ => panic!("expected share"),
+        }
+
+        let cli = Cli::try_parse_from(["sivtr", "share", "revoke", "--peer", "alice"])
+            .expect("parse peer revoke");
+        match cli.command {
+            Some(Commands::Share(command)) => match command.action {
+                ShareAction::Revoke(args) => assert_eq!(args.peer.as_deref(), Some("alice")),
+                _ => panic!("expected share revoke"),
+            },
+            _ => panic!("expected share"),
+        }
+
+        let cli = Cli::try_parse_from(["sivtr", "share", "grants"]).expect("parse grants");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Share(command)) if matches!(command.action, ShareAction::Grants)
+        ));
+    }
+}
