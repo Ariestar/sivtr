@@ -78,16 +78,12 @@ fn session(args: &UsageSessionArgs) -> Result<()> {
 }
 
 fn read(window: &UsageWindowArgs, session_id: Option<String>) -> Result<UsageResult> {
-    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::McpState {
-        tool: "usage".to_string(),
-        params: serde_json::json!({
-            "provider": window.provider,
-            "session_id": session_id,
-            "since": window.since,
-            "until": window.until,
-        }),
-    })?;
-    Ok(serde_json::from_value(value)?)
+    sivtr_core::usage::report(&sivtr_core::usage::UsageQuery {
+        provider: window.provider.clone(),
+        session_id,
+        since: window.since.clone(),
+        until: window.until.clone(),
+    })
 }
 
 fn print_warnings(result: &UsageResult) {

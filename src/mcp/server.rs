@@ -5,7 +5,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::commands::memory::workset;
 use crate::remote::ipc;
-use crate::remote::protocol::LocalRequest;
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::*,
@@ -112,8 +111,8 @@ impl SivtrMcp {
     }
 }
 
-/// Execute an MCP state tool inside the daemon. The stdio server only validates
-/// and forwards the request; this function owns all archive access.
+/// Execute an MCP state tool in this process. The server validates the wire
+/// parameters and delegates to the same command handlers the CLI uses.
 
 #[tool_handler]
 impl ServerHandler for SivtrMcp {
@@ -229,11 +228,7 @@ fn ok_json<T: Serialize>(value: T) -> Result<CallToolResult, McpError> {
 
 fn run_tool<T: Serialize>(tool: &str, params: &T) -> Result<serde_json::Value, McpError> {
     let params = serde_json::to_value(params).map_err(tool_error)?;
-    ipc::web(LocalRequest::McpState {
-        tool: tool.to_string(),
-        params,
-    })
-    .map_err(tool_error)
+    super::state::run(tool, params).map_err(tool_error)
 }
 
 fn tool_error(error: impl std::fmt::Display) -> McpError {

@@ -53,6 +53,23 @@ pub struct StatsSummary {
     pub usage: crate::usage::UsageSummary,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct StatsReport {
+    pub stats: StatsSummary,
+    pub warnings: Vec<crate::usage::UsageWarning>,
+}
+
+/// Refresh the archive, then compute one stats query with any sync warnings.
+pub fn report(query: &StatsQuery) -> Result<StatsReport> {
+    query.validate()?;
+    let conn = crate::archive::open()?;
+    let skipped = crate::archive::sync::ensure_fresh_with_conn(&conn)?;
+    Ok(StatsReport {
+        stats: compute(&conn, query)?,
+        warnings: crate::usage::warnings_from_sync(&skipped),
+    })
+}
+
 pub fn compute(conn: &Connection, query: &StatsQuery) -> Result<StatsSummary> {
     query.validate()?;
     let (sessions, records, starred_sessions, active_days) = conn.query_row(

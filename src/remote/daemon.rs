@@ -517,9 +517,6 @@ async fn process_local(
         LocalRequest::WebCapabilityRevoke { id, remote } => LocalResponse::WebJson(
             blocking(move || web_admin::capability_revoke(&id, remote.as_deref())).await?,
         ),
-        LocalRequest::McpState { tool, params } => LocalResponse::WebJson(
-            blocking(move || crate::remote::mcp_state::run(&tool, params)).await?,
-        ),
         LocalRequest::ShareAdd {
             workspace_key,
             root,
