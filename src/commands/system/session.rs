@@ -63,18 +63,13 @@ pub fn execute(command: &SessionCommand) -> Result<()> {
     }
 }
 
-fn cloud_context(
+fn cloud_runtime(
     remote: Option<&str>,
     key_file: Option<&Path>,
-) -> Result<(
-    sivtr_core::cloud::CloudSettings,
-    Box<dyn sivtr_core::cloud::CloudBackend>,
-)> {
+) -> Result<sivtr_cloud::CloudRuntime> {
     let remote = remote.map(sivtr_cloud::normalize_remote).transpose()?;
     let key_file = key_file.and_then(Path::to_str);
-    let settings = sivtr_core::cloud::settings_with_overrides(remote.as_deref(), key_file)?;
-    let backend = sivtr_cloud::backend_for_settings(&settings)?;
-    Ok((settings, backend))
+    sivtr_cloud::CloudRuntime::with_overrides(remote.as_deref(), key_file)
 }
 
 fn set_starred(source: &str, starred: bool) -> Result<()> {
@@ -90,8 +85,9 @@ fn set_starred(source: &str, starred: bool) -> Result<()> {
 
 fn offload(source: &str, json: bool) -> Result<()> {
     let (provider, session_id) = super::parse_provider_session_address(source)?;
-    let (settings, backend) = cloud_context(None, None)?;
-    let offloaded = ops::session_offload(&settings, backend.as_ref(), provider, session_id)?;
+    let runtime = cloud_runtime(None, None)?;
+    let offloaded =
+        ops::session_offload(&runtime.settings, runtime.backend(), provider, session_id)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&offloaded)?);
         return Ok(());
@@ -113,8 +109,8 @@ fn offload(source: &str, json: bool) -> Result<()> {
 
 fn restore(source: &str, json: bool) -> Result<()> {
     let (provider, session_id) = super::parse_provider_session_address(source)?;
-    let (settings, backend) = cloud_context(None, None)?;
-    let report = ops::session_restore(&settings, backend.as_ref(), provider, session_id)?;
+    let runtime = cloud_runtime(None, None)?;
+    let report = ops::session_restore(&runtime.settings, runtime.backend(), provider, session_id)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
@@ -135,10 +131,10 @@ fn delete(
         "delete removes the session from this device and the cloud catalog; pass --yes to confirm"
     );
     let (provider, session_id) = super::parse_provider_session_address(source)?;
-    let (settings, backend) = cloud_context(remote, key_file)?;
+    let runtime = cloud_runtime(remote, key_file)?;
     let removed = sivtr_core::cloud::delete_session_with_settings(
-        &settings,
-        backend.as_ref(),
+        &runtime.settings,
+        runtime.backend(),
         provider,
         session_id,
     )?;
@@ -168,12 +164,12 @@ fn resolve(
     json: bool,
 ) -> Result<()> {
     let (provider, session_id) = super::parse_provider_session_address(source)?;
-    let (settings, backend) = cloud_context(remote, key_file)?;
+    let runtime = cloud_runtime(remote, key_file)?;
     match policy {
         "take-remote" => {
             let report = sivtr_core::cloud::take_remote_session_with_settings(
-                &settings,
-                backend.as_ref(),
+                &runtime.settings,
+                runtime.backend(),
                 provider,
                 session_id,
             )?;
@@ -259,8 +255,9 @@ fn list_cloud(
     key_file: Option<&Path>,
     json: bool,
 ) -> Result<()> {
-    let (settings, backend) = cloud_context(remote, key_file)?;
-    let sessions = sivtr_core::cloud::catalog_sessions(&settings, backend.as_ref(), query, limit)?;
+    let runtime = cloud_runtime(remote, key_file)?;
+    let sessions =
+        sivtr_core::cloud::catalog_sessions(&runtime.settings, runtime.backend(), query, limit)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&sessions)?);
         return Ok(());

@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
 use sivtr_cloud::{
-    backend_for_settings, normalize_remote, settings_for_init, web_credentials_delete,
-    web_credentials_set, web_credentials_status, StoredCredentials,
+    normalize_remote, settings_for_init, web_credentials_delete, web_credentials_set,
+    web_credentials_status, CloudRuntime, StoredCredentials,
 };
 use sivtr_core::cloud::{self, CapabilityScope};
 use sivtr_core::share;
@@ -95,10 +95,13 @@ fn credentials_delete(args: &SyncCredentialsDeleteArgs) -> Result<()> {
 fn sync_retention(args: &SyncRetentionArgs) -> Result<()> {
     let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
     let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
-    let settings = cloud::settings_with_overrides(remote.as_deref(), key_file.as_deref())?;
-    let backend = backend_for_settings(&settings)?;
-    let report =
-        cloud::offload_older_than_days(&settings, backend.as_ref(), args.days, args.apply)?;
+    let runtime = CloudRuntime::with_overrides(remote.as_deref(), key_file.as_deref())?;
+    let report = cloud::offload_older_than_days(
+        &runtime.settings,
+        runtime.backend(),
+        args.days,
+        args.apply,
+    )?;
     if args.json {
         print_json(&report)
     } else {
@@ -156,7 +159,8 @@ fn sync_rekey(args: &SyncRekeyArgs) -> Result<()> {
     if let Some(path) = &args.key_file {
         settings.key_file = path.clone();
     }
-    let backend = backend_for_settings(&settings)?;
+    let runtime = CloudRuntime::new(settings)?;
+    let settings = &runtime.settings;
     let old_key = cloud::load_library_key(&settings.key_file)?;
     let next_path = settings.key_file.with_extension("key.next");
     let backup_path = settings.key_file.with_extension("key.bak");
@@ -171,7 +175,7 @@ fn sync_rekey(args: &SyncRekeyArgs) -> Result<()> {
         backup_path.display()
     );
     let new_key = cloud::create_library_key(&next_path)?;
-    let outcome = match cloud::rekey(backend.as_ref(), &old_key, &new_key) {
+    let outcome = match cloud::rekey(runtime.backend(), &old_key, &new_key) {
         Ok(outcome) => outcome,
         Err(error) => {
             let _ = std::fs::remove_file(&next_path);
@@ -187,7 +191,7 @@ fn sync_rekey(args: &SyncRekeyArgs) -> Result<()> {
     if let Err(error) = installed {
         let _ = std::fs::rename(&backup_path, &settings.key_file);
         let _ = std::fs::remove_file(&next_path);
-        cloud::restore_catalog(backend.as_ref(), outcome.previous_catalog.as_deref())?;
+        cloud::restore_catalog(runtime.backend(), outcome.previous_catalog.as_deref())?;
         return Err(error.context("rekey was rolled back; the old key still decrypts the catalog"));
     }
     let report = outcome.report;
@@ -240,11 +244,8 @@ pub fn execute_share(command: &ShareCommand) -> Result<()> {
 }
 
 fn share_prune_expired(args: &SharePruneArgs) -> Result<()> {
-    let backend = match cloud::load_settings()? {
-        Some(settings) => Some(backend_for_settings(&settings)?),
-        None => None,
-    };
-    let report = share::prune_expired(backend.as_deref())?;
+    let runtime = CloudRuntime::optional(None, None)?;
+    let report = share::prune_expired(runtime.as_ref().map(CloudRuntime::backend))?;
     if args.json {
         print_json(&report)
     } else {
@@ -269,15 +270,15 @@ fn sync_init(args: &SyncInitArgs) -> Result<()> {
         args.s3_region.clone(),
         args.s3_endpoint.clone(),
     )?;
-    let backend = backend_for_settings(&settings)?;
-    cloud::probe_backend(backend.as_ref()).context("cloud target validation failed")?;
-    cloud::init_with_settings(&settings, backend.as_ref())?;
+    let runtime = CloudRuntime::new(settings)?;
+    cloud::probe_backend(runtime.backend()).context("cloud target validation failed")?;
+    cloud::init_with_settings(&runtime.settings, runtime.backend())?;
     if args.json {
-        print_json(&settings)
+        print_json(&runtime.settings)
     } else {
         println!("cloud sync initialized");
-        println!("remote: {}", settings.remote);
-        println!("key file: {}", settings.key_file.display());
+        println!("remote: {}", runtime.settings.remote);
+        println!("key file: {}", runtime.settings.key_file.display());
         Ok(())
     }
 }
@@ -293,9 +294,8 @@ fn absolute_cli_path(path: &PathBuf) -> Result<String> {
 fn sync_now(args: &SyncRemoteArgs) -> Result<()> {
     let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
     let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
-    let settings = cloud::settings_with_overrides(remote.as_deref(), key_file.as_deref())?;
-    let backend = backend_for_settings(&settings)?;
-    let report = cloud::sync_now_with_settings(&settings, backend.as_ref(), args.prune)?;
+    let runtime = CloudRuntime::with_overrides(remote.as_deref(), key_file.as_deref())?;
+    let report = runtime.sync_now(args.prune)?;
     let value = serde_json::to_value(report)?;
     if args.json {
         print_json(&value)?;
@@ -324,9 +324,8 @@ fn sync_now(args: &SyncRemoteArgs) -> Result<()> {
 fn sync_status(args: &SyncRemoteArgs) -> Result<()> {
     let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
     let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
-    let settings = cloud::settings_with_overrides(remote.as_deref(), key_file.as_deref())?;
-    let backend = backend_for_settings(&settings)?;
-    let view = cloud::sync_status_with_settings(&settings, backend.as_ref())?;
+    let runtime = CloudRuntime::with_overrides(remote.as_deref(), key_file.as_deref())?;
+    let view = runtime.sync_status()?;
     let value = serde_json::to_value(view)?;
     if args.json {
         print_json(&value)?;
@@ -373,10 +372,10 @@ fn sync_status(args: &SyncRemoteArgs) -> Result<()> {
 fn sync_doctor(args: &SyncRemoteArgs) -> Result<()> {
     let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
     let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
-    let settings = cloud::settings_with_overrides(remote.as_deref(), key_file.as_deref())?;
-    let backend = backend_for_settings(&settings)?;
-    let probe = cloud::probe_backend(backend.as_ref()).context("cloud target validation failed")?;
-    let status = cloud::sync_status_with_settings(&settings, backend.as_ref());
+    let runtime = CloudRuntime::with_overrides(remote.as_deref(), key_file.as_deref())?;
+    let probe =
+        cloud::probe_backend(runtime.backend()).context("cloud target validation failed")?;
+    let status = runtime.sync_status();
     let value = match &status {
         Ok(status) => serde_json::json!({ "probe": &probe, "status": status }),
         Err(error) => serde_json::json!({
@@ -419,10 +418,8 @@ fn sync_doctor(args: &SyncRemoteArgs) -> Result<()> {
 fn sync_gc(args: &SyncGcArgs) -> Result<()> {
     let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
     let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
-    let settings = cloud::settings_with_overrides(remote.as_deref(), key_file.as_deref())?;
-    let backend = backend_for_settings(&settings)?;
-    let report =
-        cloud::gc_with_settings(&settings, backend.as_ref(), args.grace_hours, args.dry_run)?;
+    let runtime = CloudRuntime::with_overrides(remote.as_deref(), key_file.as_deref())?;
+    let report = runtime.gc(args.grace_hours, args.dry_run)?;
     let value = serde_json::to_value(report)?;
     if args.json {
         print_json(&value)
@@ -454,10 +451,9 @@ fn sync_gc(args: &SyncGcArgs) -> Result<()> {
 
 fn share_register(args: &ShareRegisterArgs) -> Result<()> {
     let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
-    let settings = cloud::settings_for_share(remote.as_deref())?;
-    let backend = backend_for_settings(&settings)?;
+    let runtime = CloudRuntime::for_share(remote.as_deref())?;
     share::register_device_with_key(
-        backend.as_ref(),
+        runtime.backend(),
         &args.device,
         args.key_file.as_deref().map(Path::new),
     )?;
@@ -478,9 +474,8 @@ fn share_device(command: &ShareDeviceCommand) -> Result<()> {
 
 fn device_list(args: &ShareDeviceListArgs) -> Result<()> {
     let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
-    let settings = cloud::settings_for_share(remote.as_deref())?;
-    let backend = backend_for_settings(&settings)?;
-    let devices = share::list_devices(backend.as_ref())?;
+    let runtime = CloudRuntime::for_share(remote.as_deref())?;
+    let devices = share::list_devices(runtime.backend())?;
     if args.json {
         print_json(&serde_json::json!({ "devices": devices }))
     } else if devices.is_empty() {
@@ -496,8 +491,7 @@ fn device_list(args: &ShareDeviceListArgs) -> Result<()> {
 
 fn device_revoke(args: &ShareDeviceRevokeArgs) -> Result<()> {
     let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
-    let settings = cloud::settings_for_share(remote.as_deref())?;
-    let backend = backend_for_settings(&settings)?;
+    let runtime = CloudRuntime::for_share(remote.as_deref())?;
     if !args.force {
         let live: Vec<String> = share::list_shares()?
             .into_iter()
@@ -513,7 +507,7 @@ fn device_revoke(args: &ShareDeviceRevokeArgs) -> Result<()> {
             );
         }
     }
-    share::revoke_device(backend.as_ref(), &args.device)?;
+    share::revoke_device(runtime.backend(), &args.device)?;
     if args.json {
         print_json(&serde_json::json!({ "device": args.device, "revoked": true }))
     } else {
@@ -601,11 +595,10 @@ fn device_share_create(
     scope: CapabilityScope,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<()> {
-    let settings = cloud::settings_with_overrides(None, None)?;
-    let backend = backend_for_settings(&settings)?;
+    let runtime = CloudRuntime::with_overrides(None, None)?;
     let id = share::create_device_share_with_settings(
-        &settings,
-        backend.as_ref(),
+        &runtime.settings,
+        runtime.backend(),
         recipient,
         scope,
         args.id.as_deref(),
@@ -629,11 +622,10 @@ fn device_selection_create(
     anchors: &[sivtr_core::record::WorkRef],
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<()> {
-    let settings = cloud::settings_with_overrides(None, None)?;
-    let backend = backend_for_settings(&settings)?;
+    let runtime = CloudRuntime::with_overrides(None, None)?;
     let id = share::create_device_selection_share(
-        &settings,
-        backend.as_ref(),
+        &runtime.settings,
+        runtime.backend(),
         recipient,
         anchors,
         args.id.as_deref(),
@@ -687,11 +679,10 @@ fn share_expiry() -> Result<(chrono::DateTime<chrono::Utc>, String)> {
 
 fn share_attach(args: &ShareAttachArgs) -> Result<()> {
     let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
-    let settings = cloud::settings_for_share(remote.as_deref())?;
-    let backend = backend_for_settings(&settings)?;
+    let runtime = CloudRuntime::for_share(remote.as_deref())?;
     let report = share::attach_capability_with_settings(
-        &settings,
-        backend.as_ref(),
+        &runtime.settings,
+        runtime.backend(),
         &args.capability_id,
         args.key_file.as_deref().map(Path::new),
     )?;
@@ -814,13 +805,12 @@ fn share_revoke(args: &ShareRevokeArgs) -> Result<()> {
         }
         return Ok(());
     }
-    let backend = if capability_id.starts_with("cap-web-") {
+    let runtime = if capability_id.starts_with("cap-web-") {
         None
     } else {
-        let settings = cloud::settings_with_overrides(args.remote.as_deref(), None)?;
-        Some(backend_for_settings(&settings)?)
+        Some(CloudRuntime::with_overrides(args.remote.as_deref(), None)?)
     };
-    let report = share::revoke_share(capability_id, backend.as_deref())?;
+    let report = share::revoke_share(capability_id, runtime.as_ref().map(CloudRuntime::backend))?;
     if args.json {
         print_json(&serde_json::json!({
             "capability_id": capability_id,
