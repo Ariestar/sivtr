@@ -25,12 +25,22 @@ pub struct GcReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct SyncConflict {
+    pub provider: String,
+    pub session_id: String,
+    pub kind: &'static str,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct SyncPullReport {
     pub generation: u64,
     pub sessions_added: usize,
     pub sessions_unchanged: usize,
     pub records_added: usize,
     pub conflicts: Vec<String>,
+    #[serde(default)]
+    pub conflict_details: Vec<SyncConflict>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -245,8 +255,34 @@ pub fn sync_push_excluding(
             )
         })
         .collect();
+    let mut tombstones: BTreeMap<(String, String), Tombstone> = previous
+        .tombstones
+        .iter()
+        .cloned()
+        .map(|tombstone| {
+            (
+                (tombstone.provider.clone(), tombstone.session_id.clone()),
+                tombstone,
+            )
+        })
+        .collect();
     let mut removed_keys = HashSet::new();
     for key in reconcile_paths(&mut sessions_by_key, &local_keys, &local_paths) {
+        if let Some(entry) = previous
+            .sessions
+            .iter()
+            .find(|entry| entry.provider == key.0 && entry.session_id == key.1)
+        {
+            tombstones.insert(
+                key.clone(),
+                Tombstone {
+                    provider: key.0.clone(),
+                    session_id: key.1.clone(),
+                    content_hash: entry.content_hash.clone(),
+                    removed_at: now_rfc3339(),
+                },
+            );
+        }
         removed_keys.insert(key);
     }
 
@@ -280,6 +316,15 @@ pub fn sync_push_excluding(
                 hash
             }
         };
+
+        if let Some(tombstone) = tombstones.get(&map_key) {
+            if tombstone.content_hash == content_hash {
+                // The remote deletion is newer than this local copy; do not
+                // resurrect the session.
+                continue;
+            }
+            tombstones.remove(&map_key);
+        }
 
         let content_matches_old = old
             .as_ref()
@@ -377,6 +422,7 @@ pub fn sync_push_excluding(
         generation,
         created_at: now_rfc3339(),
         sessions,
+        tombstones: tombstones.into_values().collect(),
     };
     let plaintext =
         compress(&serde_json::to_vec(&manifest).context("Failed to serialize cloud catalog")?)?;
@@ -460,6 +506,108 @@ pub fn sync_pull_session(
     pull_entries(conn, backend, manifest.generation, entries)
 }
 
+/// Overwrite one local session with the remote copy. Used by an explicit
+/// `take-remote` conflict resolution, not by ordinary pulls.
+pub fn take_remote_session(
+    conn: &Connection,
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    provider: &str,
+    session_id: &str,
+) -> Result<SyncPullReport> {
+    let manifest = read_catalog(backend, key)?;
+    let entry = manifest
+        .sessions
+        .iter()
+        .find(|entry| entry.provider == provider && entry.session_id == session_id)
+        .with_context(|| format!("{provider}/{session_id} is not in the cloud catalog"))?;
+    let entry_key = session_key(key, provider, session_id);
+    let json = download_session(backend, &entry_key, entry)?;
+    let records = parse_jsonl(&json, session_id)?;
+    ensure!(
+        records.len() == entry.record_count,
+        "cloud session {provider}/{session_id} declares {} records but contains {}",
+        entry.record_count,
+        records.len()
+    );
+    ensure!(
+        session_hash(&json, &serde_json::to_vec(&entry.usage_events)?) == entry.content_hash,
+        "cloud session {provider}/{session_id} content hash mismatch"
+    );
+    let workspace_key = entry.workspace_key.clone();
+    let (_, row) = store::upsert_cloud_backed(
+        conn,
+        &SessionUpsert {
+            provider,
+            session_id,
+            source_path: Path::new(&entry.source_path),
+            cwd: entry.cwd.as_deref(),
+            workspace_key: &workspace_key,
+            title: entry.title.as_deref(),
+            stamp: (0, 0, 0),
+            fingerprint: 0,
+            records: &records,
+            usage_events: &entry.usage_events,
+        },
+    )?;
+    if entry.starred {
+        store::set_session_starred(conn, provider, session_id, true)?;
+    }
+    store::store_cloud_hashes(conn, &[(row, entry.content_hash.clone())])?;
+    Ok(SyncPullReport {
+        generation: manifest.generation,
+        sessions_added: 1,
+        sessions_unchanged: 0,
+        records_added: records.len(),
+        conflicts: Vec::new(),
+        conflict_details: Vec::new(),
+    })
+}
+
+/// Delete one session from the catalog and local archive, recording a
+/// tombstone so a stale local copy cannot resurrect it on the next push.
+pub fn delete_remote_session(
+    conn: &Connection,
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    provider: &str,
+    session_id: &str,
+) -> Result<bool> {
+    let _lock = acquire_cloud_lock(backend)?;
+    let mut catalog = read_catalog(backend, key)?;
+    let Some(entry) = catalog
+        .sessions
+        .iter()
+        .find(|entry| entry.provider == provider && entry.session_id == session_id)
+        .cloned()
+    else {
+        return Ok(false);
+    };
+    catalog
+        .sessions
+        .retain(|entry| !(entry.provider == provider && entry.session_id == session_id));
+    catalog.tombstones.push(Tombstone {
+        provider: provider.to_string(),
+        session_id: session_id.to_string(),
+        content_hash: entry.content_hash,
+        removed_at: now_rfc3339(),
+    });
+    catalog.generation = catalog.generation.saturating_add(1);
+    catalog.created_at = now_rfc3339();
+    let plaintext = compress(
+        &serde_json::to_vec(&catalog).context("Failed to serialize catalog after delete")?,
+    )?;
+    let envelope = encrypt(&plaintext, key, &manifest_aad())?;
+    backend.put(CATALOG_KEY, &envelope)?;
+    conn.execute(
+        "DELETE FROM sessions WHERE provider = ?1 AND session_id = ?2",
+        rusqlite::params![provider, session_id],
+    )
+    .context("Failed to delete the local session after removing the remote entry")?;
+    store::clear_offloaded(conn, provider, session_id)?;
+    Ok(true)
+}
+
 /// Refuse to offload a session unless the remote catalog holds the same
 /// content and every referenced chunk is present.
 pub fn verify_remote_session(
@@ -508,6 +656,7 @@ fn pull_entries(
     let mut unchanged = 0usize;
     let mut records_added = 0usize;
     let mut conflicts = Vec::new();
+    let mut conflict_details = Vec::new();
     let mut local_rows: HashMap<(String, String), store::SessionRow> =
         store::list_session_rows(conn, None, None, None)?
             .into_iter()
@@ -541,20 +690,31 @@ fn pull_entries(
                     row.content_revision,
                 ));
             } else {
-                conflicts.push(format!(
-                    "{}/{} differs locally",
-                    entry.provider, entry.session_id
-                ));
+                let message = format!("{}/{} differs locally", entry.provider, entry.session_id);
+                conflicts.push(message.clone());
+                conflict_details.push(SyncConflict {
+                    provider: entry.provider.clone(),
+                    session_id: entry.session_id.clone(),
+                    kind: "content",
+                    message,
+                });
             }
             continue;
         }
 
         let path_key = (entry.provider.clone(), entry.source_path.clone());
         if let Some(existing) = local_paths.get(&path_key) {
-            conflicts.push(format!(
+            let message = format!(
                 "{}/{} source path is already archived as {}/{}",
                 entry.provider, entry.session_id, existing.0, existing.1
-            ));
+            );
+            conflicts.push(message.clone());
+            conflict_details.push(SyncConflict {
+                provider: entry.provider.clone(),
+                session_id: entry.session_id.clone(),
+                kind: "path",
+                message,
+            });
             continue;
         }
 
@@ -616,6 +776,7 @@ fn pull_entries(
         sessions_unchanged: unchanged,
         records_added,
         conflicts,
+        conflict_details,
     })
 }
 
@@ -667,6 +828,7 @@ pub fn rekey(
     let mut chunks_reused = 0usize;
     let mut bytes_uploaded = 0u64;
     let mut entries = Vec::with_capacity(catalog.sessions.len());
+    let tombstones = catalog.tombstones.clone();
 
     for mut entry in catalog.sessions {
         let old_session_key = session_key(old_key, &entry.provider, &entry.session_id);
@@ -712,6 +874,7 @@ pub fn rekey(
         generation: catalog.generation.saturating_add(1),
         created_at: now_rfc3339(),
         sessions: entries,
+        tombstones,
     };
     let plaintext =
         compress(&serde_json::to_vec(&manifest).context("Failed to serialize rekeyed catalog")?)?;

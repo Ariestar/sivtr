@@ -1639,3 +1639,61 @@ fn catalog_view_and_pull_work_without_a_local_session() {
         None => std::env::remove_var("SIVTR_HOME"),
     }
 }
+
+#[test]
+fn take_remote_session_overwrites_a_local_conflict() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    seed_terminal_session(&conn, "conflict", "remote payload");
+    let backend = MemoryBackend::new();
+    let key = [82_u8; 32];
+    sync_push(&conn, &backend, &key, "device").expect("push");
+    seed_terminal_session(&conn, "conflict", "local divergence");
+    let report =
+        take_remote_session(&conn, &backend, &key, "terminal", "conflict").expect("take remote");
+    assert_eq!(report.sessions_added, 1);
+    let records = store::load_records_by_key(
+        &conn,
+        "terminal",
+        "conflict",
+        crate::archive::store::BlobMode::Full,
+    )
+    .expect("records")
+    .expect("session records");
+    let text = records
+        .iter()
+        .map(|record| record.combined_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("remote payload"));
+    assert!(!text.contains("local divergence"));
+}
+
+#[test]
+fn explicit_delete_tombstone_blocks_resurrection() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    seed_terminal_session(&conn, "deleted", "delete payload");
+    let backend = MemoryBackend::new();
+    let key = [84_u8; 32];
+    sync_push(&conn, &backend, &key, "device").expect("push");
+    assert!(delete_remote_session(&conn, &backend, &key, "terminal", "deleted").expect("delete"));
+    let catalog = read_catalog(&backend, &key).expect("catalog");
+    assert!(catalog.sessions.is_empty());
+    assert_eq!(catalog.tombstones.len(), 1);
+
+    seed_terminal_session(&conn, "deleted", "delete payload");
+    let resurrect = sync_push(&conn, &backend, &key, "device").expect("push unchanged");
+    assert_eq!(resurrect.sessions_written, 0);
+    assert!(read_catalog(&backend, &key)
+        .expect("catalog")
+        .sessions
+        .is_empty());
+
+    seed_terminal_session(&conn, "deleted", "changed after delete");
+    let changed = sync_push(&conn, &backend, &key, "device").expect("push changed");
+    assert_eq!(changed.sessions_written, 1);
+    let catalog = read_catalog(&backend, &key).expect("catalog");
+    assert_eq!(catalog.sessions.len(), 1);
+    assert!(catalog.tombstones.is_empty());
+}
