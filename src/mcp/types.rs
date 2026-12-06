@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::cli::{FilterArgs, SearchArgs, ShowArgs, ZoomArgs};
+use crate::app::memory::args::{FilterArgs, SearchArgs, ShowArgs, ZoomArgs};
 use sivtr_core::origin::Origin;
 use sivtr_core::record::WorkOutcome;
 use sivtr_core::search::{Field, PartKind};

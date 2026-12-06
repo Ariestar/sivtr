@@ -3,10 +3,10 @@ use chrono::Utc;
 use sivtr_core::record::WorkOutcome;
 use sivtr_core::search::{Field, FilterMode, PartKind, Sort};
 
+use crate::app::memory::args::{FilterArgs, SearchArgs, WorkPartsArgs};
 use crate::app::memory::show;
 use crate::app::memory::time_filter::build_time_range;
 use crate::app::workset::{self, WorkSet};
-use crate::cli::{FilterArgs, SearchArgs, WorkPartsArgs};
 
 pub use sivtr_core::search::Filter;
 
