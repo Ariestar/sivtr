@@ -15,9 +15,9 @@ use crate::cli::{
     ShareDeviceCommand, ShareDeviceListArgs, ShareDeviceRevokeArgs, ShareListArgs, SharePruneArgs,
     ShareRegisterArgs, ShareRevokeArgs, SyncAction, SyncCatalogArgs, SyncCommand,
     SyncCredentialsAction, SyncCredentialsCommand, SyncCredentialsDeleteArgs,
-    SyncCredentialsSetArgs, SyncCredentialsStatusArgs, SyncGcArgs, SyncInitArgs, SyncKeyAction,
-    SyncKeyCommand, SyncKeyExportArgs, SyncKeyImportArgs, SyncPullArgs, SyncRekeyArgs,
-    SyncRemoteArgs, SyncRetentionArgs,
+    SyncCredentialsSetArgs, SyncCredentialsStatusArgs, SyncDeleteArgs, SyncGcArgs, SyncInitArgs,
+    SyncKeyAction, SyncKeyCommand, SyncKeyExportArgs, SyncKeyImportArgs, SyncPullArgs,
+    SyncRekeyArgs, SyncRemoteArgs, SyncResolveArgs, SyncRetentionArgs,
 };
 
 pub fn execute_sync(command: &SyncCommand) -> Result<()> {
@@ -29,6 +29,8 @@ pub fn execute_sync(command: &SyncCommand) -> Result<()> {
         SyncAction::Catalog(args) => sync_catalog(args),
         SyncAction::Pull(args) => sync_pull_session(args),
         SyncAction::Retention(args) => sync_retention(args),
+        SyncAction::Resolve(args) => sync_resolve(args),
+        SyncAction::Delete(args) => sync_delete(args),
         SyncAction::Key(command) => sync_key(command),
         SyncAction::Rekey(args) => sync_rekey(args),
         SyncAction::Gc(args) => sync_gc(args),
@@ -178,6 +180,72 @@ fn sync_retention(args: &SyncRetentionArgs) -> Result<()> {
             println!("re-run with --apply to offload candidates");
         }
         Ok(())
+    }
+}
+
+fn sync_resolve(args: &SyncResolveArgs) -> Result<()> {
+    let (provider, session_id) = super::parse_provider_session_address(&args.source)?;
+    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
+    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
+    let settings = cloud::settings_with_overrides(remote.as_deref(), key_file.as_deref())?;
+    let backend = backend_for_settings(&settings)?;
+    match args.policy.as_str() {
+        "take-remote" => {
+            let report = cloud::take_remote_session_with_settings(
+                &settings,
+                backend.as_ref(),
+                provider,
+                session_id,
+            )?;
+            if args.json {
+                print_json(&report)
+            } else {
+                println!("took remote {}/{}", provider, session_id);
+                Ok(())
+            }
+        }
+        "keep-local" => {
+            let value = serde_json::json!({
+                "provider": provider,
+                "session_id": session_id,
+                "policy": "keep-local",
+            });
+            if args.json {
+                print_json(&value)
+            } else {
+                println!(
+                    "kept local {}/{}; the next pull will report the conflict again",
+                    provider, session_id
+                );
+                Ok(())
+            }
+        }
+        other => anyhow::bail!("unknown conflict policy `{other}`; use take-remote or keep-local"),
+    }
+}
+
+fn sync_delete(args: &SyncDeleteArgs) -> Result<()> {
+    ensure!(
+        args.yes,
+        "delete removes the session from this device and the cloud catalog; pass --yes to confirm"
+    );
+    let (provider, session_id) = super::parse_provider_session_address(&args.source)?;
+    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
+    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
+    let settings = cloud::settings_with_overrides(remote.as_deref(), key_file.as_deref())?;
+    let backend = backend_for_settings(&settings)?;
+    let removed =
+        cloud::delete_session_with_settings(&settings, backend.as_ref(), provider, session_id)?;
+    if args.json {
+        print_json(&serde_json::json!({
+            "session": format!("{provider}/{session_id}"),
+            "deleted": removed,
+        }))
+    } else if removed {
+        println!("deleted {provider}/{session_id}");
+        Ok(())
+    } else {
+        anyhow::bail!("{provider}/{session_id} is not in the cloud catalog")
     }
 }
 
