@@ -913,6 +913,8 @@ Synchronizes the local archive with an encrypted cloud library. The remote URL i
 
 History is exported as canonical JSONL, chunked, compressed, encrypted with AES-256-GCM, and stored under content hashes. The encrypted catalog is written last, so an interrupted sync leaves the previous generation readable.
 
+To exercise a real S3-compatible bucket, set `SIVTR_TEST_S3_URL` (plus `SIVTR_TEST_S3_REGION`, `SIVTR_TEST_S3_ENDPOINT`, and standard AWS credential env vars when needed) and run `cargo test -p sivtr --test cloud_integration`. The test seeds two device homes, pushes both into one bucket, and verifies a third home restores both sessions.
+
 ## session
 
 ```bash
