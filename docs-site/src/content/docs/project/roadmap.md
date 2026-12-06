@@ -141,7 +141,7 @@ Core model landed: **Device Daemon + Identity + Share + Grant + Mount** over enc
 - [ ] Share audit log and per-share redact toggle CLI.
 - [ ] Daemon autostart on login (`serve enable|disable`).
 - [ ] Peer rename / verify / disconnect helpers.
-- [ ] UDS or named-pipe control plane instead of localhost TCP.
+- [x] UDS or named-pipe control plane instead of localhost TCP.
 - [ ] Protocol version negotiation for older servers.
 - [x] Capability-scoped read-only sharing with explicit expiry and revocation.
 

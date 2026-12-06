@@ -107,7 +107,25 @@ fn exchange(
     trait ReadWrite: std::io::Read + std::io::Write {}
     impl<T: std::io::Read + std::io::Write> ReadWrite for T {}
 
-    let mut stream: Box<dyn ReadWrite> = if info.transport == "unix" {
+    let mut stream: Box<dyn ReadWrite> = if info.transport == "pipe" {
+        #[cfg(windows)]
+        {
+            let name = info
+                .socket
+                .as_deref()
+                .context("daemon pipe name is missing")?;
+            let stream = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(name)
+                .with_context(|| "sivtr daemon is not responding; run `sivtr serve restart`")?;
+            Box::new(stream)
+        }
+        #[cfg(not(windows))]
+        {
+            bail!("named pipe daemon transport is not supported on this platform");
+        }
+    } else if info.transport == "unix" {
         #[cfg(unix)]
         {
             use std::os::unix::net::UnixStream;

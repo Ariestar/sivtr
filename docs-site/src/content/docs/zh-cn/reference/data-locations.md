@@ -99,7 +99,7 @@ sivtr hotkey stop
 | `identity.key` | iroh 使用的稳定设备身份 |
 | `remote-state.db` | SQLite：peers、shares、grants、invites、mounts、groups、audit |
 | `shares.json` | 本机分享登记：托管链接与设备 capability（scope、URL、过期时间、撤销令牌） |
-| `daemon.json` | 运行中 daemon 控制信息（port、token、node id） |
+| `daemon.json` | 运行中 daemon 控制信息（transport、socket/pipe、token、node id） |
 | `daemon.lock` | 单实例锁 |
 | `daemon.log` | daemon 日志（`sivtr serve logs`） |
 
