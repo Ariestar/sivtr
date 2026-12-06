@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use sivtr_cloud::{
-    backend_for_settings, settings_for_init, web_credentials_delete, web_credentials_set,
-    web_credentials_status,
+    settings_for_init, web_credentials_delete, web_credentials_set, web_credentials_status,
+    CloudRuntime,
 };
 use sivtr_core::archive::db_path;
 use sivtr_core::cloud::CapabilityScope;
@@ -101,11 +101,10 @@ pub fn storage_action(
 }
 
 pub fn session_offload(provider: &str, session_id: &str) -> Result<Value> {
-    let settings = sivtr_core::cloud::settings_with_overrides(None, None)?;
-    let backend = backend_for_settings(&settings)?;
+    let runtime = CloudRuntime::with_overrides(None, None)?;
     let report = sivtr_core::archive::ops::session_offload(
-        &settings,
-        backend.as_ref(),
+        &runtime.settings,
+        runtime.backend(),
         provider,
         session_id,
     )?;
@@ -113,11 +112,10 @@ pub fn session_offload(provider: &str, session_id: &str) -> Result<Value> {
 }
 
 pub fn session_restore(provider: &str, session_id: &str) -> Result<Value> {
-    let settings = sivtr_core::cloud::settings_with_overrides(None, None)?;
-    let backend = backend_for_settings(&settings)?;
+    let runtime = CloudRuntime::with_overrides(None, None)?;
     let report = sivtr_core::archive::ops::session_restore(
-        &settings,
-        backend.as_ref(),
+        &runtime.settings,
+        runtime.backend(),
         provider,
         session_id,
     )?;
@@ -125,21 +123,17 @@ pub fn session_restore(provider: &str, session_id: &str) -> Result<Value> {
 }
 
 pub fn cloud_catalog(query: Option<&str>, limit: usize) -> Result<Value> {
-    let settings = sivtr_core::cloud::settings_with_overrides(None, None)?;
-    let backend = backend_for_settings(&settings)?;
-    let sessions = sivtr_core::cloud::catalog_sessions(&settings, backend.as_ref(), query, limit)?;
+    let runtime = CloudRuntime::with_overrides(None, None)?;
+    let sessions =
+        sivtr_core::cloud::catalog_sessions(&runtime.settings, runtime.backend(), query, limit)?;
     Ok(serde_json::to_value(sessions)?)
 }
 
 pub fn cloud_status(remote_override: Option<&str>, key_file: Option<&str>) -> Result<Value> {
-    let Some(settings) =
-        sivtr_core::cloud::settings_with_optional_overrides(remote_override, key_file)?
-    else {
+    let Some(runtime) = CloudRuntime::optional(remote_override, key_file)? else {
         return Ok(Value::Null);
     };
-    let backend = backend_for_settings(&settings)?;
-    let view = sivtr_core::cloud::sync_status_with_settings(&settings, backend.as_ref())?;
-    Ok(serde_json::to_value(view)?)
+    Ok(serde_json::to_value(runtime.sync_status()?)?)
 }
 
 pub fn cloud_sync(
@@ -147,10 +141,8 @@ pub fn cloud_sync(
     key_file: Option<&str>,
     prune: bool,
 ) -> Result<Value> {
-    let settings = sivtr_core::cloud::settings_with_overrides(remote_override, key_file)?;
-    let backend = backend_for_settings(&settings)?;
-    let report = sivtr_core::cloud::sync_now_with_settings(&settings, backend.as_ref(), prune)?;
-    Ok(serde_json::to_value(report)?)
+    let runtime = CloudRuntime::with_overrides(remote_override, key_file)?;
+    Ok(serde_json::to_value(runtime.sync_now(prune)?)?)
 }
 
 pub fn cloud_gc(
@@ -159,18 +151,14 @@ pub fn cloud_gc(
     grace_hours: u64,
     dry_run: bool,
 ) -> Result<Value> {
-    let settings = sivtr_core::cloud::settings_with_overrides(remote_override, key_file)?;
-    let backend = backend_for_settings(&settings)?;
-    let report =
-        sivtr_core::cloud::gc_with_settings(&settings, backend.as_ref(), grace_hours, dry_run)?;
-    Ok(serde_json::to_value(report)?)
+    let runtime = CloudRuntime::with_overrides(remote_override, key_file)?;
+    Ok(serde_json::to_value(runtime.gc(grace_hours, dry_run)?)?)
 }
 
 pub fn share_register(remote: Option<&str>, device: &str, key_file: Option<&str>) -> Result<Value> {
     let remote = remote.map(sivtr_cloud::normalize_remote).transpose()?;
-    let settings = sivtr_core::cloud::settings_for_share(remote.as_deref())?;
-    let backend = backend_for_settings(&settings)?;
-    share::register_device_with_key(backend.as_ref(), device, key_file.map(Path::new))?;
+    let runtime = CloudRuntime::for_share(remote.as_deref())?;
+    share::register_device_with_key(runtime.backend(), device, key_file.map(Path::new))?;
     Ok(json!({ "device": device }))
 }
 
@@ -180,11 +168,10 @@ pub fn share_attach(
     key_file: Option<&str>,
 ) -> Result<Value> {
     let remote = remote.map(sivtr_cloud::normalize_remote).transpose()?;
-    let settings = sivtr_core::cloud::settings_for_share(remote.as_deref())?;
-    let backend = backend_for_settings(&settings)?;
+    let runtime = CloudRuntime::for_share(remote.as_deref())?;
     let report = share::attach_capability_with_settings(
-        &settings,
-        backend.as_ref(),
+        &runtime.settings,
+        runtime.backend(),
         capability_id,
         key_file.map(Path::new),
     )?;
@@ -205,10 +192,11 @@ pub fn sync_init(
         s3_region.map(str::to_string),
         s3_endpoint.map(str::to_string),
     )?;
-    let backend = backend_for_settings(&settings)?;
-    sivtr_core::cloud::probe_backend(backend.as_ref()).context("cloud target validation failed")?;
-    sivtr_core::cloud::init_with_settings(&settings, backend.as_ref())?;
-    Ok(serde_json::to_value(settings)?)
+    let runtime = CloudRuntime::new(settings)?;
+    sivtr_core::cloud::probe_backend(runtime.backend())
+        .context("cloud target validation failed")?;
+    sivtr_core::cloud::init_with_settings(&runtime.settings, runtime.backend())?;
+    Ok(serde_json::to_value(&runtime.settings)?)
 }
 
 pub fn credentials_status(profile: &str) -> Result<Value> {
@@ -280,13 +268,12 @@ pub fn capability_create(
     id: Option<&str>,
     expires_at: Option<&str>,
 ) -> Result<Value> {
-    let settings = sivtr_core::cloud::settings_for_share(None)?;
-    let backend = backend_for_settings(&settings)?;
+    let runtime = CloudRuntime::for_share(None)?;
     let parsed_scope = CapabilityScope::parse(scope)?;
     let expires = expires_at.map(share::parse_share_expiry).transpose()?;
     let id = share::create_device_share_with_settings(
-        &settings,
-        backend.as_ref(),
+        &runtime.settings,
+        runtime.backend(),
         recipient,
         parsed_scope,
         id,
@@ -320,17 +307,16 @@ pub fn hosted_share_create(
 }
 
 pub fn capability_revoke(id: &str, remote_override: Option<&str>) -> Result<Value> {
-    let backend = if id.starts_with("cap-web-") {
+    let runtime = if id.starts_with("cap-web-") {
         None
     } else {
         let remote = match remote_override {
             Some(remote) => Some(sivtr_cloud::normalize_remote(remote)?),
             None => attached::attached_remote(id).ok().flatten(),
         };
-        let settings = sivtr_core::cloud::settings_for_share(remote.as_deref())?;
-        Some(backend_for_settings(&settings)?)
+        Some(CloudRuntime::for_share(remote.as_deref())?)
     };
-    let report = share::revoke_share(id, backend.as_deref())?;
+    let report = share::revoke_share(id, runtime.as_ref().map(CloudRuntime::backend))?;
     Ok(json!({
         "revoked": id,
         "mode": report.mode,
