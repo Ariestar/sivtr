@@ -21,10 +21,10 @@ It does not provide a hosted transcript service by default.
 Terminal captures and agent sessions live in one local SQLite archive (`cache/archive.db`) under sivtr's home directory. Nothing leaves the machine in the process. Native session files remain the source of truth: the sync engine reads them locally, and session-addressed loads self-heal by parsing the native file when the archive copy is missing or stale.
 ## Explicit remote share
 
-Cross-device memory access is also opt-in. Nothing leaves the machine until you run `sivtr share peer invite` and a peer redeems the invite:
+Cross-device memory access is also opt-in. Nothing leaves the machine until you run `sivtr share create --to peer` and a peer redeems the invite:
 
 ```bash
-sivtr share peer invite           # create/reuse this workspace peer share; stdout = bare invite key
+sivtr share create --to peer           # create/reuse this workspace peer share; stdout = bare invite key
 sivtr remote add desk <invite> # peer names the remote in their workspace
 ```
 
@@ -53,5 +53,5 @@ Treat clipboard contents as shared with your desktop environment and clipboard m
 - Review copied text before pasting it into public chats, issues, hosted agents, or external AI tools.
 - Use line and regex filters to copy only the necessary evidence.
 - Prefer `--format json` / `--refs` search output for tooling, but remember JSON content can still include sensitive text.
-- Prefer short-lived invites and revoke grants (`sivtr share peer revoke`) when collaboration ends.
+- Prefer short-lived invites and revoke grants (`sivtr share revoke --peer`) when collaboration ends.
 

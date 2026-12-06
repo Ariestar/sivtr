@@ -131,7 +131,7 @@ Remote collaboration extends the local memory model to permissioned teammate rec
 Core model landed: **Device Daemon + Identity + Share + Grant + Mount** over encrypted iroh transport. Refs use `origin:body` (`desk:terminal/...`).
 
 - [x] Device daemon with auto-start (`sivtr serve`).
-- [x] Explicit workspace sharing (`sivtr share peer invite` / `grants` / `revoke`).
+- [x] Explicit workspace sharing (`sivtr share create --to peer` / `grants` / `revoke`).
 - [x] Workspace-local mounts (`sivtr remote add|list|remove|rename|test`).
 - [x] Peer identity list/forget (`sivtr peer`).
 - [x] Remote origins in WorkRef (`origin:body`) for search, show, filter, nav, zoom, copy.
@@ -154,7 +154,7 @@ Permissioned sharing is not enough. Memory must also be safe to keep, safe to sh
 - [ ] Expand redaction rules for tokens, keys, cookies, env dumps, and other high-risk patterns.
 - [ ] Support private tags / exclude markers so sensitive spans never enter durable indexes.
 - [ ] Add retention and expiry policies for local archives and shared mounts.
-- [ ] Support forget / purge flows that remove records, indexes, and share peer grants consistently.
+- [ ] Support forget / purge flows that remove records, indexes, and share grants consistently.
 - [ ] Make data-lifecycle actions auditable: what was shared, redacted, retained, or deleted.
 - [ ] Keep privacy controls local-first and explicit; no silent cloud offload.
 
