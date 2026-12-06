@@ -3,9 +3,9 @@ use std::collections::HashSet;
 use anyhow::{Context, Result};
 use sivtr_core::record::{WorkRecord, WorkRef};
 
+use crate::app::memory::show;
 use crate::app::workset::{self, WorkSet};
 use crate::cli::ZoomArgs;
-use crate::commands::memory::show;
 
 pub fn execute(args: &ZoomArgs) -> Result<()> {
     let mut workset = run(args)?;
@@ -20,7 +20,7 @@ pub fn execute(args: &ZoomArgs) -> Result<()> {
 pub fn run(args: &ZoomArgs) -> Result<WorkSet> {
     let source = workset::query(
         &args.source,
-        crate::commands::memory::filter::Filter::none(),
+        crate::app::memory::filter::Filter::none(),
         args.cwd.as_deref(),
     )?;
     let cwd = std::path::PathBuf::from(&source.cwd);

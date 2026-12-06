@@ -13,9 +13,9 @@ use sivtr_core::search::{
     evaluate_with_ranked, EvalReport, EvalSnapshot, Filter, GoldenQuery, Searcher, Sort,
 };
 
+use crate::app::memory::filter;
 use crate::app::workset;
 use crate::cli::{EvalArgs, EvalMethod};
-use crate::commands::memory::filter;
 
 pub fn execute(args: &EvalArgs) -> Result<()> {
     if let Some(path) = args.create_snapshot.as_deref() {
@@ -119,7 +119,7 @@ fn rank_all(
         EvalMethod::Semantic | EvalMethod::Hybrid => queries
             .iter()
             .map(|query| {
-                let mut ranked = crate::commands::memory::semantic::rank_records_for_eval(
+                let mut ranked = crate::app::memory::semantic::rank_records_for_eval(
                     corpus,
                     &query.query,
                     query.field,

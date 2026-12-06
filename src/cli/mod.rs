@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
-use crate::commands::memory::show::WorkSetOutputFormat;
+use crate::app::memory::show::WorkSetOutputFormat;
 
 mod acp;
 mod cloud;

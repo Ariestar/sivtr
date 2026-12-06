@@ -61,13 +61,13 @@ fn run() -> Result<()> {
             cli::ImportAction::Sessions(args) => commands::system::import::execute(&args)?,
         },
         Some(Commands::Search(args)) => {
-            commands::memory::search::execute(&args)?;
+            app::memory::search::execute(&args)?;
         }
         Some(Commands::Eval(args)) => {
             commands::memory::eval::execute(&args)?;
         }
         Some(Commands::Filter(args)) => {
-            commands::memory::filter::execute(&args)?;
+            app::memory::filter::execute(&args)?;
         }
         Some(Commands::Var(command)) => {
             commands::memory::var::execute(&command)?;
@@ -76,7 +76,7 @@ fn run() -> Result<()> {
             commands::memory::nav::execute(&args)?;
         }
         Some(Commands::Zoom(args)) => {
-            commands::memory::zoom::execute(&args)?;
+            app::memory::zoom::execute(&args)?;
         }
         Some(Commands::Work(cmd)) => {
             commands::memory::work::execute(&cmd)?;
@@ -85,7 +85,7 @@ fn run() -> Result<()> {
             commands::remote::workspace::execute(cmd)?;
         }
         Some(Commands::Show(args)) => {
-            commands::memory::show::execute(&args)?;
+            app::memory::show::execute(&args)?;
         }
         Some(Commands::Mcp(cmd)) => {
             commands::system::mcp::execute(cmd)?;
