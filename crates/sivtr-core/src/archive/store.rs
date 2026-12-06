@@ -1389,6 +1389,12 @@ pub fn meta_get(conn: &Connection, key: &str) -> Result<Option<String>> {
     .context("Failed to read archive meta")
 }
 
+pub fn meta_delete(conn: &Connection, key: &str) -> Result<()> {
+    conn.execute("DELETE FROM archive_meta WHERE key = ?1", [key])
+        .with_context(|| format!("Failed to delete archive metadata {key}"))?;
+    Ok(())
+}
+
 pub fn meta_set(conn: &Connection, key: &str, value: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO archive_meta (key, value) VALUES (?1, ?2)

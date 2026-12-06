@@ -496,6 +496,8 @@ Manages the local remote-memory daemon. Share and remote commands auto-start it 
 | `start` | Start the daemon in the background |
 | `stop` | Stop the running daemon cleanly |
 | `restart` | Restart the daemon |
+| `enable` | Start the daemon automatically at login |
+| `disable` | Stop starting the daemon automatically at login |
 | `status` | Show daemon identity and runtime state |
 | `logs` | Print the daemon log path |
 | `foreground` | Run the daemon in the foreground |
@@ -503,6 +505,7 @@ Manages the local remote-memory daemon. Share and remote commands auto-start it 
 ```bash
 sivtr serve start
 sivtr serve status
+sivtr serve enable
 sivtr serve logs
 sivtr serve stop
 ```

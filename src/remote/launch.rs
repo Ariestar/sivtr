@@ -136,11 +136,24 @@ fn wait_for_stop() -> Result<()> {
 
 /// Print daemon status, reporting control errors instead of claiming it stopped.
 pub fn status() -> Result<()> {
+    let startup = crate::remote::startup::status().ok().map(|startup| {
+        if startup.enabled {
+            format!("enabled ({})", startup.path.display())
+        } else {
+            "disabled".to_string()
+        }
+    });
     let Some(status) = ipc::status()? else {
         output::plain("stopped");
+        if let Some(startup) = startup {
+            output::detail("autostart", startup);
+        }
         return Ok(());
     };
     output::plain("running");
+    if let Some(startup) = startup {
+        output::detail("autostart", startup);
+    }
     output::detail("device", status.device_name);
     output::detail("node", status.node_id);
     output::detail("started", status.started_at);

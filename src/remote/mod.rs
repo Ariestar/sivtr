@@ -7,6 +7,7 @@ pub mod ipc;
 pub mod launch;
 pub mod net;
 pub mod protocol;
+pub mod startup;
 pub mod state;
 pub mod transport;
 pub mod web_admin;

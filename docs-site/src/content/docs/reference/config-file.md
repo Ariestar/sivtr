@@ -27,6 +27,7 @@ expires = "7d"
 enabled = true
 interval_secs = 60
 cloud_push = true
+cloud_pull = true
 
 [hotkey]
 chord = "alt+y"
@@ -96,10 +97,11 @@ expires = "7d"
 enabled = true
 interval_secs = 60
 cloud_push = true
+cloud_pull = true
 ```
 
 The daemon scans every provider store on this interval, ingests new sessions
-into the archive, and (when cloud sync is configured) pushes changed sessions.
+into the archive, and (when cloud sync is configured) pushes changed sessions and pulls remote sessions that are not offloaded.
 Values below 5 seconds are raised to 5.
 
 | Key | Type | Default | Meaning |
@@ -107,6 +109,7 @@ Values below 5 seconds are raised to 5.
 | `enabled` | bool | `true` | Run capture passes while the daemon is up. |
 | `interval_secs` | integer | `60` | Seconds between passes. |
 | `cloud_push` | bool | `true` | Push changed sessions after each clean scan. |
+| `cloud_pull` | bool | `true` | Pull remote sessions that are not offloaded after each push. |
 
 ## embedding
 ```toml
