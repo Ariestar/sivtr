@@ -352,40 +352,14 @@ pub fn create_selection_capability(
                 path: None,
             };
         }
-        let canonical = canonical_jsonl_ordered(&records)?;
-        let key = session_key(library_key, &row.provider, &session_id);
-        let mut uploaded = 0usize;
-        let mut reused = 0usize;
-        let mut bytes = 0u64;
-        let chunks = upload_chunks(
-            backend,
-            &key,
-            &session_id,
-            &canonical,
-            &mut uploaded,
-            &mut reused,
-            &mut bytes,
-        )?;
-        let entry = SessionEntry {
-            provider: row.provider.clone(),
-            session_id,
-            source_path: String::new(),
-            cwd: row.cwd.clone(),
-            workspace_key: row.workspace_key.clone(),
-            title: row.title.clone(),
-            project: row.project.clone(),
-            starred: row.starred,
-            started_at: row.started_at.clone(),
-            ended_at: row.ended_at.clone(),
-            content_hash: session_hash(&canonical, b"[]"),
-            usage_events: Vec::new(),
-            record_count: records.len(),
-            preview: session_preview(&records),
-            chunks,
-        };
+        let materialized = materialize_records(row, &session_id, "", &records, library_key)?;
+        for (hash, envelope) in &materialized.chunks {
+            let object_key = chunk_key(hash, &chunk_scope(&materialized.session_key, &session_id))?;
+            backend.put(&object_key, envelope)?;
+        }
         sessions.push(ScopedSession {
-            entry,
-            session_key: key,
+            entry: materialized.entry,
+            session_key: materialized.session_key,
         });
     }
     let payload = CapabilityPayload { sessions };
