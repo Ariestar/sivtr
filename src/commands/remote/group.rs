@@ -41,7 +41,7 @@ pub fn execute(command: GroupCommand) -> Result<()> {
 }
 
 fn create(name: &str, path: Option<PathBuf>, share_name: Option<String>) -> Result<()> {
-    let (share, root) = super::share::ensure_share(path, share_name, true)?;
+    let (share, root) = super::share::ensure_share(path, share_name, true, None)?;
     match ipc::call(LocalRequest::GroupCreate {
         name: name.to_string(),
         share_id: share.id.clone(),
@@ -141,7 +141,7 @@ fn select_contributions(
         // Reject a non-group ticket before `ensure_share` creates or enables
         // a share as a side effect.
         let group_id = ticket_group_id(encoded_invite)?;
-        let (share, _) = super::share::ensure_share(path, share_name, redact)?;
+        let (share, _) = super::share::ensure_share(path, share_name, redact, None)?;
         return append_contribution(&group_id, &share);
     }
 
@@ -192,7 +192,7 @@ fn select_contributions(
     for index in selected {
         let choice = &choices[index];
         let (share, _) =
-            super::share::ensure_share(Some(PathBuf::from(&choice.root)), None, redact)?;
+            super::share::ensure_share(Some(PathBuf::from(&choice.root)), None, redact, None)?;
         shares.push((share.id, share.name));
     }
     Ok(shares)

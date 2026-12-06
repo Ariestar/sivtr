@@ -824,7 +824,7 @@ mod tests {
         for source in ["cursor", "agent"] {
             for redact in [false, true] {
                 let (records, anchors) =
-                    sivtr_core::query::run_on_share(&shared, source, Filter::none(), redact)
+                    sivtr_core::query::run_on_share(&shared, source, Filter::none(), redact, None)
                         .unwrap();
                 assert_eq!(records.len(), 1, "only sessions in the shared workspace");
                 assert_eq!(anchors.len(), 1);
@@ -836,14 +836,19 @@ mod tests {
         }
         for source in ["cursor/private", "cursor/unbound"] {
             let (records, anchors) =
-                sivtr_core::query::run_on_share(&shared, source, Filter::none(), false).unwrap();
+                sivtr_core::query::run_on_share(&shared, source, Filter::none(), false, None)
+                    .unwrap();
             assert!(records.is_empty() && anchors.is_empty());
         }
         for reference in private_refs {
-            assert!(
-                sivtr_core::query::run_on_share(&shared, &reference, Filter::none(), false)
-                    .is_err()
-            );
+            assert!(sivtr_core::query::run_on_share(
+                &shared,
+                &reference,
+                Filter::none(),
+                false,
+                None
+            )
+            .is_err());
         }
         // Scope is applied before LIMIT, so a newer unbound session cannot crowd out
         // the shared records. Global listings still retain every archived session.

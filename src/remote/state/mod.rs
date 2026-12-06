@@ -26,9 +26,19 @@ pub struct ShareInfo {
     pub enabled: bool,
     pub redact: bool,
     pub created_at: String,
+    /// JSON array of canonical WorkRefs. `None` means the whole workspace.
+    pub selection: Option<String>,
 }
 
 impl ShareInfo {
+    pub fn selection_refs(&self) -> anyhow::Result<Vec<sivtr_core::record::WorkRef>> {
+        match &self.selection {
+            Some(value) => serde_json::from_str(value)
+                .map_err(|error| anyhow::anyhow!("invalid share selection: {error}")),
+            None => Ok(Vec::new()),
+        }
+    }
+
     pub fn summary(&self) -> sivtr_core::share::ShareSummary {
         sivtr_core::share::ShareSummary {
             id: self.id.clone(),
@@ -242,7 +252,8 @@ impl StateStore {
                 root            TEXT NOT NULL,
                 enabled         INTEGER NOT NULL,
                 redact          INTEGER NOT NULL,
-                created_at      TEXT NOT NULL
+                created_at      TEXT NOT NULL,
+                selection       TEXT
             );
 
             CREATE TABLE IF NOT EXISTS grants (
@@ -330,6 +341,7 @@ impl StateStore {
             "#,
         )?;
         // Idempotent migration for installs that predate group invites.
+        let _ = connection.execute("ALTER TABLE shares ADD COLUMN selection TEXT", []);
         // `CREATE TABLE IF NOT EXISTS` cannot add columns, so ALTER and ignore
         // the "duplicate column name" error on already-migrated databases.
         for statement in [
@@ -447,6 +459,17 @@ impl StateStore {
         name: &str,
         redact: bool,
     ) -> Result<ShareInfo> {
+        self.add_share_with_selection(workspace_key, root, name, redact, None)
+    }
+
+    pub fn add_share_with_selection(
+        &self,
+        workspace_key: &str,
+        root: &Path,
+        name: &str,
+        redact: bool,
+        selection: Option<&str>,
+    ) -> Result<ShareInfo> {
         validate_identifier(name, "share name")?;
         let root = root
             .canonicalize()
@@ -456,8 +479,8 @@ impl StateStore {
         let connection = self.connect()?;
         connection
             .execute(
-                "INSERT INTO shares(id, name, workspace_key, root, enabled, redact, created_at) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
-                params![id, name, workspace_key, root.to_string_lossy(), redact, created_at],
+                "INSERT INTO shares(id, name, workspace_key, root, enabled, redact, created_at, selection) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7)",
+                params![id, name, workspace_key, root.to_string_lossy(), redact, created_at, selection],
             )
             .with_context(|| format!("Share `{name}` or this workspace already exists"))?;
         self.share(&id)
@@ -466,7 +489,7 @@ impl StateStore {
     pub fn shares(&self) -> Result<Vec<ShareInfo>> {
         let connection = self.connect()?;
         let mut statement = connection.prepare(
-            "SELECT id, name, workspace_key, root, enabled, redact, created_at FROM shares ORDER BY name",
+            "SELECT id, name, workspace_key, root, enabled, redact, created_at, selection FROM shares ORDER BY name",
         )?;
         let rows = statement.query_map([], share_from_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -477,7 +500,7 @@ impl StateStore {
         let connection = self.connect()?;
         connection
             .query_row(
-                "SELECT id, name, workspace_key, root, enabled, redact, created_at FROM shares WHERE id = ?1 OR name = ?1",
+                "SELECT id, name, workspace_key, root, enabled, redact, created_at, selection FROM shares WHERE id = ?1 OR name = ?1",
                 [name_or_id],
                 share_from_row,
             )
@@ -613,7 +636,7 @@ impl StateStore {
         let connection = self.connect()?;
         let share = connection
             .query_row(
-                "SELECT s.id, s.name, s.workspace_key, s.root, s.enabled, s.redact, s.created_at FROM shares s JOIN grants g ON g.share_id = s.id WHERE s.id = ?1 AND g.peer_id = ?2 AND g.permission = ?3 AND g.revoked_at IS NULL AND s.enabled = 1",
+                "SELECT s.id, s.name, s.workspace_key, s.root, s.enabled, s.redact, s.created_at, s.selection FROM shares s JOIN grants g ON g.share_id = s.id WHERE s.id = ?1 AND g.peer_id = ?2 AND g.permission = ?3 AND g.revoked_at IS NULL AND s.enabled = 1",
                 params![share_id, peer_id, PERMISSION_READ_MEMORY],
                 share_from_row,
             )
@@ -874,6 +897,7 @@ fn share_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShareInfo> {
         enabled: row.get(4)?,
         redact: row.get(5)?,
         created_at: row.get(6)?,
+        selection: row.get(7)?,
     })
 }
 
