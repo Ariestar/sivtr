@@ -4,13 +4,14 @@
 //! module owns the local registry writes and the ordering between remote
 //! effects and local bookkeeping.
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 
-use crate::cloud::{self, CapabilityScope, CloudBackend, ShareSelection};
+use crate::cloud::{self, CapabilityScope, CloudBackend, CloudSettings, ShareSelection};
+use crate::record::WorkRef;
 use crate::workspace;
 
 use super::attached::{self, AttachedCapability};
@@ -68,6 +69,28 @@ pub fn create_hosted_share(
     Ok(share)
 }
 
+/// Build a hosted link from a capability scope against the local archive.
+pub fn create_hosted_share_with_scope(
+    conn: &Connection,
+    scope: &CapabilityScope,
+    expires_at: Option<DateTime<Utc>>,
+    id: Option<String>,
+) -> Result<HostedShare> {
+    let selection = ShareSelection::from_scope(conn, scope)?;
+    create_hosted_share(&selection, expires_at, id)
+}
+
+/// Build a hosted link from explicit record/part anchors.
+pub fn create_hosted_share_with_anchors(
+    conn: &Connection,
+    anchors: &[WorkRef],
+    expires_at: Option<DateTime<Utc>>,
+    id: Option<String>,
+) -> Result<HostedShare> {
+    let selection = ShareSelection::from_anchors(conn, anchors)?;
+    create_hosted_share(&selection, expires_at, id)
+}
+
 pub fn create_device_share(
     backend: &dyn CloudBackend,
     library_key: &[u8; 32],
@@ -115,6 +138,19 @@ pub fn create_device_share(
     Ok(id)
 }
 
+/// Create a device capability using the library key from `settings`.
+pub fn create_device_share_with_settings(
+    settings: &CloudSettings,
+    backend: &dyn CloudBackend,
+    recipient: &str,
+    scope: CapabilityScope,
+    id: Option<&str>,
+    expires_at: Option<DateTime<Utc>>,
+) -> Result<String> {
+    let library_key = cloud::load_library_key(&settings.key_file)?;
+    create_device_share(backend, &library_key, recipient, scope, id, expires_at)
+}
+
 pub fn revoke_share(id: &str, backend: Option<&dyn CloudBackend>) -> Result<RevokeReport> {
     if id.starts_with("cap-web-") {
         revoke_hosted(id)?;
@@ -143,6 +179,18 @@ pub fn register_device(
         device,
         &cloud::recipient_public_key(recipient_secret),
     )
+}
+
+/// Load or create the recipient key at `override_path` (default
+/// `<home>/recipient.key`) and register its public half.
+pub fn register_device_with_key(
+    backend: &dyn CloudBackend,
+    device: &str,
+    override_path: Option<&Path>,
+) -> Result<()> {
+    let path = recipient_key_path(override_path);
+    let secret = load_or_create_recipient_key(&path)?;
+    register_device(backend, device, &secret)
 }
 
 pub fn attach_capability(
@@ -180,6 +228,63 @@ pub fn attach_capability(
         },
     )?;
     Ok(report)
+}
+
+/// Attach a capability using the recipient key at `override_path` and the
+/// configured remote from `settings`.
+pub fn attach_capability_with_settings(
+    settings: &CloudSettings,
+    backend: &dyn CloudBackend,
+    capability_id: &str,
+    override_path: Option<&Path>,
+) -> Result<cloud::SyncPullReport> {
+    let path = recipient_key_path(override_path);
+    ensure!(
+        path.exists(),
+        "recipient key is missing; run `sivtr share register` first"
+    );
+    let secret = cloud::load_recipient_key(&path)?;
+    let conn = crate::archive::open()?;
+    attach_capability(&conn, backend, &settings.remote, capability_id, &secret)
+}
+
+/// Parse a share lifetime. Accepts RFC3339 timestamps (web) and the CLI
+/// presets `2h`, `1d`, `3d`, `7d`, `30d`.
+pub fn parse_share_expiry(value: &str) -> Result<DateTime<Utc>> {
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(value) {
+        return Ok(parsed.with_timezone(&Utc));
+    }
+    let duration = match value {
+        "2h" => Duration::hours(2),
+        "1d" => Duration::days(1),
+        "3d" => Duration::days(3),
+        "7d" => Duration::days(7),
+        "30d" => Duration::days(30),
+        _ => bail!("share expiry must be RFC3339 or one of 2h, 1d, 3d, 7d, 30d"),
+    };
+    Ok(Utc::now() + duration)
+}
+
+/// Revoke a hosted link with a caller-supplied token, then drop matching
+/// registry and recovery records.
+pub fn revoke_hosted_with_token(service: &str, id: &str, token: &str) -> Result<RevokeReport> {
+    hosted::revoke_hosted(service, id, token)?;
+    let store = ShareStore::open();
+    let local_cleanup_error = (|| -> Result<()> {
+        store.remove_if_token(id, token)?;
+        for (path, record) in store.recovery_records()? {
+            if record.id == id {
+                store.remove_recovery(&path)?;
+            }
+        }
+        Ok(())
+    })()
+    .err()
+    .map(|error| error.to_string());
+    Ok(RevokeReport {
+        mode: "hosted",
+        local_cleanup_error,
+    })
 }
 
 fn revoke_hosted(id: &str) -> Result<()> {
@@ -235,4 +340,22 @@ fn random_id(prefix: &str) -> String {
         return format!("{prefix}{}", uuid::Uuid::new_v4().simple());
     }
     format!("{prefix}{}", URL_SAFE_NO_PAD.encode(data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_share_expiry;
+
+    #[test]
+    fn parses_rfc3339_and_preset_expiries() {
+        let absolute = parse_share_expiry("2030-01-02T03:04:05Z").expect("parse rfc3339");
+        assert_eq!(
+            absolute.timestamp(),
+            chrono::DateTime::parse_from_rfc3339("2030-01-02T03:04:05Z")
+                .expect("reference timestamp")
+                .timestamp()
+        );
+        assert!(parse_share_expiry("2h").is_ok());
+        assert!(parse_share_expiry("10m").is_err());
+    }
 }
