@@ -180,8 +180,8 @@ fn filter_lines_by_regex(text: &TextPair, pattern: &str) -> Result<TextPair> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::workset::WorkSet;
     use crate::commands::browse::{PickedContent, WorkspacePickProjection};
-    use crate::commands::memory::workset::WorkSet;
     use crate::tui::workspace::WorkspaceSource;
     use sivtr_core::session::SessionEntry;
     use std::path::Path;

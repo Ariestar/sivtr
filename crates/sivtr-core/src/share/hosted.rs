@@ -10,6 +10,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 
 use crate::cloud::{self, HostedShareBundle, ShareSelection};
+use crate::share::random_token;
 
 /// Default API origin for the hosted share service.
 /// `SIVTR_SHARE_SERVICE_URL` overrides it.
@@ -66,7 +67,7 @@ pub fn create_hosted(
     id: Option<String>,
 ) -> Result<HostedShare> {
     let service = service_url();
-    let id = id.unwrap_or_else(|| format!("cap-web-{}", random_token(12)));
+    let id = id.unwrap_or_else(|| format!("cap-web-{}", random_token()));
     anyhow::ensure!(
         id.starts_with("cap-web-"),
         "hosted share ids must start with `cap-web-`"
@@ -164,10 +165,4 @@ fn agent() -> ureq::Agent {
         .timeout_global(Some(std::time::Duration::from_secs(30)))
         .build()
         .new_agent()
-}
-
-fn random_token(bytes: usize) -> String {
-    let mut data = vec![0_u8; bytes];
-    getrandom::fill(&mut data).expect("OS random source unavailable");
-    URL_SAFE_NO_PAD.encode(data)
 }

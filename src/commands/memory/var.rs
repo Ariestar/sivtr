@@ -4,8 +4,8 @@ use std::io::{self, IsTerminal};
 use anyhow::{bail, Result};
 use sivtr_core::record::{WorkRecord, WorkRef};
 
+use crate::app::workset::{self, WorkSet};
 use crate::cli::{VarCommand, VarSubcommand};
-use crate::commands::memory::workset::{self, WorkSet};
 use crate::output;
 
 pub fn execute(command: &VarCommand) -> Result<()> {

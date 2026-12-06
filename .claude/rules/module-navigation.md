@@ -18,6 +18,8 @@ src/
 │   ├── mod.rs                 ← Top-level Clap definitions
 │   ├── remote.rs              ← Serve/Share/Peer/Remote/Workspace Clap types
 │   └── pty.rs / mcp.rs / publish.rs
+├── app/
+│   └── workset/               ← Shared WorkSet source resolution + store
 ├── commands/
 │   ├── terminal/              ← Write terminal memory
 │   │   ├── init.rs            ← Shell hook injection + show/uninstall
@@ -29,8 +31,7 @@ src/
 │   │   ├── diff.rs            ← Terminal-only dialogue compare (workset load)
 │   │   ├── search.rs / filter.rs / var.rs / nav.rs / zoom.rs
 │   │   ├── show.rs / work.rs / work_json.rs / records.rs
-│   │   ├── semantic.rs / eval.rs / time_filter.rs
-│   │   └── workset/           ← WorkSet source resolution + store
+│   │   └── semantic.rs / eval.rs / time_filter.rs
 │   ├── select.rs              ← Relative dialogue select (1 / A..B)
 │   ├── browse/                ← Product TUI (bare `sivtr` / hotkey / pick)
 │   │   ├── mod.rs / load.rs / picker.rs / selection.rs / content.rs / panes.rs
@@ -73,7 +74,7 @@ crates/sivtr-core/src/
 
 **Read vs write:**
 - Write terminal memory → `commands/terminal`
-- Read any source (terminal + agents) → `memory/workset` + `sivtr-core::query`
+- Read any source (terminal + agents) → `app/workset` + `sivtr-core::query`
 - Interactive pick → `commands/browse`
 - Clipboard export → `commands/memory/copy`
 - Terminal dialogue diff → `commands/memory/diff` (terminal-only)

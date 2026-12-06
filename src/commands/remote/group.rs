@@ -10,10 +10,10 @@ use crate::output;
 use crate::remote::ipc;
 use crate::remote::protocol::{InviteTicket, LocalRequest, LocalResponse, ShareInfo};
 
-use super::serve;
+use crate::remote::launch;
 
 pub fn execute(command: GroupCommand) -> Result<()> {
-    serve::ensure_running()?;
+    launch::ensure_running()?;
     match command.action {
         GroupAction::Create {
             name,

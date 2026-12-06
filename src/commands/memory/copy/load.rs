@@ -8,8 +8,8 @@ use sivtr_core::record::{WorkAt, WorkRecord, WorkRef};
 use sivtr_core::session;
 use sivtr_core::workspace::terminal_session_id_from_path;
 
+use crate::app::workset;
 use crate::commands::memory::filter::Filter;
-use crate::commands::memory::workset;
 use crate::commands::select::resolve_selector;
 use crate::output;
 

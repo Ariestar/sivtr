@@ -2,9 +2,9 @@ use anyhow::{bail, Context, Result};
 use sivtr_core::record::{WorkAt, WorkRecord, WorkRef};
 use std::path::PathBuf;
 
+use crate::app::workset::{self, WorkSet};
 use crate::cli::NavArgs;
 use crate::commands::memory::show;
-use crate::commands::memory::workset::{self, WorkSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
