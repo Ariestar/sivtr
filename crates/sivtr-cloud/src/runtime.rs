@@ -65,6 +65,23 @@ impl CloudRuntime {
         )
     }
 
+    pub fn create_device_selection_share(
+        &self,
+        recipient: &str,
+        anchors: &[sivtr_core::record::WorkRef],
+        id: Option<&str>,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<String> {
+        sivtr_core::share::create_device_selection_share(
+            &self.settings,
+            self.backend(),
+            recipient,
+            anchors,
+            id,
+            expires_at,
+        )
+    }
+
     pub fn attach_capability(
         &self,
         capability_id: &str,

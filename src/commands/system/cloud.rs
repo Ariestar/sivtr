@@ -10,6 +10,8 @@ use sivtr_cloud::{
 use sivtr_core::cloud::{self, CapabilityScope};
 use sivtr_core::share;
 
+use crate::app::share::{Delivery, SelectionInput};
+
 use crate::cli::{
     ShareAction, ShareAttachArgs, ShareCommand, ShareCreateArgs, ShareDeviceAction,
     ShareDeviceCommand, ShareDeviceListArgs, ShareDeviceRevokeArgs, ShareListArgs, SharePruneArgs,
@@ -538,24 +540,21 @@ fn share_create(args: &ShareCreateArgs) -> Result<()> {
         .as_deref()
         .map(share::parse_share_expiry)
         .transpose()?;
-    let anchors = resolve_share_anchors(&args.refs)?;
-    if !anchors.is_empty() {
-        if let Some(recipient) = recipient {
-            return device_selection_create(args, recipient, &anchors, expires_at);
-        }
-        let conn = sivtr_core::archive::open()?;
-        let share =
-            share::create_hosted_share_with_anchors(&conn, &anchors, expires_at, args.id.clone())?;
-        return print_hosted_share(args, &share);
+    let selection = if args.refs.is_empty() {
+        SelectionInput::Scope(CapabilityScope::parse(
+            args.scope.as_deref().context("provide --scope or --refs")?,
+        )?)
+    } else {
+        SelectionInput::Anchors(resolve_share_anchors(&args.refs)?)
+    };
+    let delivery = match recipient {
+        Some(recipient) => Delivery::Device(recipient.to_string()),
+        None => Delivery::Hosted,
+    };
+    match crate::app::share::create(selection, delivery, expires_at, args.id.clone())? {
+        crate::app::share::Created::Hosted(share) => print_hosted_share(args, &share),
+        crate::app::share::Created::Device(id) => print_device_share(args, &id, expires_at),
     }
-    let scope =
-        CapabilityScope::parse(args.scope.as_deref().context("provide --scope or --refs")?)?;
-    if let Some(recipient) = recipient {
-        return device_share_create(args, recipient, scope, expires_at);
-    }
-    let conn = sivtr_core::archive::open()?;
-    let share = share::create_hosted_share_with_scope(&conn, &scope, expires_at, args.id.clone())?;
-    print_hosted_share(args, &share)
 }
 
 fn resolve_share_anchors(refs: &[String]) -> Result<Vec<sivtr_core::record::WorkRef>> {
@@ -575,6 +574,23 @@ fn resolve_share_anchors(refs: &[String]) -> Result<Vec<sivtr_core::record::Work
     Ok(crate::app::workset::unique_anchors(anchors))
 }
 
+fn print_device_share(
+    args: &ShareCreateArgs,
+    id: &str,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<()> {
+    if args.json {
+        print_json(&serde_json::json!({
+            "capability_id": id,
+            "expires_at": expires_at.map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+        }))
+    } else {
+        println!("capability created: {id}");
+        println!("attach with: sivtr share attach {id}");
+        Ok(())
+    }
+}
+
 fn print_hosted_share(args: &ShareCreateArgs, share: &share::HostedShare) -> Result<()> {
     if args.json {
         print_json(&serde_json::json!({
@@ -589,65 +605,20 @@ fn print_hosted_share(args: &ShareCreateArgs, share: &share::HostedShare) -> Res
     }
 }
 
-fn device_share_create(
-    args: &ShareCreateArgs,
-    recipient: &str,
-    scope: CapabilityScope,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
-) -> Result<()> {
-    let runtime = CloudRuntime::with_overrides(None, None)?;
-    let id = runtime.create_device_share(recipient, scope, args.id.as_deref(), expires_at)?;
-    if args.json {
-        print_json(&serde_json::json!({
-            "capability_id": id,
-            "expires_at": expires_at.map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
-        }))?;
-    } else {
-        println!("capability created: {id}");
-        println!("attach with: sivtr share attach {id}");
-    }
-    Ok(())
-}
-
-fn device_selection_create(
-    args: &ShareCreateArgs,
-    recipient: &str,
-    anchors: &[sivtr_core::record::WorkRef],
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
-) -> Result<()> {
-    let runtime = CloudRuntime::with_overrides(None, None)?;
-    let id = share::create_device_selection_share(
-        &runtime.settings,
-        runtime.backend(),
-        recipient,
-        anchors,
-        args.id.as_deref(),
-        expires_at,
-    )?;
-    if args.json {
-        print_json(&serde_json::json!({
-            "capability_id": id,
-            "expires_at": expires_at.map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
-        }))?;
-    } else {
-        println!("capability created: {id}");
-        println!("attach with: sivtr share attach {id}");
-    }
-    Ok(())
-}
-
 /// Create a hosted read-only web link for one archived session using the
 /// configured TUI default lifetime.
 pub(crate) fn share_session_to_web(session_id: &str) -> Result<(String, String, String)> {
     ensure!(!session_id.is_empty(), "session id is required");
     let (expires_at, label) = share_expiry()?;
-    let conn = sivtr_core::archive::open()?;
-    let share = share::create_hosted_share_with_scope(
-        &conn,
-        &CapabilityScope::Session(session_id.to_string()),
+    let created = crate::app::share::create(
+        SelectionInput::Scope(CapabilityScope::Session(session_id.to_string())),
+        Delivery::Hosted,
         Some(expires_at),
         None,
     )?;
+    let crate::app::share::Created::Hosted(share) = created else {
+        anyhow::bail!("hosted share returned a device capability");
+    };
     Ok((share.id, share.url, label))
 }
 
@@ -657,8 +628,15 @@ pub(crate) fn share_selection_to_web(
 ) -> Result<(String, String, String)> {
     ensure!(!anchors.is_empty(), "share selection is empty");
     let (expires_at, label) = share_expiry()?;
-    let conn = sivtr_core::archive::open()?;
-    let share = share::create_hosted_share_with_anchors(&conn, anchors, Some(expires_at), None)?;
+    let created = crate::app::share::create(
+        SelectionInput::Anchors(anchors.to_vec()),
+        Delivery::Hosted,
+        Some(expires_at),
+        None,
+    )?;
+    let crate::app::share::Created::Hosted(share) = created else {
+        anyhow::bail!("hosted share returned a device capability");
+    };
     Ok((share.id, share.url, label))
 }
 
