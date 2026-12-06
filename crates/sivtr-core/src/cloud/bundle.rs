@@ -203,6 +203,58 @@ pub(crate) fn load_row_records(
     )
 }
 
+pub(crate) struct MaterializedSession {
+    pub entry: SessionEntry,
+    pub session_key: [u8; 32],
+    /// `(chunk hash, encrypted envelope)` pairs.
+    pub chunks: Vec<(String, Vec<u8>)>,
+}
+
+/// Normalize selected records into one encrypted session entry. Hosted
+/// bundles and device excerpts both consume this, so chunking, compression,
+/// hashing, and encryption have one implementation.
+pub(crate) fn materialize_records(
+    row: &store::SessionRow,
+    session_id: &str,
+    source_path: &str,
+    records: &[WorkRecord],
+    library_key: &[u8; 32],
+) -> Result<MaterializedSession> {
+    let canonical = canonical_jsonl_ordered(records)?;
+    let key = session_key(library_key, &row.provider, session_id);
+    let mut refs = Vec::new();
+    let mut chunks = Vec::new();
+    for piece in split_chunks(&canonical) {
+        let prepared = prepare_chunk(&key, session_id, piece)?;
+        refs.push(ChunkRef {
+            hash: prepared.hash.clone(),
+            bytes: prepared.bytes,
+        });
+        chunks.push((prepared.hash, prepared.envelope));
+    }
+    Ok(MaterializedSession {
+        entry: SessionEntry {
+            provider: row.provider.clone(),
+            session_id: session_id.to_string(),
+            source_path: source_path.to_string(),
+            cwd: row.cwd.clone(),
+            workspace_key: row.workspace_key.clone(),
+            title: row.title.clone(),
+            project: row.project.clone(),
+            starred: row.starred,
+            started_at: row.started_at.clone(),
+            ended_at: row.ended_at.clone(),
+            content_hash: session_hash(&canonical, b"[]"),
+            usage_events: Vec::new(),
+            record_count: records.len(),
+            preview: session_preview(records),
+            chunks: refs,
+        },
+        session_key: key,
+        chunks,
+    })
+}
+
 /// The single hosted bundle builder. It only consumes a normalized
 /// `ShareSelection`; scope loading and anchor filtering happen at the boundary.
 pub fn prepare_hosted_share(
@@ -218,33 +270,24 @@ pub fn prepare_hosted_share(
     let mut sessions = Vec::with_capacity(selection.sessions.len());
     for selected in &selection.sessions {
         let row = &selected.row;
-        let canonical = canonical_jsonl_ordered(&selected.records)?;
-        let key = session_key(&library_key, &row.provider, &row.session_id);
-        let mut refs = Vec::new();
-        for piece in split_chunks(&canonical) {
-            let prepared = prepare_chunk(&key, &row.session_id, piece)?;
-            refs.push(ChunkRef {
-                hash: prepared.hash.clone(),
-                bytes: prepared.bytes,
-            });
+        let materialized = materialize_records(
+            row,
+            &row.session_id,
+            &row.source_path,
+            &selected.records,
+            &library_key,
+        )?;
+        for (hash, envelope) in materialized.chunks {
             chunks.push(HostedChunk {
                 provider: row.provider.clone(),
                 session_id: row.session_id.clone(),
-                hash: prepared.hash,
-                envelope: prepared.envelope,
+                hash,
+                envelope,
             });
         }
-        let entry = session_entry(
-            row,
-            session_hash(&canonical, b"[]"),
-            Vec::new(),
-            session_preview(&selected.records),
-            selected.records.len(),
-            refs,
-        )?;
         sessions.push(ScopedSession {
-            entry,
-            session_key: key,
+            entry: materialized.entry,
+            session_key: materialized.session_key,
         });
     }
     let payload = CapabilityPayload { sessions };
