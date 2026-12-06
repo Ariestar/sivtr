@@ -97,6 +97,9 @@ pub(crate) fn ensure_share(
     let paths = workspace::ensure_workspace_for_dir(&path)?
         .with_context(|| format!("{} is not inside a git workspace", path.display()))?;
     let name = share_name.unwrap_or_else(|| default_share_name(&paths.root));
+    if let Some(selection) = selection {
+        validate_selection_root(&paths.root, selection)?;
+    }
     let share = match find_share_for_workspace(&paths.key) {
         Ok(existing) => {
             anyhow::ensure!(
@@ -136,6 +139,31 @@ pub(crate) fn ensure_share(
         },
     };
     Ok((share, paths.root))
+}
+
+fn validate_selection_root(root: &Path, selection: &str) -> Result<()> {
+    let anchors: Vec<sivtr_core::record::WorkRef> =
+        serde_json::from_str(selection).context("Invalid peer share selection")?;
+    let conn = sivtr_core::archive::open()?;
+    let selected = sivtr_core::cloud::ShareSelection::from_anchors(&conn, &anchors)?;
+    let root_text = root
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    for session in selected.sessions {
+        let Some(cwd) = session.row.cwd.as_deref() else {
+            continue;
+        };
+        let cwd_text = cwd.replace('\\', "/").to_ascii_lowercase();
+        anyhow::ensure!(
+            cwd_text == root_text || cwd_text.starts_with(&format!("{root_text}/")),
+            "selected session {}/{} is outside the share root {}; run the share from that workspace or choose refs from it",
+            session.row.provider,
+            session.row.session_id,
+            root.display()
+        );
+    }
+    Ok(())
 }
 
 /// Find the share for a workspace, if any. Shared with group join.
