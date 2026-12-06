@@ -11,9 +11,9 @@ use serde::Serialize;
 use super::{
     create_library_key, delete_remote_session, device_id, garbage_collect, load_library_key,
     load_settings, now_rfc3339, recipient_public_key, reclaim_cache, register_public_key,
-    save_settings, settings_path, sync_pull, sync_pull_session, sync_push_excluding, sync_status,
-    take_remote_session, verify_remote_session, CapabilityScope, CloudBackend, CloudSettings,
-    GcReport, SyncPullReport, SyncPushReport, SyncStatus,
+    save_settings, settings_path, sync_pull, sync_push_excluding, sync_status, take_remote_session,
+    verify_remote_session, CapabilityScope, CloudBackend, CloudSettings, GcReport, SyncPullReport,
+    SyncPushReport, SyncStatus,
 };
 use crate::share::service::{load_or_create_recipient_key, recipient_key_path};
 
@@ -303,24 +303,6 @@ pub fn take_remote_session_with_settings(
         &format!("{provider}/{session_id}"),
         Some("take-remote".to_string()),
     );
-    Ok(report)
-}
-
-/// Hydrate one catalog session even when it was never offloaded. Clears the
-/// offload tombstone only when the pull has no conflicts.
-pub fn pull_session_with_settings(
-    settings: &CloudSettings,
-    backend: &dyn CloudBackend,
-    provider: &str,
-    session_id: &str,
-) -> Result<SyncPullReport> {
-    let key = load_library_key(&settings.key_file)?;
-    let conn = crate::archive::open()?;
-    let report = sync_pull_session(&conn, backend, &key, provider, session_id)?;
-    super::audit::record_best_effort("sync.pull", &format!("{provider}/{session_id}"), None);
-    if report.conflicts.is_empty() {
-        crate::archive::store::clear_offloaded(&conn, provider, session_id)?;
-    }
     Ok(report)
 }
 
