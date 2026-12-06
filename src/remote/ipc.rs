@@ -107,6 +107,11 @@ fn exchange(
     trait ReadWrite: std::io::Read + std::io::Write {}
     impl<T: std::io::Read + std::io::Write> ReadWrite for T {}
 
+    #[cfg(windows)]
+    if info.transport == "pipe" {
+        return exchange_pipe(info, request, protocol_version, read_timeout);
+    }
+
     let mut stream: Box<dyn ReadWrite> = if info.transport == "pipe" {
         #[cfg(windows)]
         {
@@ -173,6 +178,58 @@ fn exchange(
         .context("Daemon closed the local control connection")?;
     let response: LocalResponse =
         serde_json::from_str(&line).context("Invalid response from sivtr daemon")?;
+    match response {
+        LocalResponse::Error { message } => Err(anyhow::anyhow!(message)),
+        response => Ok(response),
+    }
+}
+
+#[cfg(windows)]
+fn exchange_pipe(
+    info: &DaemonInfo,
+    request: LocalRequest,
+    protocol_version: u32,
+    read_timeout: Duration,
+) -> Result<LocalResponse> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::mpsc;
+
+    let name = info
+        .socket
+        .as_deref()
+        .context("daemon pipe name is missing")?;
+    let mut stream = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(name)
+        .with_context(|| "sivtr daemon is not responding; run `sivtr serve restart`")?;
+    let envelope = LocalEnvelope {
+        token: info.token.clone(),
+        protocol_version,
+        request,
+    };
+    serde_json::to_writer(&mut stream, &envelope)?;
+    stream.write_all(
+        b"
+",
+    )?;
+    stream.flush()?;
+
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let result = BufReader::new(stream)
+            .read_line(&mut line)
+            .context("Daemon closed the local control connection")
+            .and_then(|_| {
+                serde_json::from_str::<LocalResponse>(&line)
+                    .context("Invalid response from sivtr daemon")
+            });
+        let _ = sender.send(result);
+    });
+    let response = receiver
+        .recv_timeout(read_timeout)
+        .context("sivtr daemon request timed out; run `sivtr serve restart`")??;
     match response {
         LocalResponse::Error { message } => Err(anyhow::anyhow!(message)),
         response => Ok(response),
