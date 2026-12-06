@@ -199,7 +199,14 @@ impl CloudBackend for S3Backend {
         self.runtime.block_on(async {
             use futures_util::TryStreamExt;
             let location = if prefix.is_empty() {
-                None
+                if self.prefix.is_empty() {
+                    None
+                } else {
+                    // Keep an empty-prefix listing inside the configured
+                    // remote prefix; a bucket-rooted list would report
+                    // unrelated objects and require bucket-wide permissions.
+                    Some(ObjectPath::from(self.prefix.clone()))
+                }
             } else {
                 Some(self.path(prefix))
             };
