@@ -1576,3 +1576,28 @@ fn hosted_bundle_keeps_identical_chunks_across_providers() {
     assert_eq!(sessions.len(), 2);
     assert!(sessions.iter().all(|session| session.records.len() == 1));
 }
+
+#[test]
+fn rekey_reencrypts_catalog_and_chunks() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    seed_terminal_session(&conn, "rekeyed", "rekey payload");
+    let backend = MemoryBackend::new();
+    let old_key = [61_u8; 32];
+    let new_key = [62_u8; 32];
+    sync_push(&conn, &backend, &old_key, "device").expect("push");
+    let outcome = rekey(&backend, &old_key, &new_key).expect("rekey");
+    assert_eq!(outcome.report.sessions, 1);
+    assert_eq!(outcome.report.generation, 2);
+    assert!(read_catalog(&backend, &old_key).is_err());
+    let catalog = read_catalog(&backend, &new_key).expect("new catalog");
+    assert_eq!(catalog.sessions.len(), 1);
+
+    let restored = Connection::open_in_memory().expect("restored archive");
+    init_schema(&restored).expect("archive schema");
+    let report = sync_pull(&restored, &backend, &new_key).expect("pull under new key");
+    assert_eq!(report.sessions_added, 1);
+    assert!(store::session_row_by_key(&restored, "terminal", "rekeyed")
+        .expect("row")
+        .is_some());
+}

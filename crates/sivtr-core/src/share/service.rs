@@ -7,6 +7,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::Connection;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 use crate::cloud::{self, CapabilityScope, CloudBackend, CloudSettings, ShareSelection};
@@ -193,6 +194,55 @@ pub fn register_device_with_key(
     register_device(backend, device, &secret)
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RegisteredDevice {
+    pub device: String,
+    pub key_fingerprint: String,
+}
+
+/// List public keys registered for recipient devices on the cloud remote.
+pub fn list_devices(backend: &dyn CloudBackend) -> Result<Vec<RegisteredDevice>> {
+    let mut devices = Vec::new();
+    for object in backend.list("peers")? {
+        let Some(device) = object
+            .key
+            .strip_prefix("peers/")
+            .and_then(|key| key.strip_suffix(".pub"))
+        else {
+            continue;
+        };
+        if device.is_empty() {
+            continue;
+        }
+        let key = backend
+            .get(&object.key)?
+            .with_context(|| format!("device `{device}` has no readable public key"))?;
+        let digest = Sha256::digest(&key);
+        devices.push(RegisteredDevice {
+            device: device.to_string(),
+            key_fingerprint: crate::cloud::hex_digest(&digest)[..16].to_string(),
+        });
+    }
+    devices.sort_by(|left, right| left.device.cmp(&right.device));
+    Ok(devices)
+}
+
+/// Remove a device's registered public key. Existing capabilities naming the
+/// device stop working for new attaches; callers decide whether live shares
+/// must be revoked first.
+pub fn revoke_device(backend: &dyn CloudBackend, device: &str) -> Result<()> {
+    ensure!(
+        !device.is_empty() && device != "." && device != ".." && !device.contains(['/', '\\']),
+        "invalid device name"
+    );
+    let key = format!("peers/{device}.pub");
+    ensure!(
+        backend.get(&key)?.is_some(),
+        "device `{device}` is not registered"
+    );
+    backend.delete(&key)
+}
+
 pub fn attach_capability(
     conn: &Connection,
     backend: &dyn CloudBackend,
@@ -360,7 +410,23 @@ fn format_expiry(value: DateTime<Utc>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_share_expiry;
+    use super::{list_devices, parse_share_expiry, register_device_with_key, revoke_device};
+    use crate::cloud::LocalDirBackend;
+
+    #[test]
+    fn devices_can_be_listed_and_revoked() {
+        let directory = tempfile::tempdir().expect("create temporary backend");
+        let backend = LocalDirBackend::new(directory.path().to_path_buf());
+        let key_path = directory.path().join("recipient.key");
+        register_device_with_key(&backend, "alice", Some(&key_path)).expect("register device");
+        let devices = list_devices(&backend).expect("list devices");
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].device, "alice");
+        assert_eq!(devices[0].key_fingerprint.len(), 16);
+        revoke_device(&backend, "alice").expect("revoke device");
+        assert!(list_devices(&backend).expect("list devices").is_empty());
+        assert!(revoke_device(&backend, "alice").is_err());
+    }
 
     #[test]
     fn parses_rfc3339_and_preset_expiries() {
