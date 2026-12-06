@@ -96,3 +96,18 @@ The **Shares** page lists outgoing and incoming capabilities and lets you revoke
 | `sivtr sync now` | Push local sessions and refresh the cloud catalog |
 
 Exact syntax: [CLI Reference](/reference/cli/).
+
+## Multi-tenant web
+
+The local web app can serve several isolated homes from one deployment. Set
+`SIVTR_WEB_TENANTS` to a JSON object mapping opaque tokens to `SIVTR_HOME`
+paths:
+
+```bash
+SIVTR_WEB_TENANTS='{"token-a":"/srv/sivtr/alice","token-b":"/srv/sivtr/bob"}' bun run start
+```
+
+The middleware rejects requests without a known token, scopes every daemon
+request to that tenant's home, and starts a daemon with that `SIVTR_HOME`.
+Open `/?token=<token>` once to store the token in an HTTP-only cookie. With no
+`SIVTR_WEB_TENANTS`, the app keeps the single-user local behavior.
