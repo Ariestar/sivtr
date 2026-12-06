@@ -8,7 +8,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use super::{
-    create_library_key, device_id, garbage_collect, load_library_key, load_settings,
+    create_library_key, device_id, garbage_collect, load_library_key, load_settings, now_rfc3339,
     recipient_public_key, reclaim_cache, register_public_key, save_settings, settings_path,
     sync_pull, sync_push_excluding, sync_status, CapabilityScope, CloudBackend, CloudSettings,
     GcReport, SyncPullReport, SyncPushReport, SyncStatus,
@@ -27,6 +27,56 @@ pub struct SyncStatusView {
     pub remote: String,
     #[serde(flatten)]
     pub status: SyncStatus,
+    pub auto_sync: AutoSyncStatus,
+}
+
+/// Last automatic sync outcome written by the daemon capture loop.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AutoSyncStatus {
+    pub last_attempt: Option<String>,
+    pub last_success: Option<String>,
+    pub last_error: Option<String>,
+    pub next_retry: Option<String>,
+}
+
+const AUTO_SYNC_ATTEMPT: &str = "cloud_auto_last_attempt";
+const AUTO_SYNC_SUCCESS: &str = "cloud_auto_last_success";
+const AUTO_SYNC_ERROR: &str = "cloud_auto_last_error";
+const AUTO_SYNC_NEXT_RETRY: &str = "cloud_auto_next_retry";
+
+/// Record one automatic cloud pass. A success clears the error and retry time.
+pub fn record_auto_sync(
+    conn: &Connection,
+    error: Option<&str>,
+    next_retry: Option<&str>,
+) -> Result<()> {
+    let now = now_rfc3339();
+    crate::archive::store::meta_set(conn, AUTO_SYNC_ATTEMPT, &now)?;
+    match error {
+        Some(error) => {
+            crate::archive::store::meta_set(conn, AUTO_SYNC_ERROR, error)?;
+            crate::archive::store::meta_set(
+                conn,
+                AUTO_SYNC_NEXT_RETRY,
+                next_retry.unwrap_or_default(),
+            )?;
+        }
+        None => {
+            crate::archive::store::meta_set(conn, AUTO_SYNC_SUCCESS, &now)?;
+            crate::archive::store::meta_delete(conn, AUTO_SYNC_ERROR)?;
+            crate::archive::store::meta_delete(conn, AUTO_SYNC_NEXT_RETRY)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn auto_sync_status(conn: &Connection) -> Result<AutoSyncStatus> {
+    Ok(AutoSyncStatus {
+        last_attempt: crate::archive::store::meta_get(conn, AUTO_SYNC_ATTEMPT)?,
+        last_success: crate::archive::store::meta_get(conn, AUTO_SYNC_SUCCESS)?,
+        last_error: crate::archive::store::meta_get(conn, AUTO_SYNC_ERROR)?,
+        next_retry: crate::archive::store::meta_get(conn, AUTO_SYNC_NEXT_RETRY)?,
+    })
 }
 
 /// Resolve settings with optional CLI/web overrides. Returns `None` when this
@@ -142,6 +192,7 @@ pub fn sync_status_with_settings(
     Ok(SyncStatusView {
         remote: settings.remote.clone(),
         status: sync_status(&conn, backend, &key)?,
+        auto_sync: auto_sync_status(&conn)?,
     })
 }
 

@@ -191,6 +191,16 @@ fn sync_status(args: &SyncRemoteArgs) -> Result<()> {
             println!("changed: {changed}");
         }
     }
+    let auto = &value["auto_sync"];
+    if let Some(last) = auto["last_success"].as_str() {
+        println!("auto sync: last success {last}");
+    }
+    if let Some(error) = auto["last_error"].as_str() {
+        println!("auto sync: last error {error}");
+    }
+    if let Some(retry) = auto["next_retry"].as_str() {
+        println!("auto sync: next retry {retry}");
+    }
     Ok(())
 }
 
