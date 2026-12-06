@@ -18,6 +18,10 @@ pub enum SyncAction {
     Status(SyncRemoteArgs),
     /// Verify the remote backend and show capacity
     Doctor(SyncRemoteArgs),
+    /// Export or import the library key
+    Key(SyncKeyCommand),
+    /// Re-encrypt the whole cloud library under a new library key
+    Rekey(SyncRekeyArgs),
     /// Remove unreferenced encrypted objects from the remote
     Gc(SyncGcArgs),
     /// Manage S3 credentials in the OS keychain
@@ -74,6 +78,60 @@ pub struct SyncCredentialsDeleteArgs {
 }
 
 #[derive(Parser, Debug)]
+pub struct SyncKeyCommand {
+    #[command(subcommand)]
+    pub action: SyncKeyAction,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SyncKeyAction {
+    /// Copy the library key to a separate backup path
+    Export(SyncKeyExportArgs),
+    /// Install a backed-up library key
+    Import(SyncKeyImportArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct SyncKeyExportArgs {
+    /// Destination for the 32-byte key file
+    pub path: PathBuf,
+
+    /// Source key path; defaults to cloud.toml's key_file
+    #[arg(long)]
+    pub key_file: Option<PathBuf>,
+
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SyncKeyImportArgs {
+    /// Backed-up 32-byte key file
+    pub path: PathBuf,
+
+    /// Destination key path; defaults to cloud.toml's key_file
+    #[arg(long)]
+    pub key_file: Option<PathBuf>,
+
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SyncRekeyArgs {
+    /// Library key path; defaults to cloud.toml's key_file
+    #[arg(long)]
+    pub key_file: Option<PathBuf>,
+
+    /// Confirm the re-encryption of the entire remote library
+    #[arg(long)]
+    pub yes: bool,
+
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Parser, Debug)]
 pub struct ShareCommand {
     #[command(subcommand)]
     pub action: ShareAction,
@@ -91,6 +149,49 @@ pub enum ShareAction {
     Revoke(ShareRevokeArgs),
     /// List local hosted links and device capabilities
     List(ShareListArgs),
+    /// Manage registered recipient devices
+    Device(ShareDeviceCommand),
+}
+
+#[derive(Parser, Debug)]
+pub struct ShareDeviceCommand {
+    #[command(subcommand)]
+    pub action: ShareDeviceAction,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ShareDeviceAction {
+    /// List devices registered on the remote
+    List(ShareDeviceListArgs),
+    /// Remove a device's registered public key
+    Revoke(ShareDeviceRevokeArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ShareDeviceListArgs {
+    /// Remote URL override
+    #[arg(long)]
+    pub remote: Option<String>,
+
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ShareDeviceRevokeArgs {
+    /// Device name registered on the remote
+    pub device: String,
+
+    /// Remote URL override
+    #[arg(long)]
+    pub remote: Option<String>,
+
+    /// Revoke even when live capabilities target the device
+    #[arg(long)]
+    pub force: bool,
+
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]

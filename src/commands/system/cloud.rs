@@ -11,10 +11,12 @@ use sivtr_core::cloud::{self, CapabilityScope};
 use sivtr_core::share;
 
 use crate::cli::{
-    ShareAction, ShareAttachArgs, ShareCommand, ShareCreateArgs, ShareListArgs, ShareRegisterArgs,
-    ShareRevokeArgs, SyncAction, SyncCommand, SyncCredentialsAction, SyncCredentialsCommand,
-    SyncCredentialsDeleteArgs, SyncCredentialsSetArgs, SyncCredentialsStatusArgs, SyncGcArgs,
-    SyncInitArgs, SyncRemoteArgs,
+    ShareAction, ShareAttachArgs, ShareCommand, ShareCreateArgs, ShareDeviceAction,
+    ShareDeviceCommand, ShareDeviceListArgs, ShareDeviceRevokeArgs, ShareListArgs,
+    ShareRegisterArgs, ShareRevokeArgs, SyncAction, SyncCommand, SyncCredentialsAction,
+    SyncCredentialsCommand, SyncCredentialsDeleteArgs, SyncCredentialsSetArgs,
+    SyncCredentialsStatusArgs, SyncGcArgs, SyncInitArgs, SyncKeyAction, SyncKeyCommand,
+    SyncKeyExportArgs, SyncKeyImportArgs, SyncRekeyArgs, SyncRemoteArgs,
 };
 
 pub fn execute_sync(command: &SyncCommand) -> Result<()> {
@@ -23,6 +25,8 @@ pub fn execute_sync(command: &SyncCommand) -> Result<()> {
         SyncAction::Now(args) => sync_now(args),
         SyncAction::Status(args) => sync_status(args),
         SyncAction::Doctor(args) => sync_doctor(args),
+        SyncAction::Key(command) => sync_key(command),
+        SyncAction::Rekey(args) => sync_rekey(args),
         SyncAction::Gc(args) => sync_gc(args),
         SyncAction::Credentials(command) => sync_credentials(command),
     }
@@ -87,6 +91,116 @@ fn credentials_delete(args: &SyncCredentialsDeleteArgs) -> Result<()> {
     Ok(())
 }
 
+fn sync_key(command: &SyncKeyCommand) -> Result<()> {
+    match &command.action {
+        SyncKeyAction::Export(args) => key_export(args),
+        SyncKeyAction::Import(args) => key_import(args),
+    }
+}
+
+fn key_path(override_path: Option<&PathBuf>) -> Result<PathBuf> {
+    if let Some(path) = override_path {
+        return Ok(path.clone());
+    }
+    cloud::load_settings()?
+        .map(|settings| settings.key_file)
+        .context("cloud sync is not initialized; pass --key-file")
+}
+
+fn key_export(args: &SyncKeyExportArgs) -> Result<()> {
+    let source = key_path(args.key_file.as_ref())?;
+    cloud::export_library_key(&source, &args.path)?;
+    if args.json {
+        print_json(&serde_json::json!({
+            "source": source,
+            "path": args.path,
+        }))
+    } else {
+        println!("library key exported: {}", args.path.display());
+        println!("store this file offline; it decrypts the entire cloud library");
+        Ok(())
+    }
+}
+
+fn sync_rekey(args: &SyncRekeyArgs) -> Result<()> {
+    ensure!(
+        args.yes,
+        "rekey re-encrypts the entire remote library; pass --yes to confirm"
+    );
+    let mut settings = cloud::load_settings()?.context("cloud sync is not initialized")?;
+    if let Some(path) = &args.key_file {
+        settings.key_file = path.clone();
+    }
+    let backend = backend_for_settings(&settings)?;
+    let old_key = cloud::load_library_key(&settings.key_file)?;
+    let next_path = settings.key_file.with_extension("key.next");
+    let backup_path = settings.key_file.with_extension("key.bak");
+    ensure!(
+        !next_path.exists(),
+        "temporary key already exists: {}",
+        next_path.display()
+    );
+    ensure!(
+        !backup_path.exists(),
+        "key backup already exists: {}",
+        backup_path.display()
+    );
+    let new_key = cloud::create_library_key(&next_path)?;
+    let outcome = match cloud::rekey(backend.as_ref(), &old_key, &new_key) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let _ = std::fs::remove_file(&next_path);
+            return Err(error);
+        }
+    };
+    let installed = std::fs::rename(&settings.key_file, &backup_path)
+        .with_context(|| format!("failed to back up {}", settings.key_file.display()))
+        .and_then(|()| {
+            std::fs::rename(&next_path, &settings.key_file)
+                .with_context(|| format!("failed to install {}", settings.key_file.display()))
+        });
+    if let Err(error) = installed {
+        let _ = std::fs::rename(&backup_path, &settings.key_file);
+        let _ = std::fs::remove_file(&next_path);
+        cloud::restore_catalog(backend.as_ref(), outcome.previous_catalog.as_deref())?;
+        return Err(error.context("rekey was rolled back; the old key still decrypts the catalog"));
+    }
+    let report = outcome.report;
+    if args.json {
+        print_json(&serde_json::json!({
+            "key_file": settings.key_file,
+            "backup": backup_path,
+            "generation": report.generation,
+            "sessions": report.sessions,
+            "chunks_uploaded": report.chunks_uploaded,
+            "bytes_uploaded": report.bytes_uploaded,
+        }))
+    } else {
+        println!(
+            "rekeyed {} sessions to generation {} ({} chunks, {} bytes)",
+            report.sessions, report.generation, report.chunks_uploaded, report.bytes_uploaded
+        );
+        println!("new key: {}", settings.key_file.display());
+        println!("old key backup: {}", backup_path.display());
+        println!("run `sivtr sync gc` after verifying the new key works");
+        Ok(())
+    }
+}
+
+fn key_import(args: &SyncKeyImportArgs) -> Result<()> {
+    let destination = key_path(args.key_file.as_ref())?;
+    cloud::import_library_key(&args.path, &destination)?;
+    if args.json {
+        print_json(&serde_json::json!({
+            "path": args.path,
+            "key_file": destination,
+        }))
+    } else {
+        println!("library key installed: {}", destination.display());
+        Ok(())
+    }
+}
+
 pub fn execute_share(command: &ShareCommand) -> Result<()> {
     match &command.action {
         ShareAction::Register(args) => share_register(args),
@@ -94,6 +208,7 @@ pub fn execute_share(command: &ShareCommand) -> Result<()> {
         ShareAction::Attach(args) => share_attach(args),
         ShareAction::Revoke(args) => share_revoke(args),
         ShareAction::List(args) => share_list(args),
+        ShareAction::Device(command) => share_device(command),
     }
 }
 
@@ -301,6 +416,59 @@ fn share_register(args: &ShareRegisterArgs) -> Result<()> {
         print_json(&serde_json::json!({ "device": args.device }))
     } else {
         println!("registered device: {}", args.device);
+        Ok(())
+    }
+}
+
+fn share_device(command: &ShareDeviceCommand) -> Result<()> {
+    match &command.action {
+        ShareDeviceAction::List(args) => device_list(args),
+        ShareDeviceAction::Revoke(args) => device_revoke(args),
+    }
+}
+
+fn device_list(args: &ShareDeviceListArgs) -> Result<()> {
+    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
+    let settings = cloud::settings_for_share(remote.as_deref())?;
+    let backend = backend_for_settings(&settings)?;
+    let devices = share::list_devices(backend.as_ref())?;
+    if args.json {
+        print_json(&serde_json::json!({ "devices": devices }))
+    } else if devices.is_empty() {
+        println!("no registered devices");
+        Ok(())
+    } else {
+        for device in devices {
+            println!("{}\t{}", device.device, device.key_fingerprint);
+        }
+        Ok(())
+    }
+}
+
+fn device_revoke(args: &ShareDeviceRevokeArgs) -> Result<()> {
+    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
+    let settings = cloud::settings_for_share(remote.as_deref())?;
+    let backend = backend_for_settings(&settings)?;
+    if !args.force {
+        let live: Vec<String> = share::list_shares()?
+            .into_iter()
+            .filter(|record| record.recipient.as_deref() == Some(args.device.as_str()))
+            .filter(|record| record.status() == "active")
+            .map(|record| record.id)
+            .collect();
+        if !live.is_empty() {
+            anyhow::bail!(
+                "device `{}` has live capabilities: {}; revoke them first or pass --force",
+                args.device,
+                live.join(", ")
+            );
+        }
+    }
+    share::revoke_device(backend.as_ref(), &args.device)?;
+    if args.json {
+        print_json(&serde_json::json!({ "device": args.device, "revoked": true }))
+    } else {
+        println!("disabled device key: {}", args.device);
         Ok(())
     }
 }
