@@ -5211,6 +5211,7 @@ version = "0.13.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "chrono",
  "futures-util",
  "keyring",
  "object_store",
