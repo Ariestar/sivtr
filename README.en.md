@@ -233,7 +233,7 @@ sivtr import sessions --provider chatgpt conversations.json
 **Remote & collaboration**
 
 ```bash
-sivtr remote invite --expires 10m        # share the current workspace + mint a single-use invite
+sivtr share peer invite --expires 10m        # share the current workspace + mint a single-use invite
 sivtr remote add desk <invite-key>       # mount a teammate's share as local remote `desk`
 sivtr group create <name>                  # create a group and contribute the current workspace
 sivtr group invite <name> --expires 1d --max-uses 10   # mint a multi-device join link
@@ -258,14 +258,14 @@ alice/sivtr:hermes/...  # device/workspace coordinate
 On the device that owns the workspace:
 
 ```bash
-sivtr remote invite           # create/reuse the current workspace peer share; stdout = bare invite key
+sivtr share peer invite           # create/reuse the current workspace peer share; stdout = bare invite key
 sivtr ws list                 # see local workspace origin labels
 ```
 
 On the other device:
 
 ```bash
-sivtr remote add desk <invite>   # bare key from `sivtr remote invite` stdout
+sivtr remote add desk <invite>   # bare key from `sivtr share peer invite` stdout
 sivtr s desk:terminal --status failure --latest 5 --refs
 sivtr show desk:terminal/session_42/3
 sivtr zoom desk:terminal/session_42/3 -C 2

@@ -23,7 +23,7 @@ Alice 的 Agent 在这个 bug 上试过什么？
 在拥有 workspace 的设备上：
 
 ```bash
-sivtr remote invite           # 为当前 workspace 建/复用 peer share；stdout = bare invite key
+sivtr share peer invite           # 为当前 workspace 建/复用 peer share；stdout = bare invite key
 ```
 
 在另一台设备的目标 workspace 里：
@@ -49,8 +49,8 @@ sivtr filter @remote_hits -m "cargo test" --save remote_tests --refs
 所有者：
 
 ```bash
-sivtr remote grants
-sivtr remote revoke <peer>
+sivtr share peer grants
+sivtr share peer revoke <peer>
 ```
 
 对端：
@@ -62,4 +62,4 @@ sivtr remote remove desk
 
 ## 视频演示大纲
 
-两台机器：所有者跑 `sivtr remote invite`，消费者把 invite 兑换为 remote `desk`，搜索 `desk:terminal` 找到失败，zoom 命中，再从队友的证据继续修。
+两台机器：所有者跑 `sivtr share peer invite`，消费者把 invite 兑换为 remote `desk`，搜索 `desk:terminal` 找到失败，zoom 命中，再从队友的证据继续修。

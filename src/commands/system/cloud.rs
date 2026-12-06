@@ -12,11 +12,12 @@ use sivtr_core::share;
 
 use crate::cli::{
     ShareAction, ShareAttachArgs, ShareCommand, ShareCreateArgs, ShareDeviceAction,
-    ShareDeviceCommand, ShareDeviceListArgs, ShareDeviceRevokeArgs, ShareListArgs, SharePruneArgs,
-    ShareRegisterArgs, ShareRevokeArgs, SyncAction, SyncCommand, SyncCredentialsAction,
-    SyncCredentialsCommand, SyncCredentialsDeleteArgs, SyncCredentialsSetArgs,
-    SyncCredentialsStatusArgs, SyncGcArgs, SyncInitArgs, SyncKeyAction, SyncKeyCommand,
-    SyncKeyExportArgs, SyncKeyImportArgs, SyncRekeyArgs, SyncRemoteArgs, SyncRetentionArgs,
+    ShareDeviceCommand, ShareDeviceListArgs, ShareDeviceRevokeArgs, ShareListArgs, SharePeerAction,
+    SharePeerCommand, SharePruneArgs, ShareRegisterArgs, ShareRevokeArgs, SyncAction, SyncCommand,
+    SyncCredentialsAction, SyncCredentialsCommand, SyncCredentialsDeleteArgs,
+    SyncCredentialsSetArgs, SyncCredentialsStatusArgs, SyncGcArgs, SyncInitArgs, SyncKeyAction,
+    SyncKeyCommand, SyncKeyExportArgs, SyncKeyImportArgs, SyncRekeyArgs, SyncRemoteArgs,
+    SyncRetentionArgs,
 };
 
 pub fn execute_sync(command: &SyncCommand) -> Result<()> {
@@ -234,6 +235,7 @@ pub fn execute_share(command: &ShareCommand) -> Result<()> {
         ShareAction::Revoke(args) => share_revoke(args),
         ShareAction::List(args) => share_list(args),
         ShareAction::Device(command) => share_device(command),
+        ShareAction::Peer(command) => share_peer(command),
         ShareAction::PruneExpired(args) => share_prune_expired(args),
     }
 }
@@ -465,6 +467,18 @@ fn share_register(args: &ShareRegisterArgs) -> Result<()> {
     } else {
         println!("registered device: {}", args.device);
         Ok(())
+    }
+}
+
+fn share_peer(command: &SharePeerCommand) -> Result<()> {
+    match &command.action {
+        SharePeerAction::Invite(args) => crate::commands::remote::share::invite_peer(
+            &args.expires,
+            args.share_name.clone(),
+            &args.refs,
+        ),
+        SharePeerAction::Grants => crate::commands::remote::share::grants_peer(),
+        SharePeerAction::Revoke { peer } => crate::commands::remote::share::revoke_peer(peer),
     }
 }
 

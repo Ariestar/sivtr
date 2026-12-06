@@ -117,4 +117,4 @@ sivtr peer list
 sivtr ws list
 ```
 
-Remote access is opt-in. Nothing is shared until `sivtr remote invite`, `sivtr share create`, or `sivtr group` runs. Mounts are workspace-local aliases registered with `sivtr remote add`. Feature guide: [Remote Access](/usage/remote-access/).
+Remote access is opt-in. Nothing is shared until `sivtr share peer invite`, `sivtr share create`, or `sivtr group` runs. Mounts are workspace-local aliases registered with `sivtr remote add`. Feature guide: [Remote Access](/usage/remote-access/).

@@ -132,7 +132,7 @@ terminal context + provider sessions -> WorkspaceSession list -> search/pick/sho
 ## Remote memory 流程
 
 ```text
-owner:  sivtr remote invite -> daemon Share + InviteTicket
+owner:  sivtr share peer invite -> daemon Share + InviteTicket
 peer:   sivtr remote add alias invite -> 当前 workspace 的 Mount
 query:  desk:terminal/... -> resolve origin -> daemon IPC -> iroh -> authorize(share_id)
         -> load_workspace_source(root, body) -> SourceResponse -> WorkSet/show
