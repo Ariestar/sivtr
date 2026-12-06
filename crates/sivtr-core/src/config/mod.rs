@@ -241,6 +241,63 @@ pub fn to_toml_string(config: &SivtrConfig) -> Result<String> {
     toml::to_string_pretty(config).context("Failed to serialize config to TOML")
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfigText {
+    pub text: String,
+    pub exists: bool,
+}
+
+/// Read the config file as text for `config show` and the web editor.
+pub fn read_text() -> Result<ConfigText> {
+    let path = SivtrConfig::config_path()?;
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(ConfigText { text, exists: true }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ConfigText {
+            text: String::new(),
+            exists: false,
+        }),
+        Err(error) => Err(error).with_context(|| format!("Failed to read {}", path.display())),
+    }
+}
+
+/// Create the config file only when it does not exist. Returns `false` when a
+/// file is already present.
+pub fn create_text(text: &str) -> Result<bool> {
+    use std::io::Write;
+
+    let path = SivtrConfig::config_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut file) => {
+            file.write_all(text.as_bytes())
+                .with_context(|| format!("Failed to write {}", path.display()))?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("Failed to create {}", path.display())),
+    }
+}
+
+/// Replace the config file with `text` using a temporary file.
+pub fn write_text(text: &str) -> Result<()> {
+    let path = SivtrConfig::config_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create {}", parent.display()))?;
+    }
+    let temporary = path.with_extension("toml.web.tmp");
+    std::fs::write(&temporary, text)
+        .with_context(|| format!("Failed to write {}", temporary.display()))?;
+    std::fs::rename(&temporary, &path)
+        .with_context(|| format!("Failed to replace {}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

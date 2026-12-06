@@ -9,15 +9,12 @@ pub fn execute(args: &ImportSessionsArgs) -> Result<()> {
         ImportProvider::ClaudeAi => "claude-ai",
         ImportProvider::ChatGpt => "chatgpt",
     };
-    let value =
-        crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebImportSessions {
-            provider: provider.to_string(),
-            path: args.path.display().to_string(),
-        })?;
+    let report =
+        sivtr_core::archive::ops::import_sessions(provider, &args.path.display().to_string())?;
     println!(
         "imported {} {} sessions from {}",
-        value["imported"].as_u64().unwrap_or(0),
-        value["provider"].as_str().unwrap_or(provider),
+        report.imported,
+        report.provider,
         args.path.display()
     );
     Ok(())

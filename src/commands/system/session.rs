@@ -1,6 +1,7 @@
 //! Archived session labels and listings.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use sivtr_core::archive::{ops, store};
 
 use crate::cli::{SessionAction, SessionCommand};
 use crate::output;
@@ -18,11 +19,7 @@ pub fn execute(command: &SessionCommand) -> Result<()> {
 
 fn set_starred(source: &str, starred: bool) -> Result<()> {
     let (provider, session_id) = super::parse_provider_session_address(source)?;
-    crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebSessionStar {
-        provider: provider.to_string(),
-        session_id: session_id.to_string(),
-        starred,
-    })?;
+    ops::session_star(provider, session_id, starred)?;
     output::success(format!(
         "{} {}",
         if starred { "starred" } else { "unstarred" },
@@ -33,26 +30,19 @@ fn set_starred(source: &str, starred: bool) -> Result<()> {
 
 fn offload(source: &str, json: bool) -> Result<()> {
     let (provider, session_id) = super::parse_provider_session_address(source)?;
-    let value =
-        crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebSessionOffload {
-            provider: provider.to_string(),
-            session_id: session_id.to_string(),
-        })?;
+    let settings = sivtr_core::cloud::settings_with_overrides(None, None)?;
+    let backend = sivtr_cloud::backend_for_settings(&settings)?;
+    let offloaded = ops::session_offload(&settings, backend.as_ref(), provider, session_id)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        println!("{}", serde_json::to_string_pretty(&offloaded)?);
         return Ok(());
     }
-    let offloaded = &value["offloaded"];
-    output::success(format!(
-        "offloaded {}/{} from the local archive",
-        offloaded["provider"].as_str().unwrap_or(provider),
-        offloaded["session_id"].as_str().unwrap_or(session_id)
-    ));
+    output::success(format!("offloaded {source} from the local archive"));
     output::detail(
         "released",
         format!(
             "{} bytes of archive rows (native source untouched)",
-            offloaded["size_bytes"].as_u64().unwrap_or(0)
+            offloaded.size_bytes
         ),
     );
     output::detail(
@@ -64,13 +54,11 @@ fn offload(source: &str, json: bool) -> Result<()> {
 
 fn restore(source: &str, json: bool) -> Result<()> {
     let (provider, session_id) = super::parse_provider_session_address(source)?;
-    let value =
-        crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebSessionRestore {
-            provider: provider.to_string(),
-            session_id: session_id.to_string(),
-        })?;
+    let settings = sivtr_core::cloud::settings_with_overrides(None, None)?;
+    let backend = sivtr_cloud::backend_for_settings(&settings)?;
+    let report = ops::session_restore(&settings, backend.as_ref(), provider, session_id)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
     output::success(format!("restored {source} from the cloud catalog"));
@@ -78,19 +66,22 @@ fn restore(source: &str, json: bool) -> Result<()> {
 }
 
 fn offloaded(json: bool) -> Result<()> {
-    let value = crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebStorage)?;
-    let sessions = value["offloaded_sessions"].as_array();
+    let conn = sivtr_core::archive::open()?;
+    let sessions = store::list_offloaded(&conn).context("list offloaded sessions")?;
     if json {
         println!("{}", serde_json::to_string_pretty(&sessions)?);
         return Ok(());
     }
-    for session in sessions.into_iter().flatten() {
+    // Render through the serialized report: session ids are archive
+    // addresses, not credentials.
+    let sessions = serde_json::to_value(&sessions)?;
+    for session in sessions.as_array().into_iter().flatten() {
         println!(
             "{} {} {} ({} bytes, offloaded {})",
             session["provider"].as_str().unwrap_or(""),
             session["session_id"].as_str().unwrap_or(""),
             session["title"].as_str().unwrap_or(""),
-            session["size_bytes"].as_u64().unwrap_or(0),
+            session["size_bytes"].as_i64().unwrap_or(0),
             session["offloaded_at"].as_str().unwrap_or("")
         );
     }
@@ -98,13 +89,15 @@ fn offloaded(json: bool) -> Result<()> {
 }
 
 fn list(starred: bool, json: bool) -> Result<()> {
-    let value =
-        crate::remote::ipc::web(crate::remote::protocol::LocalRequest::WebSessionList { starred })?;
+    let sessions = ops::session_list(starred)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        println!("{}", serde_json::to_string_pretty(&sessions)?);
         return Ok(());
     }
-    for session in value.as_array().into_iter().flatten() {
+    // Render through the serialized report: session ids are archive
+    // addresses, not credentials.
+    let sessions = serde_json::to_value(&sessions)?;
+    for session in sessions.as_array().into_iter().flatten() {
         println!(
             "{} {} {}{}",
             session["provider"].as_str().unwrap_or(""),

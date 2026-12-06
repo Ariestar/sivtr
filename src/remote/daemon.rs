@@ -386,47 +386,64 @@ async fn process_local(
             starred,
         } => LocalResponse::WebJson(
             blocking(move || {
-                crate::remote::system_ops::session_star(&provider, &session_id, starred)
+                Ok(serde_json::to_value(
+                    sivtr_core::archive::ops::session_star(&provider, &session_id, starred)?,
+                )?)
             })
             .await?,
         ),
         LocalRequest::WebSessionList { starred } => LocalResponse::WebJson(
-            blocking(move || crate::remote::system_ops::session_list(starred)).await?,
+            blocking(move || {
+                Ok(serde_json::to_value(
+                    sivtr_core::archive::ops::session_list(starred)?,
+                )?)
+            })
+            .await?,
         ),
         LocalRequest::WebSessionOffload {
             provider,
             session_id,
         } => LocalResponse::WebJson(
-            blocking(move || crate::remote::system_ops::session_offload(&provider, &session_id))
-                .await?,
+            blocking(move || web_admin::session_offload(&provider, &session_id)).await?,
         ),
         LocalRequest::WebSessionRestore {
             provider,
             session_id,
         } => LocalResponse::WebJson(
-            blocking(move || crate::remote::system_ops::session_restore(&provider, &session_id))
-                .await?,
+            blocking(move || web_admin::session_restore(&provider, &session_id)).await?,
         ),
 
-        LocalRequest::WebQualitySecrets => {
-            LocalResponse::WebJson(blocking(crate::remote::system_ops::quality_secrets).await?)
-        }
+        LocalRequest::WebQualitySecrets => LocalResponse::WebJson(
+            blocking(move || {
+                Ok(serde_json::to_value(
+                    sivtr_core::archive::ops::quality_secrets()?,
+                )?)
+            })
+            .await?,
+        ),
         LocalRequest::WebExportSessions {
             provider,
             session_id,
             starred,
         } => LocalResponse::WebJson(
             blocking(move || {
-                crate::remote::system_ops::export_sessions(
-                    provider.as_deref(),
-                    session_id.as_deref(),
-                    starred,
-                )
+                Ok(serde_json::to_value(
+                    sivtr_core::archive::ops::export_sessions(
+                        provider.as_deref(),
+                        session_id.as_deref(),
+                        starred,
+                    )?,
+                )?)
             })
             .await?,
         ),
         LocalRequest::WebImportSessions { provider, path } => LocalResponse::WebJson(
-            blocking(move || crate::remote::system_ops::import_sessions(&provider, &path)).await?,
+            blocking(move || {
+                Ok(serde_json::to_value(
+                    sivtr_core::archive::ops::import_sessions(&provider, &path)?,
+                )?)
+            })
+            .await?,
         ),
         LocalRequest::WebSyncInit {
             remote,
