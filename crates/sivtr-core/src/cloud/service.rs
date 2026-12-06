@@ -10,10 +10,10 @@ use serde::Serialize;
 
 use super::{
     create_library_key, delete_remote_session, device_id, garbage_collect, load_library_key,
-    load_settings, now_rfc3339, recipient_public_key, reclaim_cache, register_public_key,
-    save_settings, settings_path, sync_pull, sync_push_excluding, sync_status, take_remote_session,
-    verify_remote_session, CapabilityScope, CloudBackend, CloudSettings, GcReport, SyncPullReport,
-    SyncPushReport, SyncStatus,
+    load_settings, now_rfc3339, read_catalog, recipient_public_key, reclaim_cache,
+    register_public_key, save_settings, settings_path, sync_pull, sync_push_excluding, sync_status,
+    take_remote_session, verify_remote_session, CapabilityScope, CloudBackend, CloudSettings,
+    GcReport, SyncPullReport, SyncPushReport, SyncStatus, CATALOG_KEY,
 };
 use crate::share::service::{load_or_create_recipient_key, recipient_key_path};
 
@@ -140,6 +140,12 @@ pub fn init(settings: &CloudSettings, backend: &dyn CloudBackend, device_id: &st
         settings_path().display()
     );
     create_library_key(&settings.key_file)?;
+    let library_key = load_library_key(&settings.key_file)?;
+    if backend.get(CATALOG_KEY)?.is_some() {
+        read_catalog(backend, &library_key).context(
+            "remote catalog uses a different library key; run `sivtr sync key import` with that library's key first",
+        )?;
+    }
     let recipient_path = recipient_key_path(None);
     let recipient_secret = load_or_create_recipient_key(&recipient_path)?;
     register_public_key(backend, device_id, &recipient_public_key(&recipient_secret))?;
