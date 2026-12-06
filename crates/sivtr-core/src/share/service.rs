@@ -100,6 +100,40 @@ pub fn create_hosted_share_with_anchors(
     create_hosted_share(&selection, expires_at, id)
 }
 
+fn persist_device_share(
+    backend: &dyn CloudBackend,
+    id: &str,
+    scope: &str,
+    recipient: &str,
+    expires_at: Option<DateTime<Utc>>,
+    audit_detail: String,
+) -> Result<()> {
+    let record = ShareRecord {
+        id: id.to_string(),
+        kind: ShareKind::Device,
+        scope: Some(scope.to_string()),
+        recipient: Some(recipient.to_string()),
+        url: None,
+        service: None,
+        revoke_token: None,
+        size_bytes: None,
+        created_at: Utc::now().to_rfc3339(),
+        expires_at: expires_at.map(format_expiry),
+    };
+    if let Err(error) = ShareStore::open().upsert(record) {
+        return match cloud::revoke_capability(backend, id) {
+            Ok(()) => Err(error.context(
+                "capability was revoked because the local share registry could not record it",
+            )),
+            Err(cleanup_error) => Err(error.context(format!(
+                "capability is live; the local registry write failed and the remote revoke also failed: {cleanup_error:#}"
+            ))),
+        };
+    }
+    cloud::audit::record_best_effort("share.create", id, Some(audit_detail));
+    Ok(())
+}
+
 pub fn create_device_share(
     backend: &dyn CloudBackend,
     library_key: &[u8; 32],
@@ -122,29 +156,14 @@ pub fn create_device_share(
         &id,
         expires_at,
     )?;
-    let record = ShareRecord {
-        id: id.clone(),
-        kind: ShareKind::Device,
-        scope: Some(scope.label()),
-        recipient: Some(recipient.to_string()),
-        url: None,
-        service: None,
-        revoke_token: None,
-        size_bytes: None,
-        created_at: Utc::now().to_rfc3339(),
-        expires_at: expires_at.map(format_expiry),
-    };
-    if let Err(error) = ShareStore::open().upsert(record) {
-        return match cloud::revoke_capability(backend, &id) {
-            Ok(()) => Err(error.context(
-                "capability was revoked because the local share registry could not record it",
-            )),
-            Err(cleanup_error) => Err(error.context(format!(
-                "capability is live; the local registry write failed and the remote revoke also failed: {cleanup_error:#}"
-            ))),
-        };
-    }
-    cloud::audit::record_best_effort("share.create", &id, Some(format!("device {recipient}")));
+    persist_device_share(
+        backend,
+        &id,
+        &scope.label(),
+        recipient,
+        expires_at,
+        format!("device {recipient}"),
+    )?;
     Ok(id)
 }
 
@@ -235,33 +254,14 @@ pub fn create_device_selection_share(
         &id,
         expires_at,
     )?;
-    let record = ShareRecord {
-        id: id.clone(),
-        kind: ShareKind::Device,
-        scope: Some(selection.scope.label()),
-        recipient: Some(recipient.to_string()),
-        url: None,
-        service: None,
-        revoke_token: None,
-        size_bytes: None,
-        created_at: Utc::now().to_rfc3339(),
-        expires_at: expires_at.map(format_expiry),
-    };
-    if let Err(error) = ShareStore::open().upsert(record) {
-        return match cloud::revoke_capability(backend, &id) {
-            Ok(()) => Err(error.context(
-                "capability was revoked because the local share registry could not record it",
-            )),
-            Err(cleanup_error) => Err(error.context(format!(
-                "capability is live; the local registry write failed and the remote revoke also failed: {cleanup_error:#}"
-            ))),
-        };
-    }
-    cloud::audit::record_best_effort(
-        "share.create",
+    persist_device_share(
+        backend,
         &id,
-        Some(format!("device selection {recipient}")),
-    );
+        &selection.scope.label(),
+        recipient,
+        expires_at,
+        format!("device selection {recipient}"),
+    )?;
     Ok(id)
 }
 

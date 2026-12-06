@@ -40,11 +40,17 @@ impl ShareInfo {
     }
 
     pub fn summary(&self) -> sivtr_core::share::ShareSummary {
+        let scope = match &self.selection {
+            Some(value) => serde_json::from_str::<Vec<String>>(value)
+                .map(|refs| format!("selection:{} refs", refs.len()))
+                .unwrap_or_else(|_| self.root.clone()),
+            None => self.root.clone(),
+        };
         sivtr_core::share::ShareSummary {
             id: self.id.clone(),
             transport: sivtr_core::share::ShareTransport::Peer,
             name: Some(self.name.clone()),
-            scope: Some(self.root.clone()),
+            scope: Some(scope),
             target: None,
             status: if self.enabled { "active" } else { "disabled" }.to_string(),
             expires_at: None,

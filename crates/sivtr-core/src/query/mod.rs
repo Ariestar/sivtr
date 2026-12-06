@@ -476,20 +476,36 @@ fn select_share_records(
         }
     }
     let mut kept = Vec::new();
+    let mut kept_whole = HashSet::new();
+    let mut kept_parts: HashMap<String, HashSet<usize>> = HashMap::new();
     for mut record in records {
         let key = record.work_ref.whole().to_string();
         if whole.contains(&key) {
+            kept_whole.insert(key);
             kept.push(record);
             continue;
         }
         if let Some(seqs) = parts.get(&key) {
             record.parts.retain(|part| seqs.contains(&part.seq));
             if !record.parts.is_empty() {
+                kept_parts
+                    .entry(key)
+                    .or_default()
+                    .extend(record.parts.iter().map(|part| part.seq));
                 kept.push(record);
             }
         }
     }
-    let anchors = kept.iter().map(|record| record.work_ref.whole()).collect();
+    let anchors = selection
+        .iter()
+        .filter(|anchor| match anchor.at {
+            WorkAt::Whole => kept_whole.contains(&anchor.whole().to_string()),
+            WorkAt::Part(seq) => kept_parts
+                .get(&anchor.whole().to_string())
+                .is_some_and(|seqs| seqs.contains(&seq)),
+        })
+        .cloned()
+        .collect();
     (kept, anchors)
 }
 
@@ -1136,7 +1152,7 @@ mod share_selection_tests {
         assert_eq!(records[0].parts.len(), 1);
         assert_eq!(records[0].parts[0].seq, 2);
         assert_eq!(anchors.len(), 1);
-        assert_eq!(anchors[0].to_string(), "terminal/sel/1");
+        assert_eq!(anchors[0].to_string(), "terminal/sel/1/p2");
     }
 
     #[test]

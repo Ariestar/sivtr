@@ -233,23 +233,18 @@ pub(crate) fn materialize_records(
         chunks.push((prepared.hash, prepared.envelope));
     }
     Ok(MaterializedSession {
-        entry: SessionEntry {
-            provider: row.provider.clone(),
-            session_id: session_id.to_string(),
-            source_path: source_path.to_string(),
-            cwd: row.cwd.clone(),
-            workspace_key: row.workspace_key.clone(),
-            title: row.title.clone(),
-            project: row.project.clone(),
-            starred: row.starred,
-            started_at: row.started_at.clone(),
-            ended_at: row.ended_at.clone(),
-            content_hash: session_hash(&canonical, b"[]"),
-            usage_events: Vec::new(),
-            record_count: records.len(),
-            preview: session_preview(records),
-            chunks: refs,
-        },
+        entry: session_entry(
+            row,
+            SessionTarget {
+                session_id,
+                source_path,
+            },
+            session_hash(&canonical, b"[]"),
+            Vec::new(),
+            session_preview(records),
+            records.len(),
+            refs,
+        )?,
         session_key: key,
         chunks,
     })
