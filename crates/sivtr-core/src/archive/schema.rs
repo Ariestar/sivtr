@@ -21,12 +21,16 @@ pub fn db_path() -> PathBuf {
 /// and a busy timeout — multiple sivtr processes (CLI, MCP server, daemon)
 /// share one archive file.
 pub fn open() -> Result<Connection> {
-    let path = db_path();
+    open_at(&db_path())
+}
+
+/// Open the archive at an explicit path.
+pub fn open_at(path: &std::path::Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create archive directory {}", parent.display()))?;
     }
-    let conn = Connection::open(&path)
+    let conn = Connection::open(path)
         .with_context(|| format!("Failed to open archive database {}", path.display()))?;
     conn.pragma_update(None, "journal_mode", "WAL")
         .context("Failed to enable WAL journaling on the archive")?;

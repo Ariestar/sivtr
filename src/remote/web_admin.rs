@@ -6,7 +6,7 @@ use sivtr_cloud::{
     backend_for_settings, settings_for_init, web_credentials_delete, web_credentials_set,
     web_credentials_status,
 };
-use sivtr_core::archive::{db_path, store};
+use sivtr_core::archive::db_path;
 use sivtr_core::cloud::CapabilityScope;
 use sivtr_core::share::{self, attached};
 use sivtr_core::storage;
@@ -76,12 +76,9 @@ pub fn config_write(text: &str) -> Result<Value> {
 }
 
 pub fn storage_report() -> Result<Value> {
-    let mut report = serde_json::to_value(storage::report(&home_dir())?)
-        .context("Failed to encode storage report")?;
-    let conn = sivtr_core::archive::open()?;
-    report["offloaded_sessions"] = serde_json::to_value(store::list_offloaded(&conn)?)
-        .context("Failed to encode offloaded sessions")?;
-    Ok(report)
+    Ok(serde_json::to_value(storage::report_with_offloaded(
+        &home_dir(),
+    )?)?)
 }
 
 pub fn storage_action(
@@ -96,14 +93,8 @@ pub fn storage_action(
             Ok(serde_json::to_value(report)?)
         }
         "prune-cache" => {
-            let cache_dir = home_dir().join("cache");
-            let entries = storage::prune_cache_files(&cache_dir, include_bm25)?;
-            if apply {
-                let (removed, freed) = storage::remove_cache_files(&cache_dir, &entries)?;
-                Ok(json!({ "removed": removed, "freed_bytes": freed, "entries": entries }))
-            } else {
-                Ok(json!({ "removed": 0, "freed_bytes": 0, "entries": entries }))
-            }
+            let prune = storage::prune_cache(&home_dir(), include_bm25, apply)?;
+            Ok(serde_json::to_value(prune)?)
         }
         other => anyhow::bail!("Unsupported storage action `{other}`"),
     }
