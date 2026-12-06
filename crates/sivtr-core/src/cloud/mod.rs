@@ -9,6 +9,7 @@ mod bundle;
 mod capability;
 mod catalog;
 mod crypto;
+mod doctor;
 mod service;
 mod sync;
 
@@ -16,6 +17,7 @@ pub use bundle::*;
 pub use capability::*;
 pub use catalog::*;
 pub use crypto::*;
+pub use doctor::*;
 pub use service::*;
 pub use sync::*;
 

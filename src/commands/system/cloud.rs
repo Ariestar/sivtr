@@ -22,6 +22,7 @@ pub fn execute_sync(command: &SyncCommand) -> Result<()> {
         SyncAction::Init(args) => sync_init(args),
         SyncAction::Now(args) => sync_now(args),
         SyncAction::Status(args) => sync_status(args),
+        SyncAction::Doctor(args) => sync_doctor(args),
         SyncAction::Gc(args) => sync_gc(args),
         SyncAction::Credentials(command) => sync_credentials(command),
     }
@@ -105,6 +106,7 @@ fn sync_init(args: &SyncInitArgs) -> Result<()> {
         args.s3_endpoint.clone(),
     )?;
     let backend = backend_for_settings(&settings)?;
+    cloud::probe_backend(backend.as_ref()).context("cloud target validation failed")?;
     cloud::init_with_settings(&settings, backend.as_ref())?;
     if args.json {
         print_json(&settings)
@@ -200,6 +202,52 @@ fn sync_status(args: &SyncRemoteArgs) -> Result<()> {
     }
     if let Some(retry) = auto["next_retry"].as_str() {
         println!("auto sync: next retry {retry}");
+    }
+    Ok(())
+}
+
+fn sync_doctor(args: &SyncRemoteArgs) -> Result<()> {
+    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
+    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
+    let settings = cloud::settings_with_overrides(remote.as_deref(), key_file.as_deref())?;
+    let backend = backend_for_settings(&settings)?;
+    let probe = cloud::probe_backend(backend.as_ref()).context("cloud target validation failed")?;
+    let status = cloud::sync_status_with_settings(&settings, backend.as_ref());
+    let value = match &status {
+        Ok(status) => serde_json::json!({ "probe": &probe, "status": status }),
+        Err(error) => serde_json::json!({
+            "probe": &probe,
+            "status_error": format!("{error:#}"),
+        }),
+    };
+    if args.json {
+        print_json(&value)?;
+        return Ok(());
+    }
+    println!(
+        "backend: reachable (write={}, read={}, delete={})",
+        probe.write_ok, probe.read_ok, probe.delete_ok
+    );
+    println!(
+        "storage: {} objects, {} bytes",
+        probe.objects, probe.stored_bytes
+    );
+    match status {
+        Ok(status) => {
+            println!(
+                "catalog: generation {}, {} local sessions, {} remote sessions",
+                status.status.generation,
+                status.status.local_sessions,
+                status.status.remote_sessions
+            );
+            if !status.status.missing.is_empty() {
+                println!("missing: {}", status.status.missing.join(", "));
+            }
+            if !status.status.changed.is_empty() {
+                println!("changed: {}", status.status.changed.join(", "));
+            }
+        }
+        Err(error) => println!("catalog: unavailable ({error:#})"),
     }
     Ok(())
 }

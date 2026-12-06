@@ -208,6 +208,7 @@ pub fn sync_init(
         s3_endpoint.map(str::to_string),
     )?;
     let backend = backend_for_settings(&settings)?;
+    sivtr_core::cloud::probe_backend(backend.as_ref()).context("cloud target validation failed")?;
     sivtr_core::cloud::init_with_settings(&settings, backend.as_ref())?;
     Ok(serde_json::to_value(settings)?)
 }
