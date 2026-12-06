@@ -5,6 +5,7 @@
 //! plaintext content hash. The encrypted manifest is written last so a crash
 //! during sync leaves the previous generation readable.
 
+pub mod audit;
 mod bundle;
 mod capability;
 mod catalog;

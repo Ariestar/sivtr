@@ -67,6 +67,14 @@ pub fn create_hosted_share(
         expires_at: expires_at.map(format_expiry),
     };
     ShareStore::open().persist_hosted(&record)?;
+    cloud::audit::record_best_effort(
+        "share.create",
+        &record.id,
+        Some(format!(
+            "hosted {}",
+            record.scope.clone().unwrap_or_default()
+        )),
+    );
     Ok(share)
 }
 
@@ -136,6 +144,7 @@ pub fn create_device_share(
             ))),
         };
     }
+    cloud::audit::record_best_effort("share.create", &id, Some(format!("device {recipient}")));
     Ok(id)
 }
 
@@ -152,6 +161,51 @@ pub fn create_device_share_with_settings(
     create_device_share(backend, &library_key, recipient, scope, id, expires_at)
 }
 
+#[derive(Debug, Default, serde::Serialize)]
+pub struct PruneExpiredReport {
+    pub hosted: usize,
+    pub device: usize,
+    pub errors: Vec<String>,
+}
+
+/// Revoke every locally expired hosted/device share. Expired capabilities are
+/// already rejected on attach; this removes their remote objects and registry
+/// records instead of leaving them as `expired` forever.
+pub fn prune_expired(backend: Option<&dyn CloudBackend>) -> Result<PruneExpiredReport> {
+    let mut report = PruneExpiredReport::default();
+    for record in ShareStore::open().list()? {
+        if record.status() != "expired" {
+            continue;
+        }
+        match record.kind {
+            ShareKind::Hosted => match revoke_share(&record.id, None) {
+                Ok(_) => report.hosted += 1,
+                Err(error) => report.errors.push(format!("{}: {error:#}", record.id)),
+            },
+            ShareKind::Device => match backend {
+                Some(backend) => match revoke_share(&record.id, Some(backend)) {
+                    Ok(_) => report.device += 1,
+                    Err(error) => report.errors.push(format!("{}: {error:#}", record.id)),
+                },
+                None => report
+                    .errors
+                    .push(format!("{}: cloud remote is not configured", record.id)),
+            },
+        }
+    }
+    cloud::audit::record_best_effort(
+        "share.prune_expired",
+        "shares",
+        Some(format!(
+            "hosted {} / device {} / errors {}",
+            report.hosted,
+            report.device,
+            report.errors.len()
+        )),
+    );
+    Ok(report)
+}
+
 pub fn revoke_share(id: &str, backend: Option<&dyn CloudBackend>) -> Result<RevokeReport> {
     if id.starts_with("cap-web-") {
         revoke_hosted(id)?;
@@ -162,6 +216,7 @@ pub fn revoke_share(id: &str, backend: Option<&dyn CloudBackend>) -> Result<Revo
     }
     let backend = backend.context("cloud sync is not initialized")?;
     cloud::revoke_capability(backend, id)?;
+    cloud::audit::record_best_effort("share.revoke", id, Some("device".to_string()));
     attached::forget(id);
     let local_cleanup_error = ShareStore::open().remove(id).err().map(|e| e.to_string());
     Ok(RevokeReport {
@@ -191,7 +246,9 @@ pub fn register_device_with_key(
 ) -> Result<()> {
     let path = recipient_key_path(override_path);
     let secret = load_or_create_recipient_key(&path)?;
-    register_device(backend, device, &secret)
+    register_device(backend, device, &secret)?;
+    cloud::audit::record_best_effort("device.register", device, None);
+    Ok(())
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -240,7 +297,9 @@ pub fn revoke_device(backend: &dyn CloudBackend, device: &str) -> Result<()> {
         backend.get(&key)?.is_some(),
         "device `{device}` is not registered"
     );
-    backend.delete(&key)
+    backend.delete(&key)?;
+    cloud::audit::record_best_effort("device.revoke", device, None);
+    Ok(())
 }
 
 pub fn attach_capability(
@@ -269,6 +328,7 @@ pub fn attach_capability(
         .collect();
     attached::record_sessions(&sessions)?;
     let report = cloud::sync_pull_capability(conn, backend, capability_id, &payload)?;
+    cloud::audit::record_best_effort("share.attach", capability_id, Some(remote.to_string()));
     attached::write(
         capability_id,
         &AttachedCapability {
@@ -334,6 +394,7 @@ pub fn parse_share_expiry(value: &str) -> Result<DateTime<Utc>> {
 pub fn revoke_hosted_with_token(service: &str, id: &str, token: &str) -> Result<RevokeReport> {
     hosted::revoke_hosted(service, id, token)?;
     let store = ShareStore::open();
+    cloud::audit::record_best_effort("share.revoke", id, Some("hosted token".to_string()));
     let mut errors = Vec::new();
     if let Err(error) = store.remove_if_token(id, token) {
         errors.push(format!("registry: {error}"));
@@ -401,6 +462,7 @@ fn revoke_hosted(id: &str) -> Result<()> {
         }
     }
     ensure!(revoked, "hosted share {id} is not recorded; cannot revoke");
+    cloud::audit::record_best_effort("share.revoke", id, Some("hosted".to_string()));
     Ok(())
 }
 
