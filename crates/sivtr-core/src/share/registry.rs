@@ -38,6 +38,39 @@ impl ShareKind {
     }
 }
 
+/// Transport a share is delivered through. The domain view is shared; the
+/// stores and revocation mechanics stay transport-specific.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShareTransport {
+    Hosted,
+    Device,
+    Peer,
+}
+
+impl ShareTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hosted => "hosted",
+            Self::Device => "device",
+            Self::Peer => "peer",
+        }
+    }
+}
+
+/// One transport-neutral row for `share list`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareSummary {
+    pub id: String,
+    pub transport: ShareTransport,
+    pub name: Option<String>,
+    pub scope: Option<String>,
+    pub target: Option<String>,
+    pub status: String,
+    pub expires_at: Option<String>,
+    pub created_at: String,
+    pub size_bytes: Option<u64>,
+}
+
 /// One share owned by this home.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareRecord {
@@ -78,6 +111,23 @@ impl ShareRecord {
         {
             Some(expires_at) if expires_at.with_timezone(&Utc) <= Utc::now() => "expired",
             _ => "active",
+        }
+    }
+
+    pub fn summary(&self) -> ShareSummary {
+        ShareSummary {
+            id: self.id.clone(),
+            transport: match self.kind {
+                ShareKind::Hosted => ShareTransport::Hosted,
+                ShareKind::Device => ShareTransport::Device,
+            },
+            name: None,
+            scope: self.scope.clone(),
+            target: self.url.clone().or_else(|| self.recipient.clone()),
+            status: self.status().to_string(),
+            expires_at: self.expires_at.clone(),
+            created_at: self.created_at.clone(),
+            size_bytes: self.size_bytes,
         }
     }
 }
@@ -381,7 +431,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ShareKind, ShareRecord, ShareStore};
+    use super::{ShareKind, ShareRecord, ShareStore, ShareTransport};
 
     fn record(id: &str) -> ShareRecord {
         ShareRecord {
@@ -396,6 +446,20 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".to_string(),
             expires_at: Some("2099-01-01T00:00:00Z".to_string()),
         }
+    }
+
+    #[test]
+    fn summary_uses_transport_neutral_fields() {
+        let summary = record("cap-web-a").summary();
+        assert_eq!(summary.transport, ShareTransport::Hosted);
+        assert_eq!(summary.transport.as_str(), "hosted");
+        assert_eq!(summary.id, "cap-web-a");
+        assert_eq!(
+            summary.target.as_deref(),
+            Some("https://example.test/s/cap-web-a")
+        );
+        assert_eq!(summary.status, "active");
+        assert_eq!(summary.size_bytes, Some(1024));
     }
 
     #[test]
