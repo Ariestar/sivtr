@@ -18,16 +18,8 @@ pub enum SyncAction {
     Status(SyncRemoteArgs),
     /// Verify the remote backend and show capacity
     Doctor(SyncRemoteArgs),
-    /// Browse or search the remote catalog without downloading bodies
-    Catalog(SyncCatalogArgs),
-    /// Download one catalog session into the local archive
-    Pull(SyncPullArgs),
     /// Offload local sessions older than a retention window
     Retention(SyncRetentionArgs),
-    /// Resolve one local/remote conflict
-    Resolve(SyncResolveArgs),
-    /// Delete one session locally and from the cloud catalog
-    Delete(SyncDeleteArgs),
     /// Export or import the library key
     Key(SyncKeyCommand),
     /// Re-encrypt the whole cloud library under a new library key
@@ -88,45 +80,6 @@ pub struct SyncCredentialsDeleteArgs {
 }
 
 #[derive(Args, Debug)]
-pub struct SyncCatalogArgs {
-    /// Override the saved remote URL
-    #[arg(long)]
-    pub remote: Option<String>,
-
-    /// Override the saved library key path
-    #[arg(long)]
-    pub key_file: Option<PathBuf>,
-
-    /// Match provider, session id, title, project, or preview
-    #[arg(long)]
-    pub query: Option<String>,
-
-    /// Maximum sessions to print
-    #[arg(long, default_value_t = 50)]
-    pub limit: usize,
-
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Args, Debug)]
-pub struct SyncPullArgs {
-    /// Session address: provider/session
-    pub source: String,
-
-    /// Override the saved remote URL
-    #[arg(long)]
-    pub remote: Option<String>,
-
-    /// Override the saved library key path
-    #[arg(long)]
-    pub key_file: Option<PathBuf>,
-
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Args, Debug)]
 pub struct SyncRetentionArgs {
     /// Sessions older than this many days are candidates
     #[arg(long)]
@@ -135,48 +88,6 @@ pub struct SyncRetentionArgs {
     /// Offload candidates; without this flag, only report them
     #[arg(long)]
     pub apply: bool,
-
-    /// Override the saved remote URL
-    #[arg(long)]
-    pub remote: Option<String>,
-
-    /// Override the saved library key path
-    #[arg(long)]
-    pub key_file: Option<PathBuf>,
-
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Args, Debug)]
-pub struct SyncResolveArgs {
-    /// Session address: provider/session
-    pub source: String,
-
-    /// Resolution policy: take-remote or keep-local
-    #[arg(long, default_value = "take-remote")]
-    pub policy: String,
-
-    /// Override the saved remote URL
-    #[arg(long)]
-    pub remote: Option<String>,
-
-    /// Override the saved library key path
-    #[arg(long)]
-    pub key_file: Option<PathBuf>,
-
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Args, Debug)]
-pub struct SyncDeleteArgs {
-    /// Session address: provider/session
-    pub source: String,
-
-    /// Confirm deleting the local and remote session
-    #[arg(long)]
-    pub yes: bool,
 
     /// Override the saved remote URL
     #[arg(long)]
@@ -264,20 +175,8 @@ pub enum ShareAction {
     List(ShareListArgs),
     /// Manage registered recipient devices
     Device(ShareDeviceCommand),
-    /// Show cloud/share audit events
-    Audit(ShareAuditArgs),
     /// Revoke locally expired hosted links and device capabilities
     PruneExpired(SharePruneArgs),
-}
-
-#[derive(Args, Debug)]
-pub struct ShareAuditArgs {
-    /// Number of newest events to show
-    #[arg(long, default_value_t = 50)]
-    pub limit: usize,
-
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Args, Debug)]

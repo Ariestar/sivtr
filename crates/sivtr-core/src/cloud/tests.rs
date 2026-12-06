@@ -1629,8 +1629,9 @@ fn catalog_view_and_pull_work_without_a_local_session() {
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].state, "cloud");
     let report =
-        pull_session_with_settings(&settings, &backend, "terminal", "catalogued").expect("pull");
-    assert_eq!(report.sessions_added, 1);
+        crate::archive::ops::session_restore(&settings, &backend, "terminal", "catalogued")
+            .expect("pull");
+    assert_eq!(report.restored, 1);
     let sessions = catalog_sessions(&settings, &backend, None, 10).expect("catalog");
     assert_eq!(sessions[0].state, "local");
 

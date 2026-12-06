@@ -57,7 +57,7 @@ src/                       ← CLI binary
     browse/                ← Product TUI (bare `sivtr`, hotkey, pick)
     memory/                ← search, filter, var, nav, zoom, show, work
     remote/                ← serve, share, remote, peer, group, workspace
-    system/                ← config, doctor, export, hotkey, import, quality, session, stats, sync, usage, version
+    system/                ← audit, config, doctor, export, hotkey, import, quality, session, stats, sync, usage, version
     terminal/              ← run, pipe, init, pty-proxy, clear
   pty/                     ← Capture proxy: owns the pty, records OSC 133 blocks
   app/                     ← Shared application services (workset query + store)
