@@ -311,6 +311,10 @@ pub enum LocalRequest {
         remote: Option<String>,
         key_file: Option<String>,
     },
+    WebCloudCatalog {
+        query: Option<String>,
+        limit: usize,
+    },
     WebCloudSync {
         remote: Option<String>,
         key_file: Option<String>,
