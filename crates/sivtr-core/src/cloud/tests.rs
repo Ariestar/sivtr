@@ -1698,3 +1698,51 @@ fn explicit_delete_tombstone_blocks_resurrection() {
     assert_eq!(catalog.sessions.len(), 1);
     assert!(catalog.tombstones.is_empty());
 }
+
+#[test]
+fn selection_capability_attaches_only_selected_parts() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let mut record = terminal_record("part-sel", 1, "part-sel", "first");
+    record.parts.push(crate::test_fixtures::message_part(
+        2,
+        MessageRole::Assistant,
+        "second",
+    ));
+    seed_session_records(&conn, "terminal", "part-sel", &[record]);
+    let anchors = vec!["terminal/part-sel/1/p2".parse().expect("part ref")];
+    let selection = ShareSelection::from_anchors(&conn, &anchors).expect("selection");
+    let backend = MemoryBackend::new();
+    let library_key = [72_u8; 32];
+    let recipient_secret = [73_u8; 32];
+    let recipient_public = recipient_public_key(&recipient_secret);
+    create_selection_capability(
+        &backend,
+        &library_key,
+        &recipient_public,
+        &selection,
+        "cap-dev-sel",
+        None,
+    )
+    .expect("create selection capability");
+    let capability = read_capability(&backend, "cap-dev-sel")
+        .expect("read capability")
+        .expect("capability exists");
+    let payload = unwrap_capability(&capability, &recipient_secret).expect("unwrap");
+
+    let target = Connection::open_in_memory().expect("target archive");
+    init_schema(&target).expect("archive schema");
+    let report = sync_pull_capability(&target, &backend, "cap-dev-sel", &payload).expect("attach");
+    assert_eq!(report.sessions_added, 1);
+    let records = store::load_records_by_key(
+        &target,
+        "terminal",
+        "cap-dev-sel-1",
+        crate::archive::store::BlobMode::Full,
+    )
+    .expect("load")
+    .expect("synthetic session");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].parts.len(), 1);
+    assert_eq!(records[0].parts[0].seq, 2);
+}

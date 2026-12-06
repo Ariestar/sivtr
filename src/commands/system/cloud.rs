@@ -530,12 +530,7 @@ fn share_create(args: &ShareCreateArgs) -> Result<()> {
     let anchors = resolve_share_anchors(&args.refs)?;
     if !anchors.is_empty() {
         if let Some(recipient) = &args.to {
-            let sessions: std::collections::BTreeSet<String> = anchors
-                .iter()
-                .map(|anchor| format!("{}/{}", anchor.path.namespace(), anchor.session()))
-                .collect();
-            let scope = CapabilityScope::Selection(sessions.into_iter().collect());
-            return device_share_create(args, recipient, scope, expires_at);
+            return device_selection_create(args, recipient, &anchors, expires_at);
         }
         let conn = sivtr_core::archive::open()?;
         let share =
@@ -596,6 +591,34 @@ fn device_share_create(
         backend.as_ref(),
         recipient,
         scope,
+        args.id.as_deref(),
+        expires_at,
+    )?;
+    if args.json {
+        print_json(&serde_json::json!({
+            "capability_id": id,
+            "expires_at": expires_at.map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+        }))?;
+    } else {
+        println!("capability created: {id}");
+        println!("attach with: sivtr share attach {id}");
+    }
+    Ok(())
+}
+
+fn device_selection_create(
+    args: &ShareCreateArgs,
+    recipient: &str,
+    anchors: &[sivtr_core::record::WorkRef],
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<()> {
+    let settings = cloud::settings_with_overrides(None, None)?;
+    let backend = backend_for_settings(&settings)?;
+    let id = share::create_device_selection_share(
+        &settings,
+        backend.as_ref(),
+        recipient,
+        anchors,
         args.id.as_deref(),
         expires_at,
     )?;
