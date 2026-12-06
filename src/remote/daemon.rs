@@ -398,6 +398,9 @@ async fn process_local(
             blocking(move || web_admin::cloud_status(remote.as_deref(), key_file.as_deref()))
                 .await?,
         ),
+        LocalRequest::WebCloudCatalog { query, limit } => LocalResponse::WebJson(
+            blocking(move || web_admin::cloud_catalog(query.as_deref(), limit)).await?,
+        ),
         LocalRequest::WebCloudSync {
             remote,
             key_file,

@@ -254,6 +254,12 @@ export async function revokeCapability(id: string) {
   await daemonRequest({ WebCapabilityRevoke: { id, remote: null } });
 }
 
+export async function getCloudCatalog(query?: string, limit = 50) {
+  return daemonRequest<Record<string, unknown>[]>({
+    WebCloudCatalog: { query: query ?? null, limit },
+  });
+}
+
 export async function syncNow() {
   return daemonRequest<Record<string, unknown>>({
     WebCloudSync: { remote: null, key_file: null, prune: false },

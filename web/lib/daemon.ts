@@ -1,3 +1,4 @@
+import { headers } from "next/headers";
 import { connect } from "node:net";
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
@@ -18,39 +19,48 @@ type DaemonInfo = {
   socket?: string | null;
 };
 
-function sivtrHome() {
+async function sivtrHome(): Promise<string> {
+  try {
+    const scoped = (await headers()).get("x-sivtr-home");
+    if (scoped) return scoped;
+  } catch {
+    // Not in a request context (build/script); fall back to the process home.
+  }
   return process.env.SIVTR_HOME || join(homedir(), ".sivtr");
 }
 
-async function readDaemonInfo(): Promise<DaemonInfo | null> {
+async function readDaemonInfo(home: string): Promise<DaemonInfo | null> {
   try {
-    return JSON.parse(await readFile(join(sivtrHome(), "daemon.json"), "utf8")) as DaemonInfo;
+    return JSON.parse(await readFile(join(home, "daemon.json"), "utf8")) as DaemonInfo;
   } catch {
     return null;
   }
 }
 
-let starting: Promise<DaemonInfo> | null = null;
+const starting = new Map<string, Promise<DaemonInfo>>();
 
-async function ensureDaemon(force = false): Promise<DaemonInfo> {
-  const current = await readDaemonInfo();
+async function ensureDaemon(home: string, force = false): Promise<DaemonInfo> {
+  const current = await readDaemonInfo(home);
   if (!force && current?.protocol_version === PROTOCOL_VERSION) return current;
-  if (!starting) {
-    starting = (async () => {
+  let pending = starting.get(home);
+  if (!pending) {
+    pending = (async () => {
       await execFileAsync(cliBinary(), ["serve", "start"], {
         cwd: process.cwd(),
+        env: { ...process.env, SIVTR_HOME: home },
         timeout: 30_000,
       });
-      const started = await readDaemonInfo();
+      const started = await readDaemonInfo(home);
       if (!started || started.protocol_version !== PROTOCOL_VERSION) {
         throw new Error("sivtr daemon did not publish the current local protocol");
       }
       return started;
     })().finally(() => {
-      starting = null;
+      starting.delete(home);
     });
+    starting.set(home, pending);
   }
-  return starting;
+  return pending;
 }
 
 function unwrapResponse(response: unknown): unknown {
@@ -67,16 +77,17 @@ function unwrapResponse(response: unknown): unknown {
 }
 
 export async function daemonRequest<T>(request: unknown): Promise<T> {
+  const home = await sivtrHome();
   try {
-    return await requestOnce<T>(request);
+    return await requestOnce<T>(home, request);
   } catch (error) {
     if (!isConnectionError(error)) throw error;
-    return requestOnce<T>(request, true);
+    return requestOnce<T>(home, request, true);
   }
 }
 
-async function requestOnce<T>(request: unknown, restart = false): Promise<T> {
-  const info = await ensureDaemon(restart);
+async function requestOnce<T>(home: string, request: unknown, restart = false): Promise<T> {
+  const info = await ensureDaemon(home, restart);
   const socket = info.transport === "unix" && info.socket
     ? connect({ path: info.socket })
     : connect({ host: "127.0.0.1", port: info.port });
