@@ -160,8 +160,8 @@ impl CloudRuntime {
     }
 
     pub fn refresh_live_shares(&self) -> Result<sivtr_core::share::RefreshAllReport> {
-        let key = self.library_key()?;
-        sivtr_core::share::refresh_live_shares(Some(self.backend()), Some(&key))
+        let key = self.library_key().ok();
+        sivtr_core::share::refresh_live_shares(Some(self.backend()), key.as_ref())
     }
 
     pub fn offload(&self, days: u64, apply: bool) -> Result<RetentionReport> {

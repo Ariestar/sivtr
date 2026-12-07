@@ -210,6 +210,26 @@ impl ShareStore {
         self.save(&shares)
     }
 
+    /// Replace a record only when it still matches the snapshot a refresh
+    /// started from. A revoke/recreate or a concurrent refresh wins instead.
+    pub fn replace_if_current(&self, expected: &ShareRecord, updated: ShareRecord) -> Result<bool> {
+        let _lock = self.lock()?;
+        let mut shares = self.load()?;
+        let Some(current) = shares.iter_mut().find(|share| share.id == expected.id) else {
+            return Ok(false);
+        };
+        if current.kind != expected.kind
+            || current.revision != expected.revision
+            || current.created_at != expected.created_at
+            || current.revoke_token != expected.revoke_token
+        {
+            return Ok(false);
+        }
+        *current = updated;
+        self.save(&shares)?;
+        Ok(true)
+    }
+
     pub fn remove(&self, id: &str) -> Result<bool> {
         let _lock = self.lock()?;
         let mut shares = self.load()?;

@@ -665,6 +665,16 @@ fn pull_entries(
     generation: u64,
     entries: Vec<(SessionEntry, [u8; 32])>,
 ) -> Result<SyncPullReport> {
+    pull_entries_replacing(conn, backend, generation, entries, &BTreeSet::new())
+}
+
+fn pull_entries_replacing(
+    conn: &Connection,
+    backend: &dyn CloudBackend,
+    generation: u64,
+    entries: Vec<(SessionEntry, [u8; 32])>,
+    replace: &BTreeSet<(String, String)>,
+) -> Result<SyncPullReport> {
     let mut added = 0usize;
     let mut unchanged = 0usize;
     let mut records_added = 0usize;
@@ -702,7 +712,9 @@ fn pull_entries(
                     entry.session_id.clone(),
                     row.content_revision,
                 ));
-            } else {
+                continue;
+            }
+            if !replace.contains(&map_key) {
                 let message = format!("{}/{} differs locally", entry.provider, entry.session_id);
                 conflicts.push(message.clone());
                 conflict_details.push(SyncConflict {
@@ -711,8 +723,8 @@ fn pull_entries(
                     kind: "content",
                     message,
                 });
+                continue;
             }
-            continue;
         }
 
         let path_key = (entry.provider.clone(), entry.source_path.clone());
@@ -807,7 +819,8 @@ pub fn sync_pull_capability(
         .iter()
         .map(|scoped| (scoped.entry.clone(), scoped.session_key))
         .collect();
-    pull_entries(conn, backend, 0, entries)
+    let replace = crate::share::attached::load_sessions()?;
+    pull_entries_replacing(conn, backend, 0, entries, &replace)
 }
 
 #[derive(Debug, Clone, Serialize)]

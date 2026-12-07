@@ -150,15 +150,33 @@ pub fn create_device_share(
         !id.starts_with("cap-web-"),
         "the `cap-web-` prefix is reserved for hosted links"
     );
-    let capability = cloud::create_capability(
-        backend,
-        library_key,
-        &recipient_key,
-        scope.clone(),
-        &id,
-        expires_at,
-    )?;
-    let content_hash = local_selection_digest(&scope).ok();
+    let local_selection = crate::archive::open()
+        .and_then(|conn| ShareSelection::from_scope(&conn, &scope))
+        .ok();
+    let (capability, content_hash) = match &local_selection {
+        Some(selection) => (
+            cloud::create_scope_capability_from_selection(
+                backend,
+                library_key,
+                &recipient_key,
+                selection,
+                &id,
+                expires_at,
+            )?,
+            Some(selection_digest(selection)?),
+        ),
+        None => (
+            cloud::create_capability(
+                backend,
+                library_key,
+                &recipient_key,
+                scope.clone(),
+                &id,
+                expires_at,
+            )?,
+            None,
+        ),
+    };
     persist_device_share(
         backend,
         DeviceShareDraft {
@@ -266,22 +284,27 @@ pub fn create_device_selection_share(
 }
 
 fn selection_digest(selection: &ShareSelection) -> Result<String> {
+    fn text(hasher: &mut Sha256, value: &str) {
+        hasher.update(value.as_bytes());
+        hasher.update([0]);
+    }
     let mut hasher = Sha256::new();
-    hasher.update(selection.scope.label().as_bytes());
+    text(&mut hasher, &selection.scope.label());
     for selected in &selection.sessions {
-        hasher.update(selected.row.provider.as_bytes());
-        hasher.update([0]);
-        hasher.update(selected.row.session_id.as_bytes());
-        hasher.update([0]);
+        let row = &selected.row;
+        text(&mut hasher, &row.provider);
+        text(&mut hasher, &row.session_id);
+        text(&mut hasher, &row.source_path);
+        text(&mut hasher, row.cwd.as_deref().unwrap_or_default());
+        text(&mut hasher, &row.workspace_key);
+        text(&mut hasher, row.title.as_deref().unwrap_or_default());
+        text(&mut hasher, &row.project);
+        text(&mut hasher, row.started_at.as_deref().unwrap_or_default());
+        text(&mut hasher, row.ended_at.as_deref().unwrap_or_default());
+        hasher.update([u8::from(row.starred)]);
         hasher.update(cloud::canonical_jsonl_ordered(&selected.records)?);
     }
     Ok(cloud::hex_digest(hasher.finalize().as_slice()))
-}
-
-fn local_selection_digest(scope: &CapabilityScope) -> Result<String> {
-    let conn = crate::archive::open()?;
-    let selection = ShareSelection::from_scope(&conn, scope)?;
-    selection_digest(&selection)
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -376,11 +399,11 @@ pub fn refresh_share(
                 .with_context(|| format!("device share `{}` has no recipient", record.id))?;
             let recipient_key = cloud::load_public_key(backend, recipient)?;
             let capability = match &selection.source {
-                ShareSource::Scope(scope) => cloud::update_capability(
+                ShareSource::Scope(_) => cloud::update_scope_capability_from_selection(
                     backend,
                     library_key,
                     &recipient_key,
-                    scope.clone(),
+                    &selection,
                     &record.id,
                     expires_at,
                 )?,
@@ -405,7 +428,12 @@ pub fn refresh_share(
     if let Some(bytes) = bytes {
         updated.size_bytes = Some(bytes);
     }
-    ShareStore::open().upsert(updated)?;
+    if !ShareStore::open().replace_if_current(record, updated)? {
+        anyhow::bail!(
+            "share `{}` changed while it was refreshing; retry without overwriting the newer record",
+            record.id
+        );
+    }
     cloud::audit::record_best_effort(
         "share.refresh",
         &record.id,

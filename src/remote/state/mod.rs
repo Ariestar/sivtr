@@ -58,7 +58,7 @@ impl ShareInfo {
             size_bytes: None,
             revision: 0,
             updated_at: None,
-            live: true,
+            live: false,
         }
     }
 }

@@ -314,8 +314,7 @@ fn share_refresh(args: &ShareRefreshArgs) -> Result<()> {
         None => {
             let key = runtime
                 .as_ref()
-                .map(CloudRuntime::library_key)
-                .transpose()?;
+                .and_then(|runtime| runtime.library_key().ok());
             let report = share::refresh_live_shares(
                 runtime.as_ref().map(CloudRuntime::backend),
                 key.as_ref(),

@@ -106,8 +106,9 @@ pub fn create_capability(
     id: &str,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Capability> {
+    let _lock = acquire_cloud_lock(backend)?;
     let payload = scope_payload(backend, library_key, &scope)?;
-    publish_capability(
+    publish_capability_locked(
         backend,
         library_key,
         recipient_public,
@@ -132,8 +133,9 @@ pub fn update_capability(
     id: &str,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Capability> {
+    let _lock = acquire_cloud_lock(backend)?;
     let payload = scope_payload(backend, library_key, &scope)?;
-    publish_capability(
+    publish_capability_locked(
         backend,
         library_key,
         recipient_public,
@@ -179,7 +181,7 @@ struct CapabilityDraft<'a> {
     replace: bool,
 }
 
-fn publish_capability(
+fn publish_capability_locked(
     backend: &dyn CloudBackend,
     library_key: &[u8; 32],
     recipient_public: &[u8; 32],
@@ -192,7 +194,6 @@ fn publish_capability(
         expires_at,
         replace,
     } = draft;
-    let _lock = acquire_cloud_lock(backend)?;
     let existing = read_capability(backend, id)?;
     match (&existing, replace) {
         (Some(_), false) => {
@@ -206,12 +207,24 @@ fn publish_capability(
     let revision = existing
         .as_ref()
         .map_or(1, |capability| capability.revision.saturating_add(1));
+    let previous_pin = if replace {
+        read_capability_pin(backend, library_key, id)?
+    } else {
+        None
+    };
     let capability =
         wrap_capability_payload(payload, recipient_public, scope, id, expires_at, revision)?;
     write_capability_pin(backend, library_key, id, payload)?;
     let bytes = serde_json::to_vec(&capability).context("Failed to serialize capability")?;
     if let Err(error) = backend.put(&format!("caps/{id}.enc"), &bytes) {
-        let _ = backend.delete(&capability_pin_key(id));
+        match previous_pin {
+            Some(pin) => {
+                let _ = write_capability_pin_keys(backend, library_key, id, &pin.object_keys);
+            }
+            None => {
+                let _ = backend.delete(&capability_pin_key(id));
+            }
+        }
         return Err(error);
     }
     Ok(capability)
@@ -377,10 +390,20 @@ pub(crate) fn write_capability_pin(
     id: &str,
     payload: &CapabilityPayload,
 ) -> Result<()> {
+    let object_keys = capability_pin_keys(payload)?;
+    write_capability_pin_keys(backend, library_key, id, &object_keys)
+}
+
+fn write_capability_pin_keys(
+    backend: &dyn CloudBackend,
+    library_key: &[u8; 32],
+    id: &str,
+    object_keys: &[String],
+) -> Result<()> {
     let pin = CapabilityPin {
         schema_version: SCHEMA_VERSION,
         capability_id: id.to_string(),
-        object_keys: capability_pin_keys(payload)?,
+        object_keys: object_keys.to_vec(),
     };
     let plaintext = serde_json::to_vec(&pin).context("Failed to serialize capability pin")?;
     let envelope = encrypt(&plaintext, library_key, &capability_pin_aad(id))?;
@@ -405,6 +428,87 @@ pub(crate) fn read_capability_pin(
     Ok(Some(pin))
 }
 
+/// Publish a scope capability from a local selection. Refresh uses this so the
+/// published payload and the recorded digest always describe the same records.
+pub fn create_scope_capability_from_selection(
+    backend: &dyn CloudBackend,
+    library_key: &[u8; 32],
+    recipient_public: &[u8; 32],
+    selection: &ShareSelection,
+    id: &str,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Capability> {
+    let _lock = acquire_cloud_lock(backend)?;
+    let payload = scope_selection_payload(backend, library_key, selection)?;
+    publish_capability_locked(
+        backend,
+        library_key,
+        recipient_public,
+        CapabilityDraft {
+            payload: &payload,
+            scope: selection.scope.clone(),
+            id,
+            expires_at,
+            replace: false,
+        },
+    )
+}
+
+pub fn update_scope_capability_from_selection(
+    backend: &dyn CloudBackend,
+    library_key: &[u8; 32],
+    recipient_public: &[u8; 32],
+    selection: &ShareSelection,
+    id: &str,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Capability> {
+    let _lock = acquire_cloud_lock(backend)?;
+    let payload = scope_selection_payload(backend, library_key, selection)?;
+    publish_capability_locked(
+        backend,
+        library_key,
+        recipient_public,
+        CapabilityDraft {
+            payload: &payload,
+            scope: selection.scope.clone(),
+            id,
+            expires_at,
+            replace: true,
+        },
+    )
+}
+
+fn scope_selection_payload(
+    backend: &dyn CloudBackend,
+    library_key: &[u8; 32],
+    selection: &ShareSelection,
+) -> Result<CapabilityPayload> {
+    let mut sessions = Vec::with_capacity(selection.sessions.len());
+    for selected in &selection.sessions {
+        let row = &selected.row;
+        let materialized = materialize_records(
+            row,
+            &row.session_id,
+            &row.source_path,
+            &selected.records,
+            library_key,
+            ChunkCodec::Zstd,
+        )?;
+        for (hash, envelope) in &materialized.chunks {
+            let object_key = chunk_key(
+                hash,
+                &chunk_scope(&materialized.session_key, &row.session_id),
+            )?;
+            backend.put(&object_key, envelope)?;
+        }
+        sessions.push(ScopedSession {
+            entry: materialized.entry,
+            session_key: materialized.session_key,
+        });
+    }
+    Ok(CapabilityPayload { sessions })
+}
+
 /// Build a device capability for an explicit record/part selection. The
 /// selected records are rewritten under synthetic session ids so attaching
 /// the capability cannot overwrite the recipient's full local session.
@@ -416,8 +520,9 @@ pub fn create_selection_capability(
     id: &str,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Capability> {
+    let _lock = acquire_cloud_lock(backend)?;
     let payload = selection_payload(backend, library_key, selection, id)?;
-    publish_capability(
+    publish_capability_locked(
         backend,
         library_key,
         recipient_public,
@@ -440,8 +545,9 @@ pub fn update_selection_capability(
     id: &str,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Capability> {
+    let _lock = acquire_cloud_lock(backend)?;
     let payload = selection_payload(backend, library_key, selection, id)?;
-    publish_capability(
+    publish_capability_locked(
         backend,
         library_key,
         recipient_public,

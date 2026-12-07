@@ -264,20 +264,28 @@ export default {
       }
       const size = Number(request.headers.get("content-length") ?? "0");
       if (size > 32 * 1024 * 1024) return new Response("bundle too large", { status: 413 });
-      let body: { bundle?: any };
+      let body: { bundle?: any } | null;
       try {
         body = await readJsonLimited(request, 32 * 1024 * 1024);
       } catch {
         return new Response("invalid or oversized body", { status: 413 });
       }
-      if (!body.bundle || body.bundle?.capability?.id !== revoke[1]) {
+      if (!body?.bundle || body.bundle?.capability?.id !== revoke[1]) {
         return new Response("invalid bundle", { status: 400 });
       }
-      await env.SHARES.put(
+      const storedRevision = Number(stored?.bundle?.capability?.revision ?? 0);
+      const nextRevision = Number(body.bundle?.capability?.revision ?? 0);
+      if (!Number.isFinite(nextRevision) || nextRevision <= storedRevision) {
+        return new Response("stale refresh", { status: 409 });
+      }
+      const updated = await env.SHARES.put(
         key,
         JSON.stringify({ token_hash: stored.token_hash, bundle: body.bundle }),
         { onlyIf: { etagMatches: "*" } },
       );
+      if (updated === null) {
+        return new Response("Not found", { status: 404 });
+      }
       return Response.json({ id: revoke[1], revised: true });
     }
     if (revoke && request.method === "DELETE") {

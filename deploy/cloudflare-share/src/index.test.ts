@@ -110,4 +110,51 @@ describe("live bundle refresh", () => {
     const response = await worker.fetch(request, env);
     expect(response.status).toBe(403);
   });
+
+  test("rejects an older revision instead of overwriting a newer bundle", async () => {
+    const token = "revoke-token";
+    const key = "shares/cap-web-abc.json";
+    const objects = new Map<string, string>([
+      [
+        key,
+        JSON.stringify({
+          token_hash: await sha256Hex(token),
+          bundle: { capability: { id: "cap-web-abc", revision: 2 } },
+        }),
+      ],
+    ]);
+    const env = { SHARES: fakeBucket(objects), SHARE_RECIPIENT_KEY: "" } as never;
+    const request = new Request("https://share.test/api/shares/cap-web-abc", {
+      method: "PUT",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        bundle: { capability: { id: "cap-web-abc", revision: 1 } },
+      }),
+    });
+    const response = await worker.fetch(request, env);
+    expect(response.status).toBe(409);
+    const stored = JSON.parse(objects.get(key) ?? "{}");
+    expect(stored.bundle.capability.revision).toBe(2);
+  });
+
+  test("rejects a null body", async () => {
+    const token = "revoke-token";
+    const objects = new Map<string, string>([
+      [
+        "shares/cap-web-abc.json",
+        JSON.stringify({
+          token_hash: await sha256Hex(token),
+          bundle: { capability: { id: "cap-web-abc", revision: 1 } },
+        }),
+      ],
+    ]);
+    const env = { SHARES: fakeBucket(objects), SHARE_RECIPIENT_KEY: "" } as never;
+    const request = new Request("https://share.test/api/shares/cap-web-abc", {
+      method: "PUT",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: "null",
+    });
+    const response = await worker.fetch(request, env);
+    expect(response.status).toBe(400);
+  });
 });
