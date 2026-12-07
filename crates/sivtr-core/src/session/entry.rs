@@ -124,32 +124,50 @@ pub struct SessionState {
     pub last_command: Option<String>,
 }
 
-pub fn load_entries(path: &Path) -> Result<Vec<SessionEntry>> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedEntry {
+    /// 1-based position among non-blank lines; corrupt lines keep their slot.
+    pub ordinal: usize,
+    pub entry: SessionEntry,
+}
+
+pub fn load_entries(path: &Path) -> Result<Vec<LoadedEntry>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
 
     let file = fs::File::open(path)
         .with_context(|| format!("Failed to read session log: {}", path.display()))?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
     let mut entries = Vec::new();
+    let mut bytes = Vec::new();
+    let mut ordinal = 0usize;
 
-    for (idx, line) in reader.lines().enumerate() {
-        let line = line.with_context(|| {
-            format!(
-                "Failed to read session log line {}: {}",
-                idx + 1,
-                path.display()
-            )
-        })?;
-        if line.trim().is_empty() {
+    loop {
+        bytes.clear();
+        let read = reader
+            .read_until(b'\n', &mut bytes)
+            .with_context(|| format!("Failed to read session log: {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+            if bytes.last() == Some(&b'\r') {
+                bytes.pop();
+            }
+        }
+        if bytes.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        match serde_json::from_str::<SessionEntry>(&line) {
-            Ok(entry) => entries.push(entry.normalized()),
+        ordinal += 1;
+        match serde_json::from_slice::<SessionEntry>(&bytes) {
+            Ok(entry) => entries.push(LoadedEntry {
+                ordinal,
+                entry: entry.normalized(),
+            }),
             Err(error) => crate::diagnostics::warn(format!(
-                "skipping invalid session log line {} in {}: {error}",
-                idx + 1,
+                "skipping invalid session log line {ordinal} in {}: {error}",
                 path.display()
             )),
         }
@@ -420,8 +438,8 @@ mod tests {
 
         let entries = load_entries(&path).expect("recover valid entries");
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].command, "cargo test");
-        assert_eq!(entries[1].command, "cargo check");
+        assert_eq!(entries[0].entry.command, "cargo test");
+        assert_eq!(entries[1].entry.command, "cargo check");
     }
 
     #[test]
@@ -438,7 +456,38 @@ mod tests {
         assert!(text.contains("cargo test"), "new entry was appended");
         let entries = load_entries(&path).expect("load skips the invalid line");
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].command, "cargo test");
+        assert_eq!(entries[0].entry.command, "cargo test");
+        assert_eq!(entries[0].ordinal, 2, "the corrupt row keeps its slot");
+    }
+
+    #[test]
+    fn invalid_utf8_rows_do_not_hide_later_entries() {
+        let directory = tempfile::tempdir().expect("create temporary directory");
+        let path = directory.path().join("terminal.jsonl");
+        let first = SessionEntry::new("first prompt", "cargo test", "first output");
+        let third = SessionEntry::new("third prompt", "cargo check", "third output");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(
+            serde_json::to_string(&first)
+                .expect("serialize first")
+                .as_bytes(),
+        );
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&[0xff, b'\n']);
+        bytes.extend_from_slice(
+            serde_json::to_string(&third)
+                .expect("serialize third")
+                .as_bytes(),
+        );
+        bytes.push(b'\n');
+        std::fs::write(&path, bytes).expect("write mixed log");
+
+        let entries = load_entries(&path).expect("load valid rows");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].ordinal, 1);
+        assert_eq!(entries[0].entry.command, "cargo test");
+        assert_eq!(entries[1].ordinal, 3);
+        assert_eq!(entries[1].entry.command, "cargo check");
     }
 
     #[test]
@@ -460,8 +509,8 @@ mod tests {
 
         let entries = load_entries(&path).expect("load completed log");
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].command, "cargo test");
-        assert_eq!(entries[1].command, "cargo check");
+        assert_eq!(entries[0].entry.command, "cargo test");
+        assert_eq!(entries[1].entry.command, "cargo check");
     }
 
     #[test]
