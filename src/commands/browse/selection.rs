@@ -484,6 +484,7 @@ mod tests {
             &recipient_public_key(&service_secret),
             "cap-tui-sessions",
             None,
+            1,
         )
         .expect("prepare session selection bundle");
         let shared = open_hosted_share(&bundle, &service_secret).expect("open session bundle");
@@ -565,6 +566,7 @@ mod tests {
             &recipient_public_key(&service_secret),
             "cap-tui-selection",
             None,
+            1,
         )
         .expect("prepare TUI selection bundle");
         let shared = open_hosted_share(&bundle, &service_secret).expect("open TUI bundle");
@@ -629,6 +631,7 @@ mod tests {
             &recipient_public_key(&service_secret),
             "cap-tui-part-selection",
             None,
+            1,
         )
         .expect("prepare part selection bundle");
         let shared = open_hosted_share(&bundle, &service_secret).expect("open TUI part bundle");

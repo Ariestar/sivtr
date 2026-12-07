@@ -56,6 +56,9 @@ impl ShareInfo {
             expires_at: None,
             created_at: self.created_at.clone(),
             size_bytes: None,
+            revision: 0,
+            updated_at: None,
+            live: true,
         }
     }
 }

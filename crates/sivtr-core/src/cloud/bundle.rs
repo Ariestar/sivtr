@@ -26,11 +26,21 @@ pub struct ShareSessionSelection {
     pub records: Vec<WorkRecord>,
 }
 
+/// How a share selection was requested. Persisting this lets a live share
+/// rebuild the same selection after the archive changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareSource {
+    Scope(CapabilityScope),
+    Refs(Vec<WorkRef>),
+}
+
 /// Canonical record-level share selection. `scope` is capability metadata
 /// only; every entry point loads records through this same representation.
 #[derive(Debug, Clone)]
 pub struct ShareSelection {
     pub scope: CapabilityScope,
+    pub source: ShareSource,
     pub sessions: Vec<ShareSessionSelection>,
 }
 
@@ -59,6 +69,7 @@ impl ShareSelection {
         }
         Ok(Self {
             scope: scope.clone(),
+            source: ShareSource::Scope(scope.clone()),
             sessions,
         })
     }
@@ -127,6 +138,7 @@ impl ShareSelection {
 
         Ok(Self {
             scope: CapabilityScope::Selection(scope_ids),
+            source: ShareSource::Refs(anchors.to_vec()),
             sessions,
         })
     }
@@ -258,6 +270,7 @@ pub fn prepare_hosted_share(
     recipient_public: &[u8; 32],
     id: &str,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    revision: u64,
 ) -> Result<HostedShareBundle> {
     ensure!(!selection.sessions.is_empty(), "share selection is empty");
     let mut library_key = [0_u8; 32];
@@ -296,6 +309,7 @@ pub fn prepare_hosted_share(
             selection.scope.clone(),
             id,
             expires_at,
+            revision,
         )?,
         chunks,
     })

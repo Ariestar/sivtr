@@ -17,6 +17,8 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::cloud::ShareSource;
+
 const LOCK_WAIT: Duration = Duration::from_secs(15);
 
 /// Which transport backs a share.
@@ -69,6 +71,9 @@ pub struct ShareSummary {
     pub expires_at: Option<String>,
     pub created_at: String,
     pub size_bytes: Option<u64>,
+    pub revision: u64,
+    pub updated_at: Option<String>,
+    pub live: bool,
 }
 
 /// One share owned by this home.
@@ -99,9 +104,24 @@ pub struct ShareRecord {
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
+    /// The selection to rebuild on refresh. Absent for shares created before
+    /// live refresh existed; those stay frozen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ShareSource>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    /// Digest of the selected payload, used to skip unchanged refreshes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
 }
 
 impl ShareRecord {
+    /// True when the share can rebuild its payload from the local archive.
+    pub fn refreshable(&self) -> bool {
+        self.source.is_some()
+    }
     /// `expired` once the recorded expiry has passed; `active` otherwise.
     pub fn status(&self) -> &'static str {
         match self
@@ -128,6 +148,9 @@ impl ShareRecord {
             expires_at: self.expires_at.clone(),
             created_at: self.created_at.clone(),
             size_bytes: self.size_bytes,
+            revision: self.revision,
+            updated_at: self.updated_at.clone(),
+            live: self.refreshable(),
         }
     }
 }
@@ -445,6 +468,10 @@ mod tests {
             size_bytes: Some(1024),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             expires_at: Some("2099-01-01T00:00:00Z".to_string()),
+            source: None,
+            revision: 1,
+            updated_at: None,
+            content_hash: None,
         }
     }
 

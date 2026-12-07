@@ -41,6 +41,15 @@ Rollout for an existing remote:
 3. Run `sivtr sync upgrade --yes` on each device.
 4. Set `cloud_push = true` again and restart the daemon.
 
+## Live refresh
+
+A share created from `--scope` or `--refs` saves that selection. The daemon rebuilds it after each capture pass, and `sivtr share refresh [id]` rebuilds one share (or every live share) on demand. A refresh that produces the same selection is skipped.
+
+- Hosted links keep the same URL and revoke token; the browser shows the new bundle on reload.
+- Device capabilities keep the same id and bump their revision; recipient snapshots update on the next `share attach`.
+- An expired or revoked share is not refreshed.
+- Links created before live refresh have no saved selection and stay frozen.
+
 ## Device sharing
 
 Cloud sync and a registered recipient remain available for device-to-device import:
@@ -100,6 +109,7 @@ The **Shares** page lists outgoing and incoming capabilities and lets you revoke
 | `sivtr share create --scope <scope> [--to <device>] [--expires <ttl>]` | Hosted link by default; device capability with `--to` |
 | `sivtr share attach <capability-id>` | Import the scoped sessions into this archive |
 | `sivtr share accept <url\|capability-id\|invite>` | Accept any received share; use `--as <alias>` for a peer invite |
+| `sivtr share refresh [<capability-id>]` | Rebuild live shares from the local archive |
 | `sivtr share revoke <capability-id>` | Delete the capability and stop the link |
 | `sivtr share create --to peer` | Create/reuse this workspace's peer share and print an invite |
 | `sivtr share accept --as <alias> <invite>` | Mount a peer workspace share (no bucket or hosted service) |

@@ -47,6 +47,9 @@ pub struct Capability {
     pub ephemeral_public: [u8; 32],
     pub created_at: String,
     pub expires_at: Option<String>,
+    /// Bumped every time a live share is republished.
+    #[serde(default)]
+    pub revision: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,14 +106,55 @@ pub fn create_capability(
     id: &str,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Capability> {
-    let _lock = acquire_cloud_lock(backend)?;
-    ensure!(
-        read_capability(backend, id)?.is_none(),
-        "capability `{id}` already exists; revoke it before republishing"
-    );
+    let payload = scope_payload(backend, library_key, &scope)?;
+    publish_capability(
+        backend,
+        library_key,
+        recipient_public,
+        CapabilityDraft {
+            payload: &payload,
+            scope,
+            id,
+            expires_at,
+            replace: false,
+        },
+    )
+}
+
+/// Republish a scope capability under the same id. The recipient key and
+/// local share record stay valid; only the encrypted payload and revision
+/// change.
+pub fn update_capability(
+    backend: &dyn CloudBackend,
+    library_key: &[u8; 32],
+    recipient_public: &[u8; 32],
+    scope: CapabilityScope,
+    id: &str,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Capability> {
+    let payload = scope_payload(backend, library_key, &scope)?;
+    publish_capability(
+        backend,
+        library_key,
+        recipient_public,
+        CapabilityDraft {
+            payload: &payload,
+            scope,
+            id,
+            expires_at,
+            replace: true,
+        },
+    )
+}
+
+fn scope_payload(
+    backend: &dyn CloudBackend,
+    library_key: &[u8; 32],
+    scope: &CapabilityScope,
+) -> Result<CapabilityPayload> {
     let catalog = read_catalog(backend, library_key)?;
-    let matches = sessions_in_scope(&catalog, &scope);
-    if let CapabilityScope::Session(session_id) = &scope {
+    let matches = sessions_in_scope(&catalog, scope);
+    if let CapabilityScope::Session(session_id) = scope {
         ensure!(
             matches.len() == 1,
             "session `{session_id}` matched {} sessions; expected exactly one",
@@ -124,9 +168,47 @@ pub fn create_capability(
             entry,
         })
         .collect();
-    let payload = CapabilityPayload { sessions };
-    let capability = wrap_capability_payload(&payload, recipient_public, scope, id, expires_at)?;
-    write_capability_pin(backend, library_key, id, &payload)?;
+    Ok(CapabilityPayload { sessions })
+}
+
+struct CapabilityDraft<'a> {
+    payload: &'a CapabilityPayload,
+    scope: CapabilityScope,
+    id: &'a str,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    replace: bool,
+}
+
+fn publish_capability(
+    backend: &dyn CloudBackend,
+    library_key: &[u8; 32],
+    recipient_public: &[u8; 32],
+    draft: CapabilityDraft<'_>,
+) -> Result<Capability> {
+    let CapabilityDraft {
+        payload,
+        scope,
+        id,
+        expires_at,
+        replace,
+    } = draft;
+    let _lock = acquire_cloud_lock(backend)?;
+    let existing = read_capability(backend, id)?;
+    match (&existing, replace) {
+        (Some(_), false) => {
+            anyhow::bail!("capability `{id}` already exists; revoke it before republishing")
+        }
+        (None, true) => {
+            anyhow::bail!("capability `{id}` is no longer published")
+        }
+        _ => {}
+    }
+    let revision = existing
+        .as_ref()
+        .map_or(1, |capability| capability.revision.saturating_add(1));
+    let capability =
+        wrap_capability_payload(payload, recipient_public, scope, id, expires_at, revision)?;
+    write_capability_pin(backend, library_key, id, payload)?;
     let bytes = serde_json::to_vec(&capability).context("Failed to serialize capability")?;
     if let Err(error) = backend.put(&format!("caps/{id}.enc"), &bytes) {
         let _ = backend.delete(&capability_pin_key(id));
@@ -141,6 +223,7 @@ pub(crate) fn wrap_capability_payload(
     scope: CapabilityScope,
     id: &str,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    revision: u64,
 ) -> Result<Capability> {
     let mut ephemeral_bytes = [0_u8; 32];
     getrandom::fill(&mut ephemeral_bytes).context("OS random source unavailable")?;
@@ -163,6 +246,7 @@ pub(crate) fn wrap_capability_payload(
         created_at: now_rfc3339(),
         expires_at: expires_at
             .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+        revision,
     })
 }
 
@@ -332,11 +416,51 @@ pub fn create_selection_capability(
     id: &str,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Capability> {
-    let _lock = acquire_cloud_lock(backend)?;
-    ensure!(
-        read_capability(backend, id)?.is_none(),
-        "capability `{id}` already exists; revoke it before republishing"
-    );
+    let payload = selection_payload(backend, library_key, selection, id)?;
+    publish_capability(
+        backend,
+        library_key,
+        recipient_public,
+        CapabilityDraft {
+            payload: &payload,
+            scope: selection.scope.clone(),
+            id,
+            expires_at,
+            replace: false,
+        },
+    )
+}
+
+/// Republish an explicit record/part selection under the same capability id.
+pub fn update_selection_capability(
+    backend: &dyn CloudBackend,
+    library_key: &[u8; 32],
+    recipient_public: &[u8; 32],
+    selection: &ShareSelection,
+    id: &str,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Capability> {
+    let payload = selection_payload(backend, library_key, selection, id)?;
+    publish_capability(
+        backend,
+        library_key,
+        recipient_public,
+        CapabilityDraft {
+            payload: &payload,
+            scope: selection.scope.clone(),
+            id,
+            expires_at,
+            replace: true,
+        },
+    )
+}
+
+fn selection_payload(
+    backend: &dyn CloudBackend,
+    library_key: &[u8; 32],
+    selection: &ShareSelection,
+    id: &str,
+) -> Result<CapabilityPayload> {
     let mut sessions = Vec::with_capacity(selection.sessions.len());
     for (index, selected) in selection.sessions.iter().enumerate() {
         let row = &selected.row;
@@ -369,21 +493,7 @@ pub fn create_selection_capability(
             session_key: materialized.session_key,
         });
     }
-    let payload = CapabilityPayload { sessions };
-    let capability = wrap_capability_payload(
-        &payload,
-        recipient_public,
-        selection.scope.clone(),
-        id,
-        expires_at,
-    )?;
-    write_capability_pin(backend, library_key, id, &payload)?;
-    let bytes = serde_json::to_vec(&capability).context("Failed to serialize capability")?;
-    if let Err(error) = backend.put(&format!("caps/{id}.enc"), &bytes) {
-        let _ = backend.delete(&capability_pin_key(id));
-        return Err(error);
-    }
-    Ok(capability)
+    Ok(CapabilityPayload { sessions })
 }
 
 #[cfg(test)]
@@ -400,6 +510,7 @@ mod tests {
             ephemeral_public: [0; 32],
             created_at: "2026-01-01T00:00:00Z".to_string(),
             expires_at: expires_at.map(str::to_string),
+            revision: 1,
         }
     }
 

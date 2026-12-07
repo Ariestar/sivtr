@@ -15,11 +15,11 @@ use crate::app::share::{Delivery, SelectionInput};
 use crate::cli::{
     ShareAcceptArgs, ShareAction, ShareAttachArgs, ShareCommand, ShareCreateArgs,
     ShareDeviceAction, ShareDeviceCommand, ShareDeviceListArgs, ShareDeviceRevokeArgs,
-    ShareListArgs, SharePruneArgs, ShareRegisterArgs, ShareRevokeArgs, SyncAction, SyncCommand,
-    SyncCredentialsAction, SyncCredentialsCommand, SyncCredentialsDeleteArgs,
-    SyncCredentialsSetArgs, SyncCredentialsStatusArgs, SyncGcArgs, SyncInitArgs, SyncKeyAction,
-    SyncKeyCommand, SyncKeyExportArgs, SyncKeyImportArgs, SyncRekeyArgs, SyncRemoteArgs,
-    SyncRetentionArgs, SyncUpgradeArgs,
+    ShareListArgs, SharePruneArgs, ShareRefreshArgs, ShareRegisterArgs, ShareRevokeArgs,
+    SyncAction, SyncCommand, SyncCredentialsAction, SyncCredentialsCommand,
+    SyncCredentialsDeleteArgs, SyncCredentialsSetArgs, SyncCredentialsStatusArgs, SyncGcArgs,
+    SyncInitArgs, SyncKeyAction, SyncKeyCommand, SyncKeyExportArgs, SyncKeyImportArgs,
+    SyncRekeyArgs, SyncRemoteArgs, SyncRetentionArgs, SyncUpgradeArgs,
 };
 
 pub fn execute_sync(command: &SyncCommand) -> Result<()> {
@@ -260,6 +260,7 @@ pub fn execute_share(command: &ShareCommand) -> Result<()> {
         ShareAction::Accept(args) => share_accept(args),
         ShareAction::Revoke(args) => share_revoke(args),
         ShareAction::List(args) => share_list(args),
+        ShareAction::Refresh(args) => share_refresh(args),
         ShareAction::Device(command) => share_device(command),
         ShareAction::Grants => crate::commands::remote::share::grants_peer(),
         ShareAction::PruneExpired(args) => share_prune_expired(args),
@@ -280,6 +281,76 @@ fn share_prune_expired(args: &SharePruneArgs) -> Result<()> {
         );
         for error in report.errors {
             eprintln!("error: {error}");
+        }
+        Ok(())
+    }
+}
+
+fn share_refresh(args: &ShareRefreshArgs) -> Result<()> {
+    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
+    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
+    let runtime = CloudRuntime::optional(remote.as_deref(), key_file.as_deref())?;
+    let value = match &args.capability_id {
+        Some(id) => {
+            let record = share::ShareStore::open()
+                .get(id)?
+                .with_context(|| format!("share `{id}` is not recorded on this device"))?;
+            let key = match record.kind {
+                share::ShareKind::Device => Some(
+                    runtime
+                        .as_ref()
+                        .context("cloud sync is not initialized")?
+                        .library_key()?,
+                ),
+                share::ShareKind::Hosted => None,
+            };
+            let report = share::refresh_share(
+                &record,
+                runtime.as_ref().map(CloudRuntime::backend),
+                key.as_ref(),
+            )?;
+            serde_json::to_value(report)?
+        }
+        None => {
+            let key = runtime
+                .as_ref()
+                .map(CloudRuntime::library_key)
+                .transpose()?;
+            let report = share::refresh_live_shares(
+                runtime.as_ref().map(CloudRuntime::backend),
+                key.as_ref(),
+            )?;
+            serde_json::to_value(report)?
+        }
+    };
+    if args.json {
+        print_json(&value)
+    } else if args.capability_id.is_some() {
+        let changed = value["changed"].as_bool().unwrap_or(false);
+        println!(
+            "{} {}: revision {}{}",
+            if changed { "refreshed" } else { "unchanged" },
+            value["id"].as_str().unwrap_or_default(),
+            value["revision"].as_u64().unwrap_or(0),
+            value["bytes"]
+                .as_u64()
+                .map(|bytes| format!(", {bytes} bytes"))
+                .unwrap_or_default()
+        );
+        Ok(())
+    } else {
+        println!(
+            "live shares: {} refreshed, {} unchanged, {} skipped",
+            value["refreshed"].as_u64().unwrap_or(0),
+            value["unchanged"].as_u64().unwrap_or(0),
+            value["skipped"].as_u64().unwrap_or(0)
+        );
+        if let Some(errors) = value["errors"].as_array() {
+            for error in errors {
+                if let Some(error) = error.as_str() {
+                    eprintln!("error: {error}");
+                }
+            }
         }
         Ok(())
     }

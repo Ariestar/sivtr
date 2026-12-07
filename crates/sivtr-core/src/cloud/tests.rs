@@ -644,6 +644,57 @@ fn capability_id_cannot_be_republished() {
 }
 
 #[test]
+fn capability_update_republishes_the_same_id() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let records = vec![terminal_record("republished", 1, "republished", "payload")];
+    store::upsert_session(
+        &conn,
+        &SessionUpsert {
+            provider: "terminal",
+            session_id: "republished",
+            source_path: Path::new("memory://republished"),
+            cwd: None,
+            workspace_key: "",
+            title: None,
+            stamp: (1, 0, 7),
+            fingerprint: 0,
+            records: &records,
+            usage_events: &[],
+        },
+    )
+    .expect("insert session");
+    let backend = MemoryBackend::new();
+    let key = [74_u8; 32];
+    let recipient_secret = [75_u8; 32];
+    let recipient = recipient_public_key(&recipient_secret);
+    sync_push(&conn, &backend, &key, "device").expect("push");
+    let created = create_capability(
+        &backend,
+        &key,
+        &recipient,
+        CapabilityScope::Session("republished".into()),
+        "cap-republished",
+        None,
+    )
+    .expect("create capability");
+    assert_eq!(created.revision, 1);
+    let updated = update_capability(
+        &backend,
+        &key,
+        &recipient,
+        CapabilityScope::Provider("terminal".into()),
+        "cap-republished",
+        None,
+    )
+    .expect("update capability");
+    assert_eq!(updated.revision, 2);
+    assert_eq!(updated.scope, CapabilityScope::Provider("terminal".into()));
+    let payload = unwrap_capability(&updated, &recipient_secret).expect("unwrap updated");
+    assert_eq!(payload.sessions.len(), 1);
+}
+
+#[test]
 fn capability_pin_preserves_chunks_until_revoke() {
     let conn = Connection::open_in_memory().expect("in-memory archive");
     init_schema(&conn).expect("archive schema");
@@ -1261,7 +1312,7 @@ fn hosted_bundle_round_trips_and_hides_plaintext() {
     let service_public = recipient_public_key(&service_secret);
     let selection = ShareSelection::from_scope(&conn, &CapabilityScope::Session("visible".into()))
         .expect("normalize scope");
-    let bundle = prepare_hosted_share(&selection, &service_public, "cap-hosted", None)
+    let bundle = prepare_hosted_share(&selection, &service_public, "cap-hosted", None, 1)
         .expect("prepare hosted bundle");
     let encoded = serde_json::to_vec(&bundle).expect("serialize bundle");
     let text = String::from_utf8_lossy(&encoded);
@@ -1328,6 +1379,7 @@ fn scope_and_anchor_selections_produce_the_same_payload() {
         &service_public,
         "cap-scope-equivalence",
         None,
+        1,
     )
     .expect("prepare scope bundle");
     let anchor_bundle = prepare_hosted_share(
@@ -1335,6 +1387,7 @@ fn scope_and_anchor_selections_produce_the_same_payload() {
         &service_public,
         "cap-anchor-equivalence",
         None,
+        1,
     )
     .expect("prepare anchor bundle");
 
@@ -1409,6 +1462,7 @@ fn hosted_selection_keeps_only_selected_records() {
         &recipient_public_key(&service_secret),
         "cap-selection",
         None,
+        1,
     )
     .expect("prepare selection bundle");
     let encoded = serde_json::to_string(&bundle).expect("serialize bundle");
@@ -1482,6 +1536,7 @@ fn hosted_selection_keeps_only_selected_parts() {
         &recipient_public_key(&service_secret),
         "cap-selection-parts",
         None,
+        1,
     )
     .expect("prepare part selection bundle");
     let sessions = open_hosted_share(&bundle, &service_secret).expect("open part bundle");
@@ -1533,6 +1588,7 @@ fn hosted_bundle_resolves_display_id_against_source_path() {
         &recipient_public_key(&service_secret),
         "cap-hosted-prefix",
         None,
+        1,
     )
     .expect("prepare hosted bundle");
     let sessions = open_hosted_share(&bundle, &service_secret).expect("open hosted bundle");
@@ -1555,6 +1611,7 @@ fn hosted_bundle_keeps_identical_chunks_per_session() {
         &recipient_public_key(&service_secret),
         "cap-hosted-all",
         None,
+        1,
     )
     .expect("prepare all bundle");
     let sessions = open_hosted_share(&bundle, &service_secret).expect("open all bundle");
@@ -1598,6 +1655,7 @@ fn hosted_bundle_keeps_identical_chunks_across_providers() {
         &recipient_public_key(&service_secret),
         "cap-hosted-providers",
         None,
+        1,
     )
     .expect("prepare all bundle");
     let sessions = open_hosted_share(&bundle, &service_secret).expect("open all bundle");

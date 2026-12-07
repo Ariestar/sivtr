@@ -241,47 +241,49 @@ fn capture_once() -> Result<CaptureOutcome> {
         }
     }
     let config = sivtr_core::config::SivtrConfig::load()?;
-    if !config.capture.cloud_push && !config.capture.cloud_pull {
-        return Ok(CaptureOutcome {
-            warnings,
-            cloud_synced: false,
-        });
-    }
-    let Some(settings) = sivtr_core::cloud::load_settings()? else {
-        return Ok(CaptureOutcome {
-            warnings,
-            cloud_synced: false,
-        });
-    };
-    let backend = sivtr_cloud::backend_for_settings(&settings)?;
-    let key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
-    let conn = sivtr_core::archive::open()?;
-    if config.capture.cloud_push {
-        match sivtr_core::cloud::ensure_write_format(&settings) {
-            Ok(()) => {
-                let attached = sivtr_core::share::attached::load_sessions()?;
-                sivtr_core::cloud::sync_push_excluding(
-                    &conn,
-                    backend.as_ref(),
-                    &key,
-                    &sivtr_core::cloud::device_id()?,
-                    &attached,
-                )?;
+    let mut cloud_synced = false;
+    let mut backend: Option<Box<dyn sivtr_core::cloud::CloudBackend>> = None;
+    let mut key = None;
+    if config.capture.cloud_push || config.capture.cloud_pull {
+        if let Some(settings) = sivtr_core::cloud::load_settings()? {
+            let opened = sivtr_cloud::backend_for_settings(&settings)?;
+            let library_key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
+            let conn = sivtr_core::archive::open()?;
+            if config.capture.cloud_push {
+                match sivtr_core::cloud::ensure_write_format(&settings) {
+                    Ok(()) => {
+                        let attached = sivtr_core::share::attached::load_sessions()?;
+                        sivtr_core::cloud::sync_push_excluding(
+                            &conn,
+                            opened.as_ref(),
+                            &library_key,
+                            &sivtr_core::cloud::device_id()?,
+                            &attached,
+                        )?;
+                    }
+                    Err(error) => warnings.push(format!("cloud push skipped: {error:#}")),
+                }
             }
-            Err(error) => warnings.push(format!("cloud push skipped: {error:#}")),
+            if config.capture.cloud_pull {
+                let pull = sivtr_core::cloud::sync_pull(&conn, opened.as_ref(), &library_key)?;
+                warnings.extend(
+                    pull.conflicts
+                        .into_iter()
+                        .map(|conflict| format!("cloud conflict: {conflict}")),
+                );
+            }
+            backend = Some(opened);
+            key = Some(library_key);
+            cloud_synced = true;
         }
     }
-    if config.capture.cloud_pull {
-        let pull = sivtr_core::cloud::sync_pull(&conn, backend.as_ref(), &key)?;
-        warnings.extend(
-            pull.conflicts
-                .into_iter()
-                .map(|conflict| format!("cloud conflict: {conflict}")),
-        );
+    match sivtr_core::share::refresh_live_shares(backend.as_deref(), key.as_ref()) {
+        Ok(report) => warnings.extend(report.errors),
+        Err(error) => warnings.push(format!("share refresh failed: {error:#}")),
     }
     Ok(CaptureOutcome {
         warnings,
-        cloud_synced: true,
+        cloud_synced,
     })
 }
 

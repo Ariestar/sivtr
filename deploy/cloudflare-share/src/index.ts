@@ -251,6 +251,35 @@ export default {
       return Response.json({ id, revoke_token: revokeToken });
     }
     const revoke = url.pathname.match(/^\/api\/shares\/(cap-web-[A-Za-z0-9_-]+)$/);
+    if (revoke && request.method === "PUT") {
+      const key = `${SHARE_PREFIX}${revoke[1]}.json`;
+      const object = await env.SHARES.get(key);
+      if (!object) return new Response("Not found", { status: 404 });
+      const authorization = request.headers.get("authorization") ?? "";
+      const token = authorization.replace(/^Bearer\s+/i, "");
+      if (!token) return new Response("Forbidden", { status: 403 });
+      const stored = JSON.parse(await object.text());
+      if (stored.token_hash !== (await tokenHash(token))) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      const size = Number(request.headers.get("content-length") ?? "0");
+      if (size > 32 * 1024 * 1024) return new Response("bundle too large", { status: 413 });
+      let body: { bundle?: any };
+      try {
+        body = await readJsonLimited(request, 32 * 1024 * 1024);
+      } catch {
+        return new Response("invalid or oversized body", { status: 413 });
+      }
+      if (!body.bundle || body.bundle?.capability?.id !== revoke[1]) {
+        return new Response("invalid bundle", { status: 400 });
+      }
+      await env.SHARES.put(
+        key,
+        JSON.stringify({ token_hash: stored.token_hash, bundle: body.bundle }),
+        { onlyIf: { etagMatches: "*" } },
+      );
+      return Response.json({ id: revoke[1], revised: true });
+    }
     if (revoke && request.method === "DELETE") {
       const key = `${SHARE_PREFIX}${revoke[1]}.json`;
       const object = await env.SHARES.get(key);
