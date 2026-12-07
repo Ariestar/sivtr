@@ -1064,6 +1064,19 @@ pub struct ImportCommand {
 pub enum ImportAction {
     /// Import a Claude.ai or ChatGPT export into archive.db
     Sessions(ImportSessionsArgs),
+    /// Import a JSON archive produced by `sivtr export sessions`
+    Archive(ImportArchiveArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ImportArchiveArgs {
+    /// JSON file produced by `sivtr export sessions --format json`
+    #[arg(value_name = "PATH")]
+    pub path: PathBuf,
+
+    /// Emit the complete machine-readable report
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]

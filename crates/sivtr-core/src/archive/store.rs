@@ -1135,16 +1135,22 @@ pub fn resolve_session_id(
     provider: &str,
     session_id: &str,
 ) -> Result<Option<String>> {
+    let exact: Option<String> = conn
+        .query_row(
+            "SELECT session_id FROM sessions WHERE provider = ?1 AND session_id = ?2",
+            params![provider, session_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if exact.is_some() {
+        return Ok(exact);
+    }
     let mut stmt = conn.prepare(
-        "SELECT session_id FROM sessions WHERE provider = ?1 AND session_id = ?2
-         UNION ALL
-         SELECT session_id FROM sessions WHERE provider = ?1 AND session_id LIKE ?3 || '%'
+        "SELECT session_id FROM sessions WHERE provider = ?1 AND session_id LIKE ?2 || '%'
          ORDER BY 1 LIMIT 2",
     )?;
     let mut rows = stmt
-        .query_map(params![provider, session_id, session_id], |row| {
-            row.get::<_, String>(0)
-        })?
+        .query_map(params![provider, session_id], |row| row.get::<_, String>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     match rows.len() {
         0 => Ok(None),

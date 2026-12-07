@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
 use crate::agents::{
@@ -17,7 +18,7 @@ use crate::archive::sync::ensure_fresh_with_conn;
 use crate::cache;
 use crate::cloud::{self, CloudBackend, CloudSettings};
 use crate::record::WorkRecord;
-use crate::usage::UsageWarning;
+use crate::usage::{UsageEvent, UsageWarning};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionStarReport {
@@ -51,6 +52,14 @@ pub struct ImportReport {
 pub struct ExportSession {
     pub session: SessionMeta,
     pub records: Vec<WorkRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usage_events: Vec<UsageEvent>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ArchiveImportReport {
+    pub imported: usize,
+    pub skipped: usize,
 }
 
 pub fn session_star(provider: &str, session_id: &str, starred: bool) -> Result<SessionStarReport> {
@@ -153,9 +162,114 @@ pub fn export_sessions(
                 )
             })?;
         let records = store::load_records_by_row(&conn, row.row_id, BlobMode::Full)?;
-        sessions.push(ExportSession { session, records });
+        let usage_events = store::load_usage_events(
+            &conn,
+            Some(&row.provider),
+            Some(&row.session_id),
+            None,
+            None,
+        )?
+        .into_iter()
+        .map(usage_event)
+        .collect();
+        sessions.push(ExportSession {
+            session,
+            records,
+            usage_events,
+        });
     }
     Ok(sessions)
+}
+
+fn usage_event(stored: store::StoredUsageEvent) -> UsageEvent {
+    UsageEvent {
+        model: stored.model,
+        input_tokens: stored.input_tokens,
+        output_tokens: stored.output_tokens,
+        cache_creation_tokens: stored.cache_creation_tokens,
+        cache_read_tokens: stored.cache_read_tokens,
+        occurred_at: stored.occurred_at,
+        dedup_key: stored.dedup_key,
+    }
+}
+
+/// Import a JSON archive produced by `sivtr export sessions`.
+pub fn import_archive(path: &Path) -> Result<ArchiveImportReport> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read archive export {}", path.display()))?;
+    let sessions: Vec<ExportSession> =
+        serde_json::from_str(&text).context("failed to parse archive export JSON")?;
+    let conn = crate::archive::open()?;
+    import_archive_with_conn(&conn, &sessions)
+}
+
+pub(crate) fn import_archive_with_conn(
+    conn: &rusqlite::Connection,
+    sessions: &[ExportSession],
+) -> Result<ArchiveImportReport> {
+    let mut report = ArchiveImportReport::default();
+    for session in sessions {
+        if session.session.provider.trim().is_empty()
+            || session.session.session_id.trim().is_empty()
+            || session.records.is_empty()
+        {
+            report.skipped += 1;
+            continue;
+        }
+        let source_path =
+            imported_source_path(&session.session.provider, &session.session.session_id);
+        let workspace_key = session
+            .session
+            .cwd
+            .as_deref()
+            .and_then(|cwd| crate::workspace::repo_identity(Path::new(cwd)))
+            .unwrap_or_default();
+        store::upsert_session(
+            conn,
+            &SessionUpsert {
+                provider: &session.session.provider,
+                session_id: &session.session.session_id,
+                source_path: &source_path,
+                cwd: session.session.cwd.as_deref(),
+                workspace_key: &workspace_key,
+                title: session.session.title.as_deref(),
+                stamp: (0, 0, 0),
+                fingerprint: 0,
+                records: &session.records,
+                usage_events: &session.usage_events,
+            },
+        )
+        .with_context(|| {
+            format!(
+                "failed to import archived session {}/{}",
+                session.session.provider, session.session.session_id
+            )
+        })?;
+        if session.session.starred {
+            store::set_session_starred(
+                conn,
+                &session.session.provider,
+                &session.session.session_id,
+                true,
+            )?;
+        }
+        report.imported += 1;
+    }
+    Ok(report)
+}
+
+fn imported_source_path(provider: &str, session_id: &str) -> PathBuf {
+    let mut hasher = Sha256::new();
+    hasher.update(provider.as_bytes());
+    hasher.update([0]);
+    hasher.update(session_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    PathBuf::from(format!("capture://archive/{provider}/{encoded}.jsonl"))
 }
 
 pub fn import_sessions(provider: &str, path: &str) -> Result<ImportReport> {
@@ -383,6 +497,63 @@ fn addressable_id(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::usage::UsageEvent;
+
+    #[test]
+    fn imports_exported_session_metadata_records_and_usage() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory archive");
+        crate::archive::schema::init_schema(&conn).expect("init schema");
+        let record = crate::test_fixtures::terminal_record("s1", 1, "cargo test", "ok");
+        let exported = ExportSession {
+            session: SessionMeta {
+                provider: "terminal".to_string(),
+                session_id: "s1".to_string(),
+                title: Some("imported".to_string()),
+                cwd: Some("/tmp/sivtr".to_string()),
+                started_at: Some("2026-01-01T00:00:00Z".to_string()),
+                ended_at: Some("2026-01-01T00:00:01Z".to_string()),
+                record_count: 1,
+                project: "sivtr".to_string(),
+                starred: true,
+            },
+            records: vec![record],
+            usage_events: vec![UsageEvent {
+                model: "test-model".to_string(),
+                input_tokens: 10,
+                output_tokens: 20,
+                cache_creation_tokens: 0,
+                cache_read_tokens: 0,
+                occurred_at: Some("2026-01-01T00:00:00Z".to_string()),
+                dedup_key: "import-1".to_string(),
+            }],
+        };
+
+        let report = import_archive_with_conn(&conn, &[exported]).expect("import archive");
+        assert_eq!(report.imported, 1);
+        assert_eq!(report.skipped, 0);
+
+        let row = store::session_row_by_key(&conn, "terminal", "s1")
+            .expect("read row")
+            .expect("imported row");
+        assert!(row.source_path.starts_with("capture://archive/"));
+        assert_eq!(row.title.as_deref(), Some("imported"));
+        assert_eq!(row.cwd.as_deref(), Some("/tmp/sivtr"));
+        assert!(row.starred);
+
+        let records =
+            store::load_records_by_row(&conn, row.row_id, BlobMode::Full).expect("load records");
+        assert_eq!(records.len(), 1);
+        let usage = store::load_usage_events(&conn, Some("terminal"), Some("s1"), None, None)
+            .expect("load usage");
+        assert_eq!(usage.len(), 1);
+
+        let removed = store::remove_missing_sessions(&conn, "terminal", &[])
+            .expect("reconcile terminal sessions");
+        assert_eq!(
+            removed, 0,
+            "imported sessions are protected from source reconcile"
+        );
+    }
 
     #[test]
     fn parses_chatgpt_mapping_in_timestamp_order() {
