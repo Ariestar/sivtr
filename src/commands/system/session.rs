@@ -40,6 +40,14 @@ pub fn execute(command: &SessionCommand) -> Result<()> {
         SessionAction::Offload { source, json } => offload(source, *json),
         SessionAction::Restore { source, json } => restore(source, *json),
         SessionAction::Offloaded { json } => offloaded(*json),
+        SessionAction::Forget { source, yes, json } => forget(source, *yes, *json),
+        SessionAction::Prune {
+            days,
+            apply,
+            keep_starred,
+            json,
+        } => prune(*days, *apply, *keep_starred, *json),
+        SessionAction::Recall { source, json } => recall(source, *json),
         SessionAction::Delete {
             source,
             yes,
@@ -116,6 +124,62 @@ fn restore(source: &str, json: bool) -> Result<()> {
         return Ok(());
     }
     output::success(format!("restored {source} from the cloud catalog"));
+    Ok(())
+}
+
+fn forget(source: &str, yes: bool, json: bool) -> Result<()> {
+    ensure!(
+        yes,
+        "forget removes the session from this archive; pass --yes to confirm"
+    );
+    let (provider, session_id) = super::parse_provider_session_address(source)?;
+    let report = ops::session_forget(provider, session_id)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        output::success(format!(
+            "forgot {}/{} from this archive; native source and cloud copy are untouched",
+            report.provider, report.session_id
+        ));
+    }
+    Ok(())
+}
+
+fn prune(days: u64, apply: bool, keep_starred: bool, json: bool) -> Result<()> {
+    let report = ops::session_prune(days, apply, keep_starred)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "prune {} days: {} candidates, {} removed, {} starred kept{}",
+            report.days,
+            report.candidates,
+            report.removed,
+            report.skipped_starred,
+            if report.apply { "" } else { " (dry run)" }
+        );
+    }
+    Ok(())
+}
+
+fn recall(source: &str, json: bool) -> Result<()> {
+    let (provider, session_id) = super::parse_provider_session_address(source)?;
+    let restored = ops::session_recall(provider, session_id)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "provider": provider,
+                "session_id": session_id,
+                "recalled": restored,
+            }))?
+        );
+    } else {
+        output::success(format!(
+            "recalled {source} from its native source ({})",
+            if restored { "archived" } else { "not found" }
+        ));
+    }
     Ok(())
 }
 

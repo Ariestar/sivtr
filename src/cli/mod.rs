@@ -1157,6 +1157,49 @@ pub enum SessionAction {
         json: bool,
     },
 
+    /// Remove one session from this archive only; native source and cloud copy stay
+    Forget {
+        /// Session address in provider/session form
+        source: String,
+
+        /// Confirm hiding the session from this archive
+        #[arg(long)]
+        yes: bool,
+
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Remove old sessions from this archive only
+    Prune {
+        /// Sessions inactive for at least this many days
+        #[arg(long)]
+        days: u64,
+
+        /// Apply the prune; without this flag only report candidates
+        #[arg(long)]
+        apply: bool,
+
+        /// Keep starred sessions
+        #[arg(long)]
+        keep_starred: bool,
+
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Clear a local forget/prune marker and re-ingest the session
+    Recall {
+        /// Session address in provider/session form
+        source: String,
+
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Delete one session locally and from the cloud catalog
     Delete {
         /// Session address in provider/session form
