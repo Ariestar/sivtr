@@ -169,6 +169,8 @@ pub enum ShareAction {
     Create(ShareCreateArgs),
     /// Attach a capability and hydrate its scoped sessions
     Attach(ShareAttachArgs),
+    /// Accept a hosted link, device capability, or peer invite
+    Accept(ShareAcceptArgs),
     /// Revoke a capability on the remote
     Revoke(ShareRevokeArgs),
     /// List local hosted links and device capabilities
@@ -360,6 +362,28 @@ pub struct ShareAttachArgs {
     pub capability_id: String,
 
     /// Remote URL when this home has no sync settings
+    #[arg(long)]
+    pub remote: Option<String>,
+
+    /// Recipient private key path; defaults to <SIVTR_HOME>/recipient.key
+    #[arg(long)]
+    pub key_file: Option<PathBuf>,
+
+    /// Emit the complete machine-readable report
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ShareAcceptArgs {
+    /// Hosted URL, device capability id, or peer invite key
+    pub target: String,
+
+    /// Local remote name for a peer invite
+    #[arg(long = "as")]
+    pub alias: Option<String>,
+
+    /// Remote URL when this home has no sync settings (device capability)
     #[arg(long)]
     pub remote: Option<String>,
 

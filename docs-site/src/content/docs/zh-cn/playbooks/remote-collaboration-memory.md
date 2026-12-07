@@ -29,7 +29,7 @@ sivtr share create --to peer           # 为当前 workspace 建/复用 peer sha
 在另一台设备的目标 workspace 里：
 
 ```bash
-sivtr remote add desk <invite>
+sivtr share accept --as desk <invite>
 sivtr remote test desk
 ```
 

@@ -130,7 +130,7 @@ Device-scoped daemon auto-starts when share/remote commands need it.
 
 ```bash
 sivtr share create --to peer             # create/reuse this workspace's peer share; stdout = bare invite key
-sivtr remote add desk <invite>  # name a peer share in this workspace (git-remote style)
+sivtr share accept --as desk <invite>  # name a peer share in this workspace (git-remote style)
 sivtr share grants|revoke --peer # inspect or revoke peer grants on this workspace share
 sivtr s desk:terminal --status failure --latest 5 --refs
 sivtr serve status            # daemon identity + share/peer counts

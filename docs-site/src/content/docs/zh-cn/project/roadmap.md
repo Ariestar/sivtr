@@ -132,7 +132,7 @@ TUI 应保持快速和键盘优先,但需要从单个输出浏览扩展到多 so
 
 - [x] 设备级 daemon，可自动启动（`sivtr serve`）。
 - [x] 显式 workspace 分享（`sivtr share create --to peer` / `grants` / `revoke`）。
-- [x] workspace 本地 mount（`sivtr remote add|list|remove|rename|test`）。
+- [x] workspace 本地 mount（`sivtr share accept --as`、`sivtr remote list|remove|rename|test`）。
 - [x] peer 身份 list/forget（`sivtr peer`）。
 - [x] WorkRef 支持 remote origin（`origin:body`），可用于 search / show / filter / nav / zoom / copy。
 - [x] 数据离开本机前默认脱敏。

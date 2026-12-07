@@ -133,7 +133,7 @@ terminal logs + provider sessions -> sync (stat-stamp compare) -> archive.db -> 
 
 ```text
 owner:  sivtr share create --to peer -> daemon Share + InviteTicket
-peer:   sivtr remote add alias invite -> Mount in current workspace
+peer:   sivtr share accept --as alias invite -> Mount in current workspace
 query:  desk:terminal/... -> resolve origin -> daemon IPC -> iroh -> authorize(share_id)
         -> load_workspace_source(root, body) -> SourceResponse -> WorkSet/show
 ```

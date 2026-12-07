@@ -51,7 +51,7 @@ Record/turn segments are 1-based and accept `3`, `3-5`, `3,7`, or `3-5,7`. Parts
 
 Use `agent` for every supported AI provider, or a provider name for one provider.
 
-Targets can also use an origin prefix (`origin:body`) for another local workspace name or a remote name from `sivtr remote add`:
+Targets can also use an origin prefix (`origin:body`) for another local workspace name or a remote name from `sivtr share accept --as`:
 
 ```bash
 sivtr search desk:terminal --status failure --latest 5 --refs
@@ -60,7 +60,7 @@ sivtr show desk:terminal/session_42/3/p1 --full
 sivtr show docs:codex/4
 ```
 
-Origins come from `sivtr remote add <alias> ...` or `sivtr ws list`. Feature guide: [Remote Access](/usage/remote-access/).
+Origins come from `sivtr share accept --as <alias> ...` or `sivtr ws list`. Feature guide: [Remote Access](/usage/remote-access/).
 
 ## Relevance search
 

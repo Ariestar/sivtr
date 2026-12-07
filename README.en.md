@@ -234,7 +234,7 @@ sivtr import sessions --provider chatgpt conversations.json
 
 ```bash
 sivtr share create --to peer --expires 10m        # share the current workspace + mint a single-use invite
-sivtr remote add desk <invite-key>       # mount a teammate's share as local remote `desk`
+sivtr share accept --as desk <invite-key>       # mount a teammate's share as local remote `desk`
 sivtr group create <name>                  # create a group and contribute the current workspace
 sivtr group invite <name> --expires 1d --max-uses 10   # mint a multi-device join link
 sivtr group join <invite-key>            # join and contribute your own workspace
@@ -251,7 +251,7 @@ Refs use a single form: `origin:body`.
 ```text
 codex/4                 # local current workspace
 docs:codex/4            # another local workspace by name
-desk:terminal/...       # remote name from `remote add`
+desk:terminal/...       # remote name from `share accept --as`
 alice/sivtr:hermes/...  # device/workspace coordinate
 ```
 
@@ -265,7 +265,7 @@ sivtr ws list                 # see local workspace origin labels
 On the other device:
 
 ```bash
-sivtr remote add desk <invite>   # bare key from `sivtr share create --to peer` stdout
+sivtr share accept --as desk <invite>   # bare key from `sivtr share create --to peer` stdout
 sivtr s desk:terminal --status failure --latest 5 --refs
 sivtr show desk:terminal/session_42/3
 sivtr zoom desk:terminal/session_42/3 -C 2
@@ -273,11 +273,11 @@ sivtr nav desk:terminal/session_42/3 +1 --refs
 sivtr copy desk:terminal/session_42/3 --print
 ```
 
-Sharing is opt-in and read-only. Secrets are redacted by default before data leaves the machine. Remote access uses encrypted iroh transport; the daemon auto-starts when needed. Unregistered origins error — register remotes with `sivtr remote add`, or list local workspaces with `sivtr ws`.
+Sharing is opt-in and read-only. Secrets are redacted by default before data leaves the machine. Remote access uses encrypted iroh transport; the daemon auto-starts when needed. Unregistered origins error — register remotes with `sivtr share accept --as`, or list local workspaces with `sivtr ws`.
 
 ## Groups
 
-When more than two devices want long-lived shared memory, instead of each `share` + `remote add`, form a group: every device contributes its own workspace and members sync automatically and read each other's memory.
+When more than two devices want long-lived shared memory, instead of each `share` + `share accept`, form a group: every device contributes its own workspace and members sync automatically and read each other's memory.
 
 ```bash
 # Owner on device A:

@@ -132,7 +132,7 @@ Core model landed: **Device Daemon + Identity + Share + Grant + Mount** over enc
 
 - [x] Device daemon with auto-start (`sivtr serve`).
 - [x] Explicit workspace sharing (`sivtr share create --to peer` / `grants` / `revoke`).
-- [x] Workspace-local mounts (`sivtr remote add|list|remove|rename|test`).
+- [x] Workspace-local mounts (`sivtr share accept --as`, `sivtr remote list|remove|rename|test`).
 - [x] Peer identity list/forget (`sivtr peer`).
 - [x] Remote origins in WorkRef (`origin:body`) for search, show, filter, nav, zoom, copy.
 - [x] Default secret redaction before data leaves the machine.

@@ -112,4 +112,4 @@ sivtr peer list
 sivtr ws list
 ```
 
-远程访问是 opt-in。只有 `sivtr share create` 或 `sivtr group`之后才会分享；邀请用 `sivtr group invite` 签发。remote 是用 `sivtr remote add` 登记的 workspace 本地名。功能指南见 [远程访问](/zh-cn/usage/remote-access/)。
+远程访问是 opt-in。只有 `sivtr share create` 或 `sivtr group`之后才会分享；邀请用 `sivtr group invite` 签发。remote 是用 `sivtr share accept --as` 登记的 workspace 本地名。功能指南见 [远程访问](/zh-cn/usage/remote-access/)。

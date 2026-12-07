@@ -225,7 +225,7 @@ sivtr import sessions --provider chatgpt conversations.json
 
 ```bash
 sivtr share create --to peer --expires 10m        # 为当前 workspace 建 share 并签发单次 invite
-sivtr remote add desk <invite-key>       # 把队友的 share 挂成本机 remote `desk`
+sivtr share accept --as desk <invite-key>       # 把队友的 share 挂成本机 remote `desk`
 sivtr group create <name>                  # 建组并贡献当前 workspace（如 create team）
 sivtr group invite <name> --expires 1d --max-uses 10   # 签发多设备 join 链接
 sivtr group join <invite-key>            # 加入并贡献自己的 workspace
@@ -242,7 +242,7 @@ ref 统一为 `origin:body`：
 ```text
 codex/4                 # 本机当前 workspace
 docs:codex/4            # 本机另一个 workspace（按目录名）
-desk:terminal/...       # remote add 得到的远端名
+desk:terminal/...       # share accept --as 得到的远端名
 alice/sivtr:hermes/...  # device/workspace 坐标
 ```
 
@@ -256,7 +256,7 @@ sivtr ws list                 # 查看本机 workspace origin 标签
 在另一台设备上：
 
 ```bash
-sivtr remote add desk <invite>   # 粘贴 `sivtr share create --to peer` 输出的 bare key
+sivtr share accept --as desk <invite>   # 粘贴 `sivtr share create --to peer` 输出的 bare key
 sivtr s desk:terminal --status failure --latest 5 --refs
 sivtr show desk:terminal/session_42/3
 sivtr zoom desk:terminal/session_42/3 -C 2
@@ -264,7 +264,7 @@ sivtr nav desk:terminal/session_42/3 +1 --refs
 sivtr copy desk:terminal/session_42/3 --print
 ```
 
-分享是 opt-in、只读，默认在数据离开本机前脱敏常见密钥。远程传输走加密 iroh；需要时会自动启动 daemon。未登记的 origin 会报错——用 `sivtr remote add` 登记 remote，或用 `sivtr ws` 查看本机 workspace。
+分享是 opt-in、只读，默认在数据离开本机前脱敏常见密钥。远程传输走加密 iroh；需要时会自动启动 daemon。未登记的 origin 会报错——用 `sivtr share accept --as` 登记 remote，或用 `sivtr ws` 查看本机 workspace。
 
 ## 群组（group）
 

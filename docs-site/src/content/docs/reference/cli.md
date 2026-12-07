@@ -220,7 +220,7 @@ Targets:
 | `codex` / `claude` / `cursor` / `opencode` / `openclaw` / `grok` / `hermes` / `pi` / `qoder` `[/<session>[/<turn>[/p<part>]]]` | One provider's records |
 | `<origin>:<target>` | Named remote or other local workspace origin, for example `desk:terminal` or `docs:codex/4` |
 
-Use `*` for wildcard path segments, for example `terminal/*/3` or `pi/*/*`. Origins come from `sivtr remote add <alias> ...` or local workspace names listed by `sivtr ws list`.
+Use `*` for wildcard path segments, for example `terminal/*/3` or `pi/*/*`. Origins come from `sivtr share accept --as <alias> ...` or local workspace names listed by `sivtr ws list`.
 
 Options:
 
@@ -519,6 +519,7 @@ sivtr share register --device <NAME> [--remote <URL>] [--key-file <PATH>]
 sivtr share create --scope <SCOPE> [--to <DEVICE>] [--expires <TTL>] [--id <ID>]
 sivtr share create --refs <REF...|@workset> [--to <DEVICE>] [--expires <TTL>]
 sivtr share attach <CAPABILITY_ID> [--remote <URL>] [--key-file <PATH>]
+sivtr share accept <URL|CAPABILITY_ID|INVITE> [--as <ALIAS>] [--remote <URL>] [--key-file <PATH>]
 sivtr share revoke <CAPABILITY_ID> [--service <URL> --token <TOKEN>]
 sivtr share list [--json]
 sivtr share device list [--remote <URL>] [--json]
@@ -531,7 +532,7 @@ sivtr share revoke --peer <PEER>
 
 Scopes are `all`, `session:<id>`, or `provider:<name>`. `--refs` accepts one or more WorkRefs or a saved `@workset`; hosted links keep the exact record/part selection, and device shares receive a synthetic `cap-*` excerpt containing only those records/parts. Use either `--scope` or `--refs`. The TUI `s` shortcut goes finer: a marked dialogue/block selection, including marks across sessions, is uploaded as a record-level bundle. Without `--to`, `share create` uploads an encrypted bundle to the share service and prints a browser-only `https://sivtr.pages.dev/s/cap-web-...` link; that link cannot be attached. With `--to`, it creates a device capability on the configured cloud remote, which the recipient attaches and fetches into its local cache. Revocation stops new fetches and removes hosted links; copies already downloaded remain local.
 
-Hosted links and device capabilities are recorded in `shares.json`; the web **Shares** page lists and revokes both. `share device list` shows recipient keys registered on the remote; `share device revoke` removes one and refuses live capabilities unless `--force` is passed. `share prune-expired` revokes locally expired hosted links and device capabilities. `share create --to peer`, `share grants`, and `share revoke --peer` own the P2P workspace share; `remote` only manages mounts.
+Hosted links and device capabilities are recorded in `shares.json`; the web **Shares** page lists and revokes both. `share accept` dispatches all three received forms: a hosted URL is printed for manual opening in a browser and is never imported, a capability id imports the device capability, and a peer invite with `--as <alias>` creates the workspace mount. `share device list` shows recipient keys registered on the remote; `share device revoke` removes one and refuses live capabilities unless `--force` is passed. `share prune-expired` revokes locally expired hosted links and device capabilities. `share create --to peer`, `share grants`, and `share revoke --peer` own the P2P workspace share; `remote` only manages mounts.
 
 ## acp
 
@@ -591,13 +592,12 @@ Names a peer share in the current git workspace (like `git remote`). The name is
 | Command | Meaning |
 | --- | --- |
 | `list` | List remotes in the current workspace |
-| `add <NAME> <INVITE>` | Redeem an invite and add the remote |
 | `remove <NAME>` | Remove a local remote name (grant remains until the owner revokes it) |
 | `rename <NAME> <NEW>` | Rename a remote in this workspace |
 | `test <NAME>` | Reachability + authorization probe |
 
 ```bash
-sivtr remote add desk <invite-key>
+sivtr share accept --as desk <invite-key>
 sivtr remote test desk
 sivtr remote list
 sivtr s desk:terminal --status failure --latest 5 --refs
