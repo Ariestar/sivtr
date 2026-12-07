@@ -1112,103 +1112,6 @@ pub fn remove_missing_sessions(
     Ok(conn.execute(&sql, rusqlite::params_from_iter(values))?)
 }
 
-/// Record a local forget/prune marker for the current source stamp.
-pub fn ignore_session(
-    conn: &Connection,
-    provider: &str,
-    session_id: &str,
-    source_path: &str,
-    stamp: Stamp,
-) -> Result<()> {
-    conn.execute(
-        "INSERT INTO ignored_sessions(provider, session_id, source_path, stamp_secs, stamp_nanos, size)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(provider, session_id) DO UPDATE SET
-           source_path = excluded.source_path,
-           stamp_secs = excluded.stamp_secs,
-           stamp_nanos = excluded.stamp_nanos,
-           size = excluded.size",
-        params![
-            provider,
-            session_id,
-            source_path,
-            stamp.0 as i64,
-            stamp.1 as i64,
-            stamp.2 as i64
-        ],
-    )?;
-    Ok(())
-}
-
-pub fn ignored_stamp(conn: &Connection, provider: &str, session_id: &str) -> Result<Option<Stamp>> {
-    conn.query_row(
-        "SELECT stamp_secs, stamp_nanos, size FROM ignored_sessions
-         WHERE provider = ?1 AND session_id = ?2",
-        params![provider, session_id],
-        |row| {
-            Ok((
-                row.get::<_, i64>(0)? as u64,
-                row.get::<_, i64>(1)? as u32,
-                row.get::<_, i64>(2)? as u64,
-            ))
-        },
-    )
-    .optional()
-    .context("Failed to read ignored session marker")
-}
-
-pub fn clear_ignored_session(conn: &Connection, provider: &str, session_id: &str) -> Result<()> {
-    conn.execute(
-        "DELETE FROM ignored_sessions WHERE provider = ?1 AND session_id = ?2",
-        params![provider, session_id],
-    )?;
-    Ok(())
-}
-
-/// True while the native source still matches the local forget/prune stamp.
-/// A changed source clears the marker and is ingested again.
-pub fn skip_ignored_session(
-    conn: &Connection,
-    provider: &str,
-    session_id: &str,
-    stamp: Stamp,
-) -> Result<bool> {
-    match ignored_stamp(conn, provider, session_id)? {
-        Some(ignored) if ignored == stamp => Ok(true),
-        Some(_) => {
-            clear_ignored_session(conn, provider, session_id)?;
-            Ok(false)
-        }
-        None => Ok(false),
-    }
-}
-
-pub fn ignored_keys(conn: &Connection) -> Result<std::collections::BTreeSet<(String, String)>> {
-    let mut stmt = conn.prepare("SELECT provider, session_id FROM ignored_sessions")?;
-    let keys = stmt
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<std::result::Result<_, _>>()?;
-    Ok(keys)
-}
-
-/// Delete one session from the local archive only. Native source files and
-/// cloud copies are untouched; callers normally record an ignore marker first.
-pub fn delete_local_session(conn: &Connection, provider: &str, session_id: &str) -> Result<bool> {
-    let tx = conn.unchecked_transaction()?;
-    let removed = tx.execute(
-        "DELETE FROM sessions WHERE provider = ?1 AND session_id = ?2",
-        params![provider, session_id],
-    )? > 0;
-    tx.execute(
-        "DELETE FROM session_cursors WHERE provider = ?1 AND session_id = ?2",
-        params![provider, session_id],
-    )?;
-    tx.commit()?;
-    Ok(removed)
-}
-
 pub fn set_session_starred(
     conn: &Connection,
     provider: &str,
@@ -1232,16 +1135,22 @@ pub fn resolve_session_id(
     provider: &str,
     session_id: &str,
 ) -> Result<Option<String>> {
+    let exact: Option<String> = conn
+        .query_row(
+            "SELECT session_id FROM sessions WHERE provider = ?1 AND session_id = ?2",
+            params![provider, session_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if exact.is_some() {
+        return Ok(exact);
+    }
     let mut stmt = conn.prepare(
-        "SELECT session_id FROM sessions WHERE provider = ?1 AND session_id = ?2
-         UNION ALL
-         SELECT session_id FROM sessions WHERE provider = ?1 AND session_id LIKE ?3 || '%'
+        "SELECT session_id FROM sessions WHERE provider = ?1 AND session_id LIKE ?2 || '%'
          ORDER BY 1 LIMIT 2",
     )?;
     let mut rows = stmt
-        .query_map(params![provider, session_id, session_id], |row| {
-            row.get::<_, String>(0)
-        })?
+        .query_map(params![provider, session_id], |row| row.get::<_, String>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     match rows.len() {
         0 => Ok(None),
