@@ -17,6 +17,10 @@ pub struct HostedShareBundle {
     pub schema_version: u32,
     pub capability: Capability,
     pub chunks: Vec<HostedChunk>,
+    /// Digest of the plaintext selection, used to recognize an already
+    /// accepted bundle when a revoke races a stale refresh.
+    #[serde(default)]
+    pub content_hash: String,
 }
 
 /// One selected session with only the records/parts that should be shared.
@@ -42,6 +46,31 @@ pub struct ShareSelection {
     pub scope: CapabilityScope,
     pub source: ShareSource,
     pub sessions: Vec<ShareSessionSelection>,
+}
+
+/// Deterministic digest of the records and metadata a share publishes.
+pub fn selection_digest(selection: &ShareSelection) -> Result<String> {
+    fn text(hasher: &mut Sha256, value: &str) {
+        hasher.update(value.as_bytes());
+        hasher.update([0]);
+    }
+    let mut hasher = Sha256::new();
+    text(&mut hasher, &selection.scope.label());
+    for selected in &selection.sessions {
+        let row = &selected.row;
+        text(&mut hasher, &row.provider);
+        text(&mut hasher, &row.session_id);
+        text(&mut hasher, &row.source_path);
+        text(&mut hasher, row.cwd.as_deref().unwrap_or_default());
+        text(&mut hasher, &row.workspace_key);
+        text(&mut hasher, row.title.as_deref().unwrap_or_default());
+        text(&mut hasher, &row.project);
+        text(&mut hasher, row.started_at.as_deref().unwrap_or_default());
+        text(&mut hasher, row.ended_at.as_deref().unwrap_or_default());
+        hasher.update([u8::from(row.starred)]);
+        hasher.update(canonical_jsonl_ordered(&selected.records)?);
+    }
+    Ok(hex_digest(hasher.finalize().as_slice()))
 }
 
 impl ShareSelection {
@@ -313,6 +342,7 @@ pub fn prepare_hosted_share(
             None,
         )?,
         chunks,
+        content_hash: selection_digest(selection)?,
     })
 }
 

@@ -71,7 +71,7 @@ pub fn create_hosted_share(
         revision: share.revision,
         updated_at: Some(Utc::now().to_rfc3339()),
         capability_created_at: None,
-        content_hash: Some(selection_digest(selection)?),
+        content_hash: Some(cloud::selection_digest(selection)?),
     };
     ShareStore::open().persist_hosted(&record)?;
     cloud::audit::record_best_effort(
@@ -167,7 +167,7 @@ pub fn create_device_share(
                 &id,
                 expires_at,
             )?,
-            Some(selection_digest(selection)?),
+            Some(cloud::selection_digest(selection)?),
         ),
         None => (
             cloud::create_capability(
@@ -282,35 +282,11 @@ pub fn create_device_selection_share(
             source: selection.source.clone(),
             revision: capability.revision,
             capability_created_at: capability.created_at.clone(),
-            content_hash: Some(selection_digest(&selection)?),
+            content_hash: Some(cloud::selection_digest(&selection)?),
             audit_detail: format!("device selection {recipient}"),
         },
     )?;
     Ok(id)
-}
-
-fn selection_digest(selection: &ShareSelection) -> Result<String> {
-    fn text(hasher: &mut Sha256, value: &str) {
-        hasher.update(value.as_bytes());
-        hasher.update([0]);
-    }
-    let mut hasher = Sha256::new();
-    text(&mut hasher, &selection.scope.label());
-    for selected in &selection.sessions {
-        let row = &selected.row;
-        text(&mut hasher, &row.provider);
-        text(&mut hasher, &row.session_id);
-        text(&mut hasher, &row.source_path);
-        text(&mut hasher, row.cwd.as_deref().unwrap_or_default());
-        text(&mut hasher, &row.workspace_key);
-        text(&mut hasher, row.title.as_deref().unwrap_or_default());
-        text(&mut hasher, &row.project);
-        text(&mut hasher, row.started_at.as_deref().unwrap_or_default());
-        text(&mut hasher, row.ended_at.as_deref().unwrap_or_default());
-        hasher.update([u8::from(row.starred)]);
-        hasher.update(cloud::canonical_jsonl_ordered(&selected.records)?);
-    }
-    Ok(cloud::hex_digest(hasher.finalize().as_slice()))
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -362,7 +338,7 @@ pub fn refresh_share(
         ShareSource::Scope(scope) => ShareSelection::from_scope(&conn, scope)?,
         ShareSource::Refs(refs) => ShareSelection::from_anchors(&conn, refs)?,
     };
-    let digest = selection_digest(&selection)?;
+    let digest = cloud::selection_digest(&selection)?;
     if record.content_hash.as_deref() == Some(digest.as_str()) {
         return Ok(RefreshReport {
             id: record.id.clone(),

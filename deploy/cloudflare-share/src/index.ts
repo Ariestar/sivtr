@@ -265,6 +265,7 @@ export default {
       return Response.json({
         id: revoke[1],
         revision: Number(stored?.bundle?.capability?.revision ?? 0),
+        content_hash: String(stored?.bundle?.content_hash ?? ""),
       });
     }
     if (revoke && request.method === "PUT") {

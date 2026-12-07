@@ -97,27 +97,37 @@ pub fn update_hosted(
     revision: u64,
 ) -> Result<HostedShare> {
     let service_key = fetch_service_key(service)?;
-    let mut revision = revision;
-    for _ in 0..3 {
-        let bundle =
-            cloud::prepare_hosted_share(selection, &service_key, id, expires_at, revision)?;
-        match update_bundle(service, id, revoke_token, &bundle)? {
-            UpdateOutcome::Stored(bytes) => {
-                return Ok(HostedShare {
-                    url: share_url(&public_base(service), id),
-                    id: id.to_string(),
-                    revoke_token: revoke_token.to_string(),
-                    service: service.to_string(),
-                    bytes,
-                    revision,
-                });
+    let bundle = cloud::prepare_hosted_share(selection, &service_key, id, expires_at, revision)?;
+    let digest = cloud::selection_digest(selection)?;
+    match update_bundle(service, id, revoke_token, &bundle)? {
+        UpdateOutcome::Stored(bytes) => Ok(HostedShare {
+            url: share_url(&public_base(service), id),
+            id: id.to_string(),
+            revoke_token: revoke_token.to_string(),
+            service: service.to_string(),
+            bytes,
+            revision,
+        }),
+        UpdateOutcome::Stale {
+            revision: remote_revision,
+            content_hash,
+            bytes,
+        } => {
+            if content_hash != digest {
+                anyhow::bail!(
+                    "hosted share `{id}` has a newer selection from another refresh; retry after the local selection changes"
+                );
             }
-            UpdateOutcome::Stale(remote_revision) => {
-                revision = remote_revision.saturating_add(1);
-            }
+            Ok(HostedShare {
+                url: share_url(&public_base(service), id),
+                id: id.to_string(),
+                revoke_token: revoke_token.to_string(),
+                service: service.to_string(),
+                bytes,
+                revision: remote_revision,
+            })
         }
     }
-    anyhow::bail!("hosted share `{id}` kept advancing while refreshing; retry")
 }
 
 /// Delete a hosted link. The revoke token is issued once at creation.
@@ -198,7 +208,11 @@ fn upload_bundle(service: &str, id: &str, bundle: &HostedShareBundle) -> Result<
 
 enum UpdateOutcome {
     Stored(u64),
-    Stale(u64),
+    Stale {
+        revision: u64,
+        content_hash: String,
+        bytes: u64,
+    },
 }
 
 fn update_bundle(
@@ -222,11 +236,12 @@ fn update_bundle(
     {
         Ok(response) => response,
         Err(ureq::Error::StatusCode(409)) => {
-            return Ok(UpdateOutcome::Stale(fetch_revision(
-                service,
-                id,
-                revoke_token,
-            )?));
+            let (revision, content_hash) = fetch_revision(service, id, revoke_token)?;
+            return Ok(UpdateOutcome::Stale {
+                revision,
+                content_hash,
+                bytes: body_bytes,
+            });
         }
         Err(error) => {
             return Err(error)
@@ -244,7 +259,7 @@ fn update_bundle(
     Ok(UpdateOutcome::Stored(body_bytes))
 }
 
-fn fetch_revision(service: &str, id: &str, revoke_token: &str) -> Result<u64> {
+fn fetch_revision(service: &str, id: &str, revoke_token: &str) -> Result<(u64, String)> {
     let mut response = agent()
         .get(&format!(
             "{}/api/shares/{id}",
@@ -262,9 +277,14 @@ fn fetch_revision(service: &str, id: &str, revoke_token: &str) -> Result<u64> {
         .context("failed to read the share revision response")?;
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).context("share revision response is invalid")?;
-    value["revision"]
+    let revision = value["revision"]
         .as_u64()
-        .context("share revision response has no revision")
+        .context("share revision response has no revision")?;
+    let content_hash = value["content_hash"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    Ok((revision, content_hash))
 }
 
 fn agent() -> ureq::Agent {

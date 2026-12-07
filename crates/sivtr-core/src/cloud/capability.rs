@@ -243,7 +243,10 @@ fn publish_capability_locked(
     if let Err(error) = backend.put(&format!("caps/{id}.enc"), &bytes) {
         match previous_pin {
             Some(pin) => {
-                let _ = write_capability_pin_keys(backend, library_key, id, &pin.object_keys);
+                let mut keys: BTreeSet<String> = pin.object_keys.into_iter().collect();
+                keys.extend(capability_pin_keys(payload)?);
+                let keys: Vec<String> = keys.into_iter().collect();
+                let _ = write_capability_pin_keys(backend, library_key, id, &keys);
             }
             None => {
                 let _ = backend.delete(&capability_pin_key(id));
