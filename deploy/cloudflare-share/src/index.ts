@@ -251,6 +251,22 @@ export default {
       return Response.json({ id, revoke_token: revokeToken });
     }
     const revoke = url.pathname.match(/^\/api\/shares\/(cap-web-[A-Za-z0-9_-]+)$/);
+    if (revoke && request.method === "GET") {
+      const key = `${SHARE_PREFIX}${revoke[1]}.json`;
+      const object = await env.SHARES.get(key);
+      if (!object) return new Response("Not found", { status: 404 });
+      const authorization = request.headers.get("authorization") ?? "";
+      const token = authorization.replace(/^Bearer\s+/i, "");
+      if (!token) return new Response("Forbidden", { status: 403 });
+      const stored = JSON.parse(await object.text());
+      if (stored.token_hash !== (await tokenHash(token))) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      return Response.json({
+        id: revoke[1],
+        revision: Number(stored?.bundle?.capability?.revision ?? 0),
+      });
+    }
     if (revoke && request.method === "PUT") {
       const key = `${SHARE_PREFIX}${revoke[1]}.json`;
       const object = await env.SHARES.get(key);
@@ -276,7 +292,10 @@ export default {
       const storedRevision = Number(stored?.bundle?.capability?.revision ?? 0);
       const nextRevision = Number(body.bundle?.capability?.revision ?? 0);
       if (!Number.isFinite(nextRevision) || nextRevision <= storedRevision) {
-        return new Response("stale refresh", { status: 409 });
+        return Response.json(
+          { error: "stale refresh", revision: storedRevision },
+          { status: 409 },
+        );
       }
       const updated = await env.SHARES.put(
         key,
