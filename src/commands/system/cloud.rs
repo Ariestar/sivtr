@@ -13,12 +13,13 @@ use sivtr_core::share;
 use crate::app::share::{Delivery, SelectionInput};
 
 use crate::cli::{
-    ShareAction, ShareAttachArgs, ShareCommand, ShareCreateArgs, ShareDeviceAction,
-    ShareDeviceCommand, ShareDeviceListArgs, ShareDeviceRevokeArgs, ShareListArgs, SharePruneArgs,
-    ShareRegisterArgs, ShareRevokeArgs, SyncAction, SyncCommand, SyncCredentialsAction,
-    SyncCredentialsCommand, SyncCredentialsDeleteArgs, SyncCredentialsSetArgs,
-    SyncCredentialsStatusArgs, SyncGcArgs, SyncInitArgs, SyncKeyAction, SyncKeyCommand,
-    SyncKeyExportArgs, SyncKeyImportArgs, SyncRekeyArgs, SyncRemoteArgs, SyncRetentionArgs,
+    ShareAcceptArgs, ShareAction, ShareAttachArgs, ShareCommand, ShareCreateArgs,
+    ShareDeviceAction, ShareDeviceCommand, ShareDeviceListArgs, ShareDeviceRevokeArgs,
+    ShareListArgs, SharePruneArgs, ShareRegisterArgs, ShareRevokeArgs, SyncAction, SyncCommand,
+    SyncCredentialsAction, SyncCredentialsCommand, SyncCredentialsDeleteArgs,
+    SyncCredentialsSetArgs, SyncCredentialsStatusArgs, SyncGcArgs, SyncInitArgs, SyncKeyAction,
+    SyncKeyCommand, SyncKeyExportArgs, SyncKeyImportArgs, SyncRekeyArgs, SyncRemoteArgs,
+    SyncRetentionArgs,
 };
 
 pub fn execute_sync(command: &SyncCommand) -> Result<()> {
@@ -237,6 +238,7 @@ pub fn execute_share(command: &ShareCommand) -> Result<()> {
         ShareAction::Register(args) => share_register(args),
         ShareAction::Create(args) => share_create(args),
         ShareAction::Attach(args) => share_attach(args),
+        ShareAction::Accept(args) => share_accept(args),
         ShareAction::Revoke(args) => share_revoke(args),
         ShareAction::List(args) => share_list(args),
         ShareAction::Device(command) => share_device(command),
@@ -674,11 +676,58 @@ fn share_attach(args: &ShareAttachArgs) -> Result<()> {
     }
 }
 
+fn share_accept(args: &ShareAcceptArgs) -> Result<()> {
+    let target = args.target.trim();
+    ensure!(!target.is_empty(), "share target is empty");
+    if target.starts_with("cap-web-") || target.contains("/s/cap-web-") {
+        if args.json {
+            print_json(&serde_json::json!({
+                "kind": "hosted",
+                "url": target,
+                "accepted": false,
+            }))
+        } else {
+            println!("hosted link: {target}");
+            println!("open it in a browser; hosted links are not imported into the archive");
+            Ok(())
+        }
+    } else if target.starts_with("cap-") {
+        let attach = ShareAttachArgs {
+            capability_id: target.to_string(),
+            remote: args.remote.clone(),
+            key_file: args.key_file.clone(),
+            json: args.json,
+        };
+        share_attach(&attach)
+    } else {
+        let alias = args
+            .alias
+            .as_deref()
+            .context("peer invites require --as <alias>")?;
+        let mount = crate::commands::remote::mounts::accept_invite(alias, target)?;
+        if args.json {
+            print_json(&serde_json::json!({
+                "kind": "peer",
+                "alias": mount.alias,
+                "peer": mount.peer_name,
+                "share": mount.share_name,
+                "accepted": true,
+            }))
+        } else {
+            println!("accepted peer share as `{}`", mount.alias);
+            println!("peer: {} / share: {}", mount.peer_name, mount.share_name);
+            println!("try: sivtr s '{}:agent' --latest 5 --refs", mount.alias);
+            Ok(())
+        }
+    }
+}
+
 fn share_list(args: &ShareListArgs) -> Result<()> {
     let mut shares: Vec<share::ShareSummary> = share::list_shares()?
         .iter()
         .map(share::ShareRecord::summary)
         .collect();
+    let incoming = share::attached::list()?;
     if crate::remote::ipc::running() {
         match crate::remote::ipc::call(crate::remote::protocol::LocalRequest::ShareList) {
             Ok(crate::remote::protocol::LocalResponse::Shares(peers)) => {
@@ -702,6 +751,16 @@ fn share_list(args: &ShareListArgs) -> Result<()> {
                     "id": record.id,
                     "path": path.display().to_string(),
                     "service": record.service,
+                }))
+                .collect::<Vec<_>>(),
+            "incoming": incoming
+                .iter()
+                .map(|(id, attached)| serde_json::json!({
+                    "id": id,
+                    "scope": attached.scope.clone(),
+                    "remote": attached.remote.clone(),
+                    "sessions": attached.sessions.len(),
+                    "direction": "incoming",
                 }))
                 .collect::<Vec<_>>(),
         }))?;
@@ -737,6 +796,14 @@ fn share_list(args: &ShareListArgs) -> Result<()> {
             record.id,
             record.service.as_deref().unwrap_or("-"),
             path.display()
+        );
+    }
+    for (id, attached) in &incoming {
+        println!(
+            "{id}\tincoming\t{}\t{}\tactive\t-\t{} sessions",
+            attached.scope,
+            attached.remote,
+            attached.sessions.len()
         );
     }
     Ok(())

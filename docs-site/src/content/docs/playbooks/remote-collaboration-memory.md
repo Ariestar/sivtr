@@ -29,7 +29,7 @@ sivtr share create --to peer           # create/reuse this workspace peer share;
 On the other device, from the workspace where you want the remote:
 
 ```bash
-sivtr remote add desk <invite>
+sivtr share accept --as desk <invite>
 sivtr remote test desk
 ```
 

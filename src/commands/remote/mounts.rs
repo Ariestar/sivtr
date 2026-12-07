@@ -13,11 +13,23 @@ pub fn execute(command: RemoteCommand) -> Result<()> {
     let workspace_key = current_workspace_key()?;
     match command.action {
         RemoteAction::List => list(&workspace_key),
-        RemoteAction::Add { alias, invite } => add(&workspace_key, &alias, &invite),
         RemoteAction::Remove { alias } => remove(&workspace_key, &alias),
         RemoteAction::Rename { alias, new_alias } => rename(&workspace_key, &alias, &new_alias),
         RemoteAction::Test { alias } => test(&workspace_key, &alias),
     }
+}
+
+/// Redeem a peer invite through the one share acceptance path.
+pub(crate) struct AcceptedMount {
+    pub alias: String,
+    pub peer_name: String,
+    pub share_name: String,
+}
+
+pub(crate) fn accept_invite(alias: &str, invite: &str) -> Result<AcceptedMount> {
+    launch::ensure_running()?;
+    let workspace_key = current_workspace_key()?;
+    add(&workspace_key, alias, invite)
 }
 
 fn current_workspace_key() -> Result<String> {
@@ -50,22 +62,17 @@ fn list(workspace_key: &str) -> Result<()> {
     }
 }
 
-fn add(workspace_key: &str, alias: &str, invite: &str) -> Result<()> {
+fn add(workspace_key: &str, alias: &str, invite: &str) -> Result<AcceptedMount> {
     match ipc::call(LocalRequest::RemoteAdd {
         workspace_key: workspace_key.to_string(),
         alias: alias.to_string(),
         invite: invite.to_string(),
     })? {
-        LocalResponse::RemoteAdded { mount } => {
-            output::success(format!("added remote `{}`", mount.alias));
-            output::detail("peer", mount.peer_name);
-            output::detail("share", mount.share_name);
-            output::hint(format!(
-                "try: sivtr s '{}:agent' --latest 5 --refs",
-                mount.alias
-            ));
-            Ok(())
-        }
+        LocalResponse::RemoteAdded { mount } => Ok(AcceptedMount {
+            alias: mount.alias,
+            peer_name: mount.peer_name,
+            share_name: mount.share_name,
+        }),
         response => bail!("Unexpected daemon response: {response:?}"),
     }
 }

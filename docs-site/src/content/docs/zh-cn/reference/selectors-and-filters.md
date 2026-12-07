@@ -168,7 +168,7 @@ sivtr s desk:terminal --status failure --latest 5 --refs
 
 origin 来自：
 
-- 用 `sivtr remote add <name> <invite>` 创建的远端名；
+- 用 `sivtr share accept --as <name> <invite>` 创建的远端名；
 - `sivtr ws list` 列出的本机 workspace 目录名。
 
 Dialogue 和 record 索引都是 1-based；part ref 是 `p` 加 1-based part 索引。

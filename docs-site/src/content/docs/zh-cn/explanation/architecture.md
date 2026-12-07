@@ -133,7 +133,7 @@ terminal context + provider sessions -> WorkspaceSession list -> search/pick/sho
 
 ```text
 owner:  sivtr share create --to peer -> daemon Share + InviteTicket
-peer:   sivtr remote add alias invite -> 当前 workspace 的 Mount
+peer:   sivtr share accept --as alias invite -> 当前 workspace 的 Mount
 query:  desk:terminal/... -> resolve origin -> daemon IPC -> iroh -> authorize(share_id)
         -> load_workspace_source(root, body) -> SourceResponse -> WorkSet/show
 ```

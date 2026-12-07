@@ -57,7 +57,7 @@ A peer share needs no bucket and no hosted service. The owner's daemon serves li
 
 ```bash
 sivtr share create --to peer --expires 1d       # stdout is the single-use invite key
-sivtr remote add desk <invite>         # on the peer, in the target workspace
+sivtr share accept --as desk <invite>         # on the peer, in the target workspace
 sivtr s desk:terminal --latest 5       # query through the mount
 ```
 
@@ -90,9 +90,10 @@ The **Shares** page lists outgoing and incoming capabilities and lets you revoke
 | `sivtr share register --device <name>` | Register this device's public key on the remote |
 | `sivtr share create --scope <scope> [--to <device>] [--expires <ttl>]` | Hosted link by default; device capability with `--to` |
 | `sivtr share attach <capability-id>` | Import the scoped sessions into this archive |
+| `sivtr share accept <url\|capability-id\|invite>` | Accept any received share; use `--as <alias>` for a peer invite |
 | `sivtr share revoke <capability-id>` | Delete the capability and stop the link |
 | `sivtr share create --to peer` | Create/reuse this workspace's peer share and print an invite |
-| `sivtr remote add <alias> <invite>` | Mount a peer workspace share (no bucket or hosted service) |
+| `sivtr share accept --as <alias> <invite>` | Mount a peer workspace share (no bucket or hosted service) |
 | `sivtr sync now` | Push local sessions and refresh the cloud catalog |
 
 Exact syntax: [CLI Reference](/reference/cli/).

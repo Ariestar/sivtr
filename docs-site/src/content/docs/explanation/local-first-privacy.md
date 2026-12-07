@@ -25,7 +25,7 @@ Cross-device memory access is also opt-in. Nothing leaves the machine until you 
 
 ```bash
 sivtr share create --to peer           # create/reuse this workspace peer share; stdout = bare invite key
-sivtr remote add desk <invite> # peer names the remote in their workspace
+sivtr share accept --as desk <invite> # peer names the remote in their workspace
 ```
 
 Remote access is read-only. Secret redaction is on by default before records leave the device (`--no-redact` to disable for a share). Invites expire (default `10m`). Transport between daemons is encrypted iroh. Local-first remains the default: unregistered origins error.

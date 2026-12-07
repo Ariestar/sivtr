@@ -76,6 +76,7 @@ sivtr share revoke cap-xxxxxxxxxxxx
 | `sivtr share register --device <name>` | 在 remote 上注册本机公钥 |
 | `sivtr share create --scope <scope> [--to <device>] [--expires <ttl>]` | 默认托管链接；`--to` 走设备 |
 | `sivtr share attach <capability-id>` | 把授权范围内的会话导入本机归档 |
+| `sivtr share accept <url\|capability-id\|invite>` | 接收任意 share；peer invite 用 `--as <alias>` |
 | `sivtr share revoke <capability-id>` | 删除 capability 并停止链接 |
 | `sivtr sync now` | 推送本地会话并刷新云端 catalog |
 

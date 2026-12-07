@@ -25,7 +25,7 @@ description: sivtr 如何让 Agent memory、终端输出和 transcript 保持在
 
 ```bash
 sivtr share create --to peer           # 为当前 workspace 建/复用 peer share；stdout = bare invite key
-sivtr remote add desk <invite> # peer 在其 workspace 里给 remote 起名
+sivtr share accept --as desk <invite> # peer 在其 workspace 里给 remote 起名
 ```
 
 远程访问是只读的。数据离开本机前默认脱敏（`--no-redact` 可关闭）。邀请会过期（默认 `10m`）。daemon 之间走加密 iroh。默认仍然本地优先：未登记的 origin 会报错。

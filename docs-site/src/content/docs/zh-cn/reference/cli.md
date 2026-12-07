@@ -218,7 +218,7 @@ Targets：
 | `codex` / `claude` / `cursor` / `opencode` / `openclaw` / `grok` / `hermes` / `pi` / `qoder` `[/<session>[/<turn>[/p<part>]]]` | 单个 provider 的记录 |
 | `<origin>:<target>` | 命名 remote 或其他本机 workspace origin，例如 `desk:terminal` 或 `docs:codex/4` |
 
-可以用 `*` 作为 path segment 通配符，例如 `terminal/*/3` 或 `pi/*/*`。origin 来自 `sivtr remote add <alias> ...`，或 `sivtr ws list` 列出的本机 workspace 名。
+可以用 `*` 作为 path segment 通配符，例如 `terminal/*/3` 或 `pi/*/*`。origin 来自 `sivtr share accept --as <alias> ...`，或 `sivtr ws list` 列出的本机 workspace 名。
 
 选项：
 
@@ -440,10 +440,11 @@ sivtr show @ctx -f timeline
 sivtr share register --device <NAME> [--remote <URL>] [--key-file <PATH>]
 sivtr share create --scope <SCOPE> [--to <DEVICE>] [--expires <TTL>] [--id <ID>]
 sivtr share attach <CAPABILITY_ID> [--remote <URL>] [--key-file <PATH>]
+sivtr share accept <URL|CAPABILITY_ID|INVITE> [--as <ALIAS>] [--remote <URL>] [--key-file <PATH>]
 sivtr share revoke <CAPABILITY_ID>
 ```
 
-托管链接和设备 capability 记录在 `shares.json`，Web 的 **Shares** 页面会列出并撤销两者。
+托管链接和设备 capability 记录在 `shares.json`，Web 的 **Shares** 页面会列出并撤销两者。`share accept` 自动分派三种接收物：hosted URL 只打开浏览器，device capability 导入归档，peer invite 用 `--as` 挂成本地 remote。
 
 ## group
 
@@ -480,13 +481,12 @@ sivtr remote <COMMAND>
 | 命令 | 含义 |
 | --- | --- |
 | `list` | 列出当前 workspace 的 remotes |
-| `add <NAME> <INVITE>` | 兑换 invite 并添加 remote |
 | `remove <NAME>` | 删除本地 remote 名（grant 仍在，需所有者 revoke） |
 | `rename <NAME> <NEW>` | 重命名本 workspace 的 remote |
 | `test <NAME>` | 可达性 + 授权探测 |
 
 ```bash
-sivtr remote add desk <invite-key>
+sivtr share accept --as desk <invite-key>
 sivtr remote test desk
 sivtr remote list
 sivtr s desk:terminal --status failure --latest 5 --refs
