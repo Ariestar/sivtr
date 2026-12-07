@@ -145,14 +145,14 @@ pub fn load_entries(path: &Path) -> Result<Vec<SessionEntry>> {
         if line.trim().is_empty() {
             continue;
         }
-        let entry: SessionEntry = serde_json::from_str(&line).with_context(|| {
-            format!(
-                "Failed to parse session log line {} as structured entry: {}",
+        match serde_json::from_str::<SessionEntry>(&line) {
+            Ok(entry) => entries.push(entry.normalized()),
+            Err(error) => crate::diagnostics::warn(format!(
+                "skipping invalid session log line {} in {}: {error}",
                 idx + 1,
                 path.display()
-            )
-        })?;
-        entries.push(entry.normalized());
+            )),
+        }
     }
 
     Ok(entries)
@@ -344,6 +344,20 @@ fn ensure_append_boundary(path: &Path) -> Result<()> {
     }
 
     let keep = last_newline_offset(&mut file, len)?;
+    file.seek(SeekFrom::Start(keep))
+        .with_context(|| format!("Failed to seek {}", path.display()))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)
+        .with_context(|| format!("Failed to read tail of {}", path.display()))?;
+    if serde_json::from_slice::<SessionEntry>(&tail).is_ok() {
+        file.seek(SeekFrom::End(0))
+            .with_context(|| format!("Failed to seek {}", path.display()))?;
+        file.write_all(b"\n")
+            .with_context(|| format!("Failed to complete {}", path.display()))?;
+        file.sync_data()
+            .with_context(|| format!("Failed to sync {}", path.display()))?;
+        return Ok(());
+    }
     file.set_len(keep)
         .with_context(|| format!("Failed to truncate {}", path.display()))?;
     file.sync_data()
@@ -420,8 +434,34 @@ mod tests {
             .expect("append entry");
 
         let text = std::fs::read_to_string(&path).expect("read log");
-        assert!(text.starts_with("not-json\n"), "valid bytes were kept");
+        assert!(text.starts_with("not-json\n"), "invalid bytes were kept");
         assert!(text.contains("cargo test"), "new entry was appended");
+        let entries = load_entries(&path).expect("load skips the invalid line");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].command, "cargo test");
+    }
+
+    #[test]
+    fn append_completes_a_valid_record_missing_its_final_newline() {
+        let directory = tempfile::tempdir().expect("create temporary directory");
+        let path = directory.path().join("terminal.jsonl");
+        let first = SessionEntry::new("first prompt", "cargo test", "first output");
+        std::fs::write(
+            &path,
+            serde_json::to_string(&first).expect("serialize first entry"),
+        )
+        .expect("write unterminated entry");
+
+        append_entry(
+            &path,
+            &SessionEntry::new("second prompt", "cargo check", "second output"),
+        )
+        .expect("append second entry");
+
+        let entries = load_entries(&path).expect("load completed log");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].command, "cargo test");
+        assert_eq!(entries[1].command, "cargo check");
     }
 
     #[test]
