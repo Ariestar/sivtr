@@ -444,7 +444,7 @@ sivtr share accept <URL|CAPABILITY_ID|INVITE> [--as <ALIAS>] [--remote <URL>] [-
 sivtr share revoke <CAPABILITY_ID>
 ```
 
-托管链接和设备 capability 记录在 `shares.json`，Web 的 **Shares** 页面会列出并撤销两者。`share accept` 自动分派三种接收物：hosted URL 只打开浏览器，device capability 导入归档，peer invite 用 `--as` 挂成本地 remote。
+托管链接和设备 capability 记录在 `shares.json`，Web 的 **Shares** 页面会列出并撤销两者。`share accept` 自动分派三种接收物：hosted URL 仅打印链接，需在浏览器中手动打开，不导入归档；device capability 导入归档；peer invite 用 `--as` 挂成本地 remote。
 
 ## group
 

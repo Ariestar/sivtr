@@ -691,15 +691,7 @@ fn share_accept(args: &ShareAcceptArgs) -> Result<()> {
             println!("open it in a browser; hosted links are not imported into the archive");
             Ok(())
         }
-    } else if target.starts_with("cap-") {
-        let attach = ShareAttachArgs {
-            capability_id: target.to_string(),
-            remote: args.remote.clone(),
-            key_file: args.key_file.clone(),
-            json: args.json,
-        };
-        share_attach(&attach)
-    } else {
+    } else if args.alias.is_some() || crate::remote::protocol::InviteTicket::parse(target).is_ok() {
         let alias = args
             .alias
             .as_deref()
@@ -719,6 +711,14 @@ fn share_accept(args: &ShareAcceptArgs) -> Result<()> {
             println!("try: sivtr s '{}:agent' --latest 5 --refs", mount.alias);
             Ok(())
         }
+    } else {
+        let attach = ShareAttachArgs {
+            capability_id: target.to_string(),
+            remote: args.remote.clone(),
+            key_file: args.key_file.clone(),
+            json: args.json,
+        };
+        share_attach(&attach)
     }
 }
 
@@ -761,12 +761,13 @@ fn share_list(args: &ShareListArgs) -> Result<()> {
                     "remote": attached.remote.clone(),
                     "sessions": attached.sessions.len(),
                     "direction": "incoming",
+                    "status": "attached",
                 }))
                 .collect::<Vec<_>>(),
         }))?;
         return Ok(());
     }
-    if shares.is_empty() {
+    if shares.is_empty() && incoming.is_empty() {
         println!("no shares on this device");
     }
     for share in shares {
@@ -800,7 +801,7 @@ fn share_list(args: &ShareListArgs) -> Result<()> {
     }
     for (id, attached) in &incoming {
         println!(
-            "{id}\tincoming\t{}\t{}\tactive\t-\t{} sessions",
+            "{id}\tincoming\t{}\t{}\tattached\t-\t{} sessions",
             attached.scope,
             attached.remote,
             attached.sessions.len()
