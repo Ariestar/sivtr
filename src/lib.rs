@@ -59,6 +59,7 @@ fn run() -> Result<()> {
         }
         Some(Commands::Import(command)) => match command.action {
             cli::ImportAction::Sessions(args) => commands::system::import::execute(&args)?,
+            cli::ImportAction::Archive(args) => commands::system::import::execute_archive(&args)?,
         },
         Some(Commands::Search(args)) => {
             app::memory::search::execute(&args)?;

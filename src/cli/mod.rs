@@ -1064,6 +1064,19 @@ pub struct ImportCommand {
 pub enum ImportAction {
     /// Import a Claude.ai or ChatGPT export into archive.db
     Sessions(ImportSessionsArgs),
+    /// Import a JSON archive produced by `sivtr export sessions`
+    Archive(ImportArchiveArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ImportArchiveArgs {
+    /// JSON file produced by `sivtr export sessions --format json`
+    #[arg(value_name = "PATH")]
+    pub path: PathBuf,
+
+    /// Emit the complete machine-readable report
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -1152,49 +1165,6 @@ pub enum SessionAction {
 
     /// List sessions removed from the local archive but kept in the cloud
     Offloaded {
-        /// Emit JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Remove one session from this archive only; native source and cloud copy stay
-    Forget {
-        /// Session address in provider/session form
-        source: String,
-
-        /// Confirm hiding the session from this archive
-        #[arg(long)]
-        yes: bool,
-
-        /// Emit JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Remove old sessions from this archive only
-    Prune {
-        /// Sessions inactive for at least this many days
-        #[arg(long)]
-        days: u64,
-
-        /// Apply the prune; without this flag only report candidates
-        #[arg(long)]
-        apply: bool,
-
-        /// Keep starred sessions
-        #[arg(long)]
-        keep_starred: bool,
-
-        /// Emit JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Clear a local forget/prune marker and re-ingest the session
-    Recall {
-        /// Session address in provider/session form
-        source: String,
-
         /// Emit JSON
         #[arg(long)]
         json: bool,
