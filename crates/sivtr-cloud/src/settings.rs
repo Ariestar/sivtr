@@ -23,5 +23,6 @@ pub fn settings_for_init(
         credential_profile,
         s3_region,
         s3_endpoint,
+        format_version: sivtr_core::cloud::CURRENT_FORMAT_VERSION,
     })
 }

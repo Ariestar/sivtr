@@ -13,6 +13,7 @@ use super::{
     read_catalog, recipient_public_key, reclaim_cache, register_public_key, save_settings,
     settings_path, sync_pull, sync_push_excluding, verify_remote_session, CapabilityScope,
     CloudBackend, CloudSettings, GcReport, SyncPullReport, SyncPushReport, SyncStatus, CATALOG_KEY,
+    CURRENT_FORMAT_VERSION,
 };
 use crate::share::service::{load_or_create_recipient_key, recipient_key_path};
 
@@ -119,6 +120,7 @@ pub fn settings_for_share(remote_override: Option<&str>) -> Result<CloudSettings
         credential_profile: None,
         s3_region: None,
         s3_endpoint: None,
+        format_version: CURRENT_FORMAT_VERSION,
     });
     if let Some(remote) = remote_override {
         settings.remote = remote.to_string();

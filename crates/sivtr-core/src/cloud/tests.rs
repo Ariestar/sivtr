@@ -1651,6 +1651,7 @@ fn catalog_view_and_pull_work_without_a_local_session() {
         credential_profile: None,
         s3_region: None,
         s3_endpoint: None,
+        format_version: CURRENT_FORMAT_VERSION,
     };
     std::fs::write(&settings.key_file, key).expect("write library key");
     let sessions = catalog_sessions(&settings, &backend, Some("catalog"), 10).expect("catalog");

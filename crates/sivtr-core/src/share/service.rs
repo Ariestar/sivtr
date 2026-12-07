@@ -371,6 +371,10 @@ pub fn parse_duration_secs(value: &str) -> Result<i64> {
     })?;
     let seconds = i64::try_from(duration.as_secs()).context("Duration is too large")?;
     ensure!(seconds > 0, "Duration must be positive");
+    ensure!(
+        duration.subsec_nanos() == 0,
+        "Duration must use whole seconds"
+    );
     Ok(seconds)
 }
 
@@ -515,5 +519,6 @@ mod tests {
         assert_eq!(parse_duration_secs("1d").expect("days"), 86_400);
         assert!(parse_duration_secs("10").is_err());
         assert!(parse_duration_secs("0s").is_err());
+        assert!(parse_duration_secs("1500ms").is_err());
     }
 }

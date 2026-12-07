@@ -32,7 +32,7 @@ In the TUI, mark dialogues or content blocks with `Space` (or mark a range with 
 
 The public page groups records into the web conversation cards, with part labels for user, assistant, thinking, skill, tool, result, shell, and error, and the same light/dark surface, rule, text, and mono tokens as the session page in the web app.
 
-Cloud sync writes zstd-compressed catalogs and chunks. All devices that share a remote must run the same release: a mixed-version device cannot read a remote after another device has published with the new format. Upgrade every device before enabling sync.
+Cloud sync writes zstd-compressed catalogs and chunks. All devices that share a remote must run the same release: a mixed-version device cannot read a remote after another device has published with the new format. Existing settings stay read-only for push until you run `sivtr sync upgrade --yes`; do that only after every device is upgraded.
 
 ## Device sharing
 

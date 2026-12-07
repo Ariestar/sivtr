@@ -24,6 +24,8 @@ pub enum SyncAction {
     Key(SyncKeyCommand),
     /// Re-encrypt the whole cloud library under a new library key
     Rekey(SyncRekeyArgs),
+    /// Allow zstd cloud writes after every device is upgraded
+    Upgrade(SyncUpgradeArgs),
     /// Remove unreferenced encrypted objects from the remote
     Gc(SyncGcArgs),
     /// Manage S3 credentials in the OS keychain
@@ -148,6 +150,16 @@ pub struct SyncRekeyArgs {
     pub key_file: Option<PathBuf>,
 
     /// Confirm the re-encryption of the entire remote library
+    #[arg(long)]
+    pub yes: bool,
+
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SyncUpgradeArgs {
+    /// Confirm every device sharing this remote now runs this release
     #[arg(long)]
     pub yes: bool,
 
