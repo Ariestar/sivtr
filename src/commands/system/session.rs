@@ -16,23 +16,12 @@ pub fn execute(command: &SessionCommand) -> Result<()> {
             starred,
             cloud,
             query,
-            provider,
-            workspace,
-            project,
-            since,
             limit,
             remote,
             key_file,
             json,
         } => {
             if *cloud {
-                ensure!(
-                    provider.is_none()
-                        && workspace.is_none()
-                        && project.is_none()
-                        && since.is_none(),
-                    "--provider, --workspace, --project, and --since are local-only"
-                );
                 list_cloud(
                     query.as_deref(),
                     *limit,
@@ -41,25 +30,25 @@ pub fn execute(command: &SessionCommand) -> Result<()> {
                     *json,
                 )
             } else {
+                ensure!(!query.is_some(), "--query requires --cloud");
+                ensure!(*limit == 50, "--limit requires --cloud");
                 ensure!(remote.is_none(), "--remote requires --cloud");
                 ensure!(key_file.is_none(), "--key-file requires --cloud");
-                list(
-                    ops::SessionListFilter {
-                        provider: provider.as_deref(),
-                        workspace: workspace.as_deref().and_then(Path::to_str),
-                        project: project.as_deref(),
-                        query: query.as_deref(),
-                        since: since.as_deref(),
-                        starred: *starred,
-                        limit: *limit,
-                    },
-                    *json,
-                )
+                list(*starred, *json)
             }
         }
         SessionAction::Offload { source, json } => offload(source, *json),
         SessionAction::Restore { source, json } => restore(source, *json),
         SessionAction::Offloaded { json } => offloaded(*json),
+        SessionAction::Diff { left, right, json } => diff(left, right, *json),
+        SessionAction::Forget { source, yes, json } => forget(source, *yes, *json),
+        SessionAction::Prune {
+            days,
+            apply,
+            keep_starred,
+            json,
+        } => prune(*days, *apply, *keep_starred, *json),
+        SessionAction::Recall { source, json } => recall(source, *json),
         SessionAction::Delete {
             source,
             yes,
@@ -136,6 +125,94 @@ fn restore(source: &str, json: bool) -> Result<()> {
         return Ok(());
     }
     output::success(format!("restored {source} from the cloud catalog"));
+    Ok(())
+}
+
+fn diff(left: &str, right: &str, json: bool) -> Result<()> {
+    let (left_provider, left_session) = super::parse_provider_session_address(left)?;
+    let (right_provider, right_session) = super::parse_provider_session_address(right)?;
+    let report = ops::session_diff(
+        (left_provider, left_session),
+        (right_provider, right_session),
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!(
+        "{} ({} records) -> {} ({} records)",
+        report.left, report.left_records, report.right, report.right_records
+    );
+    println!(
+        "added {}, removed {}, changed {}",
+        report.added,
+        report.removed,
+        report.changed.len()
+    );
+    for change in report.changed {
+        let reference = change
+            .right_ref
+            .as_deref()
+            .or(change.left_ref.as_deref())
+            .unwrap_or("-");
+        println!("{}\t{}\t{}", change.state, change.index, reference);
+    }
+    Ok(())
+}
+
+fn forget(source: &str, yes: bool, json: bool) -> Result<()> {
+    ensure!(
+        yes,
+        "forget removes the session from this archive; pass --yes to confirm"
+    );
+    let (provider, session_id) = super::parse_provider_session_address(source)?;
+    let report = ops::session_forget(provider, session_id)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        output::success(format!(
+            "forgot {}/{} from this archive; native source and cloud copy are untouched",
+            report.provider, report.session_id
+        ));
+    }
+    Ok(())
+}
+
+fn prune(days: u64, apply: bool, keep_starred: bool, json: bool) -> Result<()> {
+    let report = ops::session_prune(days, apply, keep_starred)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "prune {} days: {} candidates, {} removed, {} starred kept{}",
+            report.days,
+            report.candidates,
+            report.removed,
+            report.skipped_starred,
+            if report.apply { "" } else { " (dry run)" }
+        );
+    }
+    Ok(())
+}
+
+fn recall(source: &str, json: bool) -> Result<()> {
+    let (provider, session_id) = super::parse_provider_session_address(source)?;
+    let restored = ops::session_recall(provider, session_id)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "provider": provider,
+                "session_id": session_id,
+                "recalled": restored,
+            }))?
+        );
+    } else {
+        output::success(format!(
+            "recalled {source} from its native source ({})",
+            if restored { "archived" } else { "not found" }
+        ));
+    }
     Ok(())
 }
 
@@ -233,8 +310,8 @@ fn offloaded(json: bool) -> Result<()> {
     Ok(())
 }
 
-fn list(filter: ops::SessionListFilter<'_>, json: bool) -> Result<()> {
-    let sessions = ops::session_list_filtered(filter)?;
+fn list(starred: bool, json: bool) -> Result<()> {
+    let sessions = ops::session_list(starred)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&sessions)?);
         return Ok(());
@@ -243,19 +320,13 @@ fn list(filter: ops::SessionListFilter<'_>, json: bool) -> Result<()> {
     // addresses, not credentials.
     let sessions = serde_json::to_value(&sessions)?;
     for session in sessions.as_array().into_iter().flatten() {
-        let title = session["title"].as_str().unwrap_or("");
-        let project = session["project"].as_str().unwrap_or("");
-        let ended = session["ended_at"].as_str().unwrap_or("-");
         println!(
-            "{}\t{}\t{}\t{}\t{}\t{} records{}",
+            "{} {} {}{}",
             session["provider"].as_str().unwrap_or(""),
             session["session_id"].as_str().unwrap_or(""),
-            title,
-            project,
-            ended,
-            session["record_count"].as_i64().unwrap_or_default(),
+            session["title"].as_str().unwrap_or(""),
             if session["starred"].as_bool().unwrap_or(false) {
-                "\t★"
+                " ★"
             } else {
                 ""
             }

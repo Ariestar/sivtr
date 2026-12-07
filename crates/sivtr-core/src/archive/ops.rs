@@ -1,13 +1,14 @@
 //! Local archive use cases shared by the CLI and the daemon web adapter:
 //! session labels, cloud offload/restore, quality findings, and export/import.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
 use crate::agents::{
@@ -18,7 +19,7 @@ use crate::archive::sync::ensure_fresh_with_conn;
 use crate::cache;
 use crate::cloud::{self, CloudBackend, CloudSettings};
 use crate::record::WorkRecord;
-use crate::usage::{UsageEvent, UsageWarning};
+use crate::usage::UsageWarning;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionStarReport {
@@ -52,14 +53,6 @@ pub struct ImportReport {
 pub struct ExportSession {
     pub session: SessionMeta,
     pub records: Vec<WorkRecord>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub usage_events: Vec<UsageEvent>,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct ArchiveImportReport {
-    pub imported: usize,
-    pub skipped: usize,
 }
 
 pub fn session_star(provider: &str, session_id: &str, starred: bool) -> Result<SessionStarReport> {
@@ -73,6 +66,232 @@ pub fn session_star(provider: &str, session_id: &str, starred: bool) -> Result<S
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ForgetReport {
+    pub provider: String,
+    pub session_id: String,
+    pub removed: bool,
+}
+
+pub fn session_forget(provider: &str, session_id: &str) -> Result<ForgetReport> {
+    let conn = crate::archive::open()?;
+    ensure_fresh_with_conn(&conn)?;
+    forget_with_conn(&conn, provider, session_id)
+}
+
+fn forget_with_conn(
+    conn: &rusqlite::Connection,
+    provider: &str,
+    session_id: &str,
+) -> Result<ForgetReport> {
+    let row = store::session_row_by_key(conn, provider, session_id)?
+        .with_context(|| format!("archived session `{provider}/{session_id}` was not found"))?;
+    let stamp = (
+        u64::try_from(row.mtime_secs).unwrap_or_default(),
+        u32::try_from(row.mtime_nanos).unwrap_or_default(),
+        u64::try_from(row.size).unwrap_or_default(),
+    );
+    store::ignore_session(conn, provider, &row.session_id, &row.source_path, stamp)?;
+    let removed = store::delete_local_session(conn, provider, &row.session_id)?;
+    Ok(ForgetReport {
+        provider: provider.to_string(),
+        session_id: row.session_id,
+        removed,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PruneReport {
+    pub days: u64,
+    pub apply: bool,
+    pub candidates: usize,
+    pub removed: usize,
+    pub skipped_starred: usize,
+}
+
+pub fn session_prune(days: u64, apply: bool, keep_starred: bool) -> Result<PruneReport> {
+    if days == 0 {
+        bail!("retention days must be positive");
+    }
+    let conn = crate::archive::open()?;
+    ensure_fresh_with_conn(&conn)?;
+    prune_with_conn(&conn, days, apply, keep_starred)
+}
+
+fn prune_with_conn(
+    conn: &rusqlite::Connection,
+    days: u64,
+    apply: bool,
+    keep_starred: bool,
+) -> Result<PruneReport> {
+    let cutoff = Utc::now()
+        - Duration::try_days(i64::try_from(days).context("retention days are too large")?)
+            .context("retention days are too large")?;
+    let mut report = PruneReport {
+        days,
+        apply,
+        candidates: 0,
+        removed: 0,
+        skipped_starred: 0,
+    };
+    for row in store::list_session_rows(conn, None, None, None)? {
+        if keep_starred && row.starred {
+            report.skipped_starred += 1;
+            continue;
+        }
+        let active = row
+            .ended_at
+            .as_deref()
+            .or(row.started_at.as_deref())
+            .and_then(crate::time::parse_timestamp);
+        if !active.is_some_and(|at| at < cutoff) {
+            continue;
+        }
+        report.candidates += 1;
+        if !apply {
+            continue;
+        }
+        let stamp = (
+            u64::try_from(row.mtime_secs).unwrap_or_default(),
+            u32::try_from(row.mtime_nanos).unwrap_or_default(),
+            u64::try_from(row.size).unwrap_or_default(),
+        );
+        store::ignore_session(
+            conn,
+            &row.provider,
+            &row.session_id,
+            &row.source_path,
+            stamp,
+        )?;
+        if store::delete_local_session(conn, &row.provider, &row.session_id)? {
+            report.removed += 1;
+        }
+    }
+    Ok(report)
+}
+
+pub fn session_recall(provider: &str, session_id: &str) -> Result<bool> {
+    let conn = crate::archive::open()?;
+    store::clear_ignored_session(&conn, provider, session_id)?;
+    crate::archive::sync::sync_all_with_conn(&conn, false)?;
+    Ok(store::session_row_by_key(&conn, provider, session_id)?.is_some())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiffRecord {
+    pub index: usize,
+    pub state: &'static str,
+    pub left_ref: Option<String>,
+    pub right_ref: Option<String>,
+    pub left_title: Option<String>,
+    pub right_title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionDiffReport {
+    pub left: String,
+    pub right: String,
+    pub left_records: usize,
+    pub right_records: usize,
+    pub added: usize,
+    pub removed: usize,
+    pub changed: Vec<DiffRecord>,
+}
+
+pub fn session_diff(left: (&str, &str), right: (&str, &str)) -> Result<SessionDiffReport> {
+    let conn = crate::archive::open()?;
+    ensure_fresh_with_conn(&conn)?;
+    session_diff_with_conn(&conn, left, right)
+}
+
+fn session_diff_with_conn(
+    conn: &rusqlite::Connection,
+    left: (&str, &str),
+    right: (&str, &str),
+) -> Result<SessionDiffReport> {
+    let (left_provider, left_session) = left;
+    let (right_provider, right_session) = right;
+    let left_records = load_diff_records(conn, left_provider, left_session)?;
+    let right_records = load_diff_records(conn, right_provider, right_session)?;
+    let left_by_index: BTreeMap<usize, &WorkRecord> = left_records
+        .iter()
+        .map(|record| (record.work_ref.index(), record))
+        .collect();
+    let right_by_index: BTreeMap<usize, &WorkRecord> = right_records
+        .iter()
+        .map(|record| (record.work_ref.index(), record))
+        .collect();
+    let mut indices: Vec<usize> = left_by_index
+        .keys()
+        .chain(right_by_index.keys())
+        .copied()
+        .collect();
+    indices.sort_unstable();
+    indices.dedup();
+    let mut report = SessionDiffReport {
+        left: format!("{left_provider}/{left_session}"),
+        right: format!("{right_provider}/{right_session}"),
+        left_records: left_records.len(),
+        right_records: right_records.len(),
+        added: 0,
+        removed: 0,
+        changed: Vec::new(),
+    };
+    for index in indices {
+        match (left_by_index.get(&index), right_by_index.get(&index)) {
+            (Some(left), Some(right)) if records_equal(left, right) => {}
+            (Some(left), Some(right)) => report.changed.push(DiffRecord {
+                index,
+                state: "changed",
+                left_ref: Some(left.work_ref.to_string()),
+                right_ref: Some(right.work_ref.to_string()),
+                left_title: Some(left.title.clone()),
+                right_title: Some(right.title.clone()),
+            }),
+            (None, Some(right)) => {
+                report.added += 1;
+                report.changed.push(DiffRecord {
+                    index,
+                    state: "added",
+                    left_ref: None,
+                    right_ref: Some(right.work_ref.to_string()),
+                    left_title: None,
+                    right_title: Some(right.title.clone()),
+                });
+            }
+            (Some(left), None) => {
+                report.removed += 1;
+                report.changed.push(DiffRecord {
+                    index,
+                    state: "removed",
+                    left_ref: Some(left.work_ref.to_string()),
+                    right_ref: None,
+                    left_title: Some(left.title.clone()),
+                    right_title: None,
+                });
+            }
+            (None, None) => {}
+        }
+    }
+    Ok(report)
+}
+
+fn load_diff_records(
+    conn: &rusqlite::Connection,
+    provider: &str,
+    session_id: &str,
+) -> Result<Vec<WorkRecord>> {
+    store::load_records_by_key(conn, provider, session_id, BlobMode::Full)?
+        .with_context(|| format!("archived session `{provider}/{session_id}` was not found"))
+}
+
+fn records_equal(left: &WorkRecord, right: &WorkRecord) -> bool {
+    left.title == right.title
+        && left.status == right.status
+        && left.parts.len() == right.parts.len()
+        && left.combined_text() == right.combined_text()
+}
+
 pub fn session_list(starred: bool) -> Result<Vec<SessionMeta>> {
     let conn = crate::archive::open()?;
     ensure_fresh_with_conn(&conn)?;
@@ -84,102 +303,6 @@ pub fn session_list(starred: bool) -> Result<Vec<SessionMeta>> {
         }
     }
     Ok(sessions)
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct SessionListEntry {
-    pub provider: String,
-    pub session_id: String,
-    pub title: Option<String>,
-    pub cwd: Option<String>,
-    pub workspace_key: String,
-    pub project: String,
-    pub started_at: Option<String>,
-    pub ended_at: Option<String>,
-    pub record_count: i64,
-    pub starred: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct SessionListFilter<'a> {
-    pub provider: Option<&'a str>,
-    pub workspace: Option<&'a str>,
-    pub project: Option<&'a str>,
-    pub query: Option<&'a str>,
-    pub since: Option<&'a str>,
-    pub starred: bool,
-    pub limit: usize,
-}
-
-pub fn session_list_filtered(filter: SessionListFilter<'_>) -> Result<Vec<SessionListEntry>> {
-    let conn = crate::archive::open()?;
-    ensure_fresh_with_conn(&conn)?;
-    session_list_filtered_with_conn(&conn, filter)
-}
-
-pub(crate) fn session_list_filtered_with_conn(
-    conn: &rusqlite::Connection,
-    filter: SessionListFilter<'_>,
-) -> Result<Vec<SessionListEntry>> {
-    let since = match filter.since {
-        Some(value) => Some(
-            crate::time::parse_timestamp(value)
-                .with_context(|| format!("invalid --since timestamp `{value}`"))?,
-        ),
-        None => None,
-    };
-    let workspace_key = filter.workspace.map(|value| {
-        crate::workspace::repo_identity(Path::new(value)).unwrap_or_else(|| value.to_string())
-    });
-    let query = filter.query.map(str::to_lowercase);
-    let rows = store::list_session_rows(conn, None, None, filter.starred.then_some(true))?;
-    let mut entries = rows
-        .into_iter()
-        .filter(|row| {
-            filter
-                .provider
-                .is_none_or(|provider| row.provider.eq_ignore_ascii_case(provider))
-                && workspace_key.as_deref().is_none_or(|expected| {
-                    row.workspace_key == expected || row.cwd.as_deref() == filter.workspace
-                })
-                && filter
-                    .project
-                    .is_none_or(|project| row.project.eq_ignore_ascii_case(project))
-                && query.as_deref().is_none_or(|needle| {
-                    row.session_id.to_lowercase().contains(needle)
-                        || row
-                            .title
-                            .as_deref()
-                            .is_some_and(|title| title.to_lowercase().contains(needle))
-                        || row.project.to_lowercase().contains(needle)
-                        || row
-                            .cwd
-                            .as_deref()
-                            .is_some_and(|cwd| cwd.to_lowercase().contains(needle))
-                })
-                && since.is_none_or(|since| {
-                    row.ended_at
-                        .as_deref()
-                        .or(row.started_at.as_deref())
-                        .and_then(crate::time::parse_timestamp)
-                        .is_some_and(|at| at >= since)
-                })
-        })
-        .map(|row| SessionListEntry {
-            provider: row.provider,
-            session_id: row.session_id,
-            title: row.title,
-            cwd: row.cwd,
-            workspace_key: row.workspace_key,
-            project: row.project,
-            started_at: row.started_at,
-            ended_at: row.ended_at,
-            record_count: row.record_count,
-            starred: row.starred,
-        })
-        .collect::<Vec<_>>();
-    entries.truncate(filter.limit.max(1));
-    Ok(entries)
 }
 
 pub fn session_offload(
@@ -207,6 +330,7 @@ pub fn session_restore(
 ) -> Result<RestoreReport> {
     let key = cloud::load_library_key(&settings.key_file)?;
     let conn = crate::archive::open()?;
+    store::clear_ignored_session(&conn, provider, session_id)?;
     let report = cloud::sync_pull_session(&conn, backend, &key, provider, session_id)?;
     if !report.conflicts.is_empty() {
         bail!(
@@ -258,114 +382,9 @@ pub fn export_sessions(
                 )
             })?;
         let records = store::load_records_by_row(&conn, row.row_id, BlobMode::Full)?;
-        let usage_events = store::load_usage_events(
-            &conn,
-            Some(&row.provider),
-            Some(&row.session_id),
-            None,
-            None,
-        )?
-        .into_iter()
-        .map(usage_event)
-        .collect();
-        sessions.push(ExportSession {
-            session,
-            records,
-            usage_events,
-        });
+        sessions.push(ExportSession { session, records });
     }
     Ok(sessions)
-}
-
-fn usage_event(stored: store::StoredUsageEvent) -> UsageEvent {
-    UsageEvent {
-        model: stored.model,
-        input_tokens: stored.input_tokens,
-        output_tokens: stored.output_tokens,
-        cache_creation_tokens: stored.cache_creation_tokens,
-        cache_read_tokens: stored.cache_read_tokens,
-        occurred_at: stored.occurred_at,
-        dedup_key: stored.dedup_key,
-    }
-}
-
-/// Import a JSON archive produced by `sivtr export sessions`.
-pub fn import_archive(path: &Path) -> Result<ArchiveImportReport> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read archive export {}", path.display()))?;
-    let sessions: Vec<ExportSession> =
-        serde_json::from_str(&text).context("failed to parse archive export JSON")?;
-    let conn = crate::archive::open()?;
-    import_archive_with_conn(&conn, &sessions)
-}
-
-pub(crate) fn import_archive_with_conn(
-    conn: &rusqlite::Connection,
-    sessions: &[ExportSession],
-) -> Result<ArchiveImportReport> {
-    let mut report = ArchiveImportReport::default();
-    for session in sessions {
-        if session.session.provider.trim().is_empty()
-            || session.session.session_id.trim().is_empty()
-            || session.records.is_empty()
-        {
-            report.skipped += 1;
-            continue;
-        }
-        let source_path =
-            imported_source_path(&session.session.provider, &session.session.session_id);
-        let workspace_key = session
-            .session
-            .cwd
-            .as_deref()
-            .and_then(|cwd| crate::workspace::repo_identity(Path::new(cwd)))
-            .unwrap_or_default();
-        store::upsert_session(
-            conn,
-            &SessionUpsert {
-                provider: &session.session.provider,
-                session_id: &session.session.session_id,
-                source_path: &source_path,
-                cwd: session.session.cwd.as_deref(),
-                workspace_key: &workspace_key,
-                title: session.session.title.as_deref(),
-                stamp: (0, 0, 0),
-                fingerprint: 0,
-                records: &session.records,
-                usage_events: &session.usage_events,
-            },
-        )
-        .with_context(|| {
-            format!(
-                "failed to import archived session {}/{}",
-                session.session.provider, session.session.session_id
-            )
-        })?;
-        if session.session.starred {
-            store::set_session_starred(
-                conn,
-                &session.session.provider,
-                &session.session.session_id,
-                true,
-            )?;
-        }
-        report.imported += 1;
-    }
-    Ok(report)
-}
-
-fn imported_source_path(provider: &str, session_id: &str) -> PathBuf {
-    let mut hasher = Sha256::new();
-    hasher.update(provider.as_bytes());
-    hasher.update([0]);
-    hasher.update(session_id.as_bytes());
-    let digest = hasher.finalize();
-    let mut encoded = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(encoded, "{byte:02x}");
-    }
-    PathBuf::from(format!("capture://archive/{provider}/{encoded}.jsonl"))
 }
 
 pub fn import_sessions(provider: &str, path: &str) -> Result<ImportReport> {
@@ -593,75 +612,12 @@ fn addressable_id(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::usage::UsageEvent;
 
     #[test]
-    fn imports_exported_session_metadata_records_and_usage() {
+    fn session_diff_aligns_records_by_index() {
         let conn = rusqlite::Connection::open_in_memory().expect("open in-memory archive");
         crate::archive::schema::init_schema(&conn).expect("init schema");
-        let record = crate::test_fixtures::terminal_record("s1", 1, "cargo test", "ok");
-        let exported = ExportSession {
-            session: SessionMeta {
-                provider: "terminal".to_string(),
-                session_id: "s1".to_string(),
-                title: Some("imported".to_string()),
-                cwd: Some("/tmp/sivtr".to_string()),
-                started_at: Some("2026-01-01T00:00:00Z".to_string()),
-                ended_at: Some("2026-01-01T00:00:01Z".to_string()),
-                record_count: 1,
-                project: "sivtr".to_string(),
-                starred: true,
-            },
-            records: vec![record],
-            usage_events: vec![UsageEvent {
-                model: "test-model".to_string(),
-                input_tokens: 10,
-                output_tokens: 20,
-                cache_creation_tokens: 0,
-                cache_read_tokens: 0,
-                occurred_at: Some("2026-01-01T00:00:00Z".to_string()),
-                dedup_key: "import-1".to_string(),
-            }],
-        };
-
-        let report = import_archive_with_conn(&conn, &[exported]).expect("import archive");
-        assert_eq!(report.imported, 1);
-        assert_eq!(report.skipped, 0);
-
-        let row = store::session_row_by_key(&conn, "terminal", "s1")
-            .expect("read row")
-            .expect("imported row");
-        assert!(row.source_path.starts_with("capture://archive/"));
-        assert_eq!(row.title.as_deref(), Some("imported"));
-        assert_eq!(row.cwd.as_deref(), Some("/tmp/sivtr"));
-        assert!(row.starred);
-
-        let records =
-            store::load_records_by_row(&conn, row.row_id, BlobMode::Full).expect("load records");
-        assert_eq!(records.len(), 1);
-        let usage = store::load_usage_events(&conn, Some("terminal"), Some("s1"), None, None)
-            .expect("load usage");
-        assert_eq!(usage.len(), 1);
-
-        let removed = store::remove_missing_sessions(&conn, "terminal", &[])
-            .expect("reconcile terminal sessions");
-        assert_eq!(
-            removed, 0,
-            "imported sessions are protected from source reconcile"
-        );
-    }
-
-    #[test]
-    fn filters_local_session_lists_without_loading_every_row_into_cli() {
-        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory archive");
-        crate::archive::schema::init_schema(&conn).expect("init schema");
-        for (session, title, content) in [
-            ("alpha", "Alpha session", "first"),
-            ("beta", "Beta session", "second"),
-        ] {
-            let records = vec![crate::test_fixtures::terminal_record(
-                session, 1, title, content,
-            )];
+        let seed = |session: &str, records: Vec<WorkRecord>| {
             store::upsert_session(
                 &conn,
                 &SessionUpsert {
@@ -670,7 +626,7 @@ mod tests {
                     source_path: Path::new(&format!("/repo/terminals/{session}.jsonl")),
                     cwd: Some("/repo"),
                     workspace_key: "repo-key",
-                    title: Some(title),
+                    title: Some(session),
                     stamp: (1, 0, 0),
                     fingerprint: 0,
                     records: &records,
@@ -678,41 +634,89 @@ mod tests {
                 },
             )
             .expect("seed session");
-        }
+        };
+        seed(
+            "left",
+            vec![
+                crate::test_fixtures::terminal_record("left", 1, "same", "one"),
+                crate::test_fixtures::terminal_record("left", 2, "left", "two"),
+            ],
+        );
+        seed(
+            "right",
+            vec![
+                crate::test_fixtures::terminal_record("right", 1, "same", "one"),
+                crate::test_fixtures::terminal_record("right", 2, "right", "two"),
+                crate::test_fixtures::terminal_record("right", 3, "extra", "three"),
+            ],
+        );
 
-        let filtered = session_list_filtered_with_conn(
-            &conn,
-            SessionListFilter {
-                provider: Some("terminal"),
-                query: Some("alpha"),
-                limit: 50,
-                ..SessionListFilter::default()
-            },
-        )
-        .expect("filter sessions");
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].session_id, "alpha");
+        let report = session_diff_with_conn(&conn, ("terminal", "left"), ("terminal", "right"))
+            .expect("diff sessions");
+        assert_eq!(report.left_records, 2);
+        assert_eq!(report.right_records, 3);
+        assert_eq!(report.added, 1);
+        assert_eq!(report.removed, 0);
+        assert_eq!(report.changed.len(), 2);
+        assert_eq!(report.changed[0].state, "changed");
+        assert_eq!(report.changed[1].state, "added");
+    }
 
-        let limited = session_list_filtered_with_conn(
-            &conn,
-            SessionListFilter {
-                limit: 1,
-                ..SessionListFilter::default()
-            },
-        )
-        .expect("limit sessions");
-        assert_eq!(limited.len(), 1);
+    #[test]
+    fn forget_and_prune_only_hide_local_archive_rows() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory archive");
+        crate::archive::schema::init_schema(&conn).expect("init schema");
+        let seed = |session: &str, starred: bool| {
+            let mut record = crate::test_fixtures::terminal_record(session, 1, session, "output");
+            record.time.ended_at = Some("2020-01-01T00:00:00Z".to_string());
+            let records = vec![record];
+            store::upsert_session(
+                &conn,
+                &SessionUpsert {
+                    provider: "terminal",
+                    session_id: session,
+                    source_path: Path::new(&format!("/repo/terminals/{session}.jsonl")),
+                    cwd: Some("/repo"),
+                    workspace_key: "repo-key",
+                    title: Some(session),
+                    stamp: (1, 0, 0),
+                    fingerprint: 0,
+                    records: &records,
+                    usage_events: &[],
+                },
+            )
+            .expect("seed session");
+            if starred {
+                conn.execute(
+                    "UPDATE sessions SET starred = 1 WHERE provider = 'terminal' AND session_id = ?1",
+                    [session],
+                )
+                .expect("star");
+            }
+        };
 
-        let future = session_list_filtered_with_conn(
-            &conn,
-            SessionListFilter {
-                since: Some("2099-01-01"),
-                limit: 50,
-                ..SessionListFilter::default()
-            },
-        )
-        .expect("filter by future date");
-        assert!(future.is_empty());
+        seed("forget-me", false);
+        let forgotten = forget_with_conn(&conn, "terminal", "forget-me").expect("forget");
+        assert!(forgotten.removed);
+        assert!(store::session_row_by_key(&conn, "terminal", "forget-me")
+            .expect("read row")
+            .is_none());
+        assert!(store::ignored_stamp(&conn, "terminal", "forget-me")
+            .expect("read ignore marker")
+            .is_some());
+
+        seed("aged", false);
+        seed("kept", true);
+        let pruned = prune_with_conn(&conn, 1, true, true).expect("prune");
+        assert_eq!(pruned.candidates, 1);
+        assert_eq!(pruned.removed, 1);
+        assert_eq!(pruned.skipped_starred, 1);
+        assert!(store::session_row_by_key(&conn, "terminal", "aged")
+            .expect("read old")
+            .is_none());
+        assert!(store::session_row_by_key(&conn, "terminal", "kept")
+            .expect("read starred")
+            .is_some());
     }
 
     #[test]
