@@ -112,6 +112,10 @@ pub struct ShareRecord {
     pub revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    /// Creation time of the device capability this record tracks. Used to
+    /// reject refreshes that raced a revoke/recreate of the same id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_created_at: Option<String>,
     /// Digest of the selected payload, used to skip unchanged refreshes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
@@ -491,6 +495,7 @@ mod tests {
             source: None,
             revision: 1,
             updated_at: None,
+            capability_created_at: None,
             content_hash: None,
         }
     }

@@ -204,12 +204,14 @@ fn update_bundle(
         .header("User-Agent", "sivtr-share")
         .send(body)
         .with_context(|| format!("failed to refresh the hosted share on {service}"))?;
+    // The PUT has already succeeded when a status was returned. A failed body
+    // read must not make the caller retry with the same revision, because the
+    // worker now stores the newer one.
     let _ = response
         .body_mut()
         .with_config()
         .limit(64 * 1024)
-        .read_to_vec()
-        .context("failed to read the share service response")?;
+        .read_to_vec();
     Ok(body_bytes)
 }
 

@@ -310,6 +310,7 @@ pub fn prepare_hosted_share(
             id,
             expires_at,
             revision,
+            None,
         )?,
         chunks,
     })

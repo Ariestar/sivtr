@@ -289,21 +289,22 @@ fn share_prune_expired(args: &SharePruneArgs) -> Result<()> {
 fn share_refresh(args: &ShareRefreshArgs) -> Result<()> {
     let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
     let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
-    let runtime = CloudRuntime::optional(remote.as_deref(), key_file.as_deref())?;
     let value = match &args.capability_id {
         Some(id) => {
             let record = share::ShareStore::open()
                 .get(id)?
                 .with_context(|| format!("share `{id}` is not recorded on this device"))?;
-            let key = match record.kind {
+            let runtime = match record.kind {
                 share::ShareKind::Device => Some(
-                    runtime
-                        .as_ref()
-                        .context("cloud sync is not initialized")?
-                        .library_key()?,
+                    CloudRuntime::optional(remote.as_deref(), key_file.as_deref())?
+                        .context("cloud sync is not initialized")?,
                 ),
                 share::ShareKind::Hosted => None,
             };
+            let key = runtime
+                .as_ref()
+                .map(CloudRuntime::library_key)
+                .transpose()?;
             let report = share::refresh_share(
                 &record,
                 runtime.as_ref().map(CloudRuntime::backend),
@@ -312,13 +313,35 @@ fn share_refresh(args: &ShareRefreshArgs) -> Result<()> {
             serde_json::to_value(report)?
         }
         None => {
+            let records = share::ShareStore::open().list()?;
+            let needs_backend = records.iter().any(|record| {
+                record.kind == share::ShareKind::Device
+                    && record.refreshable()
+                    && record.status() == "active"
+            });
+            let mut errors = Vec::new();
+            let runtime = if needs_backend {
+                match CloudRuntime::optional(remote.as_deref(), key_file.as_deref()) {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        errors.push(format!("cloud backend unavailable: {error:#}"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let key = runtime
                 .as_ref()
                 .and_then(|runtime| runtime.library_key().ok());
-            let report = share::refresh_live_shares(
+            let mut report = share::refresh_live_shares(
                 runtime.as_ref().map(CloudRuntime::backend),
                 key.as_ref(),
             )?;
+            if !errors.is_empty() {
+                errors.append(&mut report.errors);
+                report.errors = errors;
+            }
             serde_json::to_value(report)?
         }
     };

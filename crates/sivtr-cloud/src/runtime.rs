@@ -1,7 +1,7 @@
 //! One place to resolve cloud settings, build the backend, and run library
 //! operations for CLI, daemon, and web adapters.
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 
 use sivtr_core::cloud::{
     self, CloudBackend, CloudSettings, GcReport, RetentionReport, SyncNowReport, SyncStatusView,
@@ -146,22 +146,6 @@ impl CloudRuntime {
             Some(format!("deleted {} objects", report.deleted)),
         );
         Ok(report)
-    }
-
-    pub fn refresh_share(&self, id: &str) -> Result<sivtr_core::share::RefreshReport> {
-        let record = sivtr_core::share::ShareStore::open()
-            .get(id)?
-            .with_context(|| format!("share `{id}` is not recorded on this device"))?;
-        let key = match record.kind {
-            sivtr_core::share::ShareKind::Device => Some(self.library_key()?),
-            sivtr_core::share::ShareKind::Hosted => None,
-        };
-        sivtr_core::share::refresh_share(&record, Some(self.backend()), key.as_ref())
-    }
-
-    pub fn refresh_live_shares(&self) -> Result<sivtr_core::share::RefreshAllReport> {
-        let key = self.library_key().ok();
-        sivtr_core::share::refresh_live_shares(Some(self.backend()), key.as_ref())
     }
 
     pub fn offload(&self, days: u64, apply: bool) -> Result<RetentionReport> {

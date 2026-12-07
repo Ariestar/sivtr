@@ -117,6 +117,7 @@ pub fn create_capability(
             scope,
             id,
             expires_at,
+            expected_created_at: None,
             replace: false,
         },
     )
@@ -132,6 +133,7 @@ pub fn update_capability(
     scope: CapabilityScope,
     id: &str,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    expected_created_at: Option<&str>,
 ) -> Result<Capability> {
     let _lock = acquire_cloud_lock(backend)?;
     let payload = scope_payload(backend, library_key, &scope)?;
@@ -144,6 +146,7 @@ pub fn update_capability(
             scope,
             id,
             expires_at,
+            expected_created_at,
             replace: true,
         },
     )
@@ -178,6 +181,7 @@ struct CapabilityDraft<'a> {
     scope: CapabilityScope,
     id: &'a str,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    expected_created_at: Option<&'a str>,
     replace: bool,
 }
 
@@ -192,6 +196,7 @@ fn publish_capability_locked(
         scope,
         id,
         expires_at,
+        expected_created_at,
         replace,
     } = draft;
     let existing = read_capability(backend, id)?;
@@ -204,6 +209,18 @@ fn publish_capability_locked(
         }
         _ => {}
     }
+    let mut created_at = None;
+    if let Some(expected) = expected_created_at {
+        ensure!(
+            existing
+                .as_ref()
+                .is_some_and(|capability| capability.created_at == expected),
+            "capability `{id}` was replaced while refreshing"
+        );
+        created_at = existing
+            .as_ref()
+            .map(|capability| capability.created_at.clone());
+    }
     let revision = existing
         .as_ref()
         .map_or(1, |capability| capability.revision.saturating_add(1));
@@ -212,8 +229,15 @@ fn publish_capability_locked(
     } else {
         None
     };
-    let capability =
-        wrap_capability_payload(payload, recipient_public, scope, id, expires_at, revision)?;
+    let capability = wrap_capability_payload(
+        payload,
+        recipient_public,
+        scope,
+        id,
+        expires_at,
+        revision,
+        created_at.as_deref(),
+    )?;
     write_capability_pin(backend, library_key, id, payload)?;
     let bytes = serde_json::to_vec(&capability).context("Failed to serialize capability")?;
     if let Err(error) = backend.put(&format!("caps/{id}.enc"), &bytes) {
@@ -237,6 +261,7 @@ pub(crate) fn wrap_capability_payload(
     id: &str,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
     revision: u64,
+    created_at: Option<&str>,
 ) -> Result<Capability> {
     let mut ephemeral_bytes = [0_u8; 32];
     getrandom::fill(&mut ephemeral_bytes).context("OS random source unavailable")?;
@@ -256,7 +281,7 @@ pub(crate) fn wrap_capability_payload(
         scope,
         wrapped_payload,
         ephemeral_public: PublicKey::from(&ephemeral).to_bytes(),
-        created_at: now_rfc3339(),
+        created_at: created_at.map(str::to_string).unwrap_or_else(now_rfc3339),
         expires_at: expires_at
             .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
         revision,
@@ -449,6 +474,7 @@ pub fn create_scope_capability_from_selection(
             scope: selection.scope.clone(),
             id,
             expires_at,
+            expected_created_at: None,
             replace: false,
         },
     )
@@ -461,6 +487,7 @@ pub fn update_scope_capability_from_selection(
     selection: &ShareSelection,
     id: &str,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    expected_created_at: Option<&str>,
 ) -> Result<Capability> {
     let _lock = acquire_cloud_lock(backend)?;
     let payload = scope_selection_payload(backend, library_key, selection)?;
@@ -473,6 +500,7 @@ pub fn update_scope_capability_from_selection(
             scope: selection.scope.clone(),
             id,
             expires_at,
+            expected_created_at,
             replace: true,
         },
     )
@@ -531,6 +559,7 @@ pub fn create_selection_capability(
             scope: selection.scope.clone(),
             id,
             expires_at,
+            expected_created_at: None,
             replace: false,
         },
     )
@@ -544,6 +573,7 @@ pub fn update_selection_capability(
     selection: &ShareSelection,
     id: &str,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    expected_created_at: Option<&str>,
 ) -> Result<Capability> {
     let _lock = acquire_cloud_lock(backend)?;
     let payload = selection_payload(backend, library_key, selection, id)?;
@@ -556,6 +586,7 @@ pub fn update_selection_capability(
             scope: selection.scope.clone(),
             id,
             expires_at,
+            expected_created_at,
             replace: true,
         },
     )

@@ -686,10 +686,22 @@ fn capability_update_republishes_the_same_id() {
         CapabilityScope::Provider("terminal".into()),
         "cap-republished",
         None,
+        Some(created.created_at.as_str()),
     )
     .expect("update capability");
     assert_eq!(updated.revision, 2);
     assert_eq!(updated.scope, CapabilityScope::Provider("terminal".into()));
+    assert_eq!(updated.created_at, created.created_at);
+    assert!(update_capability(
+        &backend,
+        &key,
+        &recipient,
+        CapabilityScope::Provider("terminal".into()),
+        "cap-republished",
+        None,
+        Some("stale-incarnation"),
+    )
+    .is_err());
     let payload = unwrap_capability(&updated, &recipient_secret).expect("unwrap updated");
     assert_eq!(payload.sessions.len(), 1);
 }

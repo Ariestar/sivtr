@@ -70,6 +70,7 @@ pub fn create_hosted_share(
         source: Some(selection.source.clone()),
         revision: share.revision,
         updated_at: Some(Utc::now().to_rfc3339()),
+        capability_created_at: None,
         content_hash: Some(selection_digest(selection)?),
     };
     ShareStore::open().persist_hosted(&record)?;
@@ -91,6 +92,7 @@ struct DeviceShareDraft<'a> {
     expires_at: Option<DateTime<Utc>>,
     source: ShareSource,
     revision: u64,
+    capability_created_at: String,
     content_hash: Option<String>,
     audit_detail: String,
 }
@@ -103,6 +105,7 @@ fn persist_device_share(backend: &dyn CloudBackend, draft: DeviceShareDraft<'_>)
         expires_at,
         source,
         revision,
+        capability_created_at,
         content_hash,
         audit_detail,
     } = draft;
@@ -120,6 +123,7 @@ fn persist_device_share(backend: &dyn CloudBackend, draft: DeviceShareDraft<'_>)
         source: Some(source),
         revision,
         updated_at: Some(Utc::now().to_rfc3339()),
+        capability_created_at: Some(capability_created_at),
         content_hash,
     };
     if let Err(error) = ShareStore::open().upsert(record) {
@@ -186,6 +190,7 @@ pub fn create_device_share(
             expires_at,
             source: ShareSource::Scope(scope),
             revision: capability.revision,
+            capability_created_at: capability.created_at.clone(),
             content_hash,
             audit_detail: format!("device {recipient}"),
         },
@@ -276,6 +281,7 @@ pub fn create_device_selection_share(
             expires_at,
             source: selection.source.clone(),
             revision: capability.revision,
+            capability_created_at: capability.created_at.clone(),
             content_hash: Some(selection_digest(&selection)?),
             audit_detail: format!("device selection {recipient}"),
         },
@@ -406,6 +412,7 @@ pub fn refresh_share(
                     &selection,
                     &record.id,
                     expires_at,
+                    record.capability_created_at.as_deref(),
                 )?,
                 ShareSource::Refs(_) => cloud::update_selection_capability(
                     backend,
@@ -414,6 +421,7 @@ pub fn refresh_share(
                     &selection,
                     &record.id,
                     expires_at,
+                    record.capability_created_at.as_deref(),
                 )?,
             };
             ("device", capability.revision, None)
