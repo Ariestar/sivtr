@@ -86,6 +86,102 @@ pub fn session_list(starred: bool) -> Result<Vec<SessionMeta>> {
     Ok(sessions)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionListEntry {
+    pub provider: String,
+    pub session_id: String,
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+    pub workspace_key: String,
+    pub project: String,
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    pub record_count: i64,
+    pub starred: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionListFilter<'a> {
+    pub provider: Option<&'a str>,
+    pub workspace: Option<&'a str>,
+    pub project: Option<&'a str>,
+    pub query: Option<&'a str>,
+    pub since: Option<&'a str>,
+    pub starred: bool,
+    pub limit: usize,
+}
+
+pub fn session_list_filtered(filter: SessionListFilter<'_>) -> Result<Vec<SessionListEntry>> {
+    let conn = crate::archive::open()?;
+    ensure_fresh_with_conn(&conn)?;
+    session_list_filtered_with_conn(&conn, filter)
+}
+
+pub(crate) fn session_list_filtered_with_conn(
+    conn: &rusqlite::Connection,
+    filter: SessionListFilter<'_>,
+) -> Result<Vec<SessionListEntry>> {
+    let since = match filter.since {
+        Some(value) => Some(
+            crate::time::parse_timestamp(value)
+                .with_context(|| format!("invalid --since timestamp `{value}`"))?,
+        ),
+        None => None,
+    };
+    let workspace_key = filter.workspace.map(|value| {
+        crate::workspace::repo_identity(Path::new(value)).unwrap_or_else(|| value.to_string())
+    });
+    let query = filter.query.map(str::to_lowercase);
+    let rows = store::list_session_rows(conn, None, None, filter.starred.then_some(true))?;
+    let mut entries = rows
+        .into_iter()
+        .filter(|row| {
+            filter
+                .provider
+                .is_none_or(|provider| row.provider.eq_ignore_ascii_case(provider))
+                && workspace_key.as_deref().is_none_or(|expected| {
+                    row.workspace_key == expected || row.cwd.as_deref() == filter.workspace
+                })
+                && filter
+                    .project
+                    .is_none_or(|project| row.project.eq_ignore_ascii_case(project))
+                && query.as_deref().is_none_or(|needle| {
+                    row.session_id.to_lowercase().contains(needle)
+                        || row
+                            .title
+                            .as_deref()
+                            .is_some_and(|title| title.to_lowercase().contains(needle))
+                        || row.project.to_lowercase().contains(needle)
+                        || row
+                            .cwd
+                            .as_deref()
+                            .is_some_and(|cwd| cwd.to_lowercase().contains(needle))
+                })
+                && since.is_none_or(|since| {
+                    row.ended_at
+                        .as_deref()
+                        .or(row.started_at.as_deref())
+                        .and_then(crate::time::parse_timestamp)
+                        .is_some_and(|at| at >= since)
+                })
+        })
+        .map(|row| SessionListEntry {
+            provider: row.provider,
+            session_id: row.session_id,
+            title: row.title,
+            cwd: row.cwd,
+            workspace_key: row.workspace_key,
+            project: row.project,
+            started_at: row.started_at,
+            ended_at: row.ended_at,
+            record_count: row.record_count,
+            starred: row.starred,
+        })
+        .collect::<Vec<_>>();
+    entries.truncate(filter.limit.max(1));
+    Ok(entries)
+}
+
 pub fn session_offload(
     settings: &CloudSettings,
     backend: &dyn CloudBackend,
@@ -553,6 +649,70 @@ mod tests {
             removed, 0,
             "imported sessions are protected from source reconcile"
         );
+    }
+
+    #[test]
+    fn filters_local_session_lists_without_loading_every_row_into_cli() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory archive");
+        crate::archive::schema::init_schema(&conn).expect("init schema");
+        for (session, title, content) in [
+            ("alpha", "Alpha session", "first"),
+            ("beta", "Beta session", "second"),
+        ] {
+            let records = vec![crate::test_fixtures::terminal_record(
+                session, 1, title, content,
+            )];
+            store::upsert_session(
+                &conn,
+                &SessionUpsert {
+                    provider: "terminal",
+                    session_id: session,
+                    source_path: Path::new(&format!("/repo/terminals/{session}.jsonl")),
+                    cwd: Some("/repo"),
+                    workspace_key: "repo-key",
+                    title: Some(title),
+                    stamp: (1, 0, 0),
+                    fingerprint: 0,
+                    records: &records,
+                    usage_events: &[],
+                },
+            )
+            .expect("seed session");
+        }
+
+        let filtered = session_list_filtered_with_conn(
+            &conn,
+            SessionListFilter {
+                provider: Some("terminal"),
+                query: Some("alpha"),
+                limit: 50,
+                ..SessionListFilter::default()
+            },
+        )
+        .expect("filter sessions");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].session_id, "alpha");
+
+        let limited = session_list_filtered_with_conn(
+            &conn,
+            SessionListFilter {
+                limit: 1,
+                ..SessionListFilter::default()
+            },
+        )
+        .expect("limit sessions");
+        assert_eq!(limited.len(), 1);
+
+        let future = session_list_filtered_with_conn(
+            &conn,
+            SessionListFilter {
+                since: Some("2099-01-01"),
+                limit: 50,
+                ..SessionListFilter::default()
+            },
+        )
+        .expect("filter by future date");
+        assert!(future.is_empty());
     }
 
     #[test]

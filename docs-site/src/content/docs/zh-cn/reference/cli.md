@@ -47,10 +47,13 @@ cargo build 2>&1 | sivtr
 ```bash
 sivtr import sessions --provider claude-ai <PATH>
 sivtr import sessions --provider chatgpt <PATH>
+sivtr import archive <PATH>
 ```
 
 `sessions` 子命令会把 Claude.ai 或 ChatGPT 的 JSON/ZIP 导出导入统一
-archive。
+archive。`archive` 会恢复 `sivtr export sessions --format json` 产出的 JSON，
+包含 metadata、records、usage 和 star；导入的 session 使用受保护的合成
+source path，后续 provider sync 不会删除。
 
 ## init
 
@@ -799,9 +802,12 @@ sivtr sync upgrade --yes
 sivtr session star <PROVIDER/SESSION>
 sivtr session unstar <PROVIDER/SESSION>
 sivtr session list [--starred] [--json]
+sivtr session list [--provider <NAME>] [--workspace <PATH>] [--project <NAME>]
+                    [--query <TEXT>] [--since <DATE>] [--limit <N>] [--json]
 ```
 
-星标保存在 archive 中，后续同步不会覆盖。
+星标保存在 archive 中，后续同步不会覆盖。本地 `session list` 支持
+provider、workspace、project、metadata query 和活动日期过滤，默认最多 50 条。
 
 ## export
 
