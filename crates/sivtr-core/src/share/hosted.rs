@@ -95,39 +95,51 @@ pub fn update_hosted(
     selection: &ShareSelection,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
     revision: u64,
+    pending_content_hash: Option<&str>,
 ) -> Result<HostedShare> {
     let service_key = fetch_service_key(service)?;
-    let bundle = cloud::prepare_hosted_share(selection, &service_key, id, expires_at, revision)?;
     let digest = cloud::selection_digest(selection)?;
-    match update_bundle(service, id, revoke_token, &bundle)? {
-        UpdateOutcome::Stored(bytes) => Ok(HostedShare {
-            url: share_url(&public_base(service), id),
-            id: id.to_string(),
-            revoke_token: revoke_token.to_string(),
-            service: service.to_string(),
-            bytes,
-            revision,
-        }),
-        UpdateOutcome::Stale {
-            revision: remote_revision,
-            content_hash,
-            bytes,
-        } => {
-            if content_hash != digest {
+    let mut revision = revision;
+    for _ in 0..2 {
+        let bundle =
+            cloud::prepare_hosted_share(selection, &service_key, id, expires_at, revision)?;
+        match update_bundle(service, id, revoke_token, &bundle)? {
+            UpdateOutcome::Stored(bytes) => {
+                return Ok(HostedShare {
+                    url: share_url(&public_base(service), id),
+                    id: id.to_string(),
+                    revoke_token: revoke_token.to_string(),
+                    service: service.to_string(),
+                    bytes,
+                    revision,
+                });
+            }
+            UpdateOutcome::Stale {
+                revision: remote_revision,
+                content_hash,
+                bytes,
+            } => {
+                if content_hash == digest {
+                    return Ok(HostedShare {
+                        url: share_url(&public_base(service), id),
+                        id: id.to_string(),
+                        revoke_token: revoke_token.to_string(),
+                        service: service.to_string(),
+                        bytes,
+                        revision: remote_revision,
+                    });
+                }
+                if pending_content_hash.is_some_and(|pending| pending == content_hash) {
+                    revision = remote_revision.saturating_add(1);
+                    continue;
+                }
                 anyhow::bail!(
                     "hosted share `{id}` has a newer selection from another refresh; retry after the local selection changes"
                 );
             }
-            Ok(HostedShare {
-                url: share_url(&public_base(service), id),
-                id: id.to_string(),
-                revoke_token: revoke_token.to_string(),
-                service: service.to_string(),
-                bytes,
-                revision: remote_revision,
-            })
         }
     }
+    anyhow::bail!("hosted share `{id}` kept advancing while refreshing; retry")
 }
 
 /// Delete a hosted link. The revoke token is issued once at creation.

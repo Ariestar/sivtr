@@ -71,6 +71,8 @@ pub fn create_hosted_share(
         revision: share.revision,
         updated_at: Some(Utc::now().to_rfc3339()),
         capability_created_at: None,
+        pending_revision: None,
+        pending_content_hash: None,
         content_hash: Some(cloud::selection_digest(selection)?),
     };
     ShareStore::open().persist_hosted(&record)?;
@@ -124,6 +126,8 @@ fn persist_device_share(backend: &dyn CloudBackend, draft: DeviceShareDraft<'_>)
         revision,
         updated_at: Some(Utc::now().to_rfc3339()),
         capability_created_at: Some(capability_created_at),
+        pending_revision: None,
+        pending_content_hash: None,
         content_hash,
     };
     if let Err(error) = ShareStore::open().upsert(record) {
@@ -339,7 +343,9 @@ pub fn refresh_share(
         ShareSource::Refs(refs) => ShareSelection::from_anchors(&conn, refs)?,
     };
     let digest = cloud::selection_digest(&selection)?;
-    if record.content_hash.as_deref() == Some(digest.as_str()) {
+    if record.pending_content_hash.is_none()
+        && record.content_hash.as_deref() == Some(digest.as_str())
+    {
         return Ok(RefreshReport {
             id: record.id.clone(),
             transport: match record.kind {
@@ -350,6 +356,22 @@ pub fn refresh_share(
             changed: false,
             bytes: None,
         });
+    }
+
+    let mut confirmed = record.clone();
+    let mut pending_content_hash = None;
+    if record.kind == ShareKind::Hosted {
+        pending_content_hash = record.pending_content_hash.clone();
+        let mut pending = record.clone();
+        pending.pending_revision = Some(record.revision.saturating_add(1));
+        pending.pending_content_hash = Some(digest.clone());
+        if !ShareStore::open().replace_if_current(record, pending.clone())? {
+            anyhow::bail!(
+                "share `{}` changed while it was refreshing; retry without overwriting the newer record",
+                record.id
+            );
+        }
+        confirmed = pending;
     }
 
     let (transport, revision, bytes) = match record.kind {
@@ -368,7 +390,8 @@ pub fn refresh_share(
                 token,
                 &selection,
                 expires_at,
-                record.revision.saturating_add(1),
+                confirmed.revision.saturating_add(1),
+                pending_content_hash.as_deref(),
             )?;
             ("hosted", share.revision, Some(share.bytes))
         }
@@ -404,15 +427,17 @@ pub fn refresh_share(
         }
     };
 
-    let mut updated = record.clone();
+    let mut updated = confirmed.clone();
     updated.scope = Some(selection.scope.label());
     updated.revision = revision;
     updated.updated_at = Some(Utc::now().to_rfc3339());
     updated.content_hash = Some(digest);
+    updated.pending_revision = None;
+    updated.pending_content_hash = None;
     if let Some(bytes) = bytes {
         updated.size_bytes = Some(bytes);
     }
-    if !ShareStore::open().replace_if_current(record, updated)? {
+    if !ShareStore::open().replace_if_current(&confirmed, updated)? {
         anyhow::bail!(
             "share `{}` changed while it was refreshing; retry without overwriting the newer record",
             record.id

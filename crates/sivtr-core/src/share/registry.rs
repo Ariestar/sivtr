@@ -116,6 +116,12 @@ pub struct ShareRecord {
     /// reject refreshes that raced a revoke/recreate of the same id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_created_at: Option<String>,
+    /// Revision and digest of an upload that may have reached the remote but
+    /// has not been confirmed in the registry yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_content_hash: Option<String>,
     /// Digest of the selected payload, used to skip unchanged refreshes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
@@ -226,6 +232,8 @@ impl ShareStore {
             || current.revision != expected.revision
             || current.created_at != expected.created_at
             || current.revoke_token != expected.revoke_token
+            || current.pending_revision != expected.pending_revision
+            || current.pending_content_hash != expected.pending_content_hash
         {
             return Ok(false);
         }
@@ -496,6 +504,8 @@ mod tests {
             revision: 1,
             updated_at: None,
             capability_created_at: None,
+            pending_revision: None,
+            pending_content_hash: None,
             content_hash: None,
         }
     }
