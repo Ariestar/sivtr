@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
@@ -64,6 +65,117 @@ pub fn session_star(provider: &str, session_id: &str, starred: bool) -> Result<S
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ForgetReport {
+    pub provider: String,
+    pub session_id: String,
+    pub removed: bool,
+}
+
+pub fn session_forget(provider: &str, session_id: &str) -> Result<ForgetReport> {
+    let conn = crate::archive::open()?;
+    ensure_fresh_with_conn(&conn)?;
+    forget_with_conn(&conn, provider, session_id)
+}
+
+fn forget_with_conn(
+    conn: &rusqlite::Connection,
+    provider: &str,
+    session_id: &str,
+) -> Result<ForgetReport> {
+    let row = store::session_row_by_key(conn, provider, session_id)?
+        .with_context(|| format!("archived session `{provider}/{session_id}` was not found"))?;
+    let stamp = (
+        u64::try_from(row.mtime_secs).unwrap_or_default(),
+        u32::try_from(row.mtime_nanos).unwrap_or_default(),
+        u64::try_from(row.size).unwrap_or_default(),
+    );
+    store::ignore_session(conn, provider, &row.session_id, &row.source_path, stamp)?;
+    let removed = store::delete_local_session(conn, provider, &row.session_id)?;
+    Ok(ForgetReport {
+        provider: provider.to_string(),
+        session_id: row.session_id,
+        removed,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PruneReport {
+    pub days: u64,
+    pub apply: bool,
+    pub candidates: usize,
+    pub removed: usize,
+    pub skipped_starred: usize,
+}
+
+pub fn session_prune(days: u64, apply: bool, keep_starred: bool) -> Result<PruneReport> {
+    if days == 0 {
+        bail!("retention days must be positive");
+    }
+    let conn = crate::archive::open()?;
+    ensure_fresh_with_conn(&conn)?;
+    prune_with_conn(&conn, days, apply, keep_starred)
+}
+
+fn prune_with_conn(
+    conn: &rusqlite::Connection,
+    days: u64,
+    apply: bool,
+    keep_starred: bool,
+) -> Result<PruneReport> {
+    let cutoff = Utc::now()
+        - Duration::try_days(i64::try_from(days).context("retention days are too large")?)
+            .context("retention days are too large")?;
+    let mut report = PruneReport {
+        days,
+        apply,
+        candidates: 0,
+        removed: 0,
+        skipped_starred: 0,
+    };
+    for row in store::list_session_rows(conn, None, None, None)? {
+        if keep_starred && row.starred {
+            report.skipped_starred += 1;
+            continue;
+        }
+        let active = row
+            .ended_at
+            .as_deref()
+            .or(row.started_at.as_deref())
+            .and_then(crate::time::parse_timestamp);
+        if !active.is_some_and(|at| at < cutoff) {
+            continue;
+        }
+        report.candidates += 1;
+        if !apply {
+            continue;
+        }
+        let stamp = (
+            u64::try_from(row.mtime_secs).unwrap_or_default(),
+            u32::try_from(row.mtime_nanos).unwrap_or_default(),
+            u64::try_from(row.size).unwrap_or_default(),
+        );
+        store::ignore_session(
+            conn,
+            &row.provider,
+            &row.session_id,
+            &row.source_path,
+            stamp,
+        )?;
+        if store::delete_local_session(conn, &row.provider, &row.session_id)? {
+            report.removed += 1;
+        }
+    }
+    Ok(report)
+}
+
+pub fn session_recall(provider: &str, session_id: &str) -> Result<bool> {
+    let conn = crate::archive::open()?;
+    store::clear_ignored_session(&conn, provider, session_id)?;
+    crate::archive::sync::sync_all_with_conn(&conn, false)?;
+    Ok(store::session_row_by_key(&conn, provider, session_id)?.is_some())
+}
+
 pub fn session_list(starred: bool) -> Result<Vec<SessionMeta>> {
     let conn = crate::archive::open()?;
     ensure_fresh_with_conn(&conn)?;
@@ -102,6 +214,7 @@ pub fn session_restore(
 ) -> Result<RestoreReport> {
     let key = cloud::load_library_key(&settings.key_file)?;
     let conn = crate::archive::open()?;
+    store::clear_ignored_session(&conn, provider, session_id)?;
     let report = cloud::sync_pull_session(&conn, backend, &key, provider, session_id)?;
     if !report.conflicts.is_empty() {
         bail!(
@@ -383,6 +496,63 @@ fn addressable_id(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forget_and_prune_only_hide_local_archive_rows() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory archive");
+        crate::archive::schema::init_schema(&conn).expect("init schema");
+        let seed = |session: &str, starred: bool| {
+            let mut record = crate::test_fixtures::terminal_record(session, 1, session, "output");
+            record.time.ended_at = Some("2020-01-01T00:00:00Z".to_string());
+            let records = vec![record];
+            store::upsert_session(
+                &conn,
+                &SessionUpsert {
+                    provider: "terminal",
+                    session_id: session,
+                    source_path: Path::new(&format!("/repo/terminals/{session}.jsonl")),
+                    cwd: Some("/repo"),
+                    workspace_key: "repo-key",
+                    title: Some(session),
+                    stamp: (1, 0, 0),
+                    fingerprint: 0,
+                    records: &records,
+                    usage_events: &[],
+                },
+            )
+            .expect("seed session");
+            if starred {
+                conn.execute(
+                    "UPDATE sessions SET starred = 1 WHERE provider = 'terminal' AND session_id = ?1",
+                    [session],
+                )
+                .expect("star");
+            }
+        };
+
+        seed("forget-me", false);
+        let forgotten = forget_with_conn(&conn, "terminal", "forget-me").expect("forget");
+        assert!(forgotten.removed);
+        assert!(store::session_row_by_key(&conn, "terminal", "forget-me")
+            .expect("read row")
+            .is_none());
+        assert!(store::ignored_stamp(&conn, "terminal", "forget-me")
+            .expect("read ignore marker")
+            .is_some());
+
+        seed("aged", false);
+        seed("kept", true);
+        let pruned = prune_with_conn(&conn, 1, true, true).expect("prune");
+        assert_eq!(pruned.candidates, 1);
+        assert_eq!(pruned.removed, 1);
+        assert_eq!(pruned.skipped_starred, 1);
+        assert!(store::session_row_by_key(&conn, "terminal", "aged")
+            .expect("read old")
+            .is_none());
+        assert!(store::session_row_by_key(&conn, "terminal", "kept")
+            .expect("read starred")
+            .is_some());
+    }
 
     #[test]
     fn parses_chatgpt_mapping_in_timestamp_order() {

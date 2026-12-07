@@ -349,6 +349,18 @@ fn sync_acp_provider(conn: &Connection, full: bool) -> SourceSyncReport {
             .unwrap_or_default();
         let usage_events = crate::usage::extract::extract("acp", &info.path).unwrap_or_default();
         let stamp = crate::cache::file_stamp(&info.path).unwrap_or((0, 0, 0));
+        match store::skip_ignored_session(conn, "acp", &session_id, stamp) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) => {
+                failures.push((
+                    info.path.clone(),
+                    format!("failed to read ignore marker: {error:#}"),
+                ));
+                counts.failed += 1;
+                continue;
+            }
+        }
         let inserted = match store::upsert_session(
             conn,
             &SessionUpsert {
@@ -500,6 +512,19 @@ fn sync_provider(conn: &Connection, provider: AgentProvider, full: bool) -> Sour
         {
             continue;
         }
+        let stamp = crate::agents::engine::ProviderScan::session_stamp(&session);
+        match store::skip_ignored_session(conn, &provider_name, &session.key, stamp) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) => {
+                counts.failed += 1;
+                failures.push((
+                    session.path.clone(),
+                    format!("failed to read ignore marker: {error:#}"),
+                ));
+                continue;
+            }
+        }
         match sync_engine_session(conn, provider, &session) {
             Ok(was_new) => {
                 if was_new {
@@ -620,6 +645,18 @@ fn sync_terminals(conn: &Connection, full: bool) -> SourceSyncReport {
             if !full && stamps.get(path.to_string_lossy().as_ref()) == Some(&stamp) {
                 counts.unchanged += 1;
                 continue;
+            }
+            match store::skip_ignored_session(conn, TERMINAL_NAMESPACE, &session_id, stamp) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    counts.failed += 1;
+                    failures.push((
+                        path.clone(),
+                        format!("failed to read ignore marker: {error:#}"),
+                    ));
+                    continue;
+                }
             }
             match sync_session(
                 conn,
