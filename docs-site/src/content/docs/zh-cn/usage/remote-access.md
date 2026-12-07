@@ -32,6 +32,13 @@ CLI 需要设置 `SIVTR_SHARE_BASE_URL` 为公开共享域名；网页端默认�
 
 云同步写入 zstd 压缩的 catalog 和 chunk。共享同一个 remote 的所有设备必须运行同一版本：只要其中一台用新格式发布过，旧版本设备就无法再读取该 remote。已有配置在运行 `sivtr sync upgrade --yes` 前不会推送；确认所有设备都已升级后再执行。
 
+已有 remote 的升级步骤：
+
+1. 每台设备先设 `[capture] cloud_push = false`，重启 daemon。
+2. 所有设备升级到本版本。
+3. 每台设备运行 `sivtr sync upgrade --yes`。
+4. 再把 `cloud_push = true` 打开，重启 daemon。
+
 ## 设备共享
 
 云同步和已注册设备仍可用于设备到设备导入：
