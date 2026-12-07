@@ -1157,6 +1157,19 @@ pub enum SessionAction {
         json: bool,
     },
 
+    /// Compare two archived sessions by record index
+    Diff {
+        /// Left session address in provider/session form
+        left: String,
+
+        /// Right session address in provider/session form
+        right: String,
+
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Remove one session from this archive only; native source and cloud copy stay
     Forget {
         /// Session address in provider/session form

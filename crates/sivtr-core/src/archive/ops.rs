@@ -1,6 +1,7 @@
 //! Local archive use cases shared by the CLI and the daemon web adapter:
 //! session labels, cloud offload/restore, quality findings, and export/import.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -174,6 +175,121 @@ pub fn session_recall(provider: &str, session_id: &str) -> Result<bool> {
     store::clear_ignored_session(&conn, provider, session_id)?;
     crate::archive::sync::sync_all_with_conn(&conn, false)?;
     Ok(store::session_row_by_key(&conn, provider, session_id)?.is_some())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiffRecord {
+    pub index: usize,
+    pub state: &'static str,
+    pub left_ref: Option<String>,
+    pub right_ref: Option<String>,
+    pub left_title: Option<String>,
+    pub right_title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionDiffReport {
+    pub left: String,
+    pub right: String,
+    pub left_records: usize,
+    pub right_records: usize,
+    pub added: usize,
+    pub removed: usize,
+    pub changed: Vec<DiffRecord>,
+}
+
+pub fn session_diff(left: (&str, &str), right: (&str, &str)) -> Result<SessionDiffReport> {
+    let conn = crate::archive::open()?;
+    ensure_fresh_with_conn(&conn)?;
+    session_diff_with_conn(&conn, left, right)
+}
+
+fn session_diff_with_conn(
+    conn: &rusqlite::Connection,
+    left: (&str, &str),
+    right: (&str, &str),
+) -> Result<SessionDiffReport> {
+    let (left_provider, left_session) = left;
+    let (right_provider, right_session) = right;
+    let left_records = load_diff_records(conn, left_provider, left_session)?;
+    let right_records = load_diff_records(conn, right_provider, right_session)?;
+    let left_by_index: BTreeMap<usize, &WorkRecord> = left_records
+        .iter()
+        .map(|record| (record.work_ref.index(), record))
+        .collect();
+    let right_by_index: BTreeMap<usize, &WorkRecord> = right_records
+        .iter()
+        .map(|record| (record.work_ref.index(), record))
+        .collect();
+    let mut indices: Vec<usize> = left_by_index
+        .keys()
+        .chain(right_by_index.keys())
+        .copied()
+        .collect();
+    indices.sort_unstable();
+    indices.dedup();
+    let mut report = SessionDiffReport {
+        left: format!("{left_provider}/{left_session}"),
+        right: format!("{right_provider}/{right_session}"),
+        left_records: left_records.len(),
+        right_records: right_records.len(),
+        added: 0,
+        removed: 0,
+        changed: Vec::new(),
+    };
+    for index in indices {
+        match (left_by_index.get(&index), right_by_index.get(&index)) {
+            (Some(left), Some(right)) if records_equal(left, right) => {}
+            (Some(left), Some(right)) => report.changed.push(DiffRecord {
+                index,
+                state: "changed",
+                left_ref: Some(left.work_ref.to_string()),
+                right_ref: Some(right.work_ref.to_string()),
+                left_title: Some(left.title.clone()),
+                right_title: Some(right.title.clone()),
+            }),
+            (None, Some(right)) => {
+                report.added += 1;
+                report.changed.push(DiffRecord {
+                    index,
+                    state: "added",
+                    left_ref: None,
+                    right_ref: Some(right.work_ref.to_string()),
+                    left_title: None,
+                    right_title: Some(right.title.clone()),
+                });
+            }
+            (Some(left), None) => {
+                report.removed += 1;
+                report.changed.push(DiffRecord {
+                    index,
+                    state: "removed",
+                    left_ref: Some(left.work_ref.to_string()),
+                    right_ref: None,
+                    left_title: Some(left.title.clone()),
+                    right_title: None,
+                });
+            }
+            (None, None) => {}
+        }
+    }
+    Ok(report)
+}
+
+fn load_diff_records(
+    conn: &rusqlite::Connection,
+    provider: &str,
+    session_id: &str,
+) -> Result<Vec<WorkRecord>> {
+    store::load_records_by_key(conn, provider, session_id, BlobMode::Full)?
+        .with_context(|| format!("archived session `{provider}/{session_id}` was not found"))
+}
+
+fn records_equal(left: &WorkRecord, right: &WorkRecord) -> bool {
+    left.title == right.title
+        && left.status == right.status
+        && left.parts.len() == right.parts.len()
+        && left.combined_text() == right.combined_text()
 }
 
 pub fn session_list(starred: bool) -> Result<Vec<SessionMeta>> {
@@ -496,6 +612,55 @@ fn addressable_id(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_diff_aligns_records_by_index() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory archive");
+        crate::archive::schema::init_schema(&conn).expect("init schema");
+        let seed = |session: &str, records: Vec<WorkRecord>| {
+            store::upsert_session(
+                &conn,
+                &SessionUpsert {
+                    provider: "terminal",
+                    session_id: session,
+                    source_path: Path::new(&format!("/repo/terminals/{session}.jsonl")),
+                    cwd: Some("/repo"),
+                    workspace_key: "repo-key",
+                    title: Some(session),
+                    stamp: (1, 0, 0),
+                    fingerprint: 0,
+                    records: &records,
+                    usage_events: &[],
+                },
+            )
+            .expect("seed session");
+        };
+        seed(
+            "left",
+            vec![
+                crate::test_fixtures::terminal_record("left", 1, "same", "one"),
+                crate::test_fixtures::terminal_record("left", 2, "left", "two"),
+            ],
+        );
+        seed(
+            "right",
+            vec![
+                crate::test_fixtures::terminal_record("right", 1, "same", "one"),
+                crate::test_fixtures::terminal_record("right", 2, "right", "two"),
+                crate::test_fixtures::terminal_record("right", 3, "extra", "three"),
+            ],
+        );
+
+        let report = session_diff_with_conn(&conn, ("terminal", "left"), ("terminal", "right"))
+            .expect("diff sessions");
+        assert_eq!(report.left_records, 2);
+        assert_eq!(report.right_records, 3);
+        assert_eq!(report.added, 1);
+        assert_eq!(report.removed, 0);
+        assert_eq!(report.changed.len(), 2);
+        assert_eq!(report.changed[0].state, "changed");
+        assert_eq!(report.changed[1].state, "added");
+    }
 
     #[test]
     fn forget_and_prune_only_hide_local_archive_rows() {

@@ -40,6 +40,7 @@ pub fn execute(command: &SessionCommand) -> Result<()> {
         SessionAction::Offload { source, json } => offload(source, *json),
         SessionAction::Restore { source, json } => restore(source, *json),
         SessionAction::Offloaded { json } => offloaded(*json),
+        SessionAction::Diff { left, right, json } => diff(left, right, *json),
         SessionAction::Forget { source, yes, json } => forget(source, *yes, *json),
         SessionAction::Prune {
             days,
@@ -124,6 +125,38 @@ fn restore(source: &str, json: bool) -> Result<()> {
         return Ok(());
     }
     output::success(format!("restored {source} from the cloud catalog"));
+    Ok(())
+}
+
+fn diff(left: &str, right: &str, json: bool) -> Result<()> {
+    let (left_provider, left_session) = super::parse_provider_session_address(left)?;
+    let (right_provider, right_session) = super::parse_provider_session_address(right)?;
+    let report = ops::session_diff(
+        (left_provider, left_session),
+        (right_provider, right_session),
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!(
+        "{} ({} records) -> {} ({} records)",
+        report.left, report.left_records, report.right, report.right_records
+    );
+    println!(
+        "added {}, removed {}, changed {}",
+        report.added,
+        report.removed,
+        report.changed.len()
+    );
+    for change in report.changed {
+        let reference = change
+            .right_ref
+            .as_deref()
+            .or(change.left_ref.as_deref())
+            .unwrap_or("-");
+        println!("{}\t{}\t{}", change.state, change.index, reference);
+    }
     Ok(())
 }
 
