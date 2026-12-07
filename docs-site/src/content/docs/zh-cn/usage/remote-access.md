@@ -39,6 +39,15 @@ CLI 需要设置 `SIVTR_SHARE_BASE_URL` 为公开共享域名；网页端默认�
 3. 每台设备运行 `sivtr sync upgrade --yes`。
 4. 再把 `cloud_push = true` 打开，重启 daemon。
 
+## 实时刷新
+
+用 `--scope` 或 `--refs` 创建的共享会保存这份选择。daemon 在每轮采集后重建，`sivtr share refresh [id]` 可以按需重建一条或全部 live 共享；选择没变化时跳过。
+
+- 托管链接保持同一个 URL 和 revoke token，浏览器刷新即可看到新内容。
+- 设备 capability 保持同一个 id 并递增 revision；接收方下次 `share attach` 时更新。
+- 已过期或已撤销的共享不会刷新。
+- 在 live 刷新之前创建的链接没有保存选择，保持冻结。
+
 ## 设备共享
 
 云同步和已注册设备仍可用于设备到设备导入：
@@ -86,6 +95,7 @@ sivtr share revoke cap-xxxxxxxxxxxx
 | `sivtr share create --scope <scope> [--to <device>] [--expires <ttl>]` | 默认托管链接；`--to` 走设备 |
 | `sivtr share attach <capability-id>` | 把授权范围内的会话导入本机归档 |
 | `sivtr share accept <url\|capability-id\|invite>` | 接收任意 share；peer invite 用 `--as <alias>` |
+| `sivtr share refresh [<capability-id>]` | 从本地归档重建 live 共享 |
 | `sivtr share revoke <capability-id>` | 删除 capability 并停止链接 |
 | `sivtr sync now` | 推送本地会话并刷新云端 catalog |
 

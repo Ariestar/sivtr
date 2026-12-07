@@ -10,7 +10,9 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-use crate::cloud::{self, CapabilityScope, CloudBackend, CloudSettings, ShareSelection};
+use crate::cloud::{
+    self, CapabilityScope, CloudBackend, CloudSettings, ShareSelection, ShareSource,
+};
 use crate::record::WorkRef;
 use crate::workspace;
 
@@ -65,6 +67,13 @@ pub fn create_hosted_share(
         size_bytes: Some(share.bytes),
         created_at: Utc::now().to_rfc3339(),
         expires_at: expires_at.map(format_expiry),
+        source: Some(selection.source.clone()),
+        revision: share.revision,
+        updated_at: Some(Utc::now().to_rfc3339()),
+        capability_created_at: None,
+        pending_revision: None,
+        pending_content_hash: None,
+        content_hash: Some(cloud::selection_digest(selection)?),
     };
     ShareStore::open().persist_hosted(&record)?;
     cloud::audit::record_best_effort(
@@ -78,14 +87,30 @@ pub fn create_hosted_share(
     Ok(share)
 }
 
-fn persist_device_share(
-    backend: &dyn CloudBackend,
-    id: &str,
-    scope: &str,
-    recipient: &str,
+struct DeviceShareDraft<'a> {
+    id: &'a str,
+    scope: &'a str,
+    recipient: &'a str,
     expires_at: Option<DateTime<Utc>>,
+    source: ShareSource,
+    revision: u64,
+    capability_created_at: String,
+    content_hash: Option<String>,
     audit_detail: String,
-) -> Result<()> {
+}
+
+fn persist_device_share(backend: &dyn CloudBackend, draft: DeviceShareDraft<'_>) -> Result<()> {
+    let DeviceShareDraft {
+        id,
+        scope,
+        recipient,
+        expires_at,
+        source,
+        revision,
+        capability_created_at,
+        content_hash,
+        audit_detail,
+    } = draft;
     let record = ShareRecord {
         id: id.to_string(),
         kind: ShareKind::Device,
@@ -97,6 +122,13 @@ fn persist_device_share(
         size_bytes: None,
         created_at: Utc::now().to_rfc3339(),
         expires_at: expires_at.map(format_expiry),
+        source: Some(source),
+        revision,
+        updated_at: Some(Utc::now().to_rfc3339()),
+        capability_created_at: Some(capability_created_at),
+        pending_revision: None,
+        pending_content_hash: None,
+        content_hash,
     };
     if let Err(error) = ShareStore::open().upsert(record) {
         return match cloud::revoke_capability(backend, id) {
@@ -126,21 +158,46 @@ pub fn create_device_share(
         !id.starts_with("cap-web-"),
         "the `cap-web-` prefix is reserved for hosted links"
     );
-    cloud::create_capability(
-        backend,
-        library_key,
-        &recipient_key,
-        scope.clone(),
-        &id,
-        expires_at,
-    )?;
+    let local_selection = crate::archive::open()
+        .and_then(|conn| ShareSelection::from_scope(&conn, &scope))
+        .ok();
+    let (capability, content_hash) = match &local_selection {
+        Some(selection) => (
+            cloud::create_scope_capability_from_selection(
+                backend,
+                library_key,
+                &recipient_key,
+                selection,
+                &id,
+                expires_at,
+            )?,
+            Some(cloud::selection_digest(selection)?),
+        ),
+        None => (
+            cloud::create_capability(
+                backend,
+                library_key,
+                &recipient_key,
+                scope.clone(),
+                &id,
+                expires_at,
+            )?,
+            None,
+        ),
+    };
     persist_device_share(
         backend,
-        &id,
-        &scope.label(),
-        recipient,
-        expires_at,
-        format!("device {recipient}"),
+        DeviceShareDraft {
+            id: &id,
+            scope: &scope.label(),
+            recipient,
+            expires_at,
+            source: ShareSource::Scope(scope),
+            revision: capability.revision,
+            capability_created_at: capability.created_at.clone(),
+            content_hash,
+            audit_detail: format!("device {recipient}"),
+        },
     )?;
     Ok(id)
 }
@@ -211,7 +268,7 @@ pub fn create_device_selection_share(
     );
     let conn = crate::archive::open()?;
     let selection = ShareSelection::from_anchors(&conn, anchors)?;
-    cloud::create_selection_capability(
+    let capability = cloud::create_selection_capability(
         backend,
         &library_key,
         &recipient_key,
@@ -221,13 +278,204 @@ pub fn create_device_selection_share(
     )?;
     persist_device_share(
         backend,
-        &id,
-        &selection.scope.label(),
-        recipient,
-        expires_at,
-        format!("device selection {recipient}"),
+        DeviceShareDraft {
+            id: &id,
+            scope: &selection.scope.label(),
+            recipient,
+            expires_at,
+            source: selection.source.clone(),
+            revision: capability.revision,
+            capability_created_at: capability.created_at.clone(),
+            content_hash: Some(cloud::selection_digest(&selection)?),
+            audit_detail: format!("device selection {recipient}"),
+        },
     )?;
     Ok(id)
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct RefreshReport {
+    pub id: String,
+    pub transport: &'static str,
+    pub revision: u64,
+    pub changed: bool,
+    pub bytes: Option<u64>,
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+pub struct RefreshAllReport {
+    pub refreshed: usize,
+    pub unchanged: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+}
+
+fn refresh_expiry(record: &ShareRecord) -> Result<Option<DateTime<Utc>>> {
+    let expires_at = record
+        .expires_at
+        .as_deref()
+        .map(parse_share_expiry)
+        .transpose()?;
+    ensure!(
+        expires_at.is_none_or(|expires| expires > Utc::now()),
+        "share `{}` expired at {}",
+        record.id,
+        record.expires_at.as_deref().unwrap_or_default()
+    );
+    Ok(expires_at)
+}
+
+/// Rebuild one live share from its saved selection and republish it. Returns
+/// `changed = false` when the selection digest matches the last publication.
+pub fn refresh_share(
+    record: &ShareRecord,
+    backend: Option<&dyn CloudBackend>,
+    library_key: Option<&[u8; 32]>,
+) -> Result<RefreshReport> {
+    let source = record
+        .source
+        .clone()
+        .with_context(|| format!("share `{}` has no refreshable selection", record.id))?;
+    let expires_at = refresh_expiry(record)?;
+    let conn = crate::archive::open()?;
+    let selection = match &source {
+        ShareSource::Scope(scope) => ShareSelection::from_scope(&conn, scope)?,
+        ShareSource::Refs(refs) => ShareSelection::from_anchors(&conn, refs)?,
+    };
+    let digest = cloud::selection_digest(&selection)?;
+    if record.pending_content_hash.is_none()
+        && record.content_hash.as_deref() == Some(digest.as_str())
+    {
+        return Ok(RefreshReport {
+            id: record.id.clone(),
+            transport: match record.kind {
+                ShareKind::Hosted => "hosted",
+                ShareKind::Device => "device",
+            },
+            revision: record.revision,
+            changed: false,
+            bytes: None,
+        });
+    }
+
+    let mut confirmed = record.clone();
+    let mut pending_content_hash = None;
+    if record.kind == ShareKind::Hosted {
+        pending_content_hash = record.pending_content_hash.clone();
+        let mut pending = record.clone();
+        pending.pending_revision = Some(record.revision.saturating_add(1));
+        pending.pending_content_hash = Some(digest.clone());
+        if !ShareStore::open().replace_if_current(record, pending.clone())? {
+            anyhow::bail!(
+                "share `{}` changed while it was refreshing; retry without overwriting the newer record",
+                record.id
+            );
+        }
+        confirmed = pending;
+    }
+
+    let (transport, revision, bytes) = match record.kind {
+        ShareKind::Hosted => {
+            let service = record
+                .service
+                .as_deref()
+                .with_context(|| format!("hosted share `{}` has no service", record.id))?;
+            let token = record
+                .revoke_token
+                .as_deref()
+                .with_context(|| format!("hosted share `{}` has no revoke token", record.id))?;
+            let share = hosted::update_hosted(
+                service,
+                &record.id,
+                token,
+                &selection,
+                expires_at,
+                confirmed.revision.saturating_add(1),
+                pending_content_hash.as_deref(),
+            )?;
+            ("hosted", share.revision, Some(share.bytes))
+        }
+        ShareKind::Device => {
+            let backend = backend.context("cloud sync is not initialized")?;
+            let library_key = library_key.context("cloud library key is unavailable")?;
+            let recipient = record
+                .recipient
+                .as_deref()
+                .with_context(|| format!("device share `{}` has no recipient", record.id))?;
+            let recipient_key = cloud::load_public_key(backend, recipient)?;
+            let capability = match &selection.source {
+                ShareSource::Scope(_) => cloud::update_scope_capability_from_selection(
+                    backend,
+                    library_key,
+                    &recipient_key,
+                    &selection,
+                    &record.id,
+                    expires_at,
+                    record.capability_created_at.as_deref(),
+                )?,
+                ShareSource::Refs(_) => cloud::update_selection_capability(
+                    backend,
+                    library_key,
+                    &recipient_key,
+                    &selection,
+                    &record.id,
+                    expires_at,
+                    record.capability_created_at.as_deref(),
+                )?,
+            };
+            ("device", capability.revision, None)
+        }
+    };
+
+    let mut updated = confirmed.clone();
+    updated.scope = Some(selection.scope.label());
+    updated.revision = revision;
+    updated.updated_at = Some(Utc::now().to_rfc3339());
+    updated.content_hash = Some(digest);
+    updated.pending_revision = None;
+    updated.pending_content_hash = None;
+    if let Some(bytes) = bytes {
+        updated.size_bytes = Some(bytes);
+    }
+    if !ShareStore::open().replace_if_current(&confirmed, updated)? {
+        anyhow::bail!(
+            "share `{}` changed while it was refreshing; retry without overwriting the newer record",
+            record.id
+        );
+    }
+    cloud::audit::record_best_effort(
+        "share.refresh",
+        &record.id,
+        Some(format!("{transport} revision {revision}")),
+    );
+    Ok(RefreshReport {
+        id: record.id.clone(),
+        transport,
+        revision,
+        changed: true,
+        bytes,
+    })
+}
+
+/// Refresh every share that has a saved selection. Shares created before live
+/// refresh have no source and are skipped.
+pub fn refresh_live_shares(
+    backend: Option<&dyn CloudBackend>,
+    library_key: Option<&[u8; 32]>,
+) -> Result<RefreshAllReport> {
+    let mut report = RefreshAllReport::default();
+    for record in ShareStore::open().list()? {
+        if !record.refreshable() || record.status() == "expired" {
+            report.skipped += 1;
+            continue;
+        }
+        match refresh_share(&record, backend, library_key) {
+            Ok(result) if result.changed => report.refreshed += 1,
+            Ok(_) => report.unchanged += 1,
+            Err(error) => report.errors.push(format!("{}: {error:#}", record.id)),
+        }
+    }
+    Ok(report)
 }
 
 pub fn revoke_share(id: &str, backend: Option<&dyn CloudBackend>) -> Result<RevokeReport> {

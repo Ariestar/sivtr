@@ -254,6 +254,9 @@ fn share_value(record: &share::ShareRecord) -> Value {
         "mode": record.kind.as_str(),
         "url": record.url,
         "sizeBytes": record.size_bytes,
+        "revision": record.revision,
+        "updatedAt": record.updated_at,
+        "live": record.refreshable(),
     })
 }
 

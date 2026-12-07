@@ -29,6 +29,7 @@ pub struct HostedShare {
     pub service: String,
     /// Serialized bundle size uploaded to the service.
     pub bytes: u64,
+    pub revision: u64,
 }
 
 pub fn service_url() -> String {
@@ -73,7 +74,7 @@ pub fn create_hosted(
         "hosted share ids must start with `cap-web-`"
     );
     let service_key = fetch_service_key(&service)?;
-    let bundle = cloud::prepare_hosted_share(selection, &service_key, &id, expires_at)?;
+    let bundle = cloud::prepare_hosted_share(selection, &service_key, &id, expires_at, 1)?;
     let (revoke_token, bytes) = upload_bundle(&service, &id, &bundle)?;
     Ok(HostedShare {
         url: share_url(&public_base(&service), &id),
@@ -81,7 +82,64 @@ pub fn create_hosted(
         revoke_token,
         service,
         bytes,
+        revision: 1,
     })
+}
+
+/// Replace the bundle behind an existing link without changing its URL or
+/// revoke token.
+pub fn update_hosted(
+    service: &str,
+    id: &str,
+    revoke_token: &str,
+    selection: &ShareSelection,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    revision: u64,
+    pending_content_hash: Option<&str>,
+) -> Result<HostedShare> {
+    let service_key = fetch_service_key(service)?;
+    let digest = cloud::selection_digest(selection)?;
+    let mut revision = revision;
+    for _ in 0..2 {
+        let bundle =
+            cloud::prepare_hosted_share(selection, &service_key, id, expires_at, revision)?;
+        match update_bundle(service, id, revoke_token, &bundle)? {
+            UpdateOutcome::Stored(bytes) => {
+                return Ok(HostedShare {
+                    url: share_url(&public_base(service), id),
+                    id: id.to_string(),
+                    revoke_token: revoke_token.to_string(),
+                    service: service.to_string(),
+                    bytes,
+                    revision,
+                });
+            }
+            UpdateOutcome::Stale {
+                revision: remote_revision,
+                content_hash,
+                bytes,
+            } => {
+                if content_hash == digest {
+                    return Ok(HostedShare {
+                        url: share_url(&public_base(service), id),
+                        id: id.to_string(),
+                        revoke_token: revoke_token.to_string(),
+                        service: service.to_string(),
+                        bytes,
+                        revision: remote_revision,
+                    });
+                }
+                if pending_content_hash.is_some_and(|pending| pending == content_hash) {
+                    revision = remote_revision.saturating_add(1);
+                    continue;
+                }
+                anyhow::bail!(
+                    "hosted share `{id}` has a newer selection from another refresh; retry after the local selection changes"
+                );
+            }
+        }
+    }
+    anyhow::bail!("hosted share `{id}` kept advancing while refreshing; retry")
 }
 
 /// Delete a hosted link. The revoke token is issued once at creation.
@@ -158,6 +216,87 @@ fn upload_bundle(service: &str, id: &str, bundle: &HostedShareBundle) -> Result<
         .map(str::to_string)
         .context("share service did not return a revoke token")?;
     Ok((token, body_bytes))
+}
+
+enum UpdateOutcome {
+    Stored(u64),
+    Stale {
+        revision: u64,
+        content_hash: String,
+        bytes: u64,
+    },
+}
+
+fn update_bundle(
+    service: &str,
+    id: &str,
+    revoke_token: &str,
+    bundle: &HostedShareBundle,
+) -> Result<UpdateOutcome> {
+    let body = serde_json::to_vec(&serde_json::json!({ "bundle": bundle }))
+        .context("failed to serialize hosted share bundle")?;
+    let body_bytes = body.len() as u64;
+    let mut response = match agent()
+        .put(&format!(
+            "{}/api/shares/{id}",
+            service.trim_end_matches('/')
+        ))
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {revoke_token}"))
+        .header("User-Agent", "sivtr-share")
+        .send(body)
+    {
+        Ok(response) => response,
+        Err(ureq::Error::StatusCode(409)) => {
+            let (revision, content_hash) = fetch_revision(service, id, revoke_token)?;
+            return Ok(UpdateOutcome::Stale {
+                revision,
+                content_hash,
+                bytes: body_bytes,
+            });
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to refresh the hosted share on {service}"));
+        }
+    };
+    // The PUT has already succeeded when a status was returned. A failed body
+    // read must not make the caller retry with the same revision, because the
+    // worker now stores the newer one.
+    let _ = response
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024)
+        .read_to_vec();
+    Ok(UpdateOutcome::Stored(body_bytes))
+}
+
+fn fetch_revision(service: &str, id: &str, revoke_token: &str) -> Result<(u64, String)> {
+    let mut response = agent()
+        .get(&format!(
+            "{}/api/shares/{id}",
+            service.trim_end_matches('/')
+        ))
+        .header("Authorization", format!("Bearer {revoke_token}"))
+        .header("User-Agent", "sivtr-share")
+        .call()
+        .with_context(|| format!("failed to read the hosted share revision on {service}"))?;
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(16 * 1024)
+        .read_to_vec()
+        .context("failed to read the share revision response")?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).context("share revision response is invalid")?;
+    let revision = value["revision"]
+        .as_u64()
+        .context("share revision response has no revision")?;
+    let content_hash = value["content_hash"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    Ok((revision, content_hash))
 }
 
 fn agent() -> ureq::Agent {

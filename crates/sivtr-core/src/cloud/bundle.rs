@@ -17,6 +17,10 @@ pub struct HostedShareBundle {
     pub schema_version: u32,
     pub capability: Capability,
     pub chunks: Vec<HostedChunk>,
+    /// Digest of the plaintext selection, used to recognize an already
+    /// accepted bundle when a revoke races a stale refresh.
+    #[serde(default)]
+    pub content_hash: String,
 }
 
 /// One selected session with only the records/parts that should be shared.
@@ -26,12 +30,47 @@ pub struct ShareSessionSelection {
     pub records: Vec<WorkRecord>,
 }
 
+/// How a share selection was requested. Persisting this lets a live share
+/// rebuild the same selection after the archive changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareSource {
+    Scope(CapabilityScope),
+    Refs(Vec<WorkRef>),
+}
+
 /// Canonical record-level share selection. `scope` is capability metadata
 /// only; every entry point loads records through this same representation.
 #[derive(Debug, Clone)]
 pub struct ShareSelection {
     pub scope: CapabilityScope,
+    pub source: ShareSource,
     pub sessions: Vec<ShareSessionSelection>,
+}
+
+/// Deterministic digest of the records and metadata a share publishes.
+pub fn selection_digest(selection: &ShareSelection) -> Result<String> {
+    fn text(hasher: &mut Sha256, value: &str) {
+        hasher.update(value.as_bytes());
+        hasher.update([0]);
+    }
+    let mut hasher = Sha256::new();
+    text(&mut hasher, &selection.scope.label());
+    for selected in &selection.sessions {
+        let row = &selected.row;
+        text(&mut hasher, &row.provider);
+        text(&mut hasher, &row.session_id);
+        text(&mut hasher, &row.source_path);
+        text(&mut hasher, row.cwd.as_deref().unwrap_or_default());
+        text(&mut hasher, &row.workspace_key);
+        text(&mut hasher, row.title.as_deref().unwrap_or_default());
+        text(&mut hasher, &row.project);
+        text(&mut hasher, row.started_at.as_deref().unwrap_or_default());
+        text(&mut hasher, row.ended_at.as_deref().unwrap_or_default());
+        hasher.update([u8::from(row.starred)]);
+        hasher.update(canonical_jsonl_ordered(&selected.records)?);
+    }
+    Ok(hex_digest(hasher.finalize().as_slice()))
 }
 
 impl ShareSelection {
@@ -59,6 +98,7 @@ impl ShareSelection {
         }
         Ok(Self {
             scope: scope.clone(),
+            source: ShareSource::Scope(scope.clone()),
             sessions,
         })
     }
@@ -127,6 +167,7 @@ impl ShareSelection {
 
         Ok(Self {
             scope: CapabilityScope::Selection(scope_ids),
+            source: ShareSource::Refs(anchors.to_vec()),
             sessions,
         })
     }
@@ -258,6 +299,7 @@ pub fn prepare_hosted_share(
     recipient_public: &[u8; 32],
     id: &str,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    revision: u64,
 ) -> Result<HostedShareBundle> {
     ensure!(!selection.sessions.is_empty(), "share selection is empty");
     let mut library_key = [0_u8; 32];
@@ -296,8 +338,11 @@ pub fn prepare_hosted_share(
             selection.scope.clone(),
             id,
             expires_at,
+            revision,
+            None,
         )?,
         chunks,
+        content_hash: selection_digest(selection)?,
     })
 }
 

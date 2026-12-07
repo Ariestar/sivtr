@@ -321,6 +321,7 @@ fn cli_scope_share_matches_the_selection_builder() {
         &recipient_public_key(&secret),
         "cap-cli-expected",
         None,
+        1,
     )
     .expect("prepare expected selection bundle");
     let expected_view = open_hosted_share(&expected_bundle, &secret).expect("open expected bundle");
@@ -363,6 +364,7 @@ fn hosted_bundle_serializes_without_plaintext() {
         &recipient_public_key(&[62_u8; 32]),
         "cap-web-bundle",
         None,
+        1,
     )
     .expect("prepare bundle");
     let encoded = serde_json::to_string(&bundle).expect("serialize bundle");

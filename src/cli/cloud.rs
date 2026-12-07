@@ -187,6 +187,8 @@ pub enum ShareAction {
     Revoke(ShareRevokeArgs),
     /// List local hosted links and device capabilities
     List(ShareListArgs),
+    /// Rebuild live shares from the local archive
+    Refresh(ShareRefreshArgs),
     /// Manage registered recipient devices
     Device(ShareDeviceCommand),
     /// List peers granted access to this workspace's peer share
@@ -244,6 +246,24 @@ pub struct ShareDeviceRevokeArgs {
 
 #[derive(Args, Debug)]
 pub struct ShareListArgs {
+    /// Emit the complete machine-readable report
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ShareRefreshArgs {
+    /// Capability id; omit to refresh every live share
+    pub capability_id: Option<String>,
+
+    /// Override the saved remote URL
+    #[arg(long)]
+    pub remote: Option<String>,
+
+    /// Override the saved library key path
+    #[arg(long)]
+    pub key_file: Option<PathBuf>,
+
     /// Emit the complete machine-readable report
     #[arg(long)]
     pub json: bool,

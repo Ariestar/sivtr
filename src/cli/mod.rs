@@ -2680,5 +2680,17 @@ mod share_cli_tests {
             cli.command,
             Some(Commands::Share(command)) if matches!(command.action, ShareAction::Grants)
         ));
+
+        let cli =
+            Cli::try_parse_from(["sivtr", "share", "refresh", "cap-123"]).expect("parse refresh");
+        match cli.command {
+            Some(Commands::Share(command)) => match command.action {
+                ShareAction::Refresh(args) => {
+                    assert_eq!(args.capability_id.as_deref(), Some("cap-123"))
+                }
+                _ => panic!("expected share refresh"),
+            },
+            _ => panic!("expected share"),
+        }
     }
 }

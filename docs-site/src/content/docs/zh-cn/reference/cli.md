@@ -441,10 +441,11 @@ sivtr share register --device <NAME> [--remote <URL>] [--key-file <PATH>]
 sivtr share create --scope <SCOPE> [--to <DEVICE>] [--expires <TTL>] [--id <ID>]
 sivtr share attach <CAPABILITY_ID> [--remote <URL>] [--key-file <PATH>]
 sivtr share accept <URL|CAPABILITY_ID|INVITE> [--as <ALIAS>] [--remote <URL>] [--key-file <PATH>]
+sivtr share refresh [CAPABILITY_ID] [--remote <URL>] [--key-file <PATH>] [--json]
 sivtr share revoke <CAPABILITY_ID>
 ```
 
-托管链接和设备 capability 记录在 `shares.json`，Web 的 **Shares** 页面会列出并撤销两者。`share accept` 自动分派三种接收物：hosted URL 仅打印链接，需在浏览器中手动打开，不导入归档；device capability 导入归档；peer invite 用 `--as` 挂成本地 remote。
+托管链接和设备 capability 记录在 `shares.json`，Web 的 **Shares** 页面会列出并撤销两者。`share accept` 自动分派三种接收物：hosted URL 仅打印链接，需在浏览器中手动打开，不导入归档；device capability 导入归档；peer invite 用 `--as` 挂成本地 remote。用 `--scope` 或 `--refs` 创建的共享是 live 的：daemon 在每轮采集后重建，`share refresh` 可按需重建；托管链接 URL 不变，设备 capability id 不变并递增 revision；选择没变化时跳过。
 
 ## group
 
