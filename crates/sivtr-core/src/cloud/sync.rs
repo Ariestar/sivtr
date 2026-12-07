@@ -476,9 +476,13 @@ pub fn sync_pull_scope(
     );
 
     let offloaded = store::offloaded_keys(conn, None)?;
+    let ignored = store::ignored_keys(conn)?;
     let entries = sessions_in_scope(&manifest, scope)
         .into_iter()
-        .filter(|entry| !offloaded.contains(&(entry.provider.clone(), entry.session_id.clone())))
+        .filter(|entry| {
+            let key = (entry.provider.clone(), entry.session_id.clone());
+            !offloaded.contains(&key) && !ignored.contains(&key)
+        })
         .map(|entry| {
             let key = session_key(key, &entry.provider, &entry.session_id);
             (entry, key)
