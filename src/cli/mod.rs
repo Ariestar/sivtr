@@ -1122,11 +1122,27 @@ pub enum SessionAction {
         #[arg(long)]
         cloud: bool,
 
-        /// Match provider, session id, title, project, or preview
+        /// Match provider, session id, title, project, or cwd
         #[arg(long)]
         query: Option<String>,
 
-        /// Maximum rows to print for --cloud
+        /// Restrict local sessions to one provider
+        #[arg(long)]
+        provider: Option<String>,
+
+        /// Restrict local sessions to one workspace path
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+
+        /// Restrict local sessions to one project
+        #[arg(long)]
+        project: Option<String>,
+
+        /// Restrict local sessions to those active since a date or timestamp
+        #[arg(long)]
+        since: Option<String>,
+
+        /// Maximum rows to print
         #[arg(long, default_value_t = 50)]
         limit: usize,
 
