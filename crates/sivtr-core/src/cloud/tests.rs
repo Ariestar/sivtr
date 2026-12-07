@@ -106,6 +106,34 @@ fn chunk_hash_is_content_addressed() {
 }
 
 #[test]
+fn zstd_chunks_round_trip_and_gzip_chunks_stay_readable() {
+    let data = b"cloud chunk payload ".repeat(4096);
+    let compressed = compress(&data, ChunkCodec::Zstd).expect("compress");
+    assert!(
+        compressed.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]),
+        "new chunks must use the zstd frame format"
+    );
+    assert_eq!(
+        decompress(&compressed, ChunkCodec::Zstd).expect("decompress"),
+        data
+    );
+
+    use std::io::Write as _;
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip.write_all(&data).expect("write gzip");
+    let gzip = gzip.finish().expect("finish gzip");
+    assert!(gzip.starts_with(&[0x1f, 0x8b]));
+    assert_eq!(
+        decompress(&gzip, ChunkCodec::Gzip).expect("decompress hosted gzip"),
+        data
+    );
+    assert_eq!(
+        decompress(&gzip, ChunkCodec::Zstd).expect("decompress legacy cloud gzip"),
+        data
+    );
+}
+
+#[test]
 fn sync_push_pull_and_verify_round_trip() {
     let conn = Connection::open_in_memory().expect("in-memory archive");
     init_schema(&conn).expect("archive schema");

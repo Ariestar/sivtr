@@ -219,13 +219,14 @@ pub(crate) fn materialize_records(
     source_path: &str,
     records: &[WorkRecord],
     library_key: &[u8; 32],
+    codec: ChunkCodec,
 ) -> Result<MaterializedSession> {
     let canonical = canonical_jsonl_ordered(records)?;
     let key = session_key(library_key, &row.provider, session_id);
     let mut refs = Vec::new();
     let mut chunks = Vec::new();
     for piece in split_chunks(&canonical) {
-        let prepared = prepare_chunk(&key, session_id, piece)?;
+        let prepared = prepare_chunk(&key, session_id, piece, codec)?;
         refs.push(ChunkRef {
             hash: prepared.hash.clone(),
             bytes: prepared.bytes,
@@ -271,6 +272,7 @@ pub fn prepare_hosted_share(
             &row.source_path,
             &selected.records,
             &library_key,
+            ChunkCodec::Gzip,
         )?;
         for (hash, envelope) in materialized.chunks {
             chunks.push(HostedChunk {
@@ -377,6 +379,7 @@ pub fn open_hosted_share(
                 &scoped.session_key,
                 &entry.session_id,
                 &chunk.hash,
+                ChunkCodec::Gzip,
             )
             .with_context(|| format!("Failed to decode hosted chunk {}", chunk.hash))?;
             jsonl.extend_from_slice(&bytes);

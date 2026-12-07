@@ -30,6 +30,8 @@ CLI 需要设置 `SIVTR_SHARE_BASE_URL` 为公开共享域名；网页端默认�
 
 公开页面按网页对话卡片分组展示记录，包含 user、assistant、thinking、skill、tool、result、shell、error 等 part 标签，并使用与网页 session 页相同的明暗 surface、rule、text 和 mono token。
 
+云同步写入 zstd 压缩的 catalog 和 chunk。共享同一个 remote 的所有设备必须运行同一版本：只要其中一台用新格式发布过，旧版本设备就无法再读取该 remote。启用同步前先升级所有设备。
+
 ## 设备共享
 
 云同步和已注册设备仍可用于设备到设备导入：

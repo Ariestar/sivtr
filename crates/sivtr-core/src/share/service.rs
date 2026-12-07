@@ -4,7 +4,7 @@
 //! module owns the local registry writes and the ordering between remote
 //! effects and local bookkeeping.
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
@@ -366,21 +366,12 @@ pub fn attach_capability(
 
 /// Parse a positive duration such as `10m`, `2h`, or `1d` into seconds.
 pub fn parse_duration_secs(value: &str) -> Result<i64> {
-    let split = value
-        .find(|character: char| !character.is_ascii_digit())
-        .context("Duration must include a unit, such as 10m, 2h, or 1d")?;
-    let amount: i64 = value[..split].parse().context("Invalid duration amount")?;
-    let multiplier = match &value[split..] {
-        "s" => 1,
-        "m" => 60,
-        "h" => 60 * 60,
-        "d" => 24 * 60 * 60,
-        _ => bail!("Unsupported duration unit; use s, m, h, or d"),
-    };
-    amount
-        .checked_mul(multiplier)
-        .filter(|seconds| *seconds > 0)
-        .context("Duration must be positive")
+    let duration = humantime::parse_duration(value).with_context(|| {
+        format!("invalid duration `{value}`; use a unit such as 10m, 2h, or 1d")
+    })?;
+    let seconds = i64::try_from(duration.as_secs()).context("Duration is too large")?;
+    ensure!(seconds > 0, "Duration must be positive");
+    Ok(seconds)
 }
 
 /// Parse a share lifetime. Accepts RFC3339 timestamps (web) and CLI presets
@@ -392,7 +383,10 @@ pub fn parse_share_expiry(value: &str) -> Result<DateTime<Utc>> {
     let seconds = parse_duration_secs(value).with_context(|| {
         "share expiry must be RFC3339 or a duration such as 2h, 1d, 3d, 7d, 30d"
     })?;
-    Ok(Utc::now() + Duration::seconds(seconds))
+    let expiry = Duration::try_seconds(seconds)
+        .and_then(|delta| Utc::now().checked_add_signed(delta))
+        .context("share expiry is out of the supported date range")?;
+    Ok(expiry)
 }
 
 /// Revoke a hosted link with a caller-supplied token, then drop matching
@@ -478,7 +472,10 @@ fn format_expiry(value: DateTime<Utc>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{list_devices, parse_share_expiry, register_device_with_key, revoke_device};
+    use super::{
+        list_devices, parse_duration_secs, parse_share_expiry, register_device_with_key,
+        revoke_device,
+    };
     use crate::cloud::LocalDirBackend;
 
     #[test]
@@ -508,5 +505,15 @@ mod tests {
         assert!(parse_share_expiry("2h").is_ok());
         assert!(parse_share_expiry("10m").is_ok());
         assert!(parse_share_expiry("10").is_err());
+        assert!(parse_share_expiry("100000000w").is_err());
+    }
+
+    #[test]
+    fn duration_parser_requires_a_positive_unit() {
+        assert_eq!(parse_duration_secs("10m").expect("minutes"), 600);
+        assert_eq!(parse_duration_secs("2h").expect("hours"), 7_200);
+        assert_eq!(parse_duration_secs("1d").expect("days"), 86_400);
+        assert!(parse_duration_secs("10").is_err());
+        assert!(parse_duration_secs("0s").is_err());
     }
 }
