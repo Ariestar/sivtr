@@ -7,7 +7,7 @@ use crate::workspace;
 
 pub use entry::{
     append_entry, load_entries, load_state, render_entries, render_entries_ansi, render_entry,
-    render_entry_ansi, render_input, save_state, SessionEntry, SessionState,
+    render_entry_ansi, render_input, save_state, LoadedEntry, SessionEntry, SessionState,
 };
 
 /// Session log for the terminal running this process, when it is inside a repo.

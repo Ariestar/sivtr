@@ -80,8 +80,9 @@ impl SessionSource for TerminalSource {
         let entries = session::load_entries(path).context("Failed to read session log")?;
         Ok(entries
             .iter()
-            .enumerate()
-            .filter_map(|(idx, entry)| WorkRecord::terminal(entry, path, idx))
+            .filter_map(|loaded| {
+                WorkRecord::terminal(&loaded.entry, path, loaded.ordinal.saturating_sub(1))
+            })
             .collect())
     }
 }
