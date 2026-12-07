@@ -156,9 +156,10 @@ pub(crate) fn prepare_chunk(
     key: &[u8; 32],
     session_id: &str,
     piece: &[u8],
+    codec: ChunkCodec,
 ) -> Result<PreparedChunk> {
     let hash = sha256_hex(piece);
-    let compressed = compress(piece)?;
+    let compressed = compress(piece, codec)?;
     let envelope = encrypt(&compressed, key, &chunk_aad(session_id, &hash))?;
     Ok(PreparedChunk {
         hash,
@@ -167,22 +168,59 @@ pub(crate) fn prepare_chunk(
     })
 }
 
-pub(crate) fn compress(bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder
-        .write_all(bytes)
-        .context("Failed to compress cloud data")?;
-    encoder
-        .finish()
-        .context("Failed to finish cloud compression")
+/// Compression used for one encrypted payload. Cloud sync and device
+/// capabilities use zstd; hosted bundles keep gzip because the share worker
+/// decodes them with Web `DecompressionStream`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChunkCodec {
+    Gzip,
+    Zstd,
 }
 
-pub(crate) fn decompress(bytes: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn compress(bytes: &[u8], codec: ChunkCodec) -> Result<Vec<u8>> {
+    match codec {
+        ChunkCodec::Gzip => {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder
+                .write_all(bytes)
+                .context("Failed to compress cloud data")?;
+            encoder
+                .finish()
+                .context("Failed to finish cloud compression")
+        }
+        ChunkCodec::Zstd => {
+            zstd::stream::encode_all(bytes, 3).context("Failed to compress cloud data")
+        }
+    }
+}
+
+pub(crate) fn decompress(bytes: &[u8], codec: ChunkCodec) -> Result<Vec<u8>> {
+    match codec {
+        ChunkCodec::Gzip => decompress_gzip(bytes),
+        ChunkCodec::Zstd => {
+            // Existing remote chunks were written with gzip; keep that read
+            // path so a remote does not need a full re-upload. New zstd writes
+            // carry the zstd frame magic.
+            if bytes.starts_with(&[0x1f, 0x8b]) {
+                return decompress_gzip(bytes);
+            }
+            let mut decoder = ruzstd::decoding::StreamingDecoder::new(bytes)
+                .context("Failed to initialize the zstd decoder")?;
+            let mut output = Vec::new();
+            decoder
+                .read_to_end(&mut output)
+                .context("Failed to decompress cloud data")?;
+            Ok(output)
+        }
+    }
+}
+
+fn decompress_gzip(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut decoder = GzDecoder::new(bytes);
     let mut output = Vec::new();
     decoder
         .read_to_end(&mut output)
-        .context("Failed to decompress cloud data")?;
+        .context("Failed to decompress gzip cloud data")?;
     Ok(output)
 }
 
@@ -194,9 +232,10 @@ pub(crate) fn decode_chunk(
     key: &[u8; 32],
     session_id: &str,
     hash: &str,
+    codec: ChunkCodec,
 ) -> Result<Vec<u8>> {
     let plaintext = decrypt(envelope, key, &chunk_aad(session_id, hash))?;
-    let bytes = decompress(&plaintext)
+    let bytes = decompress(&plaintext, codec)
         .with_context(|| format!("Failed to decompress cloud chunk {hash}"))?;
     ensure!(
         sha256_hex(&bytes) == hash,

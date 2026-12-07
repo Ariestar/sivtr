@@ -352,7 +352,14 @@ pub fn create_selection_capability(
                 path: None,
             };
         }
-        let materialized = materialize_records(row, &session_id, "", &records, library_key)?;
+        let materialized = materialize_records(
+            row,
+            &session_id,
+            "",
+            &records,
+            library_key,
+            ChunkCodec::Zstd,
+        )?;
         for (hash, envelope) in &materialized.chunks {
             let object_key = chunk_key(hash, &chunk_scope(&materialized.session_key, &session_id))?;
             backend.put(&object_key, envelope)?;

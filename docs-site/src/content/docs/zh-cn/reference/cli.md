@@ -785,9 +785,10 @@ session 源文件或已保存的 WorkSet。
 sivtr sync init --remote <URL> [--key-file <PATH>]
 sivtr sync now [--remote <URL>] [--key-file <PATH>] [--prune]
 sivtr sync status [--remote <URL>] [--key-file <PATH>]
+sivtr sync upgrade --yes
 ```
 
-把本地 archive 与加密云端库同步。远端 URL 支持 `file://<path>` 和 `s3://<bucket>/<prefix>`。`init` 创建库密钥并注册设备公钥；`now` 上传变化的 session，从远端 catalog 恢复缺失 session，并可用 `--prune` 回收远端不存在的本地缓存；`status` 比较本地与远端状态。
+把本地 archive 与加密云端库同步。远端 URL 支持 `file://<path>` 和 `s3://<bucket>/<prefix>`。`init` 创建库密钥并注册设备公钥；`now` 上传变化的 session，从远端 catalog 恢复缺失 session，并可用 `--prune` 回收远端不存在的本地缓存；`status` 比较本地与远端状态。`upgrade` 让已有配置开始写 zstd；确认共享该 remote 的所有设备都已升级后再执行。
 
 历史导出为确定性 JSONL，分块、压缩、AES-256-GCM 加密后按内容哈希存储。加密 catalog 最后写入，所以同步中断时上一代数据仍可读取。
 

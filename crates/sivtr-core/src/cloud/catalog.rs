@@ -54,7 +54,8 @@ pub fn read_catalog(backend: &dyn CloudBackend, key: &[u8; 32]) -> Result<Catalo
         return Ok(Catalog::default());
     };
     let plaintext = decrypt(&envelope, key, &manifest_aad())?;
-    let json = decompress(&plaintext).context("Failed to decompress cloud catalog")?;
+    let json =
+        decompress(&plaintext, ChunkCodec::Zstd).context("Failed to decompress cloud catalog")?;
     let manifest: Catalog =
         serde_json::from_slice(&json).context("Failed to parse cloud catalog")?;
     ensure!(

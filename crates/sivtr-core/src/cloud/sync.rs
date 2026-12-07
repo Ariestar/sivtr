@@ -434,8 +434,10 @@ pub fn sync_push_excluding(
         sessions,
         tombstones: tombstones.into_values().collect(),
     };
-    let plaintext =
-        compress(&serde_json::to_vec(&manifest).context("Failed to serialize cloud catalog")?)?;
+    let plaintext = compress(
+        &serde_json::to_vec(&manifest).context("Failed to serialize cloud catalog")?,
+        ChunkCodec::Zstd,
+    )?;
     let envelope = encrypt(&plaintext, key, &manifest_aad())?;
     backend.put(CATALOG_KEY, &envelope)?;
     mark_local_cloud_backed(conn, &manifest.sessions).with_context(|| {
@@ -606,6 +608,7 @@ pub fn delete_remote_session(
     catalog.created_at = now_rfc3339();
     let plaintext = compress(
         &serde_json::to_vec(&catalog).context("Failed to serialize catalog after delete")?,
+        ChunkCodec::Zstd,
     )?;
     let envelope = encrypt(&plaintext, key, &manifest_aad())?;
     backend.put(CATALOG_KEY, &envelope)?;
@@ -857,6 +860,7 @@ pub fn rekey(
                 &old_session_key,
                 &entry.session_id,
                 &chunk.hash,
+                ChunkCodec::Zstd,
             )?);
         }
         let usage_json = serde_json::to_vec(&entry.usage_events)?;
@@ -886,8 +890,10 @@ pub fn rekey(
         sessions: entries,
         tombstones,
     };
-    let plaintext =
-        compress(&serde_json::to_vec(&manifest).context("Failed to serialize rekeyed catalog")?)?;
+    let plaintext = compress(
+        &serde_json::to_vec(&manifest).context("Failed to serialize rekeyed catalog")?,
+        ChunkCodec::Zstd,
+    )?;
     let envelope = encrypt(&plaintext, new_key, &manifest_aad())?;
     backend.put(CATALOG_KEY, &envelope)?;
     Ok(RekeyOutcome {
@@ -999,7 +1005,13 @@ pub fn verify_remote(backend: &dyn CloudBackend, key: &[u8; 32]) -> Result<Verif
             let envelope = backend
                 .get(&object_key)?
                 .with_context(|| format!("cloud chunk {} is missing", chunk.hash))?;
-            let bytes = decode_chunk(&envelope, &session_key, &entry.session_id, &chunk.hash)?;
+            let bytes = decode_chunk(
+                &envelope,
+                &session_key,
+                &entry.session_id,
+                &chunk.hash,
+                ChunkCodec::Zstd,
+            )?;
             session_bytes.extend_from_slice(&bytes);
             chunks_checked += 1;
             bytes_verified += bytes.len() as u64;
@@ -1211,9 +1223,9 @@ pub(crate) fn upload_chunks(
             let mut first_error = None;
             for piece in batch {
                 let piece = *piece;
-                match std::thread::Builder::new()
-                    .spawn_scoped(threads, move || prepare_chunk(key, session_id, piece))
-                {
+                match std::thread::Builder::new().spawn_scoped(threads, move || {
+                    prepare_chunk(key, session_id, piece, ChunkCodec::Zstd)
+                }) {
                     Ok(handle) => handles.push(handle),
                     Err(error) => {
                         first_error = Some(anyhow::Error::from(error));
@@ -1273,6 +1285,7 @@ pub(crate) fn download_session(
             key,
             &entry.session_id,
             &chunk.hash,
+            ChunkCodec::Zstd,
         )?);
     }
     Ok(output)

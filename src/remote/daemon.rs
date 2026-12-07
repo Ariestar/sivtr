@@ -257,14 +257,19 @@ fn capture_once() -> Result<CaptureOutcome> {
     let key = sivtr_core::cloud::load_library_key(&settings.key_file)?;
     let conn = sivtr_core::archive::open()?;
     if config.capture.cloud_push {
-        let attached = sivtr_core::share::attached::load_sessions()?;
-        sivtr_core::cloud::sync_push_excluding(
-            &conn,
-            backend.as_ref(),
-            &key,
-            &sivtr_core::cloud::device_id()?,
-            &attached,
-        )?;
+        match sivtr_core::cloud::ensure_write_format(&settings) {
+            Ok(()) => {
+                let attached = sivtr_core::share::attached::load_sessions()?;
+                sivtr_core::cloud::sync_push_excluding(
+                    &conn,
+                    backend.as_ref(),
+                    &key,
+                    &sivtr_core::cloud::device_id()?,
+                    &attached,
+                )?;
+            }
+            Err(error) => warnings.push(format!("cloud push skipped: {error:#}")),
+        }
     }
     if config.capture.cloud_pull {
         let pull = sivtr_core::cloud::sync_pull(&conn, backend.as_ref(), &key)?;

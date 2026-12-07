@@ -110,6 +110,7 @@ tempfile = "3"
 ureq = { version = "3.3.0", default-features = false, features = ["rustls"] }
 zip = { version = "9.0.0", default-features = false, features = ["deflate"] }
 flate2 = "1.1.9"
+humantime = "2.4"
 tar = { version = "0.4.46", default-features = false }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 toml = "1"

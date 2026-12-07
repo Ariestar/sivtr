@@ -88,15 +88,5 @@ fn print_report(report: &StatsSummary) {
 }
 
 fn format_duration(milliseconds: u64) -> String {
-    let seconds = milliseconds / 1_000;
-    let hours = seconds / 3_600;
-    let minutes = seconds % 3_600 / 60;
-    let seconds = seconds % 60;
-    if hours > 0 {
-        format!("{hours}h {minutes}m")
-    } else if minutes > 0 {
-        format!("{minutes}m {seconds}s")
-    } else {
-        format!("{seconds}s")
-    }
+    humantime::format_duration(std::time::Duration::from_millis(milliseconds)).to_string()
 }

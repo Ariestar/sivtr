@@ -19,7 +19,7 @@ use crate::cli::{
     SyncCredentialsAction, SyncCredentialsCommand, SyncCredentialsDeleteArgs,
     SyncCredentialsSetArgs, SyncCredentialsStatusArgs, SyncGcArgs, SyncInitArgs, SyncKeyAction,
     SyncKeyCommand, SyncKeyExportArgs, SyncKeyImportArgs, SyncRekeyArgs, SyncRemoteArgs,
-    SyncRetentionArgs,
+    SyncRetentionArgs, SyncUpgradeArgs,
 };
 
 pub fn execute_sync(command: &SyncCommand) -> Result<()> {
@@ -31,6 +31,7 @@ pub fn execute_sync(command: &SyncCommand) -> Result<()> {
         SyncAction::Retention(args) => sync_retention(args),
         SyncAction::Key(command) => sync_key(command),
         SyncAction::Rekey(args) => sync_rekey(args),
+        SyncAction::Upgrade(args) => sync_upgrade(args),
         SyncAction::Gc(args) => sync_gc(args),
         SyncAction::Credentials(command) => sync_credentials(command),
     }
@@ -163,6 +164,7 @@ fn sync_rekey(args: &SyncRekeyArgs) -> Result<()> {
         settings.key_file = path.clone();
     }
     let runtime = CloudRuntime::new(settings)?;
+    cloud::ensure_write_format(&runtime.settings)?;
     let settings = &runtime.settings;
     let old_key = cloud::load_library_key(&settings.key_file)?;
     let next_path = settings.key_file.with_extension("key.next");
@@ -215,6 +217,23 @@ fn sync_rekey(args: &SyncRekeyArgs) -> Result<()> {
         println!("new key: {}", settings.key_file.display());
         println!("old key backup: {}", backup_path.display());
         println!("run `sivtr sync gc` after verifying the new key works");
+        Ok(())
+    }
+}
+
+fn sync_upgrade(args: &SyncUpgradeArgs) -> Result<()> {
+    ensure!(
+        args.yes,
+        "cloud format upgrade makes the remote unreadable by older releases; pass --yes after upgrading every device"
+    );
+    let settings = cloud::upgrade_format()?;
+    if args.json {
+        print_json(&settings)
+    } else {
+        println!(
+            "cloud format {} enabled for {}",
+            settings.format_version, settings.remote
+        );
         Ok(())
     }
 }
