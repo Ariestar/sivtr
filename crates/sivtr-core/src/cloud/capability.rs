@@ -238,21 +238,24 @@ fn publish_capability_locked(
         revision,
         created_at.as_deref(),
     )?;
-    write_capability_pin(backend, library_key, id, payload)?;
-    let bytes = serde_json::to_vec(&capability).context("Failed to serialize capability")?;
-    if let Err(error) = backend.put(&format!("caps/{id}.enc"), &bytes) {
-        match previous_pin {
-            Some(pin) => {
-                let mut keys: BTreeSet<String> = pin.object_keys.into_iter().collect();
-                keys.extend(capability_pin_keys(payload)?);
-                let keys: Vec<String> = keys.into_iter().collect();
-                let _ = write_capability_pin_keys(backend, library_key, id, &keys);
-            }
-            None => {
-                let _ = backend.delete(&capability_pin_key(id));
-            }
+    let new_keys = capability_pin_keys(payload)?;
+    let pin_keys: Vec<String> = match previous_pin {
+        Some(pin) => {
+            let mut keys: BTreeSet<String> = pin.object_keys.into_iter().collect();
+            keys.extend(new_keys);
+            keys.into_iter().collect()
         }
-        return Err(error);
+        None => new_keys,
+    };
+    write_capability_pin_keys(backend, library_key, id, &pin_keys)?;
+    let bytes = serde_json::to_vec(&capability).context("Failed to serialize capability")?;
+    // The put outcome is ambiguous: the stored capability may be the old or
+    // the new payload. Keep the union pin so GC protects both.
+    backend.put(&format!("caps/{id}.enc"), &bytes)?;
+    if replace {
+        // The new capability is known to be stored; old objects can be
+        // released. A failed trim leaves the union pin in place, which is safe.
+        let _ = write_capability_pin(backend, library_key, id, payload);
     }
     Ok(capability)
 }
