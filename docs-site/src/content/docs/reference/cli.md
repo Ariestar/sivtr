@@ -47,10 +47,14 @@ cargo build 2>&1 | sivtr
 ```bash
 sivtr import sessions --provider claude-ai <PATH>
 sivtr import sessions --provider chatgpt <PATH>
+sivtr import archive <PATH>
 ```
 
 The `sessions` subcommand imports a Claude.ai or ChatGPT JSON/ZIP export into
-the unified archive.
+the unified archive. `archive` restores a JSON export produced by
+`sivtr export sessions --format json`, including session metadata, records,
+usage, and starred state; imported sessions use a protected synthetic source
+path so later provider sync does not delete them.
 
 ## init
 
@@ -920,6 +924,8 @@ To exercise a real S3-compatible bucket, set `SIVTR_TEST_S3_URL` (plus `SIVTR_TE
 sivtr session star <PROVIDER/SESSION>
 sivtr session unstar <PROVIDER/SESSION>
 sivtr session list [--starred] [--json]
+sivtr session list [--provider <NAME>] [--workspace <PATH>] [--project <NAME>]
+                    [--query <TEXT>] [--since <DATE>] [--limit <N>] [--json]
 sivtr session list --cloud [--query <TEXT>] [--limit <N>] [--json]
 sivtr session offload <PROVIDER/SESSION> [--json]
 sivtr session restore <PROVIDER/SESSION> [--json]
@@ -928,7 +934,7 @@ sivtr session delete <PROVIDER/SESSION> --yes
 sivtr session offloaded [--json]
 ```
 
-Star labels are stored in the archive and survive subsequent source syncs. `--cloud` browses the remote catalog without downloading bodies and marks each row `local`, `cloud`, or `offloaded`. `restore` hydrates any catalog session on demand. `resolve` handles a conflict reported by pull: `take-remote` overwrites the local copy; `keep-local` leaves it. `delete` removes the session locally and from the catalog, records a tombstone, and prevents an unchanged local copy from resurrecting it.
+Star labels are stored in the archive and survive subsequent source syncs. Local `session list` filters by provider, workspace, project, metadata query, and activity date, and is bounded by `--limit` (default 50). `--cloud` browses the remote catalog without downloading bodies and marks each row `local`, `cloud`, or `offloaded`; provider/workspace/project/since filters are local-only. `restore` hydrates any catalog session on demand. `resolve` handles a conflict reported by pull: `take-remote` overwrites the local copy; `keep-local` leaves it. `delete` removes the session locally and from the catalog, records a tombstone, and prevents an unchanged local copy from resurrecting it.
 
 ## export
 
