@@ -2861,6 +2861,52 @@ mod tests {
     }
 
     #[test]
+    fn window_counts_the_same_identity_as_dedup() {
+        let conn = Connection::open_in_memory().expect("open in-memory archive");
+        crate::archive::schema::init_schema(&conn).expect("init schema");
+        let mut first = terminal_record("copy-a", 1, "first");
+        first.session.canonical_id = Some("shared".into());
+        first.time.ended_at = Some("2026-03-01T00:00:00Z".into());
+        let mut second = terminal_record("copy-b", 1, "second");
+        second.session.canonical_id = Some("shared".into());
+        second.time.ended_at = Some("2026-02-01T00:00:00Z".into());
+        let mut distinct = terminal_record("other", 1, "distinct");
+        distinct.session.canonical_id = Some("other".into());
+        distinct.time.ended_at = Some("2026-01-01T00:00:00Z".into());
+        for (session, path, record) in [
+            ("copy-a", "/repo/copy-a.jsonl", &first),
+            ("copy-b", "/repo/copy-b.jsonl", &second),
+            ("other", "/repo/other.jsonl", &distinct),
+        ] {
+            let records = std::slice::from_ref(record);
+            let up = SessionUpsert {
+                provider: "terminal",
+                session_id: session,
+                source_path: Path::new(path),
+                cwd: Some("/repo"),
+                workspace_key: "repo-key",
+                title: None,
+                stamp: (1, 0, 0),
+                fingerprint: 0,
+                records,
+                usage_events: &[],
+            };
+            upsert_session(&conn, &up).expect("seed window copy");
+        }
+        let (records, failed) = list_recent_records(&conn, &["terminal"], None, 2, BlobMode::Full)
+            .expect("window keeps two logical records");
+        assert!(failed.is_empty());
+        assert_eq!(
+            records.len(),
+            2,
+            "the duplicate copy collapses; the third fills"
+        );
+        assert!(records
+            .iter()
+            .any(|record| record.session.canonical_id.as_deref() == Some("other")));
+    }
+
+    #[test]
     fn window_skips_corrupt_sessions_and_refills() {
         let conn = Connection::open_in_memory().expect("open in-memory archive");
         crate::archive::schema::init_schema(&conn).expect("init schema");
