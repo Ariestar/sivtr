@@ -255,7 +255,14 @@ pub fn load_ranked_workspace(
     let _ = crate::archive::sync::ensure_fresh_with_conn(&conn)?;
     let ranked = crate::search::indexed::rank(&conn, &namespace_refs, Some(cwd), query, limit)?;
     if ranked.is_empty() {
-        return Ok(None);
+        let built: bool = conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM postings)", [], |row| {
+                row.get(0)
+            })
+            .context("Failed to check the postings projection")?;
+        if !built {
+            return Ok(None);
+        }
     }
     let ids: Vec<i64> = ranked.iter().map(|hit| hit.record_id).collect();
     let ranked_ids: std::collections::HashSet<i64> = ids.iter().copied().collect();
