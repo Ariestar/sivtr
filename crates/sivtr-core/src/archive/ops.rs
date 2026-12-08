@@ -466,6 +466,10 @@ pub(crate) fn session_list_filtered_with_conn(
         crate::workspace::repo_identity(Path::new(value)).unwrap_or_else(|| value.to_string())
     });
     let query = filter.query.map(str::to_lowercase);
+    let tag = match filter.tag {
+        Some(value) => Some(normalize_tag(value)?),
+        None => None,
+    };
     let rows = store::list_session_rows_matching(
         conn,
         &store::SessionListQuery {
@@ -475,7 +479,7 @@ pub(crate) fn session_list_filtered_with_conn(
             project: filter.project,
             query: query.as_deref(),
             starred: filter.starred.then_some(true),
-            tag: filter.tag,
+            tag: tag.as_deref(),
             since: since.as_deref(),
             limit: filter.limit,
         },
@@ -1169,6 +1173,20 @@ mod tests {
         assert_eq!(tagged.len(), 1);
         assert_eq!(tagged[0].session_id, "alpha");
         assert_eq!(tagged[0].tags, vec!["review".to_string()]);
+        let normalized_tag = session_list_filtered_with_conn(
+            &conn,
+            SessionListFilter {
+                tag: Some(" #Review "),
+                limit: 50,
+                ..SessionListFilter::default()
+            },
+        )
+        .expect("filter by a raw tag spelling");
+        assert_eq!(
+            normalized_tag.len(),
+            1,
+            "the filter normalizes like tagging"
+        );
         let empty = session_list_filtered_with_conn(
             &conn,
             SessionListFilter {

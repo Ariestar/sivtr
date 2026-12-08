@@ -1897,6 +1897,7 @@ mod tests {
 
         let mut up = sample_upsert(&records);
         assert!(upsert_session(&conn, &up).unwrap(), "first insert");
+        add_session_tag(&conn, "terminal", "session_1", "review").unwrap();
         // Same path, different derived id: updates in place and adopts the id.
         up.session_id = "renamed";
         assert!(!upsert_session(&conn, &up).unwrap(), "path match updates");
@@ -1908,6 +1909,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(saved, "renamed");
+        assert_eq!(
+            session_tags(&conn, "terminal", "renamed").unwrap(),
+            vec!["review".to_string()],
+            "tag ownership follows an adopted session id"
+        );
         // Same id, different path: updates in place (row found by the id).
         let moved = Path::new("/repo/terminals/session_1_moved.jsonl");
         up.source_path = moved;
