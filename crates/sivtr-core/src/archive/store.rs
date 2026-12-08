@@ -981,22 +981,140 @@ pub fn offload_session(
         .context("Failed to read the offloaded session tombstone")
 }
 
-/// Remove vectors whose record ref belongs to one session. `record_embeddings`
-/// has no foreign key, so space-reclaiming deletion paths call this explicitly.
+/// Remove vectors whose record ref belongs to one session. Refs carry the
+/// display id (a short prefix of the canonical id), so ownership matches both
+/// the exact id and a prefix of at least 8 characters.
+/// `record_embeddings` has no foreign key, so space-reclaiming deletion paths
+/// call this explicitly.
 pub fn remove_session_embeddings(
     conn: &Connection,
     provider: &str,
     session_id: &str,
 ) -> Result<usize> {
-    let prefix = format!("{provider}/{session_id}/")
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
     conn.execute(
-        "DELETE FROM record_embeddings WHERE record_ref LIKE ?1 ESCAPE '\\'",
-        params![format!("{prefix}%")],
+        "DELETE FROM record_embeddings WHERE record_ref IN (
+             SELECT r.record_ref FROM embedding_refs r
+             WHERE r.provider = ?1
+               AND ((length(r.session_ref) < 8 AND r.session_ref = ?2)
+                    OR (length(r.session_ref) >= 8
+                        AND substr(r.session_ref, 1, 8) = substr(?2, 1, 8)
+                        AND substr(?2, 1, length(r.session_ref)) = r.session_ref)))",
+        params![provider, session_id],
     )
     .context("Failed to remove session embeddings")
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ArchiveHealth {
+    pub sessions: usize,
+    pub zero_record_sessions: usize,
+    pub record_count_mismatches: usize,
+    pub stale_cursors: usize,
+    pub orphan_embeddings: usize,
+    pub ignored_sessions: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ArchiveRepair {
+    pub stale_cursors_removed: usize,
+    pub orphan_embeddings_removed: usize,
+    pub record_counts_fixed: usize,
+}
+
+fn count(conn: &Connection, sql: &str) -> Result<usize> {
+    let value: i64 = conn
+        .query_row(sql, [], |row| row.get(0))
+        .with_context(|| format!("Failed to run archive health query: {sql}"))?;
+    usize::try_from(value).context("archive health count is out of range")
+}
+
+pub fn archive_health(conn: &Connection) -> Result<ArchiveHealth> {
+    Ok(ArchiveHealth {
+        sessions: count(conn, "SELECT COUNT(*) FROM sessions")?,
+        zero_record_sessions: count(
+            conn,
+            "SELECT COUNT(*) FROM sessions s
+             WHERE NOT EXISTS (SELECT 1 FROM records r WHERE r.session_row = s.id)",
+        )?,
+        record_count_mismatches: count(
+            conn,
+            "SELECT COUNT(*) FROM sessions s
+             WHERE s.record_count != (SELECT COUNT(*) FROM records r WHERE r.session_row = s.id)",
+        )?,
+        stale_cursors: count(
+            conn,
+            "SELECT COUNT(*) FROM session_cursors c
+             WHERE NOT EXISTS (SELECT 1 FROM sessions s
+                               WHERE s.provider = c.provider AND s.session_id = c.session_id)
+               AND NOT EXISTS (SELECT 1 FROM offloaded_sessions o
+                               WHERE o.provider = c.provider AND o.session_id = c.session_id)",
+        )?,
+        orphan_embeddings: count(
+            conn,
+            "SELECT COUNT(*) FROM embedding_refs r
+             WHERE (length(r.session_ref) < 8
+                    AND NOT EXISTS (SELECT 1 FROM sessions s
+                                    WHERE s.provider = r.provider
+                                      AND s.session_id = r.session_ref))
+                OR (length(r.session_ref) >= 8
+                    AND NOT EXISTS (SELECT 1 FROM sessions s INDEXED BY idx_sessions_display_ref
+                                    WHERE s.provider = r.provider
+                                      AND substr(s.session_id, 1, 8) = substr(r.session_ref, 1, 8)
+                                      AND substr(s.session_id, 1, length(r.session_ref)) = r.session_ref))",
+        )?,
+        ignored_sessions: count(conn, "SELECT COUNT(*) FROM ignored_sessions")?,
+    })
+}
+
+/// Repair only derived bookkeeping. Session rows, records, and user labels
+/// are left alone; zero-record and missing-source sessions stay report-only.
+pub fn repair_archive(conn: &Connection) -> Result<ArchiveRepair> {
+    let tx = conn
+        .unchecked_transaction()
+        .context("Failed to start the archive repair transaction")?;
+    let stale_cursors_removed = tx
+        .execute(
+            "DELETE FROM session_cursors
+             WHERE NOT EXISTS (SELECT 1 FROM sessions s
+                               WHERE s.provider = session_cursors.provider
+                                 AND s.session_id = session_cursors.session_id)
+               AND NOT EXISTS (SELECT 1 FROM offloaded_sessions o
+                               WHERE o.provider = session_cursors.provider
+                                 AND o.session_id = session_cursors.session_id)",
+            [],
+        )
+        .context("Failed to remove stale session cursors")?;
+    let orphan_embeddings_removed = tx
+        .execute(
+            "DELETE FROM record_embeddings WHERE record_ref IN (
+                 SELECT r.record_ref FROM embedding_refs r
+                 WHERE (length(r.session_ref) < 8
+                        AND NOT EXISTS (SELECT 1 FROM sessions s
+                                        WHERE s.provider = r.provider
+                                          AND s.session_id = r.session_ref))
+                    OR (length(r.session_ref) >= 8
+                        AND NOT EXISTS (SELECT 1 FROM sessions s INDEXED BY idx_sessions_display_ref
+                                        WHERE s.provider = r.provider
+                                          AND substr(s.session_id, 1, 8) = substr(r.session_ref, 1, 8)
+                                          AND substr(s.session_id, 1, length(r.session_ref)) = r.session_ref)))",
+            [],
+        )
+        .context("Failed to remove orphan record embeddings")?;
+    let record_counts_fixed = tx
+        .execute(
+            "UPDATE sessions SET record_count =
+                 (SELECT COUNT(*) FROM records r WHERE r.session_row = sessions.id)
+             WHERE record_count !=
+                 (SELECT COUNT(*) FROM records r WHERE r.session_row = sessions.id)",
+            [],
+        )
+        .context("Failed to recompute session record counts")?;
+    tx.commit().context("Failed to commit archive repair")?;
+    Ok(ArchiveRepair {
+        stale_cursors_removed,
+        orphan_embeddings_removed,
+        record_counts_fixed,
+    })
 }
 
 pub fn clear_offloaded(conn: &Connection, provider: &str, session_id: &str) -> Result<bool> {
@@ -2028,5 +2146,109 @@ mod tests {
             1
         );
         std::env::remove_var("SIVTR_HOME");
+    }
+
+    #[test]
+    fn health_reports_and_repairs_derived_state() {
+        let conn = Connection::open_in_memory().expect("open in-memory archive");
+        crate::archive::schema::init_schema(&conn).expect("init schema");
+        let records = vec![terminal_record("session_1", 1, "output")];
+        upsert_session(&conn, &sample_upsert(&records)).expect("seed session");
+        let more_records = vec![terminal_record("session_2", 1, "output")];
+        upsert_session(
+            &conn,
+            &named_upsert(
+                "session_2",
+                Path::new("/repo/terminals/session_2.jsonl"),
+                &more_records,
+            ),
+        )
+        .expect("seed drifted session");
+        conn.execute(
+            "UPDATE sessions SET record_count = 99 WHERE session_id = 'session_1'",
+            [],
+        )
+        .expect("corrupt record count above the stored records");
+        conn.execute(
+            "UPDATE sessions SET record_count = 0 WHERE session_id = 'session_2'",
+            [],
+        )
+        .expect("corrupt record count below the stored records");
+        conn.execute(
+            "INSERT INTO session_cursors(provider, session_id, cursor, decoder_version)
+             VALUES ('ghost', 'gone', 1, 1)",
+            [],
+        )
+        .expect("seed stale cursor");
+        conn.execute(
+            "INSERT INTO record_embeddings(record_ref, content_hash, vector)
+             VALUES ('ghost/gone/1', 'hash', ?1)",
+            params![vec![0_u8]],
+        )
+        .expect("seed orphan embedding");
+        conn.execute(
+            "INSERT INTO sessions(provider, session_id, source_path, record_count)
+             VALUES ('codex', 'empty', '/tmp/empty.jsonl', 5)",
+            [],
+        )
+        .expect("seed empty session with a nonzero count");
+        conn.execute(
+            "INSERT INTO sessions(provider, session_id, source_path)
+             VALUES ('codex', '019df7fb-1234-5678-9012-123456789abc', '/tmp/codex.jsonl')",
+            [],
+        )
+        .expect("seed session with a display-shortened ref");
+        conn.execute(
+            "INSERT INTO record_embeddings(record_ref, content_hash, vector)
+             VALUES ('codex/019df7fb/1', 'hash', ?1)",
+            params![vec![0_u8]],
+        )
+        .expect("seed display-id embedding");
+        conn.execute(
+            "INSERT INTO offloaded_sessions(provider, session_id)
+             VALUES ('acp', 'gone')",
+            [],
+        )
+        .expect("seed offload tombstone");
+        conn.execute(
+            "INSERT INTO session_cursors(provider, session_id, cursor, decoder_version)
+             VALUES ('acp', 'gone', 7, 1)",
+            [],
+        )
+        .expect("seed offloaded session cursor");
+
+        let health = archive_health(&conn).expect("read health");
+        assert_eq!(health.sessions, 4);
+        assert_eq!(health.zero_record_sessions, 2);
+        assert_eq!(health.record_count_mismatches, 3);
+        assert_eq!(health.stale_cursors, 1);
+        assert_eq!(health.orphan_embeddings, 1);
+
+        let repair = repair_archive(&conn).expect("repair archive");
+        assert_eq!(repair.stale_cursors_removed, 1);
+        assert_eq!(repair.orphan_embeddings_removed, 1);
+        assert_eq!(repair.record_counts_fixed, 3);
+        let kept_cursor: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_cursors
+                 WHERE provider = 'acp' AND session_id = 'gone'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count kept cursor");
+        assert_eq!(kept_cursor, 1, "offloaded sessions keep their cursor");
+
+        let health = archive_health(&conn).expect("read repaired health");
+        assert_eq!(health.sessions, 4);
+        assert_eq!(health.zero_record_sessions, 2);
+        assert_eq!(health.record_count_mismatches, 0);
+        assert_eq!(health.stale_cursors, 0);
+        assert_eq!(health.orphan_embeddings, 0);
+
+        // Cleanup resolves the same display-id prefix as the health probe.
+        let removed =
+            remove_session_embeddings(&conn, "codex", "019df7fb-1234-5678-9012-123456789abc")
+                .expect("remove session embeddings");
+        assert_eq!(removed, 1);
     }
 }

@@ -76,6 +76,28 @@ pub fn session_star(provider: &str, session_id: &str, starred: bool) -> Result<S
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct SessionHealthReport {
+    pub health: store::ArchiveHealth,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repair: Option<store::ArchiveRepair>,
+}
+
+pub fn session_health(fix: bool) -> Result<SessionHealthReport> {
+    // Inspection open: no freshness pass (reconciliation deletes sessions
+    // whose source files are gone) and no destructive schema rebuild.
+    let conn = crate::archive::open_for_inspection()?;
+    let repair = if fix {
+        Some(store::repair_archive(&conn)?)
+    } else {
+        None
+    };
+    Ok(SessionHealthReport {
+        health: store::archive_health(&conn)?,
+        repair,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ForgetReport {
     pub provider: String,
     pub session_id: String,

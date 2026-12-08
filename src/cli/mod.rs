@@ -1242,6 +1242,17 @@ pub enum SessionAction {
         json: bool,
     },
 
+    /// Check archive bookkeeping and optionally repair derived state
+    Health {
+        /// Remove stale cursors and orphan embeddings, and fix record counts
+        #[arg(long)]
+        fix: bool,
+
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Delete one session locally and from the cloud catalog
     Delete {
         /// Session address in provider/session form

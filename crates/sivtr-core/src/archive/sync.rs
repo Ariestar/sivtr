@@ -262,6 +262,32 @@ fn sync_acp_provider(conn: &Connection, full: bool) -> SourceSyncReport {
             };
         }
     };
+    let offloaded_keys = match store::offloaded_keys(conn, Some("acp")) {
+        Ok(keys) => keys,
+        Err(error) => {
+            return SourceSyncReport {
+                source: "acp".to_string(),
+                counts,
+                error: Some(format!(
+                    "failed to read offloaded sessions for acp: {error:#}"
+                )),
+                failures,
+            };
+        }
+    };
+    let offloaded_paths = match store::offloaded_source_paths(conn, Some("acp")) {
+        Ok(paths) => paths,
+        Err(error) => {
+            return SourceSyncReport {
+                source: "acp".to_string(),
+                counts,
+                error: Some(format!(
+                    "failed to read offloaded sessions for acp: {error:#}"
+                )),
+                failures,
+            };
+        }
+    };
     let mut source_paths = Vec::new();
     for info in listing.0 {
         let session_id = info.id.clone().unwrap_or_else(|| {
@@ -272,7 +298,13 @@ fn sync_acp_provider(conn: &Connection, full: bool) -> SourceSyncReport {
                 .unwrap_or("acp-session")
                 .to_string()
         });
-        source_paths.push(info.path.to_string_lossy().to_string());
+        let source_path = info.path.to_string_lossy().into_owned();
+        source_paths.push(source_path.clone());
+        if offloaded_keys.contains(&("acp".to_string(), session_id.clone()))
+            || offloaded_paths.contains(&source_path)
+        {
+            continue;
+        }
         let existing = match store::session_row_by_key(conn, "acp", &session_id) {
             Ok(row) => row,
             Err(error) => {
