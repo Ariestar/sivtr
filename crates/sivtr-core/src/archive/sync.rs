@@ -790,7 +790,11 @@ fn sync_engine_session(
 /// Refresh one provider now, ignoring its freshness deadline. Used by exact
 /// reads whose source path is virtual (no file to parse directly) and by ACP,
 /// whose committed-turn cursor must stay on the sync path.
-pub(crate) fn refresh_provider(conn: &Connection, provider: &AgentProvider) -> Result<()> {
+pub(crate) fn refresh_provider(
+    conn: &Connection,
+    provider: &AgentProvider,
+    expected_path: Option<&Path>,
+) -> Result<()> {
     let _gate = match SYNC_GATE.lock() {
         Ok(gate) => gate,
         Err(poison) => poison.into_inner(),
@@ -800,14 +804,32 @@ pub(crate) fn refresh_provider(conn: &Connection, provider: &AgentProvider) -> R
     };
     let max_age_secs = sync_max_age_secs()?;
     let report = sync_provider(conn, provider, false);
-    let error = report.error.clone().or_else(|| {
+    let session_failure = expected_path.and_then(|expected| {
         report
             .failures
-            .first()
+            .iter()
+            .find(|(path, _)| path_matches_source(path, expected))
             .map(|(path, reason)| format!("{}: {reason}", path.display()))
     });
+    let error = report.error.clone().or_else(|| session_failure.clone());
+    // Record the backoff first, then tell the exact-read caller why its
+    // session is missing instead of serving the stale archived copy.
     store::record_source_sync(conn, &report.source, max_age_secs, error.as_deref())?;
+    if let Some(error) = report.error {
+        anyhow::bail!("{error}");
+    }
+    if let Some(error) = session_failure {
+        anyhow::bail!("{error}");
+    }
     Ok(())
+}
+
+/// A virtual source path can share the physical database path as a prefix.
+fn path_matches_source(candidate: &Path, expected: &Path) -> bool {
+    candidate == expected
+        || expected
+            .to_string_lossy()
+            .starts_with(&*candidate.to_string_lossy())
 }
 
 /// Refresh one session for an exact ref read without the global freshness TTL.
@@ -827,7 +849,20 @@ pub(crate) fn refresh_session(
     // needs no parse at all. Sibling-merging providers still need their scan
     // because one logical session spans files.
     if provider == &AgentProvider::Acp {
-        refresh_provider(conn, provider)?;
+        let expected = store::session_ids_matching_in_workspace(
+            conn,
+            provider.command_name(),
+            session_id,
+            Some(cwd),
+        )?
+        .first()
+        .and_then(|full_id| {
+            store::session_source_state(conn, provider.command_name(), full_id)
+                .ok()
+                .flatten()
+                .map(|(path, _)| PathBuf::from(path))
+        });
+        refresh_provider(conn, provider, expected.as_deref())?;
         return Ok(());
     }
     if !crate::agents::profile::merges_siblings(provider) {
@@ -845,7 +880,7 @@ pub(crate) fn refresh_session(
                 // Virtual paths (for example Zed's threads.db#id) have no file
                 // to stat or parse; run the provider sync that owns them.
                 if !path.exists() {
-                    refresh_provider(conn, provider)?;
+                    refresh_provider(conn, provider, Some(&path))?;
                     return Ok(());
                 }
                 // Directory-backed sessions can change below the directory
