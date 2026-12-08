@@ -791,6 +791,13 @@ fn sync_engine_session(
 /// reads whose source path is virtual (no file to parse directly) and by ACP,
 /// whose committed-turn cursor must stay on the sync path.
 pub(crate) fn refresh_provider(conn: &Connection, provider: &AgentProvider) -> Result<()> {
+    let _gate = match SYNC_GATE.lock() {
+        Ok(gate) => gate,
+        Err(poison) => poison.into_inner(),
+    };
+    let Some(_file_lock) = acquire_sync_file_lock(true)? else {
+        anyhow::bail!("archive sync lock was not acquired");
+    };
     let max_age_secs = sync_max_age_secs()?;
     let report = sync_provider(conn, provider, false);
     let error = report.error.clone().or_else(|| {

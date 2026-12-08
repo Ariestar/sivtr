@@ -693,6 +693,24 @@ pub fn list_recent_records(
     limit: usize,
     mode: BlobMode,
 ) -> Result<(Vec<WorkRecord>, Vec<i64>)> {
+    // One snapshot: metadata pages and their blobs cannot come from different
+    // commits while a sync writer runs in WAL mode.
+    let tx = conn
+        .unchecked_transaction()
+        .context("Failed to start the newest record window")?;
+    let result = list_recent_records_snapshot(&tx, namespaces, cwd, limit, mode)?;
+    tx.commit()
+        .context("Failed to finish the newest record window")?;
+    Ok(result)
+}
+
+fn list_recent_records_snapshot(
+    conn: &Connection,
+    namespaces: &[&str],
+    cwd: Option<&Path>,
+    limit: usize,
+    mode: BlobMode,
+) -> Result<(Vec<WorkRecord>, Vec<i64>)> {
     if namespaces.is_empty() || limit == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -799,7 +817,7 @@ pub fn list_recent_records(
             // before its first record can take a window slot, so corruption
             // outside the requested count cannot leak a partial session.
             if !validated.contains(session_row) {
-                if !session_records_are_intact(conn, *session_row)? {
+                if !session_records_are_intact(conn, *session_row, mode)? {
                     failed.insert(*session_row);
                     records.retain(|(row, _, _)| row != session_row);
                     continue;
@@ -819,7 +837,15 @@ pub fn list_recent_records(
                 continue;
             };
             let identity = record_identity(&record);
-            if records.iter().any(|(_, existing, _)| *existing == identity) {
+            if let Some(position) = records
+                .iter()
+                .position(|(_, existing, _)| *existing == identity)
+            {
+                // Several copies of one logical record can exist; keep the
+                // richest one, like dedup_records does after a full load.
+                if record_is_richer(&record, &records[position].2) {
+                    records[position] = (*session_row, identity, record);
+                }
                 continue;
             }
             records.push((*session_row, identity, record));
@@ -842,9 +868,15 @@ pub fn list_recent_records(
 
 /// Whether every stored blob of one session decodes. The window validates a
 /// session once, before counting any of its records.
-fn session_records_are_intact(conn: &Connection, session_row: i64) -> Result<bool> {
+fn session_records_are_intact(conn: &Connection, session_row: i64, mode: BlobMode) -> Result<bool> {
+    let column = match mode {
+        BlobMode::Full => "blob",
+        BlobMode::Light => "blob_light",
+    };
     let mut stmt = conn
-        .prepare("SELECT blob FROM records WHERE session_row = ?1")
+        .prepare(&format!(
+            "SELECT {column} FROM records WHERE session_row = ?1"
+        ))
         .context("Failed to prepare the session integrity check")?;
     let rows = stmt
         .query_map([session_row], |row| row.get::<_, Vec<u8>>(0))
@@ -856,6 +888,21 @@ fn session_records_are_intact(conn: &Connection, session_row: i64) -> Result<boo
         }
     }
     Ok(true)
+}
+
+/// Compare two copies of one logical record: more parts, then more text.
+fn record_is_richer(candidate: &WorkRecord, existing: &WorkRecord) -> bool {
+    candidate
+        .parts
+        .len()
+        .cmp(&existing.parts.len())
+        .then_with(|| {
+            candidate
+                .combined_text()
+                .len()
+                .cmp(&existing.combined_text().len())
+        })
+        .is_gt()
 }
 
 /// Logical identity for window deduplication: namespace, canonical id and

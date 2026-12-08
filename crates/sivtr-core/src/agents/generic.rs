@@ -323,9 +323,18 @@ impl GenericProvider {
         let mut seen = HashSet::new();
         for root in self.roots()? {
             if profile.discovery == Discovery::Runs {
-                // Run-splitting formats keep their history in one named file at
-                // the project root. Walking the whole working tree here made
-                // every sync scan build artifacts and dependency trees.
+                // An explicit root (AIDER_DIR) is an archive tree and may hold
+                // histories in nested projects; the default root is the
+                // working tree and only its own history file is relevant.
+                let explicit_root = profile.env.is_some_and(|name| {
+                    std::env::var(name)
+                        .map(|value| !value.trim().is_empty())
+                        .unwrap_or(false)
+                });
+                if explicit_root {
+                    collect_candidates(profile, &root, &mut paths, &mut seen, true)?;
+                    continue;
+                }
                 if let Some(Leaf::Named(name)) = profile.leaf {
                     let candidate = root.join(name);
                     if candidate.is_file() && seen.insert(candidate.clone()) {
