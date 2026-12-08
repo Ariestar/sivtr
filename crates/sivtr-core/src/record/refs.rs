@@ -154,6 +154,11 @@ pub enum WorkRefSelector {
 }
 
 impl WorkRefSelector {
+    /// Whether the selector can address terminal records.
+    pub fn includes_terminal(&self) -> bool {
+        matches!(self, Self::Terminal { .. })
+    }
+
     /// Whether the selector addresses a whole source (no session/record
     /// narrowing), so SQL can choose a newest window before decoding bodies.
     pub fn unconstrained(&self) -> bool {

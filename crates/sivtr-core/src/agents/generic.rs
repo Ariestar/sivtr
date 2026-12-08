@@ -334,7 +334,7 @@ impl GenericProvider {
                 }
                 continue;
             }
-            collect_candidates(profile, &root, &mut paths, &mut seen)?;
+            collect_candidates(profile, &root, &mut paths, &mut seen, true)?;
         }
         paths.sort();
         Ok(paths)
@@ -410,6 +410,7 @@ fn collect_candidates(
     path: &Path,
     output: &mut Vec<PathBuf>,
     seen: &mut HashSet<PathBuf>,
+    is_root: bool,
 ) -> Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -424,22 +425,24 @@ fn collect_candidates(
     if metadata.is_dir() {
         // Installed packages, build trees, and VCS internals are never
         // transcripts; skipping them keeps recursive discovery bounded.
-        if path.file_name().is_some_and(|name| {
-            matches!(
-                name.to_str().unwrap_or_default(),
-                "node_modules"
-                    | "target"
-                    | ".git"
-                    | ".svn"
-                    | ".hg"
-                    | "dist"
-                    | "build"
-                    | "vendor"
-                    | ".venv"
-                    | "venv"
-                    | "__pycache__"
-            )
-        }) {
+        if !is_root
+            && path.file_name().is_some_and(|name| {
+                matches!(
+                    name.to_str().unwrap_or_default(),
+                    "node_modules"
+                        | "target"
+                        | ".git"
+                        | ".svn"
+                        | ".hg"
+                        | "dist"
+                        | "build"
+                        | "vendor"
+                        | ".venv"
+                        | "venv"
+                        | "__pycache__"
+                )
+            })
+        {
             return Ok(());
         }
         if directory_layout_matches(&profile.provider, path) {
@@ -451,7 +454,7 @@ fn collect_candidates(
         for entry in
             fs::read_dir(path).with_context(|| format!("failed to read {}", path.display()))?
         {
-            collect_candidates(profile, &entry?.path(), output, seen)?;
+            collect_candidates(profile, &entry?.path(), output, seen, false)?;
         }
         return Ok(());
     }

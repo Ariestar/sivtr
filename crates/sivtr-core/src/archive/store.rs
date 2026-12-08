@@ -692,16 +692,172 @@ pub fn list_recent_records(
     cwd: Option<&Path>,
     limit: usize,
     mode: BlobMode,
-) -> Result<Vec<WorkRecord>> {
+) -> Result<(Vec<WorkRecord>, Vec<i64>)> {
     if namespaces.is_empty() || limit == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let column = match mode {
         BlobMode::Full => "r.blob",
         BlobMode::Light => "r.blob_light",
     };
     let placeholders = (0..namespaces.len())
-        .map(|offset| format!("?{}", offset + 5))
+        .map(|offset| format!("?{}", offset + 4))
+        .collect::<Vec<_>>()
+        .join(",");
+    let browsing_key = cwd
+        .and_then(crate::workspace::repo_identity)
+        .unwrap_or_default();
+    let cwd_norm = cwd
+        .map(crate::agents::normalize_path_for_match)
+        .unwrap_or_default();
+    // Order by the record's own timestamp, exactly like WorkTime::primary_at.
+    // The tie order uses the display id (the canonical id, or the archive key
+    // when none) and the textual record index, matching the previous ref
+    // string comparison.
+    let statement = format!(
+        "SELECT r.session_row, {column} FROM records r JOIN sessions s ON s.id = r.session_row
+         WHERE s.provider IN ({placeholders})
+           AND (?1 = 1 OR s.cwd_norm = ?2 OR (?3 != '' AND s.workspace_key = ?3))
+         ORDER BY COALESCE(r.ended_at, r.started_at) DESC,
+                  s.provider ASC,
+                  COALESCE(NULLIF(s.canonical_id, ''), s.session_id) ASC,
+                  CAST(r.idx AS TEXT) ASC"
+    );
+    let mut stmt = conn
+        .prepare(&statement)
+        .with_context(|| "Failed to prepare the newest record window")?;
+    let no_filter = cwd.is_none() as i64;
+    let mut values: Vec<rusqlite::types::Value> = vec![
+        rusqlite::types::Value::Integer(no_filter),
+        rusqlite::types::Value::Text(cwd_norm),
+        rusqlite::types::Value::Text(browsing_key),
+    ];
+    values.extend(
+        namespaces
+            .iter()
+            .map(|namespace| rusqlite::types::Value::Text((*namespace).to_string())),
+    );
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .context("Failed to read the newest record window")?;
+    let mut records = Vec::new();
+    let mut failed = HashSet::new();
+    let mut seen = HashSet::new();
+    for row in rows {
+        let (session_row, blob) = row.context("Failed to read the newest record window")?;
+        if failed.contains(&session_row) {
+            continue;
+        }
+        let Ok(record) = rmp_serde::from_slice::<WorkRecord>(&blob) else {
+            // A corrupt session is skipped whole, and the window continues so
+            // it cannot hide healthy records behind it.
+            failed.insert(session_row);
+            continue;
+        };
+        if !seen.insert(record.work_ref.whole()) {
+            continue;
+        }
+        records.push(record);
+        if records.len() >= limit {
+            break;
+        }
+    }
+    Ok((records, failed.into_iter().collect()))
+}
+
+/// Session ids that match an exact id or canonical id, then a unique-prefix
+/// lookup. Unlike [`resolve_session_id`] this never treats a prefix collision
+/// as fatal: callers can fall back to the full selector path.
+pub fn session_ids_matching(
+    conn: &Connection,
+    provider: &str,
+    session_id: &str,
+) -> Result<Vec<String>> {
+    session_ids_matching_in_workspace(conn, provider, session_id, None)
+}
+
+/// [`session_ids_matching`] restricted to one workspace, so duplicate
+/// canonical ids across workspaces resolve to the local session.
+pub fn session_ids_matching_in_workspace(
+    conn: &Connection,
+    provider: &str,
+    session_id: &str,
+    cwd: Option<&Path>,
+) -> Result<Vec<String>> {
+    let (browsing_key, cwd_norm) = match cwd {
+        Some(cwd) => (
+            crate::workspace::repo_identity(cwd).unwrap_or_default(),
+            crate::agents::normalize_path_for_match(cwd),
+        ),
+        None => (String::new(), String::new()),
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT session_id FROM sessions
+             WHERE provider = ?1
+               AND (session_id = ?2 OR canonical_id = ?2)
+               AND (?3 = 1 OR cwd_norm = ?4 OR (?5 != '' AND workspace_key = ?5))
+             ORDER BY session_id LIMIT 64",
+        )
+        .context("Failed to prepare the exact session lookup")?;
+    let exact: Vec<String> = stmt
+        .query_map(
+            params![
+                provider,
+                session_id,
+                cwd.is_none() as i64,
+                cwd_norm,
+                browsing_key
+            ],
+            |row| row.get(0),
+        )
+        .context("Failed to read the exact session lookup")?
+        .collect::<std::result::Result<_, _>>()
+        .context("Failed to read the exact session lookup")?;
+    if !exact.is_empty() {
+        return Ok(exact);
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT session_id FROM sessions
+             WHERE provider = ?1
+               AND (session_id LIKE ?2 || '%' OR canonical_id LIKE ?2 || '%')
+               AND (?3 = 1 OR cwd_norm = ?4 OR (?5 != '' AND workspace_key = ?5))
+             ORDER BY session_id LIMIT 64",
+        )
+        .context("Failed to prepare the session prefix lookup")?;
+    let rows = stmt
+        .query_map(
+            params![
+                provider,
+                session_id,
+                cwd.is_none() as i64,
+                cwd_norm,
+                browsing_key
+            ],
+            |row| row.get(0),
+        )
+        .context("Failed to read the session prefix lookup")?
+        .collect::<std::result::Result<_, _>>()
+        .context("Failed to read the session prefix lookup")?;
+    Ok(rows)
+}
+
+/// Distinct canonical ids for one workspace/namespace set. Display ids are
+/// shortest unique prefixes over this set, independent of which records a
+/// bounded window decoded.
+pub fn canonical_ids_for_workspace(
+    conn: &Connection,
+    namespaces: &[&str],
+    cwd: Option<&Path>,
+) -> Result<Vec<(String, String)>> {
+    if namespaces.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = (0..namespaces.len())
+        .map(|offset| format!("?{}", offset + 4))
         .collect::<Vec<_>>()
         .join(",");
     let browsing_key = cwd
@@ -711,23 +867,18 @@ pub fn list_recent_records(
         .map(crate::agents::normalize_path_for_match)
         .unwrap_or_default();
     let statement = format!(
-        "SELECT {column} FROM records r JOIN sessions s ON s.id = r.session_row
-         WHERE s.provider IN ({placeholders})
-           AND (?1 = 1 OR s.cwd_norm = ?2 OR (?3 != '' AND s.workspace_key = ?3))
-         ORDER BY COALESCE(r.ended_at, r.started_at, s.ended_at, s.started_at) DESC,
-                  s.provider ASC, s.session_id ASC, CAST(r.idx AS TEXT) ASC
-         LIMIT ?4"
+        "SELECT DISTINCT provider, canonical_id FROM sessions
+         WHERE provider IN ({placeholders}) AND canonical_id != ''
+           AND (?1 = 1 OR cwd_norm = ?2 OR (?3 != '' AND workspace_key = ?3))
+         ORDER BY provider, canonical_id"
     );
     let mut stmt = conn
         .prepare(&statement)
-        .with_context(|| "Failed to prepare the newest record window")?;
-    let no_filter = cwd.is_none() as i64;
-    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        .context("Failed to prepare the canonical id lookup")?;
     let mut values: Vec<rusqlite::types::Value> = vec![
-        rusqlite::types::Value::Integer(no_filter),
+        rusqlite::types::Value::Integer(cwd.is_none() as i64),
         rusqlite::types::Value::Text(cwd_norm),
         rusqlite::types::Value::Text(browsing_key),
-        rusqlite::types::Value::Integer(limit),
     ];
     values.extend(
         namespaces
@@ -736,17 +887,39 @@ pub fn list_recent_records(
     );
     let rows = stmt
         .query_map(rusqlite::params_from_iter(values.iter()), |row| {
-            row.get::<_, Vec<u8>>(0)
+            Ok((row.get(0)?, row.get(1)?))
         })
-        .context("Failed to read the newest record window")?;
-    let mut records = Vec::new();
-    for row in rows {
-        let blob = row.context("Failed to read the newest record window")?;
-        let record: WorkRecord = rmp_serde::from_slice(&blob)
-            .context("Failed to decode a record from the newest record window")?;
-        records.push(record);
+        .context("Failed to read the canonical id lookup")?
+        .collect::<std::result::Result<_, _>>()
+        .context("Failed to read the canonical id lookup")?;
+    Ok(rows)
+}
+
+/// Provider/source identity for skipped rows in a bounded window.
+pub fn session_identity_for_rows(
+    conn: &Connection,
+    rows: &[i64],
+) -> Result<Vec<(i64, String, String)>> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(records)
+    let placeholders = (0..rows.len())
+        .map(|offset| format!("?{}", offset + 1))
+        .collect::<Vec<_>>()
+        .join(",");
+    let statement =
+        format!("SELECT id, provider, source_path FROM sessions WHERE id IN ({placeholders})");
+    let mut stmt = conn
+        .prepare(&statement)
+        .context("Failed to prepare the skipped session lookup")?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(rows.iter()), |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .context("Failed to read the skipped session lookup")?
+        .collect::<std::result::Result<_, _>>()
+        .context("Failed to read the skipped session lookup")?;
+    Ok(rows)
 }
 
 /// Every archived session of one provider, as the sync engine sees it:
@@ -1950,6 +2123,37 @@ pub fn load_usage_events(
 }
 
 /// Read/write the archive_meta key/value table (sync bookkeeping).
+/// Per-source freshness state: last success, next attempt, failure count, and
+/// the persisted error shown while a source is in backoff.
+#[derive(Debug, Clone)]
+pub struct SourceSyncState {
+    pub synced_at: String,
+    pub next_sync_at: String,
+    pub failures: i64,
+    pub last_error: Option<String>,
+}
+
+pub fn source_sync_state(conn: &Connection, source: &str) -> Result<Option<SourceSyncState>> {
+    conn.query_row(
+        "SELECT synced_at, next_sync_at, failures, last_error FROM source_sync WHERE source = ?1",
+        params![source],
+        |row| {
+            Ok(SourceSyncState {
+                synced_at: row.get(0)?,
+                next_sync_at: row.get(1)?,
+                failures: row.get(2)?,
+                last_error: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .context("Failed to read source sync state")
+}
+
+pub fn source_sync_last_error(conn: &Connection, source: &str) -> Result<Option<String>> {
+    Ok(source_sync_state(conn, source)?.and_then(|state| state.last_error))
+}
+
 /// When one source may be scanned again, from its per-source freshness row.
 pub fn source_sync_next(conn: &Connection, source: &str) -> Result<Option<String>> {
     conn.query_row(
@@ -2570,14 +2774,77 @@ mod tests {
             ),
         )
         .expect("seed newer session");
-        let records =
+        let (records, failed) =
             list_recent_records(&conn, &["terminal"], None, 1, BlobMode::Full).expect("window");
+        assert!(failed.is_empty());
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].title, "record 1");
         assert!(records[0]
             .time
             .primary_at()
             .is_some_and(|time| time.starts_with("2026-02")));
+    }
+
+    #[test]
+    fn window_skips_corrupt_sessions_and_refills() {
+        let conn = Connection::open_in_memory().expect("open in-memory archive");
+        crate::archive::schema::init_schema(&conn).expect("init schema");
+        let mut older = terminal_record("session_1", 1, "older");
+        older.time.ended_at = Some("2026-01-01T00:00:00Z".into());
+        let mut newer = terminal_record("session_2", 1, "newer");
+        newer.time.ended_at = Some("2026-02-01T00:00:00Z".into());
+        upsert_session(&conn, &sample_upsert(&[older])).expect("seed older session");
+        upsert_session(
+            &conn,
+            &named_upsert(
+                "session_2",
+                Path::new("/repo/terminals/session_2.jsonl"),
+                &[newer],
+            ),
+        )
+        .expect("seed newer session");
+        conn.execute(
+            "UPDATE records SET blob = X'00'
+             WHERE session_row = (SELECT id FROM sessions WHERE session_id = 'session_2')",
+            [],
+        )
+        .expect("corrupt newest blob");
+        let (records, failed) =
+            list_recent_records(&conn, &["terminal"], None, 1, BlobMode::Full).expect("window");
+        assert_eq!(records.len(), 1, "the healthy session refills the window");
+        assert!(records[0].title.starts_with("record"));
+        assert_eq!(failed.len(), 1);
+    }
+
+    #[test]
+    fn workspace_lookup_prefers_the_local_canonical_id() {
+        let conn = Connection::open_in_memory().expect("open in-memory archive");
+        crate::archive::schema::init_schema(&conn).expect("init schema");
+        for (session, cwd) in [("a", "/repo/a"), ("b", "/repo/b")] {
+            let records = vec![terminal_record("shared-canonical", 1, "output")];
+            let source_path = format!("/repo/{session}.jsonl");
+            let up = SessionUpsert {
+                provider: "terminal",
+                session_id: session,
+                source_path: Path::new(&source_path),
+                cwd: Some(cwd),
+                workspace_key: "",
+                title: None,
+                stamp: (1, 0, 0),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &[],
+            };
+            upsert_session(&conn, &up).expect("seed duplicate canonical session");
+        }
+        let local = session_ids_matching_in_workspace(
+            &conn,
+            "terminal",
+            "shared-canonical",
+            Some(Path::new("/repo/b")),
+        )
+        .expect("workspace lookup");
+        assert_eq!(local, vec!["b".to_string()]);
     }
 
     #[test]

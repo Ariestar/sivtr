@@ -114,7 +114,6 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     ensure_column(conn, "project", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column(conn, "starred", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(conn, "files_fingerprint", "INTEGER NOT NULL DEFAULT 0")?;
-    ensure_column(conn, "duration_ms", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(conn, "content_revision", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_table_column(conn, "records", "duration_ms", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(conn, "cloud_backed", "INTEGER NOT NULL DEFAULT 0")?;
@@ -132,13 +131,6 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     )?;
     migrate_cloud_backed_markers(conn)?;
     ensure_column(conn, "canonical_id", "TEXT NOT NULL DEFAULT ''")?;
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_sessions_canonical
-             ON sessions(provider, canonical_id);",
-    )
-    .context("Failed to index canonical session ids")?;
-    backfill_record_durations(conn)?;
-    backfill_canonical_session_ids(conn)?;
     let stored = stored_schema_version(conn)?;
     match stored {
         None => {
@@ -183,6 +175,15 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         }
         Some(_) => {}
     }
+    // Additive migrations run only after a possible rebuild, so they never
+    // decode blobs the rebuild is about to discard.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_canonical
+             ON sessions(provider, canonical_id);",
+    )
+    .context("Failed to index canonical session ids")?;
+    backfill_record_durations(conn)?;
+    backfill_canonical_session_ids(conn)?;
     Ok(())
 }
 
@@ -242,8 +243,9 @@ fn backfill_record_durations(conn: &Connection) -> Result<()> {
             .context("Failed to read records for the duration backfill")?
     };
     for (id, blob) in rows {
-        let record: crate::record::WorkRecord =
-            rmp_serde::from_slice(&blob).context("Failed to decode a record during backfill")?;
+        let Ok(record) = rmp_serde::from_slice::<crate::record::WorkRecord>(&blob) else {
+            continue;
+        };
         if let Some(duration) = record.time.duration_ms {
             let duration = i64::try_from(duration).unwrap_or(i64::MAX);
             conn.execute(
@@ -295,8 +297,9 @@ fn backfill_canonical_session_ids(conn: &Connection) -> Result<()> {
         if !updated.insert(session_row) {
             continue;
         }
-        let record: crate::record::WorkRecord = rmp_serde::from_slice(&blob)
-            .context("Failed to decode a record during canonical id backfill")?;
+        let Ok(record) = rmp_serde::from_slice::<crate::record::WorkRecord>(&blob) else {
+            continue;
+        };
         let Some(canonical_id) = record.session.canonical_id else {
             continue;
         };
@@ -450,6 +453,7 @@ CREATE TABLE IF NOT EXISTS records (
     ended_at    TEXT,
     outcome     TEXT,
     exit_code   INTEGER,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
     blob        BLOB NOT NULL,
     blob_light  BLOB NOT NULL,
     UNIQUE(session_row, idx)

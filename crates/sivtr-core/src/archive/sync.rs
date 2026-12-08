@@ -194,7 +194,11 @@ pub fn provider_status_with_conn(conn: &Connection) -> Result<Vec<ProviderArchiv
                 .filter(|entry| entry.namespace == provider)
                 .map(|entry| format!("{}: {}", entry.path.display(), entry.error))
                 .collect();
-            let error = (!errors.is_empty()).then(|| errors.join("; "));
+            let error = if errors.is_empty() {
+                store::source_sync_last_error(conn, provider)?
+            } else {
+                Some(errors.join("; "))
+            };
             let sessions = usize::try_from(counts.get(provider).copied().unwrap_or_default())
                 .context("archived provider session count is negative")?;
             Ok(ProviderArchiveStatus {
@@ -800,17 +804,24 @@ pub(crate) fn refresh_session(
     // needs no parse at all. Sibling-merging providers still need their scan
     // because one logical session spans files.
     if !crate::agents::profile::merges_siblings(provider) {
-        if let Some(full_id) = store::resolve_session_id(conn, provider.command_name(), session_id)?
-        {
+        let matches = store::session_ids_matching_in_workspace(
+            conn,
+            provider.command_name(),
+            session_id,
+            Some(cwd),
+        )?;
+        if let [full_id] = matches.as_slice() {
             if let Some((path, stamp)) =
-                store::session_source_state(conn, provider.command_name(), &full_id)?
+                store::session_source_state(conn, provider.command_name(), full_id)?
             {
                 let path = PathBuf::from(path);
-                if crate::cache::file_stamp(&path) == Some(stamp) {
+                // Directory-backed sessions can change below the directory
+                // stamp, so only single files may skip the parse.
+                if path.is_file() && crate::cache::file_stamp(&path) == Some(stamp) {
                     return Ok(());
                 }
                 if let Some(session) =
-                    crate::agents::engine::load_session_file(provider, full_id, &path)?
+                    crate::agents::engine::load_session_file(provider, full_id.clone(), &path)?
                 {
                     sync_engine_session(conn, provider, &session)?;
                     return Ok(());
@@ -938,11 +949,11 @@ pub fn ensure_fresh_with_conn(conn: &Connection) -> Result<Vec<SkippedSession>> 
         if !spec.provider.has_native_source() {
             continue;
         }
-        if max_age_secs == 0 || source_due(conn, spec.provider.command_name())? {
+        if max_age_secs == 0 || source_due(conn, spec.provider.command_name(), max_age_secs)? {
             providers.push(spec.provider.clone());
         }
     }
-    let terminals_due = max_age_secs == 0 || source_due(conn, TERMINAL_NAMESPACE)?;
+    let terminals_due = max_age_secs == 0 || source_due(conn, TERMINAL_NAMESPACE, max_age_secs)?;
     if providers.is_empty() && !terminals_due {
         return Ok(Vec::new());
     }
@@ -968,14 +979,25 @@ pub fn ensure_fresh_with_conn(conn: &Connection) -> Result<Vec<SkippedSession>> 
     Ok(skipped)
 }
 
-/// Whether one source may be scanned now. A missing row means never scanned;
-/// an unparseable timestamp fails open so a corrupt row cannot wedge sync.
-fn source_due(conn: &Connection, source: &str) -> Result<bool> {
-    let Some(next) = store::source_sync_next(conn, source)? else {
+/// Whether one source may be scanned now. Successful sources compare their
+/// last success against the *current* interval, so a lowered `max_age_secs`
+/// takes effect immediately; failures keep their exponential backoff deadline.
+fn source_due(conn: &Connection, source: &str, max_age_secs: u64) -> Result<bool> {
+    let Some(state) = store::source_sync_state(conn, source)? else {
         return Ok(true);
     };
-    match DateTime::parse_from_rfc3339(&next) {
-        Ok(next) => Ok(Utc::now() >= next.with_timezone(&Utc)),
+    let now = Utc::now();
+    if state.failures == 0 {
+        return match DateTime::parse_from_rfc3339(&state.synced_at) {
+            Ok(synced) => {
+                let age = now.signed_duration_since(synced.with_timezone(&Utc));
+                Ok(age.num_seconds() >= i64::try_from(max_age_secs).unwrap_or(i64::MAX))
+            }
+            Err(_) => Ok(true),
+        };
+    }
+    match DateTime::parse_from_rfc3339(&state.next_sync_at) {
+        Ok(next) => Ok(now >= next.with_timezone(&Utc)),
         Err(_) => Ok(true),
     }
 }
