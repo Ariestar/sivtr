@@ -17,4 +17,4 @@ pub mod store;
 pub mod sync;
 pub mod web;
 
-pub use schema::{db_path, open, open_at};
+pub use schema::{db_path, open, open_at, open_for_inspection};

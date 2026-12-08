@@ -1040,13 +1040,16 @@ pub fn archive_health(conn: &Connection) -> Result<ArchiveHealth> {
             conn,
             "SELECT COUNT(*) FROM session_cursors c
              WHERE NOT EXISTS (SELECT 1 FROM sessions s
-                               WHERE s.provider = c.provider AND s.session_id = c.session_id)",
+                               WHERE s.provider = c.provider AND s.session_id = c.session_id)
+               AND NOT EXISTS (SELECT 1 FROM offloaded_sessions o
+                               WHERE o.provider = c.provider AND o.session_id = c.session_id)",
         )?,
         orphan_embeddings: count(
             conn,
             "SELECT COUNT(*) FROM record_embeddings e
              WHERE NOT EXISTS (SELECT 1 FROM sessions s
-                               WHERE instr(e.record_ref, s.provider || '/' || s.session_id || '/') = 1)",
+                               WHERE s.provider = substr(e.record_ref, 1, instr(e.record_ref, '/') - 1)
+                                 AND instr(e.record_ref, s.provider || '/' || s.session_id || '/') = 1)",
         )?,
         ignored_sessions: count(conn, "SELECT COUNT(*) FROM ignored_sessions")?,
     })
@@ -1063,7 +1066,10 @@ pub fn repair_archive(conn: &Connection) -> Result<ArchiveRepair> {
             "DELETE FROM session_cursors
              WHERE NOT EXISTS (SELECT 1 FROM sessions s
                                WHERE s.provider = session_cursors.provider
-                                 AND s.session_id = session_cursors.session_id)",
+                                 AND s.session_id = session_cursors.session_id)
+               AND NOT EXISTS (SELECT 1 FROM offloaded_sessions o
+                               WHERE o.provider = session_cursors.provider
+                                 AND o.session_id = session_cursors.session_id)",
             [],
         )
         .context("Failed to remove stale session cursors")?;
@@ -1071,7 +1077,9 @@ pub fn repair_archive(conn: &Connection) -> Result<ArchiveRepair> {
         .execute(
             "DELETE FROM record_embeddings
              WHERE NOT EXISTS (SELECT 1 FROM sessions s
-                               WHERE instr(record_embeddings.record_ref,
+                               WHERE s.provider = substr(record_embeddings.record_ref, 1,
+                                                         instr(record_embeddings.record_ref, '/') - 1)
+                                 AND instr(record_embeddings.record_ref,
                                            s.provider || '/' || s.session_id || '/') = 1)",
             [],
         )
@@ -2150,6 +2158,18 @@ mod tests {
             [],
         )
         .expect("seed empty session");
+        conn.execute(
+            "INSERT INTO offloaded_sessions(provider, session_id)
+             VALUES ('acp', 'gone')",
+            [],
+        )
+        .expect("seed offload tombstone");
+        conn.execute(
+            "INSERT INTO session_cursors(provider, session_id, cursor, decoder_version)
+             VALUES ('acp', 'gone', 7, 1)",
+            [],
+        )
+        .expect("seed offloaded session cursor");
 
         let health = archive_health(&conn).expect("read health");
         assert_eq!(health.sessions, 2);
@@ -2162,6 +2182,15 @@ mod tests {
         assert_eq!(repair.stale_cursors_removed, 1);
         assert_eq!(repair.orphan_embeddings_removed, 1);
         assert_eq!(repair.record_counts_fixed, 1);
+        let kept_cursor: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_cursors
+                 WHERE provider = 'acp' AND session_id = 'gone'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count kept cursor");
+        assert_eq!(kept_cursor, 1, "offloaded sessions keep their cursor");
 
         let health = archive_health(&conn).expect("read repaired health");
         assert_eq!(health.sessions, 2);

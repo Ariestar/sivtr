@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
@@ -26,6 +26,57 @@ pub fn open() -> Result<Connection> {
 
 /// Open the archive at an explicit path.
 pub fn open_at(path: &std::path::Path) -> Result<Connection> {
+    let conn = connect(path)?;
+    init_schema(&conn)?;
+    Ok(conn)
+}
+
+/// Open the archive without a destructive schema upgrade.
+///
+/// Inspection paths such as `session health` promise not to erase data, so an
+/// archive written under an older schema is refused with an explicit error
+/// instead of being dropped and rebuilt by [`init_schema`]. A missing database
+/// is a fresh install with nothing to lose, and a current-version database
+/// still gets the idempotent column migrations.
+pub fn open_for_inspection() -> Result<Connection> {
+    let path = db_path();
+    if !path.exists() {
+        return open();
+    }
+    let conn = connect(&path)?;
+    match stored_schema_version(&conn)? {
+        Some(version) if version == SCHEMA_VERSION => {
+            init_schema(&conn)?;
+            Ok(conn)
+        }
+        Some(version) if version > SCHEMA_VERSION => anyhow::bail!(
+            "archive schema v{version} was written by a newer sivtr (this build supports v{SCHEMA_VERSION}); upgrade sivtr or delete {} to rebuild",
+            path.display()
+        ),
+        Some(version) => anyhow::bail!(
+            "archive schema v{version} predates this build (v{SCHEMA_VERSION}); run `sivtr sync` to rebuild the derived archive, then retry"
+        ),
+        None => {
+            let tables: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                    [],
+                    |row| row.get(0),
+                )
+                .context("Failed to inspect the archive tables")?;
+            if tables > 0 {
+                anyhow::bail!(
+                    "archive {} has no schema version stamp; run `sivtr sync` to rebuild it, then retry",
+                    path.display()
+                );
+            }
+            init_schema(&conn)?;
+            Ok(conn)
+        }
+    }
+}
+
+fn connect(path: &std::path::Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create archive directory {}", parent.display()))?;
@@ -38,7 +89,6 @@ pub fn open_at(path: &std::path::Path) -> Result<Connection> {
         .context("Failed to enable foreign keys on the archive")?;
     conn.busy_timeout(std::time::Duration::from_millis(5_000))
         .context("Failed to set archive busy timeout")?;
-    init_schema(&conn)?;
     Ok(conn)
 }
 
@@ -79,29 +129,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         "INTEGER NOT NULL DEFAULT 0",
     )?;
     migrate_cloud_backed_markers(conn)?;
-    let stored: Option<i64> = conn
-        .query_row(
-            "SELECT value FROM archive_meta WHERE key = 'schema_version'",
-            [],
-            |row| {
-                // `value` is a TEXT-affinity column: SQLite converts an
-                // INTEGER write back to TEXT on read, so parse here.
-                let text: String = row.get(0)?;
-                text.parse::<i64>().map_err(|_| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Text,
-                        "archive schema version is not an integer".into(),
-                    )
-                })
-            },
-        )
-        .map(Some)
-        .or_else(|error| match error {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
-        })
-        .context("Failed to read archive schema version")?;
+    let stored = stored_schema_version(conn)?;
     match stored {
         None => {
             conn.execute(
@@ -146,6 +174,37 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         Some(_) => {}
     }
     Ok(())
+}
+
+fn stored_schema_version(conn: &Connection) -> Result<Option<i64>> {
+    let has_meta: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'archive_meta')",
+            [],
+            |row| row.get(0),
+        )
+        .context("Failed to inspect the archive metadata table")?;
+    if !has_meta {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT value FROM archive_meta WHERE key = 'schema_version'",
+        [],
+        |row| {
+            // `value` is a TEXT-affinity column: SQLite converts an
+            // INTEGER write back to TEXT on read, so parse here.
+            let text: String = row.get(0)?;
+            text.parse::<i64>().map_err(|_| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    "archive schema version is not an integer".into(),
+                )
+            })
+        },
+    )
+    .optional()
+    .context("Failed to read archive schema version")
 }
 
 fn migrate_cloud_backed_markers(conn: &Connection) -> Result<()> {
@@ -370,6 +429,37 @@ mod tests {
             )
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+        std::env::remove_var("SIVTR_HOME");
+    }
+
+    #[test]
+    fn inspection_open_refuses_destructive_upgrade() {
+        let _guard = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("SIVTR_HOME", dir.path());
+        let path = db_path();
+        std::fs::create_dir_all(path.parent().expect("archive cache dir")).unwrap();
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE archive_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO archive_meta (key, value) VALUES ('schema_version', '3');
+             CREATE TABLE sessions (id INTEGER PRIMARY KEY, provider TEXT NOT NULL);
+             INSERT INTO sessions (provider) VALUES ('codex');",
+        )
+        .unwrap();
+        drop(old);
+
+        let error = open_for_inspection().expect_err("an old schema must be refused");
+        assert!(
+            format!("{error:#}").contains("sivtr sync"),
+            "unexpected error: {error:#}"
+        );
+        let check = Connection::open(&path).unwrap();
+        let surviving: i64 = check
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(surviving, 1, "inspection must not drop archived rows");
+        drop(check);
         std::env::remove_var("SIVTR_HOME");
     }
 

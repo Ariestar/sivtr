@@ -827,7 +827,9 @@ provider/workspace/project/since 过滤仅本地生效。`--cloud` 浏览远端 
 和云端副本；source 变化后会自动重新导入。`recall` 清除隐藏标记。`diff` 按
 record index 对齐两个 session，报告新增、删除和变化。`health` 报告零记录 session、
 record_count 漂移、过期 cursor、孤儿 embedding 和 ignore 标记；`--fix` 只清派生行
-（cursor、embedding）并重算 record_count，不动 session、record 和标签。
+（cursor、embedding）并重算 record_count，不动 session、record 和标签；offloaded
+session 的 cursor 会保留。archive 需要重建 schema 时该命令拒绝运行，先执行
+`sivtr sync`。
 
 ## export
 

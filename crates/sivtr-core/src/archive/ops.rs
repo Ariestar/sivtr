@@ -83,9 +83,9 @@ pub struct SessionHealthReport {
 }
 
 pub fn session_health(fix: bool) -> Result<SessionHealthReport> {
-    let conn = crate::archive::open()?;
-    // No freshness pass here: reconciliation removes sessions whose source
-    // files are gone, and health/repair must never delete session rows.
+    // Inspection open: no freshness pass (reconciliation deletes sessions
+    // whose source files are gone) and no destructive schema rebuild.
+    let conn = crate::archive::open_for_inspection()?;
     let repair = if fix {
         Some(store::repair_archive(&conn)?)
     } else {
