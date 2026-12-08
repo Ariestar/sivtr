@@ -37,7 +37,6 @@ struct Corpus {
     avgdl: [f64; 8],
     postings: HashMap<String, Vec<Posting>>,
     df: HashMap<String, f64>,
-    refs: HashMap<i64, WorkRef>,
 }
 
 /// Rank one query over the postings projection.
@@ -69,20 +68,20 @@ pub fn rank(
             ranked = corpus.score(&terms, title_weight);
         }
     }
+    let ids: Vec<i64> = ranked.iter().map(|(id, _)| *id).collect();
+    let refs = load_refs(conn, &ids)?;
     ranked.sort_by(|a, b| {
         b.1.total_cmp(&a.1).then_with(|| {
-            corpus
-                .refs
-                .get(&a.0)
+            refs.get(&a.0)
                 .map(ToString::to_string)
-                .cmp(&corpus.refs.get(&b.0).map(ToString::to_string))
+                .cmp(&refs.get(&b.0).map(ToString::to_string))
         })
     });
     Ok(ranked
         .into_iter()
         .take(limit)
         .filter_map(|(record_id, score)| {
-            corpus.refs.get(&record_id).map(|reference| RankedRecord {
+            refs.get(&record_id).map(|reference| RankedRecord {
                 record_id,
                 reference: reference.clone(),
                 score,
@@ -220,9 +219,7 @@ fn load_corpus(
         .collect::<Vec<_>>()
         .join(",");
     let sql = format!(
-        "SELECT p.term, r.id, s.provider,
-                COALESCE(NULLIF(s.display_id, ''), NULLIF(s.canonical_id, ''), s.session_id),
-                r.idx, p.passage_id, p.kind, p.tf, p.len
+        "SELECT p.term, r.id, p.passage_id, p.kind, p.tf, p.len
          FROM postings p
          JOIN records r ON r.id = p.record_id
          JOIN sessions s ON s.id = r.session_row
@@ -235,7 +232,6 @@ fn load_corpus(
             .map(|term| rusqlite::types::Value::Text(term.clone())),
     );
     let mut postings: HashMap<String, Vec<Posting>> = HashMap::new();
-    let mut refs: HashMap<i64, WorkRef> = HashMap::new();
     let mut df: HashMap<String, HashSet<i64>> = HashMap::new();
     let mut stmt = conn
         .prepare(&sql)
@@ -245,25 +241,16 @@ fn load_corpus(
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
                 row.get::<_, i64>(4)?,
                 row.get::<_, i64>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, i64>(7)?,
-                row.get::<_, i64>(8)?,
             ))
         })
         .context("Failed to read the postings query")?;
     for row in rows {
-        let (term, record_id, provider, session, idx, passage_id, kind, tf, len) =
+        let (term, record_id, passage_id, kind, tf, len) =
             row.context("Failed to read the postings query")?;
-        let reference = format!("{provider}/{session}/{idx}");
-        refs.entry(record_id).or_insert(
-            reference
-                .parse()
-                .with_context(|| format!("invalid work ref `{reference}`"))?,
-        );
         df.entry(term.clone()).or_default().insert(record_id);
         postings.entry(term).or_default().push(Posting {
             record_id,
@@ -281,8 +268,49 @@ fn load_corpus(
             .into_iter()
             .map(|(term, ids)| (term, ids.len() as f64))
             .collect(),
-        refs,
     })
+}
+
+fn load_refs(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, WorkRef>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let placeholders = (0..ids.len())
+        .map(|offset| format!("?{}", offset + 1))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT r.id, s.provider,
+                COALESCE(NULLIF(s.display_id, ''), NULLIF(s.canonical_id, ''), s.session_id),
+                r.idx
+         FROM records r JOIN sessions s ON s.id = r.session_row
+         WHERE r.id IN ({placeholders})"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .context("Failed to prepare the ranked refs")?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(ids.iter()), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .context("Failed to read the ranked refs")?;
+    let mut refs = HashMap::new();
+    for row in rows {
+        let (id, provider, session, idx) = row.context("Failed to read the ranked refs")?;
+        let reference = format!("{provider}/{session}/{idx}");
+        refs.insert(
+            id,
+            reference
+                .parse()
+                .with_context(|| format!("invalid work ref `{reference}`"))?,
+        );
+    }
+    Ok(refs)
 }
 
 fn hydrate_bodies(conn: &Connection, ids: Vec<i64>) -> Result<Vec<Vec<String>>> {
