@@ -657,6 +657,30 @@ CREATE INDEX IF NOT EXISTS idx_records_ended ON records(ended_at);
 
 -- Record bodies live apart from queryable metadata so metadata scans never
 -- walk payload pages.
+-- Random-access search projection: one row per query term occurrence, kept
+-- transactionally with the records it indexes.
+CREATE TABLE IF NOT EXISTS term_df (
+    term TEXT PRIMARY KEY,
+    df   INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS postings (
+    term       TEXT NOT NULL,
+    record_id  INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+    passage_id INTEGER NOT NULL,
+    kind       INTEGER NOT NULL,
+    tf         INTEGER NOT NULL,
+    len        INTEGER NOT NULL,
+    PRIMARY KEY(term, record_id, passage_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_postings_record ON postings(record_id);
+CREATE TABLE IF NOT EXISTS record_kind_stats (
+    record_id INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+    kind      INTEGER NOT NULL,
+    passages  INTEGER NOT NULL,
+    tokens    INTEGER NOT NULL,
+    PRIMARY KEY(record_id, kind)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS record_payloads (
     record_id    INTEGER PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
     codec        TEXT NOT NULL,

@@ -386,6 +386,55 @@ fn capture_stamp(size: usize) -> Result<Stamp> {
     ))
 }
 
+/// Rebuild one record's postings and per-kind stats. Terms are added to
+/// `touched_terms` so document frequencies can be refreshed once per session.
+fn index_record_postings(
+    tx: &Transaction<'_>,
+    record_id: i64,
+    record: &WorkRecord,
+    touched_terms: &mut HashSet<String>,
+) -> Result<()> {
+    tx.execute("DELETE FROM postings WHERE record_id = ?1", [record_id])
+        .context("Failed to clear record postings")?;
+    tx.execute(
+        "DELETE FROM record_kind_stats WHERE record_id = ?1",
+        [record_id],
+    )
+    .context("Failed to clear record kind stats")?;
+    let passages = crate::search::bm25::record_passages(record);
+    let mut kind_passages: HashMap<usize, (i64, i64)> = HashMap::new();
+    for (passage_id, passage) in passages.iter().enumerate() {
+        let entry = kind_passages.entry(passage.kind).or_default();
+        entry.0 += 1;
+        entry.1 += i64::from(passage.len);
+        for (term, tf) in &passage.tf {
+            touched_terms.insert(term.clone());
+            tx.execute(
+                "INSERT INTO postings (term, record_id, passage_id, kind, tf, len)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    term,
+                    record_id,
+                    passage_id as i64,
+                    passage.kind as i64,
+                    i64::from(*tf),
+                    i64::from(passage.len),
+                ],
+            )
+            .context("Failed to insert record postings")?;
+        }
+    }
+    for (kind, (passages, tokens)) in kind_passages {
+        tx.execute(
+            "INSERT INTO record_kind_stats (record_id, kind, passages, tokens)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![record_id, kind as i64, passages, tokens],
+        )
+        .context("Failed to insert record kind stats")?;
+    }
+    Ok(())
+}
+
 /// Replace one session's record rows inside a transaction.
 fn ensure_display_id(
     conn: &Connection,
@@ -452,6 +501,7 @@ fn ensure_display_id(
 fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord]) -> Result<()> {
     tx.execute("DELETE FROM records WHERE session_row = ?1", [session_row])
         .context("Failed to clear archived records")?;
+    let mut touched_terms: HashSet<String> = HashSet::new();
     for record in records {
         let (outcome, exit_code) = record
             .status
@@ -488,6 +538,16 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
             ],
         )
         .context("Failed to insert archived record payload")?;
+        index_record_postings(tx, tx.last_insert_rowid(), record, &mut touched_terms)?;
+    }
+    for term in touched_terms {
+        tx.execute(
+            "INSERT INTO term_df (term, df)
+             VALUES (?1, (SELECT COUNT(DISTINCT record_id) FROM postings WHERE term = ?1))
+             ON CONFLICT(term) DO UPDATE SET df = excluded.df",
+            [&term],
+        )
+        .context("Failed to refresh the term document frequency")?;
     }
     Ok(())
 }

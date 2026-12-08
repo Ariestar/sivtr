@@ -233,6 +233,37 @@ fn window_tokens(tokens: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// One indexed passage ready for the SQLite postings projection.
+pub(crate) struct IndexedPassage {
+    pub kind: usize,
+    pub tf: Vec<(String, u32)>,
+    pub len: u32,
+}
+
+/// Extract passages exactly like [`Bm25Index::build`], so the persistent
+/// postings and the in-memory index stay score-compatible.
+pub(crate) fn record_passages(record: &WorkRecord) -> Vec<IndexedPassage> {
+    let mut passages = Vec::new();
+    let mut push = |kind: PassageKind, text: &str| {
+        let mut tf: HashMap<String, u32> = HashMap::new();
+        for token in window_tokens(SimpleTokenizer.tokenize(text)) {
+            *tf.entry(token).or_insert(0) += 1;
+        }
+        passages.push(IndexedPassage {
+            kind: kind.index(),
+            len: tf.values().sum(),
+            tf: tf.into_iter().collect(),
+        });
+    };
+    push(PassageKind::Title, &record.title);
+    for part in &record.parts {
+        for (kind, text) in part_passages(part) {
+            push(kind, &text);
+        }
+    }
+    passages
+}
+
 /// An in-memory passage-based BM25 index over a record corpus. Build once,
 /// query many times. Serialized (MessagePack) into the cache keyed by the
 /// corpus fingerprint, so a fresh process reuses the index instead of
