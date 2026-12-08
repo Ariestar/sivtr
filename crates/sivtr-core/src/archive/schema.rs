@@ -59,6 +59,12 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         "content_revision",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
+    ensure_table_column(
+        conn,
+        "ignored_sessions",
+        "files_fingerprint",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     migrate_cloud_backed_markers(conn)?;
     let stored: Option<i64> = conn
         .query_row(
@@ -317,6 +323,7 @@ CREATE TABLE IF NOT EXISTS ignored_sessions (
     stamp_secs  INTEGER NOT NULL DEFAULT 0,
     stamp_nanos INTEGER NOT NULL DEFAULT 0,
     size        INTEGER NOT NULL DEFAULT 0,
+    files_fingerprint INTEGER NOT NULL DEFAULT 0,
     ignored_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     PRIMARY KEY (provider, session_id)
 );
