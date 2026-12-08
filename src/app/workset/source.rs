@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use sivtr_core::origin::{Entry, Reach};
-use sivtr_core::query::{load_workspace_source, warn_skipped, LoadMode, NO_RECORD_FOR_SELECTOR};
+use sivtr_core::query::{warn_skipped, LoadMode, NO_RECORD_FOR_SELECTOR};
 use sivtr_core::record::{expand_source, WorkPath, WorkRecord, WorkRef};
 use sivtr_core::search::Filter;
 
@@ -409,12 +409,23 @@ fn local_load_mode(selector: &str, filter: &Filter) -> LoadMode {
 }
 
 fn run_local(source: &str, root: &Path, filter: Filter, mode: LoadMode) -> Result<WorkSet> {
-    let result = load_workspace_source(root, source, mode)?;
+    // Whole-source recency queries take their window in SQLite; any pattern,
+    // ranking, part filter, or narrowed selector still needs the full load.
+    let window = filter
+        .newest_window()
+        .filter(|_| selector_unconstrained(source));
+    let result = sivtr_core::query::load_workspace_source_window(root, source, mode, window)?;
     warn_skipped(&result.skipped);
     apply_loaded(
         WorkSet::from_parts(root.display().to_string(), result.records, result.anchors),
         filter,
     )
+}
+
+fn selector_unconstrained(source: &str) -> bool {
+    source
+        .parse::<sivtr_core::record::WorkRefSelector>()
+        .is_ok_and(|selector| selector.unconstrained())
 }
 
 fn apply_loaded(set: WorkSet, filter: Filter) -> Result<WorkSet> {
@@ -820,7 +831,7 @@ mod tests {
             .unwrap();
         }
         // Keep query freshness checks from discovering any host provider directories.
-        store::meta_set(&conn, "last_sync_at", &chrono::Utc::now().to_rfc3339()).unwrap();
+        store::mark_all_sources_synced(&conn, 3600).unwrap();
 
         for source in ["cursor", "agent"] {
             for redact in [false, true] {

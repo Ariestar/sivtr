@@ -115,6 +115,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     ensure_column(conn, "starred", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(conn, "files_fingerprint", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(conn, "content_revision", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_table_column(conn, "records", "duration_ms", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(conn, "cloud_backed", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_table_column(
         conn,
@@ -129,6 +130,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         "INTEGER NOT NULL DEFAULT 0",
     )?;
     migrate_cloud_backed_markers(conn)?;
+    ensure_column(conn, "canonical_id", "TEXT NOT NULL DEFAULT ''")?;
     let stored = stored_schema_version(conn)?;
     match stored {
         None => {
@@ -173,6 +175,15 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         }
         Some(_) => {}
     }
+    // Additive migrations run only after a possible rebuild, so they never
+    // decode blobs the rebuild is about to discard.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_canonical
+             ON sessions(provider, canonical_id);",
+    )
+    .context("Failed to index canonical session ids")?;
+    backfill_record_durations(conn)?;
+    backfill_canonical_session_ids(conn)?;
     Ok(())
 }
 
@@ -205,6 +216,118 @@ fn stored_schema_version(conn: &Connection) -> Result<Option<i64>> {
     )
     .optional()
     .context("Failed to read archive schema version")
+}
+
+/// Populate the new `records.duration_ms` column once, so stats never has to
+/// decode record blobs again.
+fn backfill_record_durations(conn: &Connection) -> Result<()> {
+    const KEY: &str = "record_duration_backfill";
+    let has_marker: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM archive_meta WHERE key = ?1)",
+            params![KEY],
+            |row| row.get(0),
+        )
+        .context("Failed to read the record duration backfill marker")?;
+    if has_marker {
+        return Ok(());
+    }
+    let rows: Vec<(i64, Vec<u8>)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, blob FROM records WHERE duration_ms = 0")
+            .context("Failed to prepare the record duration backfill")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .context("Failed to read records for the duration backfill")?;
+        rows.collect::<std::result::Result<_, _>>()
+            .context("Failed to read records for the duration backfill")?
+    };
+    for (id, blob) in rows {
+        let record = match rmp_serde::from_slice::<crate::record::WorkRecord>(&blob) {
+            Ok(record) => record,
+            Err(error) => {
+                crate::diagnostics::warn(format!(
+                    "skipped corrupt record {id} during duration backfill: {error}"
+                ));
+                continue;
+            }
+        };
+        if let Some(duration) = record.time.duration_ms {
+            let duration = i64::try_from(duration).unwrap_or(i64::MAX);
+            conn.execute(
+                "UPDATE records SET duration_ms = ?2 WHERE id = ?1",
+                params![id, duration],
+            )
+            .context("Failed to store a backfilled record duration")?;
+        }
+    }
+    conn.execute(
+        "INSERT INTO archive_meta (key, value) VALUES (?1, '1')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![KEY],
+    )
+    .context("Failed to mark the record duration backfill")?;
+    Ok(())
+}
+
+/// Backfill the canonical session id (the id records and work refs carry)
+/// once, so exact refs resolve without listing the provider.
+fn backfill_canonical_session_ids(conn: &Connection) -> Result<()> {
+    const KEY: &str = "canonical_id_backfill";
+    let done: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM archive_meta WHERE key = ?1)",
+            params![KEY],
+            |row| row.get(0),
+        )
+        .context("Failed to read the canonical id backfill marker")?;
+    if done {
+        return Ok(());
+    }
+    let rows: Vec<(i64, Vec<u8>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_row, blob FROM records
+                 WHERE session_row IN (SELECT id FROM sessions WHERE canonical_id = '')
+                 ORDER BY session_row, idx",
+            )
+            .context("Failed to prepare the canonical id backfill")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .context("Failed to read records for the canonical id backfill")?;
+        rows.collect::<std::result::Result<_, _>>()
+            .context("Failed to read records for the canonical id backfill")?
+    };
+    let mut updated = std::collections::HashSet::new();
+    for (session_row, blob) in rows {
+        if !updated.insert(session_row) {
+            continue;
+        }
+        let record = match rmp_serde::from_slice::<crate::record::WorkRecord>(&blob) {
+            Ok(record) => record,
+            Err(error) => {
+                crate::diagnostics::warn(format!(
+                    "skipped corrupt session row {session_row} during canonical id backfill: {error}"
+                ));
+                continue;
+            }
+        };
+        let Some(canonical_id) = record.session.canonical_id else {
+            continue;
+        };
+        conn.execute(
+            "UPDATE sessions SET canonical_id = ?2 WHERE id = ?1",
+            params![session_row, canonical_id],
+        )
+        .context("Failed to store a backfilled canonical session id")?;
+    }
+    conn.execute(
+        "INSERT INTO archive_meta (key, value) VALUES (?1, '1')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![KEY],
+    )
+    .context("Failed to mark the canonical id backfill")?;
+    Ok(())
 }
 
 fn migrate_cloud_backed_markers(conn: &Connection) -> Result<()> {
@@ -268,6 +391,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     id            INTEGER PRIMARY KEY,
     provider      TEXT NOT NULL,
     session_id    TEXT NOT NULL,
+    canonical_id  TEXT NOT NULL DEFAULT '',
     source_path   TEXT NOT NULL,
     cwd           TEXT,
     cwd_norm      TEXT NOT NULL DEFAULT '',
@@ -341,6 +465,7 @@ CREATE TABLE IF NOT EXISTS records (
     ended_at    TEXT,
     outcome     TEXT,
     exit_code   INTEGER,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
     blob        BLOB NOT NULL,
     blob_light  BLOB NOT NULL,
     UNIQUE(session_row, idx)
@@ -409,6 +534,16 @@ SELECT
         END
     ) AS session_ref
 FROM record_embeddings;
+
+-- Per-source freshness bookkeeping. Each source advances independently so a
+-- single failing file cannot pin every read to a full archive scan.
+CREATE TABLE IF NOT EXISTS source_sync (
+    source       TEXT PRIMARY KEY,
+    synced_at    TEXT NOT NULL,
+    next_sync_at TEXT NOT NULL,
+    failures     INTEGER NOT NULL DEFAULT 0,
+    last_error   TEXT
+);
 
 -- Locally forgotten/pruned sessions. The source stamp lets a later sync
 -- re-ingest the session only after its native source changes.

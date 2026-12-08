@@ -106,6 +106,26 @@ impl Filter {
             || matches!(self.in_field, Field::Input | Field::Output | Field::Command)
     }
 
+    /// Records a pure newest window needs before any body-dependent filter.
+    /// `None` means the caller must load the corpus (patterns, ranking, part
+    /// filters, or a non-recency sort).
+    pub fn newest_window(&self) -> Option<usize> {
+        if self.needs_parts()
+            || self.exclude_current
+            || self.mode == FilterMode::Parts
+            || self.sort != Sort::Newest
+            || self.status.is_some()
+            || self.exit_code.is_some()
+            || self.min_duration_ms.is_some()
+            || self.max_duration_ms.is_some()
+            || self.since.is_some()
+            || self.until.is_some()
+        {
+            return None;
+        }
+        self.latest.or(self.limit).map(|limit| limit.max(1))
+    }
+
     /// Browse session list: newest-first, bounded by `latest` records.
     pub fn browse_session_page(latest: usize) -> Self {
         Self {
@@ -776,6 +796,34 @@ mod tests {
             .iter()
             .map(|record| record.work_ref.whole())
             .collect()
+    }
+
+    #[test]
+    fn newest_window_only_covers_pure_recency_queries() {
+        let mut windowed = Filter {
+            sort: Sort::Newest,
+            latest: Some(5),
+            ..Filter::default()
+        };
+        assert_eq!(windowed.newest_window(), Some(5));
+        windowed.limit = Some(3);
+        assert_eq!(
+            windowed.newest_window(),
+            Some(5),
+            "latest wins before limit"
+        );
+        windowed.limit = None;
+        windowed.pattern = Some("error".into());
+        assert_eq!(windowed.newest_window(), None);
+        windowed.pattern = None;
+        windowed.rank = Some("error".into());
+        assert_eq!(windowed.newest_window(), None);
+        windowed.rank = None;
+        windowed.sort = Sort::Oldest;
+        assert_eq!(windowed.newest_window(), None);
+        windowed.sort = Sort::Newest;
+        windowed.until = Some("2026-01-01".into());
+        assert_eq!(windowed.newest_window(), None);
     }
 
     #[test]

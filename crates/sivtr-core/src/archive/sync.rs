@@ -11,10 +11,9 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, TryLockError};
-use std::time::SystemTime;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use rusqlite::Connection;
 use serde::Serialize;
@@ -108,7 +107,8 @@ pub fn sync_all_with_conn(conn: &Connection, full: bool) -> Result<SyncReport> {
     let Some(_file_lock) = acquire_sync_file_lock(true)? else {
         anyhow::bail!("archive sync lock was not acquired");
     };
-    sync_sources_gated(conn, full)
+    let max_age_secs = sync_max_age_secs()?;
+    sync_sources_gated(conn, full, max_age_secs)
 }
 
 /// Cross-process single-flight for archive writes. [`SYNC_GATE`] only covers
@@ -152,13 +152,13 @@ fn is_lock_contended(error: &std::io::Error) -> bool {
     error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
 }
 
-fn sync_sources_gated(conn: &Connection, full: bool) -> Result<SyncReport> {
+fn sync_sources_gated(conn: &Connection, full: bool, max_age_secs: u64) -> Result<SyncReport> {
     let providers: Vec<_> = AgentProvider::all()
         .iter()
         .filter(|spec| spec.provider.has_native_source())
         .map(|spec| spec.provider.clone())
         .collect();
-    sync_sources(conn, full, &providers, true)
+    sync_sources(conn, full, &providers, true, max_age_secs)
 }
 
 /// Provider session totals after the same archive freshness pass used by all
@@ -194,7 +194,11 @@ pub fn provider_status_with_conn(conn: &Connection) -> Result<Vec<ProviderArchiv
                 .filter(|entry| entry.namespace == provider)
                 .map(|entry| format!("{}: {}", entry.path.display(), entry.error))
                 .collect();
-            let error = (!errors.is_empty()).then(|| errors.join("; "));
+            let error = if errors.is_empty() {
+                store::source_sync_last_error(conn, provider)?
+            } else {
+                Some(errors.join("; "))
+            };
             let sessions = usize::try_from(counts.get(provider).copied().unwrap_or_default())
                 .context("archived provider session count is negative")?;
             Ok(ProviderArchiveStatus {
@@ -211,6 +215,7 @@ fn sync_sources(
     full: bool,
     providers: &[AgentProvider],
     include_terminals: bool,
+    max_age_secs: u64,
 ) -> Result<SyncReport> {
     let started = std::time::Instant::now();
 
@@ -222,27 +227,23 @@ fn sync_sources(
         sources.push(sync_terminals(conn, full));
     }
 
-    let report = SyncReport {
+    // Freshness is per source: a failing file only backs off its own source,
+    // never the whole archive. Reads stay responsive and healthy sources keep
+    // advancing.
+    for source in &sources {
+        let error = source.error.clone().or_else(|| {
+            source
+                .failures
+                .first()
+                .map(|(path, reason)| format!("{}: {reason}", path.display()))
+        });
+        store::record_source_sync(conn, &source.source, max_age_secs, error.as_deref())?;
+    }
+
+    Ok(SyncReport {
         sources,
         duration_ms: started.elapsed().as_millis() as u64,
-    };
-    // The freshness stamp advances only on a clean pass: a source that
-    // failed listing or parsing leaves it stale, so the next query re-syncs
-    // and re-reports the failure instead of reading a stale archive for a
-    // full `max_age_secs` window.
-    let clean = report
-        .sources
-        .iter()
-        .all(|source| source.error.is_none() && source.failures.is_empty());
-    if clean {
-        store::meta_set(
-            conn,
-            "last_sync_at",
-            &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-        )
-        .context("Failed to stamp archive sync completion")?;
-    }
-    Ok(report)
+    })
 }
 
 /// ACP is append-only: decode only the bytes after the persisted cursor and
@@ -786,6 +787,64 @@ fn sync_engine_session(
     Ok(inserted)
 }
 
+/// Refresh one provider now, ignoring its freshness deadline. Used by exact
+/// reads whose source path is virtual (no file to parse directly) and by ACP,
+/// whose committed-turn cursor must stay on the sync path.
+pub(crate) fn refresh_provider(
+    conn: &Connection,
+    provider: &AgentProvider,
+    expected_path: Option<&Path>,
+) -> Result<()> {
+    let _gate = match SYNC_GATE.lock() {
+        Ok(gate) => gate,
+        Err(poison) => poison.into_inner(),
+    };
+    let Some(_file_lock) = acquire_sync_file_lock(true)? else {
+        anyhow::bail!("archive sync lock was not acquired");
+    };
+    let max_age_secs = sync_max_age_secs()?;
+    let report = sync_provider(conn, provider, false);
+    let session_failure = expected_path.and_then(|expected| {
+        report
+            .failures
+            .iter()
+            .find(|(path, _)| path_matches_source(path, expected))
+            .map(|(path, reason)| format!("{}: {reason}", path.display()))
+    });
+    // Persist every provider failure so status and backoff stay accurate,
+    // even when the requested session itself is healthy.
+    let persisted = report.error.clone().or_else(|| {
+        report
+            .failures
+            .first()
+            .map(|(path, reason)| format!("{}: {reason}", path.display()))
+    });
+    // Record the backoff first, then tell the exact-read caller why its
+    // session is missing instead of serving the stale archived copy.
+    store::record_source_sync(conn, &report.source, max_age_secs, persisted.as_deref())?;
+    if let Some(error) = report.error {
+        anyhow::bail!("{error}");
+    }
+    if let Some(error) = session_failure {
+        anyhow::bail!("{error}");
+    }
+    Ok(())
+}
+
+/// A virtual source path can share the physical database path as a prefix.
+fn path_matches_source(candidate: &Path, expected: &Path) -> bool {
+    if candidate == expected {
+        return true;
+    }
+    let candidate = candidate.to_string_lossy();
+    let expected = expected.to_string_lossy();
+    expected
+        .strip_prefix(candidate.as_ref())
+        .is_some_and(|rest| {
+            rest.starts_with('#') || rest.starts_with('/') || rest.starts_with('\\')
+        })
+}
+
 /// Refresh one session for an exact ref read without the global freshness TTL.
 /// A missing live session leaves the archive untouched; parse and storage
 /// errors propagate.
@@ -797,6 +856,59 @@ pub(crate) fn refresh_session(
 ) -> Result<()> {
     if store::is_offloaded(conn, provider.command_name(), session_id)? {
         return Ok(());
+    }
+    // Exact refs resolve through the archive: the stored source path opens one
+    // file instead of listing every session of the provider. An unchanged file
+    // needs no parse at all. Sibling-merging providers still need their scan
+    // because one logical session spans files.
+    if provider == &AgentProvider::Acp {
+        let expected = store::session_ids_matching_in_workspace(
+            conn,
+            provider.command_name(),
+            session_id,
+            Some(cwd),
+        )?
+        .first()
+        .and_then(|full_id| {
+            store::session_source_state(conn, provider.command_name(), full_id)
+                .ok()
+                .flatten()
+                .map(|(path, _)| PathBuf::from(path))
+        });
+        refresh_provider(conn, provider, expected.as_deref())?;
+        return Ok(());
+    }
+    if !crate::agents::profile::merges_siblings(provider) {
+        let matches = store::session_ids_matching_in_workspace(
+            conn,
+            provider.command_name(),
+            session_id,
+            Some(cwd),
+        )?;
+        if let [full_id] = matches.as_slice() {
+            if let Some((path, stamp)) =
+                store::session_source_state(conn, provider.command_name(), full_id)?
+            {
+                let path = PathBuf::from(path);
+                // Virtual paths (for example Zed's threads.db#id) have no file
+                // to stat or parse; run the provider sync that owns them.
+                if !path.exists() {
+                    refresh_provider(conn, provider, Some(&path))?;
+                    return Ok(());
+                }
+                // Directory-backed sessions can change below the directory
+                // stamp, so only single files may skip the parse.
+                if path.is_file() && crate::cache::file_stamp(&path) == Some(stamp) {
+                    return Ok(());
+                }
+                if let Some(session) =
+                    crate::agents::engine::load_session_file(provider, full_id.clone(), &path)?
+                {
+                    sync_engine_session(conn, provider, &session)?;
+                    return Ok(());
+                }
+            }
+        }
     }
     let Some(session) = crate::agents::engine::scan_session(provider, session_id, Some(cwd))?
     else {
@@ -910,24 +1022,24 @@ pub fn ensure_fresh_with_conn(conn: &Connection) -> Result<Vec<SkippedSession>> 
         return Ok(Vec::new());
     };
 
-    // Re-check the TTL under both gates: a concurrent process may have just
-    // completed a pass, making ours redundant.
+    // Re-check each source's TTL under both gates: a concurrent process may
+    // have just scanned a source, making our pass redundant for it.
     let max_age_secs = sync_max_age_secs()?;
-    if max_age_secs > 0 {
-        if let Some(last) = store::meta_get(conn, "last_sync_at")? {
-            if let Ok(last) = DateTime::parse_from_rfc3339(&last) {
-                let age = SystemTime::now()
-                    .duration_since(last.into())
-                    .map(|duration| duration.as_secs())
-                    .unwrap_or(u64::MAX);
-                if age < max_age_secs {
-                    return Ok(Vec::new());
-                }
-            }
+    let mut providers = Vec::new();
+    for spec in AgentProvider::all() {
+        if !spec.provider.has_native_source() {
+            continue;
+        }
+        if max_age_secs == 0 || source_due(conn, spec.provider.command_name(), max_age_secs)? {
+            providers.push(spec.provider.clone());
         }
     }
+    let terminals_due = max_age_secs == 0 || source_due(conn, TERMINAL_NAMESPACE, max_age_secs)?;
+    if providers.is_empty() && !terminals_due {
+        return Ok(Vec::new());
+    }
 
-    let report = sync_sources_gated(conn, false)?;
+    let report = sync_sources(conn, false, &providers, terminals_due, max_age_secs)?;
     let mut skipped = Vec::new();
     for source in &report.sources {
         if let Some(error) = &source.error {
@@ -946,6 +1058,29 @@ pub fn ensure_fresh_with_conn(conn: &Connection) -> Result<Vec<SkippedSession>> 
         }
     }
     Ok(skipped)
+}
+
+/// Whether one source may be scanned now. Successful sources compare their
+/// last success against the *current* interval, so a lowered `max_age_secs`
+/// takes effect immediately; failures keep their exponential backoff deadline.
+fn source_due(conn: &Connection, source: &str, max_age_secs: u64) -> Result<bool> {
+    let Some(state) = store::source_sync_state(conn, source)? else {
+        return Ok(true);
+    };
+    let now = Utc::now();
+    if state.failures == 0 {
+        return match DateTime::parse_from_rfc3339(&state.synced_at) {
+            Ok(synced) => {
+                let age = now.signed_duration_since(synced.with_timezone(&Utc));
+                Ok(age.num_seconds() >= i64::try_from(max_age_secs).unwrap_or(i64::MAX))
+            }
+            Err(_) => Ok(true),
+        };
+    }
+    match DateTime::parse_from_rfc3339(&state.next_sync_at) {
+        Ok(next) => Ok(now >= next.with_timezone(&Utc)),
+        Err(_) => Ok(true),
+    }
 }
 
 /// Read `[sync] max_age_secs`; malformed configuration is an error rather
@@ -1006,12 +1141,17 @@ mod tests {
             .expect("sync never hard-fails on a broken source");
 
         let conn = schema::open().expect("reopen the test archive");
-        let last = store::meta_get(&conn, "last_sync_at").expect("read last_sync_at");
         let codex_failed = report.sources.iter().any(|source| {
             source.source == "codex" && (source.error.is_some() || !source.failures.is_empty())
         });
         assert!(codex_failed, "the broken codex file fails its sync");
-        assert!(last.is_none(), "a failed source holds last_sync_at");
+        let next = store::source_sync_next(&conn, "codex")
+            .expect("read codex sync state")
+            .expect("a failed source still records its attempt");
+        assert!(
+            next.parse::<chrono::DateTime<chrono::Utc>>().is_ok(),
+            "backoff timestamp is RFC3339"
+        );
 
         match previous_codex_home {
             Some(value) => std::env::set_var("CODEX_HOME", value),
@@ -1030,10 +1170,14 @@ mod tests {
         let previous = std::env::var_os("SIVTR_HOME");
         std::env::set_var("SIVTR_HOME", dir.path());
         let conn = schema::open().expect("open the test archive");
-        let report = sync_sources(&conn, false, &[], false).expect("sync an empty source set");
-        assert!(report.sources.is_empty());
-        let last = store::meta_get(&conn, "last_sync_at").expect("read last_sync_at");
-        assert!(last.is_some(), "sync stamps last_sync_at");
+        let report = sync_sources(&conn, false, &[], true, 15).expect("sync an empty source set");
+        assert_eq!(report.sources.len(), 1);
+        assert!(
+            store::source_sync_next(&conn, TERMINAL_NAMESPACE)
+                .expect("read terminal sync state")
+                .is_some(),
+            "sync records per-source freshness"
+        );
         match previous {
             Some(value) => std::env::set_var("SIVTR_HOME", value),
             None => std::env::remove_var("SIVTR_HOME"),
@@ -1132,12 +1276,12 @@ mod tests {
         std::env::set_var("SIVTR_HOME", dir.path().join("sivtr"));
 
         let conn = schema::open().expect("open test archive");
-        let first = sync_sources(&conn, false, &[AgentProvider::Codex], false)
+        let first = sync_sources(&conn, false, &[AgentProvider::Codex], false, 15)
             .expect("first sync succeeds");
         assert_eq!(first.sources[0].counts.added, 2);
         assert_eq!(first.sources[0].counts.removed, 0);
 
-        let second = sync_sources(&conn, false, &[AgentProvider::Codex], false)
+        let second = sync_sources(&conn, false, &[AgentProvider::Codex], false, 15)
             .expect("second sync succeeds");
         assert_eq!(second.sources[0].counts.added, 0);
         assert_eq!(second.sources[0].counts.updated, 0);
@@ -1172,12 +1316,12 @@ mod tests {
         std::env::set_var("SIVTR_HOME", dir.path().join("sivtr"));
 
         let conn = schema::open().expect("open test archive");
-        let first = sync_sources(&conn, false, &[AgentProvider::Codex], false)
+        let first = sync_sources(&conn, false, &[AgentProvider::Codex], false, 15)
             .expect("first sync succeeds");
         assert_eq!(first.sources[0].counts.added, 2);
 
         std::fs::remove_file(&drop_path).expect("remove deleted session fixture");
-        let second = sync_sources(&conn, false, &[AgentProvider::Codex], false)
+        let second = sync_sources(&conn, false, &[AgentProvider::Codex], false, 15)
             .expect("second sync succeeds");
         assert_eq!(second.sources[0].counts.unchanged, 1);
         assert_eq!(second.sources[0].counts.removed, 1);
@@ -1223,7 +1367,7 @@ mod tests {
 
         let conn = schema::open().expect("open test archive");
         let first =
-            sync_sources(&conn, false, &[AgentProvider::Acp], false).expect("first acp sync");
+            sync_sources(&conn, false, &[AgentProvider::Acp], false, 15).expect("first acp sync");
         assert_eq!(first.sources[0].counts.added, 1);
         let (row, session_id, first_count): (i64, String, i64) = conn
             .query_row(
@@ -1255,7 +1399,7 @@ mod tests {
             )
             .expect("append updates");
 
-        sync_sources(&conn, false, &[AgentProvider::Acp], false).expect("second acp sync");
+        sync_sources(&conn, false, &[AgentProvider::Acp], false, 15).expect("second acp sync");
         let (second_count, second_cursor): (i64, i64) = conn
             .query_row(
                 "SELECT record_count, (SELECT cursor FROM session_cursors WHERE provider='acp' AND session_id=sessions.session_id)
@@ -1332,7 +1476,7 @@ mod tests {
         let updates = acp_fixture(home.path());
         let conn = schema::open().expect("open test archive");
 
-        sync_sources(&conn, false, &[AgentProvider::Acp], false).expect("user-only sync");
+        sync_sources(&conn, false, &[AgentProvider::Acp], false, 15).expect("user-only sync");
         let sessions: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sessions WHERE provider='acp'",
@@ -1352,7 +1496,7 @@ mod tests {
             .unwrap()
             .write_all(format!("{}\n", acp_update("agent_message_chunk", "reply")).as_bytes())
             .unwrap();
-        sync_sources(&conn, false, &[AgentProvider::Acp], false).expect("completed-turn sync");
+        sync_sources(&conn, false, &[AgentProvider::Acp], false, 15).expect("completed-turn sync");
 
         let records: Vec<crate::record::WorkRecord> = conn
             .query_row("SELECT id FROM sessions WHERE provider='acp'", [], |row| {
@@ -1403,7 +1547,7 @@ mod tests {
             )
             .unwrap();
         let conn = schema::open().expect("open test archive");
-        sync_sources(&conn, false, &[AgentProvider::Acp], false).expect("first complete sync");
+        sync_sources(&conn, false, &[AgentProvider::Acp], false, 15).expect("first complete sync");
         let first_cursor = store::get_session_cursor(&conn, "acp", "sess-mid")
             .unwrap()
             .expect("cursor");
@@ -1420,7 +1564,7 @@ mod tests {
             .unwrap()
             .write_all(format!("{}\n", acp_update("turn_completed", "")).as_bytes())
             .unwrap();
-        sync_sources(&conn, false, &[AgentProvider::Acp], false).expect("marker-only sync");
+        sync_sources(&conn, false, &[AgentProvider::Acp], false, 15).expect("marker-only sync");
         let marker_cursor = store::get_session_cursor(&conn, "acp", "sess-mid")
             .unwrap()
             .expect("cursor");
@@ -1448,7 +1592,7 @@ mod tests {
                 .as_bytes(),
             )
             .unwrap();
-        sync_sources(&conn, false, &[AgentProvider::Acp], false).expect("next turn sync");
+        sync_sources(&conn, false, &[AgentProvider::Acp], false, 15).expect("next turn sync");
         let count: i64 = conn
             .query_row(
                 "SELECT record_count FROM sessions WHERE provider='acp'",
@@ -1487,7 +1631,7 @@ mod tests {
             .write_all(format!("{}\n", acp_update("agent_message_chunk", "reply")).as_bytes())
             .expect("append assistant update");
         let conn = schema::open().expect("open test archive");
-        sync_sources(&conn, false, &[AgentProvider::Acp], false).expect("first acp sync");
+        sync_sources(&conn, false, &[AgentProvider::Acp], false, 15).expect("first acp sync");
         let before: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sessions WHERE provider='acp'",
@@ -1498,7 +1642,7 @@ mod tests {
         assert_eq!(before, 1);
 
         std::fs::remove_dir_all(home.path().join("acp")).expect("remove acp store root");
-        let report = sync_sources(&conn, false, &[AgentProvider::Acp], false)
+        let report = sync_sources(&conn, false, &[AgentProvider::Acp], false, 15)
             .expect("sync with a missing store");
         assert_eq!(report.sources[0].counts.removed, 0);
         let after: i64 = conn
@@ -1530,10 +1674,10 @@ mod tests {
             .write_all(format!("{}\n", acp_update("agent_message_chunk", "reply")).as_bytes())
             .expect("append assistant update");
         let conn = schema::open().expect("open test archive");
-        sync_sources(&conn, false, &[AgentProvider::Acp], false).expect("initial acp sync");
+        sync_sources(&conn, false, &[AgentProvider::Acp], false, 15).expect("initial acp sync");
 
         std::fs::write(&updates, "").expect("empty the transcript");
-        let report = sync_sources(&conn, true, &[AgentProvider::Acp], false)
+        let report = sync_sources(&conn, true, &[AgentProvider::Acp], false, 15)
             .expect("full rebuild with an empty transcript");
         assert_eq!(report.sources[0].counts.unchanged, 1);
         let count: i64 = conn
@@ -1573,12 +1717,12 @@ mod tests {
             .write_all(format!("{}\n", acp_update("agent_message_chunk", "reply")).as_bytes())
             .expect("append assistant update");
         let conn = schema::open().expect("open test archive");
-        sync_sources(&conn, false, &[AgentProvider::Acp], false).expect("initial acp sync");
+        sync_sources(&conn, false, &[AgentProvider::Acp], false, 15).expect("initial acp sync");
 
         let session = updates.parent().expect("session directory").to_path_buf();
         std::fs::remove_dir_all(&session).expect("remove the last session");
         assert!(home.path().join("acp").is_dir(), "store root still exists");
-        let report = sync_sources(&conn, false, &[AgentProvider::Acp], false)
+        let report = sync_sources(&conn, false, &[AgentProvider::Acp], false, 15)
             .expect("sync with an empty store root");
         assert_eq!(report.sources[0].counts.removed, 1);
         let remaining: i64 = conn

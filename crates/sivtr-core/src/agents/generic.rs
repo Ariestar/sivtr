@@ -322,7 +322,28 @@ impl GenericProvider {
         let mut paths = Vec::new();
         let mut seen = HashSet::new();
         for root in self.roots()? {
-            collect_candidates(profile, &root, &mut paths, &mut seen)?;
+            if profile.discovery == Discovery::Runs {
+                // An explicit root (AIDER_DIR) is an archive tree and may hold
+                // histories in nested projects; the default root is the
+                // working tree and only its own history file is relevant.
+                let explicit_root = profile.env.is_some_and(|name| {
+                    std::env::var(name)
+                        .map(|value| !value.trim().is_empty())
+                        .unwrap_or(false)
+                });
+                if explicit_root {
+                    collect_candidates(profile, &root, &mut paths, &mut seen, true)?;
+                    continue;
+                }
+                if let Some(Leaf::Named(name)) = profile.leaf {
+                    let candidate = root.join(name);
+                    if candidate.is_file() && seen.insert(candidate.clone()) {
+                        paths.push(candidate);
+                    }
+                }
+                continue;
+            }
+            collect_candidates(profile, &root, &mut paths, &mut seen, true)?;
         }
         paths.sort();
         Ok(paths)
@@ -398,6 +419,7 @@ fn collect_candidates(
     path: &Path,
     output: &mut Vec<PathBuf>,
     seen: &mut HashSet<PathBuf>,
+    is_root: bool,
 ) -> Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -410,21 +432,40 @@ fn collect_candidates(
         return Ok(());
     }
     if metadata.is_dir() {
-        // Installed packages are never transcripts, and editor storage roots
-        // hold whole dependency trees of unrelated extensions.
-        if path.file_name().is_some_and(|name| name == "node_modules") {
-            return Ok(());
-        }
+        // A recognized session directory wins over incidental-name pruning: a
+        // valid session may legitimately be named `build`.
         if directory_layout_matches(&profile.provider, path) {
             if seen.insert(path.to_path_buf()) {
                 output.push(path.to_path_buf());
             }
             return Ok(());
         }
+        // Installed packages, build trees, and VCS internals are never
+        // transcripts; skipping them keeps recursive discovery bounded.
+        if !is_root
+            && path.file_name().is_some_and(|name| {
+                matches!(
+                    name.to_str().unwrap_or_default(),
+                    "node_modules"
+                        | "target"
+                        | ".git"
+                        | ".svn"
+                        | ".hg"
+                        | "dist"
+                        | "build"
+                        | "vendor"
+                        | ".venv"
+                        | "venv"
+                        | "__pycache__"
+                )
+            })
+        {
+            return Ok(());
+        }
         for entry in
             fs::read_dir(path).with_context(|| format!("failed to read {}", path.display()))?
         {
-            collect_candidates(profile, &entry?.path(), output, seen)?;
+            collect_candidates(profile, &entry?.path(), output, seen, false)?;
         }
         return Ok(());
     }
