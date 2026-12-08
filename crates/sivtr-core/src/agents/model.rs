@@ -1,60 +1,128 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AgentProvider {
-    Acp,
-    Amp,
-    Aider,
-    Antigravity,
-    AntigravityCli,
-    ChatGpt,
-    Claude,
-    ClaudeAi,
-    Codex,
-    CommandCode,
-    Copilot,
-    Cursor,
-    Dsh,
-    DeepSeekTui,
-    Forge,
-    Gemini,
-    GeminiApps,
-    Goose,
-    Gptme,
-    Grok,
-    Hermes,
-    Iflow,
-    Kilo,
-    Kimi,
-    KimiWork,
-    Kiro,
-    OpenClaw,
-    OpenCode,
-    OpenHands,
-    Pi,
-    Poolside,
-    PositAssistant,
-    Qoder,
-    QoderCn,
-    Qwen,
-    QwenPaw,
-    Reasonix,
-    RooCode,
-    Shelley,
-    Trae,
-    TraeX,
-    T3Code,
-    Vibe,
-    VSCodeCopilot,
-    Windsurf,
-    Zcode,
-    Zed,
-    Zencoder,
+/// Provider identity carried by work refs and the archive.
+///
+/// Known providers keep their registry metadata; any other token is accepted
+/// so third-party session formats can round-trip through `provider/session`
+/// refs without a new enum variant.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AgentProvider(Cow<'static, str>);
+
+#[allow(non_upper_case_globals)]
+impl AgentProvider {
+    pub const Acp: Self = Self(Cow::Borrowed("acp"));
+    pub const Amp: Self = Self(Cow::Borrowed("amp"));
+    pub const Aider: Self = Self(Cow::Borrowed("aider"));
+    pub const Antigravity: Self = Self(Cow::Borrowed("antigravity"));
+    pub const AntigravityCli: Self = Self(Cow::Borrowed("antigravity-cli"));
+    pub const ChatGpt: Self = Self(Cow::Borrowed("chatgpt"));
+    pub const Claude: Self = Self(Cow::Borrowed("claude"));
+    pub const ClaudeAi: Self = Self(Cow::Borrowed("claude-ai"));
+    pub const Codex: Self = Self(Cow::Borrowed("codex"));
+    pub const CommandCode: Self = Self(Cow::Borrowed("cmdc"));
+    pub const Copilot: Self = Self(Cow::Borrowed("copilot"));
+    pub const Cursor: Self = Self(Cow::Borrowed("cursor"));
+    pub const Dsh: Self = Self(Cow::Borrowed("dsh"));
+    pub const DeepSeekTui: Self = Self(Cow::Borrowed("deepseek-tui"));
+    pub const Forge: Self = Self(Cow::Borrowed("forge"));
+    pub const Gemini: Self = Self(Cow::Borrowed("gemini"));
+    pub const GeminiApps: Self = Self(Cow::Borrowed("gemini-apps"));
+    pub const Goose: Self = Self(Cow::Borrowed("goose"));
+    pub const Gptme: Self = Self(Cow::Borrowed("gptme"));
+    pub const Grok: Self = Self(Cow::Borrowed("grok"));
+    pub const Hermes: Self = Self(Cow::Borrowed("hermes"));
+    pub const Iflow: Self = Self(Cow::Borrowed("iflow"));
+    pub const Kilo: Self = Self(Cow::Borrowed("kilo"));
+    pub const Kimi: Self = Self(Cow::Borrowed("kimi"));
+    pub const KimiWork: Self = Self(Cow::Borrowed("kimi-work"));
+    pub const Kiro: Self = Self(Cow::Borrowed("kiro"));
+    pub const OpenClaw: Self = Self(Cow::Borrowed("openclaw"));
+    pub const OpenCode: Self = Self(Cow::Borrowed("opencode"));
+    pub const OpenHands: Self = Self(Cow::Borrowed("openhands"));
+    pub const Pi: Self = Self(Cow::Borrowed("pi"));
+    pub const Poolside: Self = Self(Cow::Borrowed("poolside"));
+    pub const PositAssistant: Self = Self(Cow::Borrowed("posit-assistant"));
+    pub const Qoder: Self = Self(Cow::Borrowed("qoder"));
+    pub const QoderCn: Self = Self(Cow::Borrowed("qoder-cn"));
+    pub const Qwen: Self = Self(Cow::Borrowed("qwen"));
+    pub const QwenPaw: Self = Self(Cow::Borrowed("qwenpaw"));
+    pub const Reasonix: Self = Self(Cow::Borrowed("reasonix"));
+    pub const RooCode: Self = Self(Cow::Borrowed("roocode"));
+    pub const Shelley: Self = Self(Cow::Borrowed("shelley"));
+    pub const Trae: Self = Self(Cow::Borrowed("trae"));
+    pub const TraeX: Self = Self(Cow::Borrowed("traex"));
+    pub const T3Code: Self = Self(Cow::Borrowed("t3code"));
+    pub const Vibe: Self = Self(Cow::Borrowed("vibe"));
+    pub const VSCodeCopilot: Self = Self(Cow::Borrowed("vscode-copilot"));
+    pub const Windsurf: Self = Self(Cow::Borrowed("windsurf"));
+    pub const Zcode: Self = Self(Cow::Borrowed("zcode"));
+    pub const Zed: Self = Self(Cow::Borrowed("zed"));
+    pub const Zencoder: Self = Self(Cow::Borrowed("zencoder"));
+}
+
+impl AgentProvider {
+    /// Parse a provider token from a ref or CLI value.
+    ///
+    /// Known command names canonicalize to their registry identity; any other
+    /// token is accepted lowercased when it contains no path or scope
+    /// separators and no whitespace.
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.is_empty()
+            || !value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return None;
+        }
+        let lower = value.to_ascii_lowercase();
+        // Selector keywords keep their grammar meaning in refs.
+        if matches!(lower.as_str(), "terminal" | "agent" | "all") {
+            return None;
+        }
+        if let Some(spec) = AgentProvider::all()
+            .iter()
+            .find(|spec| spec.command_name == lower)
+        {
+            return Some(spec.provider.clone());
+        }
+        Some(Self(Cow::Owned(lower)))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_ref()
+    }
+}
+
+impl std::fmt::Debug for AgentProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::fmt::Display for AgentProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for AgentProvider {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentProvider {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        AgentProvider::parse(&value)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid provider id `{value}`")))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -321,7 +321,7 @@ fn short_time(record: &WorkRecord) -> String {
         .unwrap_or_else(|| "--:--:--".to_string())
 }
 
-fn source_label(record: &WorkRecord) -> &'static str {
+fn source_label(record: &WorkRecord) -> &str {
     record.work_ref.path.namespace()
 }
 

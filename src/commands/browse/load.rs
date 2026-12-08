@@ -651,7 +651,7 @@ pub fn workspace_source_catalog(
     let mut sources = Vec::new();
     sources.push(WorkspaceSource::terminal());
     for provider in providers {
-        sources.push(WorkspaceSource::agent(*provider));
+        sources.push(WorkspaceSource::agent(provider.clone()));
     }
     // Mount aliases come from the same origin registry every query path uses;
     // it lists mounts only while the daemon is already running.
@@ -663,7 +663,10 @@ pub fn workspace_source_catalog(
         let origin = &entry.origin;
         sources.push(WorkspaceSource::remote(&origin.name, None));
         for provider in providers {
-            sources.push(WorkspaceSource::remote(&origin.name, Some(*provider)));
+            sources.push(WorkspaceSource::remote(
+                &origin.name,
+                Some(provider.clone()),
+            ));
         }
     }
     Ok(sources)

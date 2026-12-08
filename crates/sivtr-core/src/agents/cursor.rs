@@ -275,12 +275,12 @@ mod tests {
 
         assert!(list(Some(&dir.path().join("shared"))).unwrap().0.is_empty());
         let missing = crate::agents::profile::find_current_session(
-            AgentProvider::Cursor,
+            &AgentProvider::Cursor,
             &dir.path().join("shared"),
         )
         .unwrap();
         let matching = crate::agents::profile::find_current_session(
-            AgentProvider::Cursor,
+            &AgentProvider::Cursor,
             &dir.path().join("other"),
         )
         .unwrap();

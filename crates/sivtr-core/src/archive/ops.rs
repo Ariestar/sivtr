@@ -704,7 +704,7 @@ pub fn import_sessions(provider: &str, path: &str) -> Result<ImportReport> {
     };
     let path = Path::new(path);
     let text = read_export(path)?;
-    let sessions = parse_export(provider, &text)?;
+    let sessions = parse_export(&provider, &text)?;
     let stamp = cache::file_stamp(path)
         .ok_or_else(|| anyhow::anyhow!("cannot stat import file {}", path.display()))?;
     let conn = crate::archive::open()?;
@@ -714,7 +714,7 @@ pub fn import_sessions(provider: &str, path: &str) -> Result<ImportReport> {
             .id
             .as_deref()
             .context("imported session has no stable id")?;
-        let records = WorkRecord::chat_turns(provider, &session);
+        let records = WorkRecord::chat_turns(provider.clone(), &session);
         if records.is_empty() {
             continue;
         }
@@ -775,7 +775,7 @@ fn read_export(path: &Path) -> Result<String> {
     Ok(text)
 }
 
-fn parse_export(provider: AgentProvider, text: &str) -> Result<Vec<AgentSession>> {
+fn parse_export(provider: &AgentProvider, text: &str) -> Result<Vec<AgentSession>> {
     let root: serde_json::Value =
         serde_json::from_str(text).context("conversation export is not JSON")?;
     let conversations = root
@@ -785,10 +785,12 @@ fn parse_export(provider: AgentProvider, text: &str) -> Result<Vec<AgentSession>
                 .and_then(serde_json::Value::as_array)
         })
         .context("conversation export must contain a conversations array")?;
-    match provider {
-        AgentProvider::ClaudeAi => parse_claude(conversations),
-        AgentProvider::ChatGpt => parse_chatgpt(conversations),
-        _ => bail!("unsupported import provider {}", provider.command_name()),
+    if provider == &AgentProvider::ClaudeAi {
+        parse_claude(conversations)
+    } else if provider == &AgentProvider::ChatGpt {
+        parse_chatgpt(conversations)
+    } else {
+        bail!("unsupported import provider {}", provider.command_name())
     }
 }
 
@@ -1286,7 +1288,7 @@ mod tests {
     #[test]
     fn parses_chatgpt_mapping_in_timestamp_order() {
         let sessions = parse_export(
-            AgentProvider::ChatGpt,
+            &AgentProvider::ChatGpt,
             r#"[{"conversation_id":"c1","title":"task","mapping":{
                 "b":{"message":{"author":{"role":"assistant"},"content":{"parts":["answer"]},"create_time":2}},
                 "a":{"message":{"author":{"role":"user"},"content":{"parts":["question"]},"create_time":1}}
@@ -1301,7 +1303,7 @@ mod tests {
     #[test]
     fn parses_claude_chat_messages() {
         let sessions = parse_export(
-            AgentProvider::ClaudeAi,
+            &AgentProvider::ClaudeAi,
             r#"[{"uuid":"c1","name":"task","chat_messages":[
                 {"sender":"human","text":"question"},
                 {"sender":"assistant","text":"answer"}

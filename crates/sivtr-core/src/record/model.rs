@@ -500,7 +500,7 @@ impl WorkRecord {
             .enumerate()
             .filter_map(|(offset, (start, end))| {
                 Self::chat_turn(
-                    provider,
+                    &provider,
                     session,
                     start_index + offset,
                     &session.blocks[start..end],
@@ -510,7 +510,7 @@ impl WorkRecord {
     }
 
     fn chat_turn(
-        provider: AgentProvider,
+        provider: &AgentProvider,
         session: &AgentSession,
         index: usize,
         blocks: &[AgentBlock],
@@ -535,7 +535,7 @@ impl WorkRecord {
 
         let session_ref_id = agent_session_ref_id(session.id.as_deref(), &session.path);
         let canonical_id = agent_session_canonical_id(session.id.as_deref(), &session.path);
-        let work_ref = WorkRef::agent(provider, session_ref_id.clone(), index + 1);
+        let work_ref = WorkRef::agent(provider.clone(), session_ref_id.clone(), index + 1);
         let title = title_from_parts(&parts);
         let started_at =
             first_timestamp(blocks).and_then(|timestamp| normalize_timestamp(&timestamp));
@@ -1823,13 +1823,18 @@ mod tests {
             chat_turn_ranges(&crate::agents::test_session(session.clone()).blocks),
             [(0, 3), (3, 5)]
         );
-        for provider in AgentProvider::all().iter().map(|spec| spec.provider) {
-            let records =
-                WorkRecord::chat_turns(provider, &crate::agents::test_session(session.clone()));
+        for provider in AgentProvider::all()
+            .iter()
+            .map(|spec| spec.provider.clone())
+        {
+            let records = WorkRecord::chat_turns(
+                provider.clone(),
+                &crate::agents::test_session(session.clone()),
+            );
             assert_eq!(records.len(), 2, "{provider:?}");
             assert_eq!(records[0].work_ref.index(), 1, "{provider:?}");
             assert_eq!(records[1].work_ref.index(), 2, "{provider:?}");
-            assert_eq!(records[0].work_ref.provider(), Some(provider));
+            assert_eq!(records[0].work_ref.provider(), Some(provider.clone()));
             assert_eq!(
                 records[0].input_text().as_deref(),
                 Some("first request\n\nadditional detail"),
@@ -1855,11 +1860,11 @@ mod tests {
             let path = directory
                 .path()
                 .join(format!("{}.jsonl", provider.command_name()));
-            let mut events = match provider {
-                AgentProvider::Codex => {
+            let mut events = match provider.command_name() {
+                "codex" => {
                     vec![serde_json::json!({"type":"session_meta","payload":{"id":"turn-test"}})]
                 }
-                AgentProvider::Pi => {
+                "pi" => {
                     vec![serde_json::json!({"type":"session","version":3,"id":"turn-test"})]
                 }
                 _ => Vec::new(),
@@ -1871,10 +1876,10 @@ mod tests {
                 ("user", "question reply"),
                 ("user", "continue"),
             ] {
-                events.push(match provider {
-                    AgentProvider::Codex => serde_json::json!({"type":"response_item","payload":{"type":"message","role":role,"content":[{"type":"text","text":text}]}}),
-                    AgentProvider::Claude => serde_json::json!({"type":role,"sessionId":"turn-test","message":{"role":role,"content":[{"type":"text","text":text}]}}),
-                    AgentProvider::Pi => serde_json::json!({"type":"message","message":{"role":role,"content":[{"type":"text","text":text}]}}),
+                events.push(match provider.command_name() {
+                    "codex" => serde_json::json!({"type":"response_item","payload":{"type":"message","role":role,"content":[{"type":"text","text":text}]}}),
+                    "claude" => serde_json::json!({"type":role,"sessionId":"turn-test","message":{"role":role,"content":[{"type":"text","text":text}]}}),
+                    "pi" => serde_json::json!({"type":"message","message":{"role":role,"content":[{"type":"text","text":text}]}}),
                     _ => unreachable!(),
                 });
             }
@@ -1884,9 +1889,11 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             std::fs::write(&path, transcript).unwrap();
-            let session = crate::agents::profile::parse(provider, &path).unwrap();
-            let records =
-                WorkRecord::chat_turns(provider, &crate::agents::test_session(session.clone()));
+            let session = crate::agents::profile::parse(&provider, &path).unwrap();
+            let records = WorkRecord::chat_turns(
+                provider.clone(),
+                &crate::agents::test_session(session.clone()),
+            );
             assert_eq!(records.len(), 2, "{provider:?}");
             assert_eq!(
                 records[0].input_text().as_deref(),

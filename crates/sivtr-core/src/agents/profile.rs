@@ -11,28 +11,32 @@ use super::{
 };
 
 /// A provider whose current format this build can read.
-pub fn is_registered(provider: AgentProvider) -> bool {
+pub fn is_registered(provider: &AgentProvider) -> bool {
     catalog::reader(provider).is_some()
 }
 
-pub fn merges_siblings(provider: AgentProvider) -> bool {
+pub fn merges_siblings(provider: &AgentProvider) -> bool {
     registry::merges_siblings(provider)
 }
 
 /// Resolve a session id. Codex, Goose, and OpenCode keep a direct lookup;
 /// everyone else matches the listing.
-pub fn find_session_by_id(provider: AgentProvider, id: &str) -> Result<Option<PathBuf>> {
-    match provider {
-        AgentProvider::Codex => codex::find_session_by_id(id),
-        AgentProvider::Goose => goose::find_session_by_id(id),
-        AgentProvider::OpenCode => opencode::find_session_by_id(id),
-        _ => find_listed_id(provider, id),
+pub fn find_session_by_id(provider: &AgentProvider, id: &str) -> Result<Option<PathBuf>> {
+    if provider == &AgentProvider::Codex {
+        return codex::find_session_by_id(id);
     }
+    if provider == &AgentProvider::Goose {
+        return goose::find_session_by_id(id);
+    }
+    if provider == &AgentProvider::OpenCode {
+        return opencode::find_session_by_id(id);
+    }
+    find_listed_id(provider, id)
 }
 
 /// The newest workspace session. Codex also honors its current thread id.
-pub fn find_current_session(provider: AgentProvider, cwd: &Path) -> Result<Option<PathBuf>> {
-    if provider == AgentProvider::Codex {
+pub fn find_current_session(provider: &AgentProvider, cwd: &Path) -> Result<Option<PathBuf>> {
+    if provider == &AgentProvider::Codex {
         return codex::find_current_session(cwd);
     }
     Ok(list(provider, Some(cwd))?
@@ -42,7 +46,7 @@ pub fn find_current_session(provider: AgentProvider, cwd: &Path) -> Result<Optio
         .map(|session| session.path))
 }
 
-fn find_listed_id(provider: AgentProvider, id: &str) -> Result<Option<PathBuf>> {
+fn find_listed_id(provider: &AgentProvider, id: &str) -> Result<Option<PathBuf>> {
     for session in list(provider, None)?.0 {
         let name_hit = session
             .path
@@ -57,12 +61,12 @@ fn find_listed_id(provider: AgentProvider, id: &str) -> Result<Option<PathBuf>> 
 }
 
 /// List one provider. An unregistered provider contributes nothing.
-pub fn list(provider: AgentProvider, cwd: Option<&Path>) -> Result<SessionListing> {
+pub fn list(provider: &AgentProvider, cwd: Option<&Path>) -> Result<SessionListing> {
     registry::list(provider, cwd)
 }
 
 /// Parse one provider transcript with its registered decoder.
-pub fn parse(provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub fn parse(provider: &AgentProvider, path: &Path) -> Result<AgentSession> {
     registry::parse(provider, path)
 }
 
@@ -72,8 +76,8 @@ mod tests {
 
     #[test]
     fn generic_layouts_are_registered() {
-        assert!(is_registered(AgentProvider::Zed));
-        assert!(is_registered(AgentProvider::Aider));
-        assert!(!is_registered(AgentProvider::Amp));
+        assert!(is_registered(&AgentProvider::Zed));
+        assert!(is_registered(&AgentProvider::Aider));
+        assert!(!is_registered(&AgentProvider::Amp));
     }
 }

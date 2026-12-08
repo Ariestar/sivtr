@@ -52,7 +52,7 @@ fn execute_pick(plan: &CopyPlan) -> Result<()> {
             // Full workspace browser (same product surface as bare `sivtr`).
             let providers = AgentProvider::all()
                 .iter()
-                .map(|spec| spec.provider)
+                .map(|spec| spec.provider.clone())
                 .collect::<Vec<_>>();
             browse::run(&providers, false, WorkspaceFocus::Sessions)
         }

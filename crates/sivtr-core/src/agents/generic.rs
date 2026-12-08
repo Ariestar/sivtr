@@ -33,7 +33,7 @@ pub enum Discovery {
     Runs,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct GenericProfile {
     pub provider: AgentProvider,
     /// Override root variable, read before `default_roots`.
@@ -108,15 +108,17 @@ const CONFIGURATION_FILE_NAMES: &[&str] = &[
 
 /// One provider's declared current format, or `None` when this build cannot
 /// declare it. `None` providers never sync.
-pub(crate) fn profile_for(provider: AgentProvider) -> Option<&'static GenericProfile> {
+pub(crate) fn profile_for(provider: &AgentProvider) -> Option<&'static GenericProfile> {
     GENERIC_SOURCES
         .iter()
-        .find(|profile| profile.provider == provider)
+        .find(|profile| &profile.provider == provider)
 }
 
 #[cfg(test)]
 pub(crate) fn declared_profiles() -> impl Iterator<Item = AgentProvider> {
-    GENERIC_SOURCES.iter().map(|profile| profile.provider)
+    GENERIC_SOURCES
+        .iter()
+        .map(|profile| profile.provider.clone())
 }
 
 const GENERIC_SOURCES: &[GenericProfile] = &[
@@ -263,17 +265,17 @@ const GENERIC_SOURCES: &[GenericProfile] = &[
     },
 ];
 
-fn directory_layout_matches(provider: AgentProvider, path: &Path) -> bool {
-    match provider {
-        AgentProvider::OpenHands => {
-            path.join("base_state.json").is_file() && path.join("events").is_dir()
-        }
-        AgentProvider::RooCode => path.join("history_item.json").is_file(),
-        _ => false,
+fn directory_layout_matches(provider: &AgentProvider, path: &Path) -> bool {
+    if provider == &AgentProvider::OpenHands {
+        path.join("base_state.json").is_file() && path.join("events").is_dir()
+    } else if provider == &AgentProvider::RooCode {
+        path.join("history_item.json").is_file()
+    } else {
+        false
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct GenericProvider {
     provider: AgentProvider,
 }
@@ -283,8 +285,8 @@ impl GenericProvider {
         Self { provider }
     }
 
-    fn profile(self) -> Result<&'static GenericProfile> {
-        profile_for(self.provider).with_context(|| {
+    fn profile(&self) -> Result<&'static GenericProfile> {
+        profile_for(&self.provider).with_context(|| {
             format!(
                 "{} has no declared transcript format in this build",
                 self.provider.name()
@@ -292,7 +294,7 @@ impl GenericProvider {
         })
     }
 
-    fn roots(self) -> Result<Vec<PathBuf>> {
+    fn roots(&self) -> Result<Vec<PathBuf>> {
         let profile = self.profile()?;
         if let Some(name) = profile.env {
             if let Some(value) = std::env::var_os(name) {
@@ -315,7 +317,7 @@ impl GenericProvider {
             .collect())
     }
 
-    fn candidates(self) -> Result<Vec<PathBuf>> {
+    fn candidates(&self) -> Result<Vec<PathBuf>> {
         let profile = self.profile()?;
         let mut paths = Vec::new();
         let mut seen = HashSet::new();
@@ -327,11 +329,14 @@ impl GenericProvider {
     }
 }
 
-pub(crate) fn list_provider(provider: AgentProvider, cwd: Option<&Path>) -> Result<SessionListing> {
+pub(crate) fn list_provider(
+    provider: &AgentProvider,
+    cwd: Option<&Path>,
+) -> Result<SessionListing> {
     let Some(profile) = profile_for(provider) else {
         return Ok((Vec::new(), Vec::new()));
     };
-    let source = GenericProvider::new(provider);
+    let source = GenericProvider::new(provider.clone());
     let mut sessions = Vec::new();
     let mut failures = Vec::new();
     for path in source.candidates()? {
@@ -410,7 +415,7 @@ fn collect_candidates(
         if path.file_name().is_some_and(|name| name == "node_modules") {
             return Ok(());
         }
-        if directory_layout_matches(profile.provider, path) {
+        if directory_layout_matches(&profile.provider, path) {
             if seen.insert(path.to_path_buf()) {
                 output.push(path.to_path_buf());
             }
@@ -1499,16 +1504,16 @@ mod tests {
 
     #[test]
     fn declared_formats_cover_the_kept_catalog() {
-        assert!(profile_for(AgentProvider::Zed).is_some());
-        let profile = profile_for(AgentProvider::TraeX).expect("TraeX profile");
+        assert!(profile_for(&AgentProvider::Zed).is_some());
+        let profile = profile_for(&AgentProvider::TraeX).expect("TraeX profile");
         assert!(std::ptr::fn_addr_eq(
             profile.decode,
             parse_codex_rollout as crate::agents::catalog::DecodeFn
         ));
         // Undeclared formats stay registered but never sync.
-        assert!(profile_for(AgentProvider::Amp).is_none());
+        assert!(profile_for(&AgentProvider::Amp).is_none());
         assert_eq!(
-            list_provider(AgentProvider::Amp, None).unwrap().0,
+            list_provider(&AgentProvider::Amp, None).unwrap().0,
             Vec::new()
         );
     }
@@ -1613,7 +1618,7 @@ mod tests {
                 .expect("list OpenHands conversations"),
             vec![conversation.clone()]
         );
-        let parsed = (profile_for(AgentProvider::OpenHands)
+        let parsed = (profile_for(&AgentProvider::OpenHands)
             .expect("OpenHands profile")
             .decode)(&conversation)
         .expect("parse OpenHands conversation");

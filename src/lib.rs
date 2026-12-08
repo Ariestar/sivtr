@@ -192,7 +192,7 @@ fn run() -> Result<()> {
 fn run_workspace(select_remotes: bool) -> Result<()> {
     let providers = AgentProvider::all()
         .iter()
-        .map(|spec| spec.provider)
+        .map(|spec| spec.provider.clone())
         .collect::<Vec<_>>();
     commands::finish_picker(
         commands::browse::run(&providers, select_remotes, WorkspaceFocus::Sessions)

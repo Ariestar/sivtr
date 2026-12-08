@@ -197,10 +197,10 @@ const MCP_HOSTS: &[McpHostSpec] = &[
 /// none. Hosts without an entry (e.g. dsh, whose MCP clients are configured as
 /// plugin rows in the harness profile's `cordis.patch.yml`) fail loudly
 /// instead of panicking on the user-facing paths.
-fn mcp_host(provider: AgentProvider) -> Result<&'static McpHostSpec> {
+fn mcp_host(provider: &AgentProvider) -> Result<&'static McpHostSpec> {
     MCP_HOSTS
         .iter()
-        .find(|host| host.provider == provider)
+        .find(|host| &host.provider == provider)
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "sivtr does not manage MCP server configuration for `{}`; \
@@ -278,7 +278,10 @@ fn pick_targets() -> Result<Vec<AgentProvider>> {
         &labels,
         &defaults,
     )?;
-    Ok(picked.into_iter().map(|i| MCP_HOSTS[i].provider).collect())
+    Ok(picked
+        .into_iter()
+        .map(|i| MCP_HOSTS[i].provider.clone())
+        .collect())
 }
 
 fn uninstall(args: &McpInstallArgs) -> Result<()> {
@@ -293,7 +296,7 @@ fn uninstall(args: &McpInstallArgs) -> Result<()> {
 }
 
 fn install_target(target: AgentProvider, location: McpLocation) -> Result<()> {
-    let host = mcp_host(target)?;
+    let host = mcp_host(&target)?;
     ensure_location_allowed(host, location, "install")?;
     let path = (host.config_path)(location);
     match host.kind {
@@ -309,7 +312,7 @@ fn install_target(target: AgentProvider, location: McpLocation) -> Result<()> {
 }
 
 fn uninstall_target(target: AgentProvider, location: McpLocation) -> Result<()> {
-    let host = mcp_host(target)?;
+    let host = mcp_host(&target)?;
     ensure_location_allowed(host, location, "uninstall")?;
     let path = (host.config_path)(location);
     match host.kind {
@@ -360,7 +363,7 @@ fn resolve_targets(providers: &[String]) -> Result<Vec<AgentProvider>> {
     }
     // Dedup while preserving order.
     let mut seen = std::collections::HashSet::new();
-    out.retain(|provider| seen.insert(*provider));
+    out.retain(|provider| seen.insert(provider.clone()));
     Ok(out)
 }
 
@@ -375,7 +378,7 @@ fn parse_target(value: &str) -> Result<AgentProvider> {
 
 fn valid_target_list() -> String {
     managed_targets()
-        .map(|provider| provider.command_name())
+        .map(|provider| provider.command_name().to_string())
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -386,7 +389,7 @@ pub fn detected_hosts() -> Vec<AgentProvider> {
     MCP_HOSTS
         .iter()
         .filter(|host| (host.host_present)())
-        .map(|host| host.provider)
+        .map(|host| host.provider.clone())
         .collect()
 }
 
@@ -401,7 +404,7 @@ pub fn detect_targets() -> Vec<AgentProvider> {
 
 /// Providers with a host configuration that sivtr can manage.
 pub fn managed_targets() -> impl Iterator<Item = AgentProvider> {
-    MCP_HOSTS.iter().map(|host| host.provider)
+    MCP_HOSTS.iter().map(|host| host.provider.clone())
 }
 
 /// Hosts where sivtr MCP is actually present in config (not merely "host installed").
@@ -409,7 +412,7 @@ pub fn registered_targets() -> Vec<AgentProvider> {
     MCP_HOSTS
         .iter()
         .filter(|host| is_mcp_registered(host))
-        .map(|host| host.provider)
+        .map(|host| host.provider.clone())
         .collect()
 }
 
@@ -436,7 +439,7 @@ fn config_has_server(host: &McpHostSpec, location: McpLocation) -> bool {
 }
 
 fn print_config(target: AgentProvider) -> Result<()> {
-    let host = mcp_host(target)?;
+    let host = mcp_host(&target)?;
     let path = (host.config_path)(McpLocation::Global);
     output::info(format!("Add to {}", path.display()));
     println!();
@@ -1154,15 +1157,15 @@ mod tests {
     fn mcp_host_registry_covers_every_managed_provider() {
         let registered: std::collections::HashSet<_> = AgentProvider::all()
             .iter()
-            .map(|spec| spec.provider)
+            .map(|spec| spec.provider.clone())
             .collect();
         let mut managed = std::collections::HashSet::new();
         for host in MCP_HOSTS {
             assert!(registered.contains(&host.provider));
-            assert!(managed.insert(host.provider), "duplicate MCP host");
+            assert!(managed.insert(host.provider.clone()), "duplicate MCP host");
         }
         for provider in managed {
-            let host = mcp_host(provider).expect("managed host resolves");
+            let host = mcp_host(&provider).expect("managed host resolves");
             assert_eq!(host.provider, provider);
         }
     }

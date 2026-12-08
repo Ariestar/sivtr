@@ -865,7 +865,7 @@ pub struct HotkeyPickAgentArgs {
     pub all: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HotkeyProviderSelection(Option<AgentProvider>);
 
 impl HotkeyProviderSelection {
@@ -873,22 +873,26 @@ impl HotkeyProviderSelection {
         Self(Some(provider))
     }
 
-    pub fn providers(self) -> Vec<AgentProvider> {
-        match self.0 {
-            Some(provider) => vec![provider],
+    pub fn providers(&self) -> Vec<AgentProvider> {
+        match &self.0 {
+            Some(provider) => vec![provider.clone()],
             None => AgentProvider::all()
                 .iter()
-                .map(|spec| spec.provider)
+                .map(|spec| spec.provider.clone())
                 .collect(),
         }
     }
 
-    pub fn as_str(self) -> &'static str {
-        self.0.map(AgentProvider::command_name).unwrap_or("all")
+    pub fn as_str(&self) -> &str {
+        self.0
+            .as_ref()
+            .map(AgentProvider::command_name)
+            .unwrap_or("all")
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> &str {
         self.0
+            .as_ref()
             .map(AgentProvider::name)
             .unwrap_or("all AI providers")
     }

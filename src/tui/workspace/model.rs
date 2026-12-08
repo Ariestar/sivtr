@@ -31,18 +31,18 @@ pub(crate) fn selected_indices(mask: &[bool]) -> Vec<usize> {
 pub(crate) type WorkspaceSourceKind = Option<AgentProvider>;
 
 /// Rendering metadata for the stream discriminator (badges, colors).
-pub(crate) trait SourceKindDisplay: Copy {
-    fn path(self) -> &'static str;
-    fn badge(self) -> String;
-    fn color(self) -> Color;
+pub(crate) trait SourceKindDisplay {
+    fn path(&self) -> &str;
+    fn badge(&self) -> String;
+    fn color(&self) -> Color;
 }
 
 impl SourceKindDisplay for WorkspaceSourceKind {
-    fn path(self) -> &'static str {
-        sivtr_core::record::WorkPath::namespace_for(self)
+    fn path(&self) -> &str {
+        sivtr_core::record::WorkPath::namespace_for(self.as_ref())
     }
 
-    fn badge(self) -> String {
+    fn badge(&self) -> String {
         const BADGES: &[(AgentProvider, &str)] = &[
             (AgentProvider::Codex, "cdx"),
             (AgentProvider::Claude, "cld"),
@@ -64,13 +64,13 @@ impl SourceKindDisplay for WorkspaceSourceKind {
             None => "term".to_string(),
             Some(provider) => BADGES
                 .iter()
-                .find(|(known, _)| *known == provider)
+                .find(|(known, _)| known == provider)
                 .map(|(_, badge)| badge.to_string())
                 .unwrap_or_else(|| provider.command_name().chars().take(3).collect()),
         }
     }
 
-    fn color(self) -> Color {
+    fn color(&self) -> Color {
         match self {
             None => theme::terminal_color(),
             Some(provider) => theme::provider_color(provider),
@@ -150,7 +150,7 @@ impl WorkspaceSource {
             scope: self.scope.as_deref().map_or(WorkScope::Local, |scope| {
                 WorkScope::Named(scope.to_string())
             }),
-            kind: self.kind,
+            kind: self.kind.clone(),
             session: session.map(str::to_string),
         }
     }
