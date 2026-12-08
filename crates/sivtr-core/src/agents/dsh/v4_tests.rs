@@ -160,7 +160,7 @@ fn discovers_v4_successor_once_without_falling_back_to_invalid_or_future_generat
     let legacy = folder.join("session.jsonl");
     fs::write(&legacy, tests::fixture_with_cwd("C:\\repo")).unwrap();
     // Warm the old discovery cache; a provider upgrade must rescan an unchanged directory.
-    let legacy_listing = list_transcripts(AgentProvider::Dsh, None).unwrap().0;
+    let legacy_listing = list(None).unwrap().0;
     assert_eq!(legacy_listing.len(), 1);
     let successor = folder.join("session.v4.jsonl");
     fs::write(&successor, FIXTURE).unwrap();

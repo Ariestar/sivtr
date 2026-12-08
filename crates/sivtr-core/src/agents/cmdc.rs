@@ -37,8 +37,8 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::{
     extract_content_text, list_sessions_matching_outcome, parse_jsonl_meta, parse_jsonl_session,
-    pretty_json_value, push_block, push_tool_block, AgentBlockKind, AgentDraft, AgentProvider,
-    AgentSessionMeta, SessionListing,
+    pretty_json_value, push_block, push_tool_block, AgentBlockKind, AgentDraft, AgentSessionMeta,
+    SessionListing,
 };
 
 const PROVIDER_NAME: &str = "Command Code";
@@ -49,10 +49,7 @@ const PROVIDER_NAME: &str = "Command Code";
 const META_MAX_LINES: usize = 200;
 
 /// Command Code session provider.
-pub(crate) fn list_transcripts(
-    _provider: AgentProvider,
-    cwd: Option<&Path>,
-) -> Result<SessionListing> {
+pub(crate) fn list(cwd: Option<&Path>) -> Result<SessionListing> {
     list_sessions_matching_outcome(
         PROVIDER_NAME,
         &projects_root(),
@@ -63,7 +60,7 @@ pub(crate) fn list_transcripts(
     )
 }
 
-pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
+pub(crate) fn decode_transcript(path: &Path) -> Result<AgentDraft> {
     decode_transcript_inner(path)
 }
 
@@ -339,6 +336,7 @@ fn non_empty(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::AgentProvider;
     use crate::test_fixtures::make_repo;
 
     const SESSION_ID: &str = "7f3c1a2e-0d5b-4a91-9c88-2b6f4d1e5a30";
@@ -567,9 +565,7 @@ mod tests {
             .unwrap();
             fs::write(project.join("config.json"), r#"{"tasteOnboarding":{}}"#).unwrap();
             fs::write(project.join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
-            list_transcripts(AgentProvider::CommandCode, None)
-                .unwrap()
-                .0
+            list(None).unwrap().0
         });
 
         assert_eq!(listed.len(), 1);
@@ -594,9 +590,7 @@ mod tests {
             let projects = dir.path().join("projects");
             write_transcript(&projects.join("repo"), &repo.to_string_lossy());
             write_transcript(&projects.join("elsewhere"), &elsewhere.to_string_lossy());
-            list_transcripts(AgentProvider::CommandCode, Some(&repo))
-                .unwrap()
-                .0
+            list(Some(&repo)).unwrap().0
         });
 
         assert_eq!(listed.len(), 1);

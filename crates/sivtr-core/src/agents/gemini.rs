@@ -18,8 +18,8 @@
 
 use crate::agents::{
     extract_content_text, list_chat_recording_sessions_outcome, pretty_json_value, push_block,
-    push_parts_blocks, push_tool_block, AgentBlockKind, AgentDraft, AgentProvider,
-    AgentSessionMeta, SessionListing,
+    push_parts_blocks, push_tool_block, AgentBlockKind, AgentDraft, AgentSessionMeta,
+    SessionListing,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -34,14 +34,11 @@ const META_READ_LIMIT: usize = 64 * 1024;
 /// Lines scanned for the first user message when no summary exists.
 const META_SCAN_LINES: usize = 30;
 
-pub(crate) fn list_transcripts(
-    _provider: AgentProvider,
-    cwd: Option<&Path>,
-) -> Result<SessionListing> {
+pub(crate) fn list(cwd: Option<&Path>) -> Result<SessionListing> {
     list_chat_recording_sessions_outcome(PROVIDER_NAME, &gemini_tmp_dir(), cwd, parse_session_meta)
 }
 
-pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
+pub(crate) fn decode_transcript(path: &Path) -> Result<AgentDraft> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("Failed to read Gemini session: {}", path.display()))?;
     let mut session = AgentDraft {
@@ -241,6 +238,7 @@ fn apply_tool_call(session: &mut AgentDraft, timestamp: Option<String>, call: &V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::AgentProvider;
     use std::time::{Duration, UNIX_EPOCH};
 
     fn touch(path: &Path, epoch_secs: u64) {
@@ -342,7 +340,7 @@ mod tests {
         touch(&older, 1_700_000_000);
         touch(&nested, 1_800_000_001);
 
-        let sessions = list_transcripts(AgentProvider::Gemini, None).unwrap().0;
+        let sessions = list(None).unwrap().0;
 
         // Subagent files nested under chats/<parent>/ are skipped.
         assert_eq!(sessions.len(), 2);

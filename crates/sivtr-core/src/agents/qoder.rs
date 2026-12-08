@@ -17,27 +17,21 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::{
     extract_content_text, filter_sessions_by_workspace, parse_jsonl_meta, parse_jsonl_session,
-    pretty_json_value, push_block, push_tool_block, AgentBlockKind, AgentDraft, AgentProvider,
-    AgentSessionMeta, SessionInfo, SessionListing,
+    pretty_json_value, push_block, push_tool_block, AgentBlockKind, AgentDraft, AgentSessionMeta,
+    SessionInfo, SessionListing,
 };
 
 const PROVIDER_NAME: &str = "Qoder";
 
-pub(crate) fn list_transcripts(
-    _provider: AgentProvider,
-    cwd: Option<&Path>,
-) -> Result<SessionListing> {
+pub(crate) fn list(cwd: Option<&Path>) -> Result<SessionListing> {
     list_recent_sessions_in(&qoder_projects_dir(), cwd)
 }
 
-pub(crate) fn list_cn_outcome(
-    _provider: AgentProvider,
-    cwd: Option<&Path>,
-) -> Result<SessionListing> {
+pub(crate) fn list_cn_outcome(cwd: Option<&Path>) -> Result<SessionListing> {
     list_recent_sessions_in(&qoder_cn_projects_dir(), cwd)
 }
 
-pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
+pub(crate) fn decode_transcript(path: &Path) -> Result<AgentDraft> {
     parse_jsonl_session(path, PROVIDER_NAME, apply_event)
 }
 

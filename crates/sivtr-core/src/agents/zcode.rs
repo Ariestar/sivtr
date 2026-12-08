@@ -24,14 +24,11 @@ const SESSION_ID_PREFIX: &str = "sess_";
 ///   `state.input` (object) plus `state.output` (completed) or `state.error`
 ///   (failed). Parts with `"synthetic": true` are system reminders injected
 ///   into the model context, not user dialogue.
-pub(crate) fn list_transcripts(
-    _provider: AgentProvider,
-    cwd: Option<&Path>,
-) -> Result<SessionListing> {
+pub(crate) fn list(cwd: Option<&Path>) -> Result<SessionListing> {
     list_sessions(cwd)
 }
 
-pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
+pub(crate) fn decode_transcript(path: &Path) -> Result<AgentDraft> {
     let session_id = session_id_from_path(path)?;
     parse_session(&session_id).with_context(|| {
         format!(
@@ -260,7 +257,7 @@ fn session_id_from_path(path: &Path) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{list_transcripts, session_id_from_path, session_path};
+    use super::{list, session_id_from_path, session_path};
     use crate::agents::{AgentBlockKind, AgentProvider};
     use rusqlite::Connection;
     use std::path::Path;
@@ -339,9 +336,7 @@ mod tests {
         std::env::set_var("ZCODE_HOME", dir.path());
         write_db(dir.path());
 
-        let sessions = list_transcripts(AgentProvider::Zcode, None)
-            .expect("list ZCode sessions")
-            .0;
+        let sessions = list(None).expect("list ZCode sessions").0;
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id.as_deref(), Some("uuid-1"));
         assert_eq!(sessions[0].cwd.as_deref(), Some("D:/Coding/alpha"));

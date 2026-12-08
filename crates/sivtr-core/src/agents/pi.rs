@@ -2,28 +2,26 @@ use anyhow::Result;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+use crate::agents::paths;
 use crate::agents::{
     extract_content_text, list_recent_jsonl_sessions_outcome, parse_jsonl_meta,
-    parse_jsonl_session, pretty_json_value, push_block, AgentBlockKind, AgentDraft, AgentProvider,
+    parse_jsonl_session, pretty_json_value, push_block, AgentBlockKind, AgentDraft,
     AgentSessionMeta, SessionListing,
 };
 
 const PROVIDER_NAME: &str = "Pi";
 
-pub(crate) fn list_transcripts(
-    _provider: AgentProvider,
-    cwd: Option<&Path>,
-) -> Result<SessionListing> {
+pub(crate) fn list(cwd: Option<&Path>) -> Result<SessionListing> {
     list_recent_jsonl_sessions_outcome(PROVIDER_NAME, &pi_sessions_dir(), cwd, parse_session_meta)
 }
 
-pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
+pub(crate) fn decode_transcript(path: &Path) -> Result<AgentDraft> {
     parse_jsonl_session(path, PROVIDER_NAME, apply_event)
 }
 
 /// Pi's agent folder: `$PI_CODING_AGENT_DIR`, else `~/.pi/agent`.
 pub fn pi_home() -> PathBuf {
-    if let Some(path) = non_empty_env("PI_CODING_AGENT_DIR") {
+    if let Some(path) = paths::env_path("PI_CODING_AGENT_DIR") {
         return path;
     }
 
@@ -34,20 +32,13 @@ pub fn pi_home() -> PathBuf {
 }
 
 pub fn pi_sessions_dir() -> PathBuf {
-    if let Some(path) = non_empty_env("PI_CODING_AGENT_SESSION_DIR") {
+    if let Some(path) = paths::env_path("PI_CODING_AGENT_SESSION_DIR") {
         return path;
     }
     if let Some(path) = session_dir_setting() {
         return path;
     }
     pi_home().join("sessions")
-}
-
-fn non_empty_env(name: &str) -> Option<PathBuf> {
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .map(PathBuf::from)
 }
 
 fn session_dir_setting() -> Option<PathBuf> {
@@ -57,19 +48,7 @@ fn session_dir_setting() -> Option<PathBuf> {
         .get("sessionDir")
         .and_then(Value::as_str)
         .filter(|dir| !dir.trim().is_empty())?;
-    Some(expand_home(dir))
-}
-
-fn expand_home(path: &str) -> PathBuf {
-    if path == "~" {
-        return dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    }
-    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
-        return dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(rest);
-    }
-    PathBuf::from(path)
+    Some(paths::expand_home_path(dir))
 }
 
 fn parse_session_meta(path: &Path) -> Result<AgentSessionMeta> {

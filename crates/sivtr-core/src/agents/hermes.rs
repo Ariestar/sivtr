@@ -5,7 +5,7 @@ use std::time::UNIX_EPOCH;
 
 use crate::agents::{
     filter_sessions_by_workspace, open_readonly_db, pretty_json_string, pretty_json_value,
-    push_block, system_time_from_unix_secs, AgentBlockKind, AgentDraft, AgentProvider, SessionInfo,
+    push_block, system_time_from_unix_secs, AgentBlockKind, AgentDraft, SessionInfo,
     SessionListing,
 };
 
@@ -16,17 +16,14 @@ const SESSION_PATH_SUFFIX: &str = ".sqlite";
 /// Hermes session provider.
 ///
 /// Current Hermes store: `$HERMES_HOME/state.db` tables `sessions` + `messages`.
-pub(crate) fn list_transcripts(
-    _provider: AgentProvider,
-    cwd: Option<&Path>,
-) -> Result<SessionListing> {
+pub(crate) fn list(cwd: Option<&Path>) -> Result<SessionListing> {
     Ok((
         filter_sessions_by_workspace(list_sqlite_sessions()?, cwd),
         Vec::new(),
     ))
 }
 
-pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
+pub(crate) fn decode_transcript(path: &Path) -> Result<AgentDraft> {
     let session_id = session_id_from_sqlite_path(path).with_context(|| {
         format!(
             "Hermes session path `{}` is not a state.db session",
@@ -337,6 +334,7 @@ fn session_id_from_sqlite_path(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use crate::agents::AgentBlockKind;
+    use crate::agents::AgentProvider;
     use rusqlite::Connection;
 
     fn write_state_db(home: &Path) -> PathBuf {
@@ -390,18 +388,14 @@ mod tests {
         drop(conn);
 
         let _guard = EnvGuard::set("HERMES_HOME", home.path());
-        let sessions = list_transcripts(AgentProvider::Hermes, Some(Path::new("/repo")))
-            .expect("list")
-            .0;
+        let sessions = list(Some(Path::new("/repo"))).expect("list").0;
 
         let ids: Vec<_> = sessions
             .iter()
             .filter_map(|session| session.id.clone())
             .collect();
         assert_eq!(ids, vec!["s_match"]);
-        let all = list_transcripts(AgentProvider::Hermes, None)
-            .expect("list all")
-            .0;
+        let all = list(None).expect("list all").0;
         assert_eq!(all.len(), 3);
         assert!(all
             .iter()

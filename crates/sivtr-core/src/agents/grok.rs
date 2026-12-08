@@ -4,9 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::agents::{
-    list_sessions_matching_outcome, AgentProvider, AgentSessionMeta, SessionListing,
-};
+use crate::agents::{list_sessions_matching_outcome, AgentSessionMeta, SessionListing};
 
 const PROVIDER_NAME: &str = "Grok";
 const UPDATES_FILE: &str = "updates.jsonl";
@@ -20,10 +18,7 @@ const SUMMARY_FILE: &str = "summary.json";
 ///   summary.json    ← id, cwd, title
 ///   updates.jsonl   ← ACP stream, the session record
 /// ```
-pub(crate) fn list_transcripts(
-    _provider: AgentProvider,
-    cwd: Option<&Path>,
-) -> Result<SessionListing> {
+pub(crate) fn list(cwd: Option<&Path>) -> Result<SessionListing> {
     list_sessions_matching_outcome(
         PROVIDER_NAME,
         &grok_sessions_dir(),
@@ -34,10 +29,7 @@ pub(crate) fn list_transcripts(
     )
 }
 
-pub(crate) fn decode_transcript(
-    _provider: AgentProvider,
-    path: &Path,
-) -> Result<crate::agents::AgentDraft> {
+pub(crate) fn decode_transcript(path: &Path) -> Result<crate::agents::AgentDraft> {
     let session_dir = resolve_session_dir(path)?;
     let mut session = parse_updates_session(&session_dir)?;
     // Prefer summary.json for stable id/cwd/title; keep path as the session directory.
@@ -267,6 +259,7 @@ fn rfc3339_from_system_time(time: SystemTime) -> String {
 mod tests {
     use super::*;
     use crate::agents::AgentBlockKind;
+    use crate::agents::AgentProvider;
 
     fn write_session(home: &Path, cwd_bucket: &str, session_id: &str, summary: &str) {
         let dir = home.join("sessions").join(cwd_bucket).join(session_id);
@@ -512,9 +505,7 @@ mod tests {
         );
 
         let _guard = EnvGuard::set("GROK_HOME", home.path());
-        let listed = list_transcripts(AgentProvider::Grok, Some(&repo))
-            .expect("list")
-            .0;
+        let listed = list(Some(&repo)).expect("list").0;
         let ids: Vec<_> = listed
             .iter()
             .filter_map(|session| session.id.clone())
@@ -536,7 +527,7 @@ mod tests {
         let _guard = EnvGuard::set("GROK_HOME", home.path());
         let session_dir = home.path().join("sessions/bucket/sess-same-len");
 
-        let first = list_transcripts(AgentProvider::Grok, None).unwrap().0;
+        let first = list(None).unwrap().0;
         assert_eq!(first[0].title.as_deref(), Some("title-A"));
         let directory_stamp = crate::cache::file_stamp(&session_dir);
 
@@ -548,7 +539,7 @@ mod tests {
         .unwrap();
         assert_eq!(crate::cache::file_stamp(&session_dir), directory_stamp);
 
-        let second = list_transcripts(AgentProvider::Grok, None).unwrap().0;
+        let second = list(None).unwrap().0;
         assert_eq!(second[0].title.as_deref(), Some("title-B"));
     }
 

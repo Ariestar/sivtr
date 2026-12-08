@@ -15,9 +15,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::agents::events::NormalizedEvent;
-use crate::agents::{
-    filter_sessions_by_workspace, AgentBlockKind, AgentProvider, SessionInfo, SessionListing,
-};
+use crate::agents::{filter_sessions_by_workspace, AgentBlockKind, SessionInfo, SessionListing};
 
 const UPDATES_FILE: &str = "updates.jsonl";
 const SUMMARY_FILE: &str = "summary.json";
@@ -140,10 +138,7 @@ fn read_summary(path: &Path) -> (Option<String>, Option<String>) {
     (title, cwd)
 }
 
-pub(crate) fn list_transcripts(
-    _provider: AgentProvider,
-    cwd: Option<&Path>,
-) -> Result<SessionListing> {
+pub(crate) fn list(cwd: Option<&Path>) -> Result<SessionListing> {
     list_at(&store_dir(), cwd)
 }
 
@@ -300,10 +295,7 @@ fn committed_prefix(events: &[NormalizedEvent], spans: &[(u64, u64)], start: u64
     (0, start)
 }
 
-pub(crate) fn decode_transcript(
-    _provider: AgentProvider,
-    path: &Path,
-) -> Result<crate::agents::AgentDraft> {
+pub(crate) fn decode_transcript(path: &Path) -> Result<crate::agents::AgentDraft> {
     let Some(directory) = path.parent() else {
         anyhow::bail!("ACP update path `{}` has no parent", path.display());
     };

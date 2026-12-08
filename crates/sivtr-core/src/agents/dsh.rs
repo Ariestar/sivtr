@@ -29,9 +29,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 use crate::agents::AgentBlockKind;
-use crate::agents::{
-    list_sessions_matching_outcome, AgentDraft, AgentProvider, AgentSessionMeta, SessionListing,
-};
+use crate::agents::{list_sessions_matching_outcome, AgentDraft, AgentSessionMeta, SessionListing};
 
 #[path = "dsh/io.rs"]
 mod io;
@@ -64,19 +62,16 @@ pub(super) struct DshProvider;
 #[cfg(test)]
 impl DshProvider {
     fn parse_session_file(&self, path: &Path) -> Result<crate::agents::AgentSession> {
-        let draft = decode_transcript(AgentProvider::Dsh, path)?;
+        let draft = decode_transcript(path)?;
         Ok(crate::agents::registry::assemble_for_test(draft))
     }
 
     fn list_recent_sessions(&self, cwd: Option<&Path>) -> Result<Vec<crate::agents::SessionInfo>> {
-        Ok(list_transcripts(AgentProvider::Dsh, cwd)?.0)
+        Ok(list(cwd)?.0)
     }
 }
 
-pub(crate) fn list_transcripts(
-    _provider: AgentProvider,
-    cwd: Option<&Path>,
-) -> Result<SessionListing> {
+pub(crate) fn list(cwd: Option<&Path>) -> Result<SessionListing> {
     let (sessions, failures) = list_sessions_matching_outcome(
         LISTING_CACHE_KEY,
         &sessions_root(),
@@ -94,7 +89,7 @@ pub(crate) fn list_transcripts(
     Ok((current, failures))
 }
 
-pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
+pub(crate) fn decode_transcript(path: &Path) -> Result<AgentDraft> {
     let bytes = read_log(path)
         .with_context(|| format!("Failed to read {PROVIDER_NAME} session: {}", path.display()))?;
     let text = std::str::from_utf8(&bytes)

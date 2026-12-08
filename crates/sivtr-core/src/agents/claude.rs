@@ -4,16 +4,13 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::{
     extract_content_text, list_recent_jsonl_sessions_outcome, parse_jsonl_meta,
-    parse_jsonl_session, pretty_json_value, push_block, AgentBlockKind, AgentDraft, AgentProvider,
+    parse_jsonl_session, pretty_json_value, push_block, AgentBlockKind, AgentDraft,
     AgentSessionMeta, SessionListing,
 };
 
 const PROVIDER_NAME: &str = "Claude";
 
-pub(crate) fn list_transcripts(
-    _provider: AgentProvider,
-    cwd: Option<&Path>,
-) -> Result<SessionListing> {
+pub(crate) fn list(cwd: Option<&Path>) -> Result<SessionListing> {
     list_recent_jsonl_sessions_outcome(
         PROVIDER_NAME,
         &claude_home().join("projects"),
@@ -22,7 +19,7 @@ pub(crate) fn list_transcripts(
     )
 }
 
-pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
+pub(crate) fn decode_transcript(path: &Path) -> Result<AgentDraft> {
     parse_jsonl_session(path, PROVIDER_NAME, apply_event)
 }
 
@@ -361,7 +358,7 @@ fn tool_child_body(inner: &str, tool_kind: EmbeddedToolKind) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::list_transcripts;
+    use super::list;
     use crate::agents::{select_blocks, AgentBlockKind, AgentProvider, AgentSelection};
     use std::env;
 
@@ -872,7 +869,7 @@ mod tests {
         )
         .unwrap();
 
-        let sessions = list_transcripts(AgentProvider::Claude, None).unwrap().0;
+        let sessions = list(None).unwrap().0;
 
         match original_claude_home {
             Some(value) => env::set_var("CLAUDE_CONFIG_DIR", value),

@@ -17,10 +17,7 @@ const SESSION_PATH_SUFFIX: &str = ".json";
 /// T3 stores every thread (including imported ACP sessions) in
 /// `<home>/.t3/userdata/statev2.sqlite`. `SIVTR_T3_DB` overrides the database
 /// path, `T3_HOME` overrides the home directory.
-pub(crate) fn list_transcripts(
-    _provider: AgentProvider,
-    cwd: Option<&Path>,
-) -> Result<SessionListing> {
+pub(crate) fn list(cwd: Option<&Path>) -> Result<SessionListing> {
     let db_path = t3_db_path()?;
     if !db_path.exists() {
         return Ok((Vec::new(), Vec::new()));
@@ -28,7 +25,7 @@ pub(crate) fn list_transcripts(
     list_at(&db_path, cwd)
 }
 
-pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
+pub(crate) fn decode_transcript(path: &Path) -> Result<AgentDraft> {
     let thread_id = session_id_from_path(path)?;
     parse_at(&t3_db_path()?, &thread_id).with_context(|| {
         format!(

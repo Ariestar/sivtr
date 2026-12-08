@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::agents::{
     extract_content_text, jsonl_files, list_recent_jsonl_sessions_outcome, parse_jsonl_meta,
     parse_jsonl_session, pretty_json_string, pretty_json_value, push_block, push_tool_block,
-    AgentBlockKind, AgentDraft, AgentProvider, AgentSessionMeta, SessionInfo, SessionListing,
+    AgentBlockKind, AgentDraft, AgentSessionMeta, SessionInfo, SessionListing,
 };
 
 const PROVIDER_NAME: &str = "Codex";
@@ -39,10 +39,7 @@ pub(crate) fn find_current_session(cwd: &Path) -> Result<Option<PathBuf>> {
         .map(|session| session.path))
 }
 
-pub(crate) fn list_transcripts(
-    _provider: AgentProvider,
-    cwd: Option<&Path>,
-) -> Result<SessionListing> {
+pub(crate) fn list(cwd: Option<&Path>) -> Result<SessionListing> {
     list_recent_jsonl_sessions_outcome(
         PROVIDER_NAME,
         &local_codex_sessions_dir(),
@@ -51,7 +48,7 @@ pub(crate) fn list_transcripts(
     )
 }
 
-pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
+pub(crate) fn decode_transcript(path: &Path) -> Result<AgentDraft> {
     parse_codex_segment(path)
 }
 
