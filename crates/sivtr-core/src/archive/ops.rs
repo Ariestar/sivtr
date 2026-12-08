@@ -56,6 +56,8 @@ pub struct ExportSession {
     pub records: Vec<WorkRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub usage_events: Vec<UsageEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -95,6 +97,61 @@ pub fn session_health(fix: bool) -> Result<SessionHealthReport> {
         health: store::archive_health(&conn)?,
         repair,
     })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionTagReport {
+    pub provider: String,
+    pub session_id: String,
+    pub tags: Vec<String>,
+}
+
+fn normalize_tag(tag: &str) -> Result<String> {
+    let tag = tag.trim().trim_start_matches('#').trim().to_lowercase();
+    if tag.is_empty() {
+        bail!("tag must not be empty");
+    }
+    if tag.chars().count() > 64 {
+        bail!("tag is too long (maximum 64 characters)");
+    }
+    if tag.chars().any(char::is_control) {
+        bail!("tag must not contain control characters");
+    }
+    Ok(tag)
+}
+
+fn tag_report(
+    conn: &rusqlite::Connection,
+    provider: &str,
+    session_id: &str,
+) -> Result<SessionTagReport> {
+    let session_id = store::resolve_session_id(conn, provider, session_id)?.ok_or_else(|| {
+        anyhow::anyhow!("archived session `{provider}/{session_id}` was not found")
+    })?;
+    Ok(SessionTagReport {
+        provider: provider.to_string(),
+        session_id: session_id.clone(),
+        tags: store::session_tags(conn, provider, &session_id)?,
+    })
+}
+
+pub fn session_tag(provider: &str, session_id: &str, tag: &str) -> Result<SessionTagReport> {
+    let tag = normalize_tag(tag)?;
+    let conn = crate::archive::open()?;
+    store::add_session_tag(&conn, provider, session_id, &tag)?;
+    tag_report(&conn, provider, session_id)
+}
+
+pub fn session_untag(provider: &str, session_id: &str, tag: &str) -> Result<SessionTagReport> {
+    let tag = normalize_tag(tag)?;
+    let conn = crate::archive::open()?;
+    store::remove_session_tag(&conn, provider, session_id, &tag)?;
+    tag_report(&conn, provider, session_id)
+}
+
+pub fn session_tags(provider: &str, session_id: &str) -> Result<SessionTagReport> {
+    let conn = crate::archive::open()?;
+    tag_report(&conn, provider, session_id)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -371,6 +428,7 @@ pub struct SessionListEntry {
     pub ended_at: Option<String>,
     pub record_count: i64,
     pub starred: bool,
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -380,6 +438,7 @@ pub struct SessionListFilter<'a> {
     pub project: Option<&'a str>,
     pub query: Option<&'a str>,
     pub since: Option<&'a str>,
+    pub tag: Option<&'a str>,
     pub starred: bool,
     pub limit: usize,
 }
@@ -416,13 +475,15 @@ pub(crate) fn session_list_filtered_with_conn(
             project: filter.project,
             query: query.as_deref(),
             starred: filter.starred.then_some(true),
+            tag: filter.tag,
             since: since.as_deref(),
             limit: filter.limit,
         },
     )?;
-    Ok(rows
-        .into_iter()
-        .map(|row| SessionListEntry {
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        entries.push(SessionListEntry {
+            tags: store::session_tags(conn, &row.provider, &row.session_id)?,
             provider: row.provider,
             session_id: row.session_id,
             title: row.title,
@@ -433,8 +494,9 @@ pub(crate) fn session_list_filtered_with_conn(
             ended_at: row.ended_at,
             record_count: row.record_count,
             starred: row.starred,
-        })
-        .collect())
+        });
+    }
+    Ok(entries)
 }
 
 pub fn session_offload(
@@ -524,10 +586,12 @@ pub fn export_sessions(
         .into_iter()
         .map(usage_event)
         .collect();
+        let tags = store::session_tags(&conn, &row.provider, &row.session_id)?;
         sessions.push(ExportSession {
             session,
             records,
             usage_events,
+            tags,
         });
     }
     Ok(sessions)
@@ -602,6 +666,12 @@ pub(crate) fn import_archive_with_conn(
             &session.session.provider,
             &session.session.session_id,
             session.session.starred,
+        )?;
+        store::replace_session_tags(
+            conn,
+            &session.session.provider,
+            &session.session.session_id,
+            &session.tags,
         )?;
         report.imported += 1;
     }
@@ -981,6 +1051,7 @@ mod tests {
                 occurred_at: Some("2026-01-01T00:00:00Z".to_string()),
                 dedup_key: "import-1".to_string(),
             }],
+            tags: vec!["review".to_string()],
         };
 
         store::set_session_cursor(&conn, "terminal", "s1", 99, 1).expect("seed stale cursor");
@@ -1010,6 +1081,10 @@ mod tests {
         let usage = store::load_usage_events(&conn, Some("terminal"), Some("s1"), None, None)
             .expect("load usage");
         assert_eq!(usage.len(), 1);
+        assert_eq!(
+            store::session_tags(&conn, "terminal", "s1").expect("load tags"),
+            vec!["review".to_string()]
+        );
 
         let removed = store::remove_missing_sessions(&conn, "terminal", &[])
             .expect("reconcile terminal sessions");
@@ -1081,6 +1156,19 @@ mod tests {
         assert_eq!(limited.len(), 1);
 
         let provider_query = "terminal";
+        store::add_session_tag(&conn, "terminal", "alpha", "review").expect("tag alpha");
+        let tagged = session_list_filtered_with_conn(
+            &conn,
+            SessionListFilter {
+                tag: Some("review"),
+                limit: 50,
+                ..SessionListFilter::default()
+            },
+        )
+        .expect("filter by tag");
+        assert_eq!(tagged.len(), 1);
+        assert_eq!(tagged[0].session_id, "alpha");
+        assert_eq!(tagged[0].tags, vec!["review".to_string()]);
         let empty = session_list_filtered_with_conn(
             &conn,
             SessionListFilter {

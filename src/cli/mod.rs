@@ -1112,6 +1112,42 @@ pub enum SessionAction {
     /// Remove the starred label from one archived session
     Unstar { source: String },
 
+    /// Add a tag to one archived session
+    Tag {
+        /// Session address in provider/session form
+        source: String,
+
+        /// Tag to add; stored lowercase
+        tag: String,
+
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Remove a tag from one archived session
+    Untag {
+        /// Session address in provider/session form
+        source: String,
+
+        /// Tag to remove
+        tag: String,
+
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List the tags on one archived session
+    Tags {
+        /// Session address in provider/session form
+        source: String,
+
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// List archived sessions
     List {
         /// Restrict the list to starred sessions
@@ -1141,6 +1177,10 @@ pub enum SessionAction {
         /// Restrict local sessions to those active since a date or timestamp
         #[arg(long)]
         since: Option<String>,
+
+        /// Restrict local sessions to one tag
+        #[arg(long)]
+        tag: Option<String>,
 
         /// Maximum rows to print
         #[arg(long, default_value_t = 50)]

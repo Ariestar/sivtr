@@ -923,9 +923,12 @@ To exercise a real S3-compatible bucket, set `SIVTR_TEST_S3_URL` (plus `SIVTR_TE
 ```bash
 sivtr session star <PROVIDER/SESSION>
 sivtr session unstar <PROVIDER/SESSION>
+sivtr session tag <PROVIDER/SESSION> <TAG> [--json]
+sivtr session untag <PROVIDER/SESSION> <TAG> [--json]
+sivtr session tags <PROVIDER/SESSION> [--json]
 sivtr session list [--starred] [--json]
 sivtr session list [--provider <NAME>] [--workspace <PATH>] [--project <NAME>]
-                    [--query <TEXT>] [--since <DATE>] [--limit <N>] [--json]
+                    [--query <TEXT>] [--since <DATE>] [--tag <TAG>] [--limit <N>] [--json]
 sivtr session list --cloud [--query <TEXT>] [--limit <N>] [--json]
 sivtr session offload <PROVIDER/SESSION> [--json]
 sivtr session restore <PROVIDER/SESSION> [--json]
@@ -939,7 +942,7 @@ sivtr session health [--fix] [--json]
 sivtr session offloaded [--json]
 ```
 
-Star labels are stored in the archive and survive subsequent source syncs. Local `session list` filters by provider, workspace, project, metadata query, and activity date, and is bounded by `--limit` (default 50). `--cloud` browses the remote catalog without downloading bodies and marks each row `local`, `cloud`, or `offloaded`; provider/workspace/project/since filters are local-only. `restore` hydrates any catalog session on demand. `resolve` handles a conflict reported by pull: `take-remote` overwrites the local copy; `keep-local` leaves it. `delete` removes the session locally and from the catalog, records a tombstone, and prevents an unchanged local copy from resurrecting it. `forget` and `prune` only hide local archive rows: native source and cloud copy stay, and an ignored session is re-ingested after its source changes. `recall` clears that marker. `diff` aligns two sessions by record index and reports added, removed, and changed records. `health` reports zero-record sessions, record-count drift, stale cursors, orphan embeddings, and ignored markers; `--fix` removes only the derived rows (cursors, embeddings) and recomputes record counts, leaving sessions, records, and labels untouched. Cursors of offloaded sessions are kept, and the command refuses to run when the archive needs a destructive schema rebuild — run `sivtr sync` first.
+Star labels are stored in the archive and survive subsequent source syncs. Tags are lowercase local labels, restored by `import archive`, and the `--tag` filter is local-only. Local `session list` filters by provider, workspace, project, metadata query, tag, and activity date, and is bounded by `--limit` (default 50). `--cloud` browses the remote catalog without downloading bodies and marks each row `local`, `cloud`, or `offloaded`; provider/workspace/project/since filters are local-only. `restore` hydrates any catalog session on demand. `resolve` handles a conflict reported by pull: `take-remote` overwrites the local copy; `keep-local` leaves it. `delete` removes the session locally and from the catalog, records a tombstone, and prevents an unchanged local copy from resurrecting it. `forget` and `prune` only hide local archive rows: native source and cloud copy stay, and an ignored session is re-ingested after its source changes. `recall` clears that marker. `diff` aligns two sessions by record index and reports added, removed, and changed records. `health` reports zero-record sessions, record-count drift, stale cursors, orphan embeddings, and ignored markers; `--fix` removes only the derived rows (cursors, embeddings) and recomputes record counts, leaving sessions, records, and labels untouched. Cursors of offloaded sessions are kept, and the command refuses to run when the archive needs a destructive schema rebuild — run `sivtr sync` first.
 
 ## export
 
