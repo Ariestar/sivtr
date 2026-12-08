@@ -995,9 +995,9 @@ pub fn remove_session_embeddings(
         "DELETE FROM record_embeddings WHERE record_ref IN (
              SELECT r.record_ref FROM embedding_refs r
              WHERE r.provider = ?1
-               AND r.session_ref != ''
-               AND (r.session_ref = ?2
+               AND ((length(r.session_ref) < 8 AND r.session_ref = ?2)
                     OR (length(r.session_ref) >= 8
+                        AND substr(r.session_ref, 1, 8) = substr(?2, 1, 8)
                         AND substr(?2, 1, length(r.session_ref)) = r.session_ref)))",
         params![provider, session_id],
     )
@@ -1052,12 +1052,15 @@ pub fn archive_health(conn: &Connection) -> Result<ArchiveHealth> {
         orphan_embeddings: count(
             conn,
             "SELECT COUNT(*) FROM embedding_refs r
-             WHERE r.session_ref != ''
-               AND NOT EXISTS (SELECT 1 FROM sessions s
-                               WHERE s.provider = r.provider
-                                 AND (s.session_id = r.session_ref
-                                      OR (length(r.session_ref) >= 8
-                                          AND substr(s.session_id, 1, length(r.session_ref)) = r.session_ref)))",
+             WHERE (length(r.session_ref) < 8
+                    AND NOT EXISTS (SELECT 1 FROM sessions s
+                                    WHERE s.provider = r.provider
+                                      AND s.session_id = r.session_ref))
+                OR (length(r.session_ref) >= 8
+                    AND NOT EXISTS (SELECT 1 FROM sessions s
+                                    WHERE s.provider = r.provider
+                                      AND substr(s.session_id, 1, 8) = substr(r.session_ref, 1, 8)
+                                      AND substr(s.session_id, 1, length(r.session_ref)) = r.session_ref))",
         )?,
         ignored_sessions: count(conn, "SELECT COUNT(*) FROM ignored_sessions")?,
     })
@@ -1085,12 +1088,15 @@ pub fn repair_archive(conn: &Connection) -> Result<ArchiveRepair> {
         .execute(
             "DELETE FROM record_embeddings WHERE record_ref IN (
                  SELECT r.record_ref FROM embedding_refs r
-                 WHERE r.session_ref != ''
-                   AND NOT EXISTS (SELECT 1 FROM sessions s
-                                   WHERE s.provider = r.provider
-                                     AND (s.session_id = r.session_ref
-                                          OR (length(r.session_ref) >= 8
-                                              AND substr(s.session_id, 1, length(r.session_ref)) = r.session_ref))))",
+                 WHERE (length(r.session_ref) < 8
+                        AND NOT EXISTS (SELECT 1 FROM sessions s
+                                        WHERE s.provider = r.provider
+                                          AND s.session_id = r.session_ref))
+                    OR (length(r.session_ref) >= 8
+                        AND NOT EXISTS (SELECT 1 FROM sessions s
+                                        WHERE s.provider = r.provider
+                                          AND substr(s.session_id, 1, 8) = substr(r.session_ref, 1, 8)
+                                          AND substr(s.session_id, 1, length(r.session_ref)) = r.session_ref)))",
             [],
         )
         .context("Failed to remove orphan record embeddings")?;
