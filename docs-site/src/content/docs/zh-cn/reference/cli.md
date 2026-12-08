@@ -804,16 +804,27 @@ sivtr session unstar <PROVIDER/SESSION>
 sivtr session list [--starred] [--json]
 sivtr session list [--provider <NAME>] [--workspace <PATH>] [--project <NAME>]
                     [--query <TEXT>] [--since <DATE>] [--limit <N>] [--json]
+sivtr session list --cloud [--query <TEXT>] [--limit <N>] [--json]
+sivtr session offload <PROVIDER/SESSION> [--json]
+sivtr session restore <PROVIDER/SESSION> [--json]
+sivtr session resolve <PROVIDER/SESSION> [--policy take-remote|keep-local]
+sivtr session delete <PROVIDER/SESSION> --yes
 sivtr session forget <PROVIDER/SESSION> --yes
 sivtr session prune --days <N> [--apply] [--keep-starred]
 sivtr session recall <PROVIDER/SESSION>
 sivtr session diff <LEFT> <RIGHT> [--json]
+sivtr session offloaded [--json]
 ```
 
 星标保存在 archive 中，后续同步不会覆盖。本地 `session list` 支持
-provider、workspace、project、metadata query 和活动日期过滤，默认最多 50 条。`forget`/`prune` 只隐藏本地 archive
-行，不动 native source 和云端副本；source 变化后会自动重新导入。`recall`
-清除隐藏标记。`diff` 按 record index 对齐两个 session，报告新增、删除和变化。
+provider、workspace、project、metadata query 和活动日期过滤，默认最多 50 条；
+provider/workspace/project/since 过滤仅本地生效。`--cloud` 浏览远端 catalog，
+不下载正文，并标记每行 `local`、`cloud` 或 `offloaded`。`restore` 按需恢复 catalog
+中的 session。`resolve` 处理 pull 报告的冲突：`take-remote` 覆盖本地，
+`keep-local` 保留本地。`delete` 删除本地与 catalog，并记录 tombstone，未变化的
+本地副本不会复活它。`forget`/`prune` 只隐藏本地 archive 行，不动 native source
+和云端副本；source 变化后会自动重新导入。`recall` 清除隐藏标记。`diff` 按
+record index 对齐两个 session，报告新增、删除和变化。
 
 ## export
 
