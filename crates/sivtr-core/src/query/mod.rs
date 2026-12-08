@@ -284,7 +284,6 @@ pub fn load_workspace_source_window(
                 records.retain(|record| indexes.contains(&record.work_ref.index()));
             }
             anyhow::ensure!(!records.is_empty(), "{NO_RECORD_FOR_SELECTOR} `{source}`");
-            normalize_session_display_ids(&mut records);
             let anchors = records
                 .iter()
                 .map(|record| record.work_ref.whole())
@@ -360,15 +359,20 @@ fn load_exact_records(
     {
         return Ok(Some(Vec::new()));
     }
-    Ok(Some(
-        crate::archive::store::load_records_by_key(
-            &connection,
-            provider.command_name(),
-            session_id,
-            mode.into(),
-        )?
-        .unwrap_or_default(),
-    ))
+    let mut records = crate::archive::store::load_records_by_key(
+        &connection,
+        provider.command_name(),
+        session_id,
+        mode.into(),
+    )?
+    .unwrap_or_default();
+    normalize_session_display_ids_from_archive(
+        &connection,
+        &mut records,
+        &[provider.command_name().to_string()],
+        Some(cwd),
+    )?;
+    Ok(Some(records))
 }
 
 enum ExactRecord {
@@ -768,6 +772,47 @@ mod tests {
     }
 
     /// Browse callers classify this exact error as an empty selection in either load mode.
+    #[test]
+    fn display_ids_use_archive_wide_prefixes() {
+        let _environment = crate::test_fixtures::EnvGuard::capture(&["SIVTR_HOME"]);
+        let directory = tempfile::tempdir().unwrap();
+        std::env::set_var("SIVTR_HOME", directory.path().join("archive"));
+        let connection = crate::archive::open().unwrap();
+        let mut first = crate::test_fixtures::terminal_record("copy-a", 1, "first", "x");
+        first.session.canonical_id = Some("abcdef1234567890".into());
+        let mut second = crate::test_fixtures::terminal_record("copy-b", 1, "second", "y");
+        second.session.canonical_id = Some("abcdef1299999999".into());
+        for (session, path, record) in [
+            ("copy-a", "/repo/copy-a.jsonl", &first),
+            ("copy-b", "/repo/copy-b.jsonl", &second),
+        ] {
+            let records = std::slice::from_ref(record);
+            let up = crate::archive::store::SessionUpsert {
+                provider: "terminal",
+                session_id: session,
+                source_path: Path::new(path),
+                cwd: Some("/repo"),
+                workspace_key: "repo-key",
+                title: None,
+                stamp: (1, 0, 0),
+                fingerprint: 0,
+                records,
+                usage_events: &[],
+            };
+            crate::archive::store::upsert_session(&connection, &up).unwrap();
+        }
+        let mut records = vec![first, second];
+        normalize_session_display_ids_from_archive(
+            &connection,
+            &mut records,
+            &["terminal".to_string()],
+            Some(Path::new("/repo")),
+        )
+        .unwrap();
+        assert_eq!(records[0].session.id, "abcdef123");
+        assert_eq!(records[1].session.id, "abcdef129");
+    }
+
     #[test]
     fn exact_codex_missing_and_empty_sessions_use_selector_not_found() {
         let _environment = crate::test_fixtures::EnvGuard::capture(&["CODEX_HOME", "SIVTR_HOME"]);

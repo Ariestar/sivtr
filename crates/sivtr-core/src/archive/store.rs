@@ -744,6 +744,7 @@ pub fn list_recent_records(
     const PAGE: usize = 256;
     let mut records: Vec<(i64, String, WorkRecord)> = Vec::new();
     let mut failed = HashSet::new();
+    let mut validated = HashSet::new();
     let mut offset = 0_i64;
     loop {
         let mut values = page_values.clone();
@@ -794,6 +795,17 @@ pub fn list_recent_records(
             if failed.contains(session_row) {
                 continue;
             }
+            // A session is included whole or not at all: validate every blob
+            // before its first record can take a window slot, so corruption
+            // outside the requested count cannot leak a partial session.
+            if !validated.contains(session_row) {
+                if !session_records_are_intact(conn, *session_row)? {
+                    failed.insert(*session_row);
+                    records.retain(|(row, _, _)| row != session_row);
+                    continue;
+                }
+                validated.insert(*session_row);
+            }
             let Some(blob) = blobs.remove(&(*session_row, *idx)) else {
                 failed.insert(*session_row);
                 records.retain(|(row, _, _)| row != session_row);
@@ -826,6 +838,24 @@ pub fn list_recent_records(
         records.into_iter().map(|(_, _, record)| record).collect(),
         failed.into_iter().collect(),
     ))
+}
+
+/// Whether every stored blob of one session decodes. The window validates a
+/// session once, before counting any of its records.
+fn session_records_are_intact(conn: &Connection, session_row: i64) -> Result<bool> {
+    let mut stmt = conn
+        .prepare("SELECT blob FROM records WHERE session_row = ?1")
+        .context("Failed to prepare the session integrity check")?;
+    let rows = stmt
+        .query_map([session_row], |row| row.get::<_, Vec<u8>>(0))
+        .context("Failed to read the session integrity check")?;
+    for blob in rows {
+        let blob = blob.context("Failed to read the session integrity check")?;
+        if rmp_serde::from_slice::<WorkRecord>(&blob).is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Logical identity for window deduplication: namespace, canonical id and
@@ -2858,6 +2888,43 @@ mod tests {
             .time
             .primary_at()
             .is_some_and(|time| time.starts_with("2026-02")));
+    }
+
+    #[test]
+    fn window_rejects_a_session_whose_corruption_is_beyond_the_limit() {
+        let conn = Connection::open_in_memory().expect("open in-memory archive");
+        crate::archive::schema::init_schema(&conn).expect("init schema");
+        let mut newest = terminal_record("session_1", 2, "newest");
+        newest.time.ended_at = Some("2026-03-01T00:00:00Z".into());
+        let mut older_same = terminal_record("session_1", 1, "older same session");
+        older_same.time.ended_at = Some("2026-02-20T00:00:00Z".into());
+        let mut other = terminal_record("session_2", 1, "other");
+        other.time.ended_at = Some("2026-01-01T00:00:00Z".into());
+        upsert_session(&conn, &sample_upsert(&[older_same, newest])).expect("seed session");
+        upsert_session(
+            &conn,
+            &named_upsert(
+                "session_2",
+                Path::new("/repo/terminals/session_2.jsonl"),
+                &[other],
+            ),
+        )
+        .expect("seed other session");
+        conn.execute(
+            "UPDATE records SET blob = X'00'
+             WHERE session_row = (SELECT id FROM sessions WHERE session_id = 'session_1')
+               AND idx = 1",
+            [],
+        )
+        .expect("corrupt an older record outside the limit");
+        let (records, failed) =
+            list_recent_records(&conn, &["terminal"], None, 1, BlobMode::Full).expect("window");
+        assert_eq!(records.len(), 1);
+        assert!(records[0]
+            .time
+            .primary_at()
+            .is_some_and(|time| time.starts_with("2026-01")));
+        assert_eq!(failed.len(), 1, "the corrupt session is reported");
     }
 
     #[test]
