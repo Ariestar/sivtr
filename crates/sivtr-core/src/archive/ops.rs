@@ -361,7 +361,9 @@ pub(crate) fn session_list_filtered_with_conn(
     let since = match filter.since {
         Some(value) => Some(
             crate::time::parse_timestamp(value)
-                .with_context(|| format!("invalid --since timestamp `{value}`"))?,
+                .with_context(|| format!("invalid --since timestamp `{value}`"))?
+                .format("%Y-%m-%d %H:%M:%S%.3f")
+                .to_string(),
         ),
         None => None,
     };
@@ -369,40 +371,21 @@ pub(crate) fn session_list_filtered_with_conn(
         crate::workspace::repo_identity(Path::new(value)).unwrap_or_else(|| value.to_string())
     });
     let query = filter.query.map(str::to_lowercase);
-    let rows = store::list_session_rows(conn, None, None, filter.starred.then_some(true))?;
-    let mut entries = rows
+    let rows = store::list_session_rows_matching(
+        conn,
+        &store::SessionListQuery {
+            provider: filter.provider,
+            workspace_key: workspace_key.as_deref(),
+            workspace_path: filter.workspace,
+            project: filter.project,
+            query: query.as_deref(),
+            starred: filter.starred.then_some(true),
+            since: since.as_deref(),
+            limit: filter.limit,
+        },
+    )?;
+    Ok(rows
         .into_iter()
-        .filter(|row| {
-            filter
-                .provider
-                .is_none_or(|provider| row.provider.eq_ignore_ascii_case(provider))
-                && workspace_key.as_deref().is_none_or(|expected| {
-                    row.workspace_key == expected || row.cwd.as_deref() == filter.workspace
-                })
-                && filter
-                    .project
-                    .is_none_or(|project| row.project.eq_ignore_ascii_case(project))
-                && query.as_deref().is_none_or(|needle| {
-                    row.provider.to_lowercase().contains(needle)
-                        || row.session_id.to_lowercase().contains(needle)
-                        || row
-                            .title
-                            .as_deref()
-                            .is_some_and(|title| title.to_lowercase().contains(needle))
-                        || row.project.to_lowercase().contains(needle)
-                        || row
-                            .cwd
-                            .as_deref()
-                            .is_some_and(|cwd| cwd.to_lowercase().contains(needle))
-                })
-                && since.is_none_or(|since| {
-                    row.ended_at
-                        .as_deref()
-                        .or(row.started_at.as_deref())
-                        .and_then(crate::time::parse_timestamp)
-                        .is_some_and(|at| at >= since)
-                })
-        })
         .map(|row| SessionListEntry {
             provider: row.provider,
             session_id: row.session_id,
@@ -415,9 +398,7 @@ pub(crate) fn session_list_filtered_with_conn(
             record_count: row.record_count,
             starred: row.starred,
         })
-        .collect::<Vec<_>>();
-    entries.truncate(filter.limit);
-    Ok(entries)
+        .collect())
 }
 
 pub fn session_offload(
@@ -1099,6 +1080,65 @@ mod tests {
         )
         .expect("filter by future date");
         assert!(future.is_empty());
+    }
+
+    #[test]
+    fn filters_unicode_titles_and_preserves_subsecond_since() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory archive");
+        crate::archive::schema::init_schema(&conn).expect("init schema");
+        let mut record = crate::test_fixtures::terminal_record("unicode", 1, "École", "out");
+        record.time.ended_at = Some("2026-01-01T10:00:00.200Z".to_string());
+        let records = vec![record];
+        store::upsert_session(
+            &conn,
+            &SessionUpsert {
+                provider: "terminal",
+                session_id: "unicode",
+                source_path: Path::new("/repo/terminals/unicode.jsonl"),
+                cwd: Some("/repo"),
+                workspace_key: "repo-key",
+                title: Some("École"),
+                stamp: (1, 0, 0),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("seed session");
+
+        let by_query = session_list_filtered_with_conn(
+            &conn,
+            SessionListFilter {
+                query: Some("école"),
+                limit: 50,
+                ..SessionListFilter::default()
+            },
+        )
+        .expect("query unicode title");
+        assert_eq!(by_query.len(), 1);
+        assert_eq!(by_query[0].session_id, "unicode");
+
+        let too_late = session_list_filtered_with_conn(
+            &conn,
+            SessionListFilter {
+                since: Some("2026-01-01T10:00:00.500Z"),
+                limit: 50,
+                ..SessionListFilter::default()
+            },
+        )
+        .expect("filter with later cutoff");
+        assert!(too_late.is_empty(), "subsecond cutoff is not truncated");
+
+        let in_range = session_list_filtered_with_conn(
+            &conn,
+            SessionListFilter {
+                since: Some("2026-01-01T10:00:00.100Z"),
+                limit: 50,
+                ..SessionListFilter::default()
+            },
+        )
+        .expect("filter with earlier cutoff");
+        assert_eq!(in_range.len(), 1);
     }
 
     #[test]
