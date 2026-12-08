@@ -766,6 +766,8 @@ pub struct SessionListQuery<'a> {
     /// Already lowercased; matched with `instr()` so `%` and `_` are literal.
     pub query: Option<&'a str>,
     pub starred: Option<bool>,
+    /// Tag filter, matched case-insensitively.
+    pub tag: Option<&'a str>,
     /// UTC `YYYY-MM-DD HH:MM:SS.mmm`, compared against the normalized row time.
     pub since: Option<&'a str>,
     pub limit: usize,
@@ -792,9 +794,14 @@ pub fn list_session_rows_matching(
                     OR instr(sivtr_lower(IFNULL(cwd, '')), ?5) > 0)
                AND (?6 IS NULL OR starred = ?6)
                AND (?7 IS NULL
-                    OR julianday(COALESCE(ended_at, started_at)) >= julianday(?7))
+                    OR EXISTS (SELECT 1 FROM session_tags t
+                               WHERE t.provider = sessions.provider
+                                 AND t.session_id = sessions.session_id
+                                 AND sivtr_lower(t.tag) = sivtr_lower(?7)))
+               AND (?8 IS NULL
+                    OR julianday(COALESCE(ended_at, started_at)) >= julianday(?8))
              ORDER BY COALESCE(ended_at, started_at, synced_at) DESC, id DESC
-             LIMIT ?8"
+             LIMIT ?9"
         ))
         .context("Failed to prepare filtered session listing")?;
     let rows = stmt
@@ -806,6 +813,7 @@ pub fn list_session_rows_matching(
                 filter.project,
                 filter.query,
                 filter.starred.map(i64::from),
+                filter.tag,
                 filter.since,
                 limit,
             ],
@@ -1430,6 +1438,69 @@ pub fn set_session_starred(
     Ok(())
 }
 
+fn resolve_tag_session(conn: &Connection, provider: &str, session_id: &str) -> Result<String> {
+    resolve_session_id(conn, provider, session_id)?
+        .ok_or_else(|| anyhow::anyhow!("archived session `{provider}/{session_id}` was not found"))
+}
+
+pub fn add_session_tag(
+    conn: &Connection,
+    provider: &str,
+    session_id: &str,
+    tag: &str,
+) -> Result<()> {
+    let resolved = resolve_tag_session(conn, provider, session_id)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO session_tags(provider, session_id, tag) VALUES (?1, ?2, ?3)",
+        params![provider, resolved, tag],
+    )?;
+    Ok(())
+}
+
+pub fn remove_session_tag(
+    conn: &Connection,
+    provider: &str,
+    session_id: &str,
+    tag: &str,
+) -> Result<bool> {
+    let resolved = resolve_tag_session(conn, provider, session_id)?;
+    let removed = conn.execute(
+        "DELETE FROM session_tags WHERE provider = ?1 AND session_id = ?2 AND tag = ?3",
+        params![provider, resolved, tag],
+    )?;
+    Ok(removed > 0)
+}
+
+pub fn session_tags(conn: &Connection, provider: &str, session_id: &str) -> Result<Vec<String>> {
+    let resolved = resolve_tag_session(conn, provider, session_id)?;
+    let mut stmt = conn.prepare(
+        "SELECT tag FROM session_tags WHERE provider = ?1 AND session_id = ?2 ORDER BY tag",
+    )?;
+    let tags = stmt
+        .query_map(params![provider, resolved], |row| row.get(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(tags)
+}
+
+pub fn replace_session_tags(
+    conn: &Connection,
+    provider: &str,
+    session_id: &str,
+    tags: &[String],
+) -> Result<()> {
+    conn.execute(
+        "DELETE FROM session_tags WHERE provider = ?1 AND session_id = ?2",
+        params![provider, session_id],
+    )?;
+    for tag in tags {
+        conn.execute(
+            "INSERT OR IGNORE INTO session_tags(provider, session_id, tag) VALUES (?1, ?2, ?3)",
+            params![provider, session_id, tag],
+        )?;
+    }
+    Ok(())
+}
+
 /// Resolve a user-typed session address to its archived key. A full id wins;
 /// a unique prefix is accepted so the compact display ids from listings work.
 pub fn resolve_session_id(
@@ -1826,6 +1897,7 @@ mod tests {
 
         let mut up = sample_upsert(&records);
         assert!(upsert_session(&conn, &up).unwrap(), "first insert");
+        add_session_tag(&conn, "terminal", "session_1", "review").unwrap();
         // Same path, different derived id: updates in place and adopts the id.
         up.session_id = "renamed";
         assert!(!upsert_session(&conn, &up).unwrap(), "path match updates");
@@ -1837,6 +1909,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(saved, "renamed");
+        assert_eq!(
+            session_tags(&conn, "terminal", "renamed").unwrap(),
+            vec!["review".to_string()],
+            "tag ownership follows an adopted session id"
+        );
         // Same id, different path: updates in place (row found by the id).
         let moved = Path::new("/repo/terminals/session_1_moved.jsonl");
         up.source_path = moved;

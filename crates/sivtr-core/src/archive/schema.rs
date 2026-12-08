@@ -423,6 +423,19 @@ CREATE TABLE IF NOT EXISTS ignored_sessions (
     ignored_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     PRIMARY KEY (provider, session_id)
 );
+
+-- User labels for archived sessions. Tags belong to the local archive and
+-- disappear with the session when its row is deleted.
+CREATE TABLE IF NOT EXISTS session_tags (
+    provider    TEXT NOT NULL,
+    session_id  TEXT NOT NULL,
+    tag         TEXT NOT NULL,
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    PRIMARY KEY (provider, session_id, tag),
+    FOREIGN KEY (provider, session_id) REFERENCES sessions(provider, session_id)
+        ON UPDATE CASCADE
+        ON DELETE CASCADE
+);
 ";
 
 #[cfg(test)]

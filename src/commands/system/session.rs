@@ -12,6 +12,9 @@ pub fn execute(command: &SessionCommand) -> Result<()> {
     match &command.action {
         SessionAction::Star { source } => set_starred(source, true),
         SessionAction::Unstar { source } => set_starred(source, false),
+        SessionAction::Tag { source, tag, json } => add_tag(source, tag, *json),
+        SessionAction::Untag { source, tag, json } => remove_tag(source, tag, *json),
+        SessionAction::Tags { source, json } => show_tags(source, *json),
         SessionAction::List {
             starred,
             cloud,
@@ -20,6 +23,7 @@ pub fn execute(command: &SessionCommand) -> Result<()> {
             workspace,
             project,
             since,
+            tag,
             limit,
             remote,
             key_file,
@@ -30,8 +34,9 @@ pub fn execute(command: &SessionCommand) -> Result<()> {
                     provider.is_none()
                         && workspace.is_none()
                         && project.is_none()
-                        && since.is_none(),
-                    "--provider, --workspace, --project, and --since are local-only"
+                        && since.is_none()
+                        && tag.is_none(),
+                    "--provider, --workspace, --project, --since, and --tag are local-only"
                 );
                 list_cloud(
                     query.as_deref(),
@@ -55,6 +60,7 @@ pub fn execute(command: &SessionCommand) -> Result<()> {
                         project: project.as_deref(),
                         query: query.as_deref(),
                         since: since.as_deref(),
+                        tag: tag.as_deref(),
                         starred: *starred,
                         limit: *limit,
                     },
@@ -115,6 +121,40 @@ fn set_starred(source: &str, starred: bool) -> Result<()> {
         if starred { "starred" } else { "unstarred" },
         source
     ));
+    Ok(())
+}
+
+fn add_tag(source: &str, tag: &str, json: bool) -> Result<()> {
+    let (provider, session_id) = super::parse_provider_session_address(source)?;
+    let report = ops::session_tag(provider, session_id, tag)?;
+    print_tags(&report, json)?;
+    Ok(())
+}
+
+fn remove_tag(source: &str, tag: &str, json: bool) -> Result<()> {
+    let (provider, session_id) = super::parse_provider_session_address(source)?;
+    let report = ops::session_untag(provider, session_id, tag)?;
+    print_tags(&report, json)?;
+    Ok(())
+}
+
+fn show_tags(source: &str, json: bool) -> Result<()> {
+    let (provider, session_id) = super::parse_provider_session_address(source)?;
+    let report = ops::session_tags(provider, session_id)?;
+    print_tags(&report, json)?;
+    Ok(())
+}
+
+fn print_tags(report: &ops::SessionTagReport, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(report)?);
+        return Ok(());
+    }
+    if report.tags.is_empty() {
+        output::detail("tags", "none");
+    } else {
+        output::detail("tags", report.tags.join(", "));
+    }
     Ok(())
 }
 
@@ -384,14 +424,24 @@ fn list(filter: ops::SessionListFilter<'_>, json: bool) -> Result<()> {
         let title = session["title"].as_str().unwrap_or("");
         let project = session["project"].as_str().unwrap_or("");
         let ended = session["ended_at"].as_str().unwrap_or("-");
+        let tags = session["tags"]
+            .as_array()
+            .map(|tags| {
+                tags.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
         println!(
-            "{}\t{}\t{}\t{}\t{}\t{} records{}",
+            "{}\t{}\t{}\t{}\t{}\t{} records\t{}{}",
             session["provider"].as_str().unwrap_or(""),
             session["session_id"].as_str().unwrap_or(""),
             title,
             project,
             ended,
             session["record_count"].as_i64().unwrap_or_default(),
+            tags,
             if session["starred"].as_bool().unwrap_or(false) {
                 "\t★"
             } else {
