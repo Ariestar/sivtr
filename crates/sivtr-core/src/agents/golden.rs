@@ -169,7 +169,7 @@ fn parses_one_provider_per_format_family() {
 
     // JSONL
     let claude_path = write_claude(dir.path());
-    let claude = profile::parse(AgentProvider::Claude, &claude_path).unwrap();
+    let claude = profile::parse(&AgentProvider::Claude, &claude_path).unwrap();
     assert_eq!(claude.id.as_deref(), Some("claude-golden"));
     assert_eq!(claude.cwd.as_deref(), Some("D:/repo"));
     assert_eq!(claude.title.as_deref(), Some("Golden Claude"));
@@ -186,7 +186,7 @@ fn parses_one_provider_per_format_family() {
 
     // Rollout
     let codex_path = write_codex(dir.path());
-    let codex = profile::parse(AgentProvider::Codex, &codex_path).unwrap();
+    let codex = profile::parse(&AgentProvider::Codex, &codex_path).unwrap();
     assert_eq!(codex.cwd.as_deref(), Some("D:/repo"));
     assert_eq!(codex.title.as_deref(), Some("hello"));
     assert_transcript(
@@ -203,9 +203,9 @@ fn parses_one_provider_per_format_family() {
     let opencode_path = dir.path().join("opencode.db");
     write_opencode(&opencode_path);
     std::env::set_var("OPENCODE_DB", &opencode_path);
-    let (opencode_list, _) = profile::list(AgentProvider::OpenCode, None).unwrap();
+    let (opencode_list, _) = profile::list(&AgentProvider::OpenCode, None).unwrap();
     assert_eq!(opencode_list.len(), 1);
-    let opencode = profile::parse(AgentProvider::OpenCode, &opencode_list[0].path).unwrap();
+    let opencode = profile::parse(&AgentProvider::OpenCode, &opencode_list[0].path).unwrap();
     assert_eq!(opencode.cwd.as_deref(), Some("D:/repo"));
     assert_eq!(opencode.title.as_deref(), Some("Golden OpenCode"));
     assert_transcript(
@@ -223,9 +223,9 @@ fn parses_one_provider_per_format_family() {
     let t3_path = dir.path().join("statev2.sqlite");
     write_t3(&t3_path);
     std::env::set_var("SIVTR_T3_DB", &t3_path);
-    let (t3_list, _) = profile::list(AgentProvider::T3Code, None).unwrap();
+    let (t3_list, _) = profile::list(&AgentProvider::T3Code, None).unwrap();
     assert_eq!(t3_list.len(), 1);
-    let t3 = profile::parse(AgentProvider::T3Code, &t3_list[0].path).unwrap();
+    let t3 = profile::parse(&AgentProvider::T3Code, &t3_list[0].path).unwrap();
     assert_eq!(t3.cwd.as_deref(), Some("D:/repo"));
     assert_eq!(t3.title.as_deref(), Some("Golden T3"));
     assert_transcript(
@@ -245,10 +245,10 @@ fn parses_one_provider_per_format_family() {
     fs::create_dir_all(&zed_threads).unwrap();
     write_zed(&zed_threads.join("threads.db"));
     std::env::set_var("ZED_DIR", &zed_root);
-    let (zed_list, _) = profile::list(AgentProvider::Zed, None).unwrap();
+    let (zed_list, _) = profile::list(&AgentProvider::Zed, None).unwrap();
     assert_eq!(zed_list.len(), 1, "zed listing: {zed_list:?}");
     assert_eq!(zed_list[0].title.as_deref(), Some("Golden Zed"));
-    let zed = profile::parse(AgentProvider::Zed, &zed_list[0].path).unwrap();
+    let zed = profile::parse(&AgentProvider::Zed, &zed_list[0].path).unwrap();
     assert_eq!(zed.title.as_deref(), Some("Golden Zed"));
     assert_eq!(zed.cwd.as_deref(), Some("D:/repo"));
     assert_transcript(
@@ -283,9 +283,9 @@ fn acp_store_uses_the_shared_decoder() {
         ),
     )
     .unwrap();
-    let (list, _) = profile::list(AgentProvider::Acp, None).unwrap();
+    let (list, _) = profile::list(&AgentProvider::Acp, None).unwrap();
     assert_eq!(list.len(), 1);
-    let session = profile::parse(AgentProvider::Acp, &list[0].path).unwrap();
+    let session = profile::parse(&AgentProvider::Acp, &list[0].path).unwrap();
     assert_eq!(session.title.as_deref(), Some("Golden ACP"));
     assert_eq!(session.cwd.as_deref(), Some("D:/repo"));
     assert_transcript(

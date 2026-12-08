@@ -794,7 +794,8 @@ mod tests {
                 ),
             )
             .unwrap();
-            let session = sivtr_core::agents::profile::parse(AgentProvider::Cursor, &path).unwrap();
+            let session =
+                sivtr_core::agents::profile::parse(&AgentProvider::Cursor, &path).unwrap();
             let records = WorkRecord::chat_turns(AgentProvider::Cursor, &session);
             assert_eq!(records.len(), 1);
             if matches!(id, "private" | "unbound") {

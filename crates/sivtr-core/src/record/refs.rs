@@ -60,7 +60,7 @@ impl WorkPath {
     pub fn provider(&self) -> Option<AgentProvider> {
         match self {
             Self::Terminal { .. } => None,
-            Self::Agent { provider, .. } => Some(*provider),
+            Self::Agent { provider, .. } => Some(provider.clone()),
         }
     }
 
@@ -68,14 +68,17 @@ impl WorkPath {
     /// (terminal records carry no provider), else the provider's command
     /// name. Terminal-vs-agent is `Option<AgentProvider>` everywhere; this
     /// is the single string rendering of that choice.
-    pub fn namespace_for(provider: Option<AgentProvider>) -> &'static str {
+    pub fn namespace_for(provider: Option<&AgentProvider>) -> &str {
         provider.map_or("terminal", |provider| provider.command_name())
     }
 
     /// Query namespace: `terminal` or the provider's command name — the
     /// cache namespace and selector head of this path.
-    pub fn namespace(&self) -> &'static str {
-        Self::namespace_for(self.provider())
+    pub fn namespace(&self) -> &str {
+        match self {
+            Self::Terminal { .. } => "terminal",
+            Self::Agent { provider, .. } => provider.command_name(),
+        }
     }
 
     /// Session-stream path: `terminal/<session>` or `<provider>/<session>`.
@@ -99,7 +102,7 @@ impl WorkPath {
             Self::Agent {
                 provider, index, ..
             } => Self::Agent {
-                provider: *provider,
+                provider: provider.clone(),
                 session: session.into(),
                 index: *index,
             },
@@ -157,10 +160,10 @@ impl WorkRefSelector {
             Self::Agent {
                 provider: Some(provider),
                 ..
-            } => vec![*provider],
+            } => vec![provider.clone()],
             Self::Agent { provider: None, .. } => AgentProvider::all()
                 .iter()
-                .map(|spec| spec.provider)
+                .map(|spec| spec.provider.clone())
                 .collect(),
         }
     }
@@ -364,7 +367,7 @@ impl FromStr for WorkRefSelector {
                 session,
                 records,
             }
-        } else if let Some(provider) = AgentProvider::from_command_name(parts[0]) {
+        } else if let Some(provider) = AgentProvider::parse(parts[0]) {
             WorkRefSelector::Agent {
                 provider: Some(provider),
                 session,
@@ -448,7 +451,7 @@ fn parse_path_and_at(value: &str) -> Result<(WorkPath, WorkAt)> {
         ));
     }
 
-    let provider = AgentProvider::from_command_name(parts[0]).ok_or_else(|| {
+    let provider = AgentProvider::parse(parts[0]).ok_or_else(|| {
         anyhow::anyhow!(
             "Invalid work ref `{value}`; unknown provider `{}`",
             parts[0]
@@ -553,6 +556,22 @@ fn segment_matches(expected: &str, actual: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn round_trips_runtime_provider_ids() {
+        let reference: WorkRef = "mybot/session-1/2".parse().unwrap();
+        assert_eq!(
+            reference
+                .path
+                .provider()
+                .map(|provider| provider.command_name().to_string()),
+            Some("mybot".to_string())
+        );
+        assert_eq!(reference.to_string(), "mybot/session-1/2");
+        let normalized: WorkRef = "MyBot/session-1/2".parse().unwrap();
+        assert_eq!(normalized.to_string(), "mybot/session-1/2");
+        assert!("bad/name/session/1".parse::<WorkRef>().is_err());
+    }
 
     #[test]
     fn parses_and_renders_terminal_refs() {

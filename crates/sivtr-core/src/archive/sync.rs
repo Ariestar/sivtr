@@ -156,7 +156,7 @@ fn sync_sources_gated(conn: &Connection, full: bool) -> Result<SyncReport> {
     let providers: Vec<_> = AgentProvider::all()
         .iter()
         .filter(|spec| spec.provider.has_native_source())
-        .map(|spec| spec.provider)
+        .map(|spec| spec.provider.clone())
         .collect();
     sync_sources(conn, full, &providers, true)
 }
@@ -216,7 +216,7 @@ fn sync_sources(
 
     let mut sources = Vec::new();
     for provider in providers {
-        sources.push(sync_provider(conn, *provider, full));
+        sources.push(sync_provider(conn, provider, full));
     }
     if include_terminals {
         sources.push(sync_terminals(conn, full));
@@ -251,7 +251,7 @@ fn sync_sources(
 fn sync_acp_provider(conn: &Connection, full: bool) -> SourceSyncReport {
     let mut counts = SyncCounts::default();
     let mut failures = Vec::new();
-    let listing = match crate::agents::profile::list(AgentProvider::Acp, None) {
+    let listing = match crate::agents::profile::list(&AgentProvider::Acp, None) {
         Ok(listing) => listing,
         Err(error) => {
             return SourceSyncReport {
@@ -465,8 +465,8 @@ fn sync_acp_provider(conn: &Connection, full: bool) -> SourceSyncReport {
 }
 
 /// Sync one agent provider's sessions through the shared discovery engine.
-fn sync_provider(conn: &Connection, provider: AgentProvider, full: bool) -> SourceSyncReport {
-    if provider == AgentProvider::Acp {
+fn sync_provider(conn: &Connection, provider: &AgentProvider, full: bool) -> SourceSyncReport {
+    if provider == &AgentProvider::Acp {
         return sync_acp_provider(conn, full);
     }
     let report = |counts: SyncCounts, error: Option<String>, failures: Vec<(PathBuf, String)>| {
@@ -740,10 +740,10 @@ fn sync_terminals(conn: &Connection, full: bool) -> SourceSyncReport {
 /// created.
 fn sync_engine_session(
     conn: &Connection,
-    provider: AgentProvider,
+    provider: &AgentProvider,
     session: &crate::agents::engine::EngineSession,
 ) -> Result<bool> {
-    let records = WorkRecord::chat_turns(provider, &session.session);
+    let records = WorkRecord::chat_turns(provider.clone(), &session.session);
     let usage_events = crate::usage::extract::extract(provider.command_name(), &session.path)?;
     let workspace_key = session
         .cwd
@@ -791,7 +791,7 @@ fn sync_engine_session(
 /// errors propagate.
 pub(crate) fn refresh_session(
     conn: &Connection,
-    provider: AgentProvider,
+    provider: &AgentProvider,
     session_id: &str,
     cwd: &Path,
 ) -> Result<()> {
@@ -1285,7 +1285,7 @@ mod tests {
         assert!(texts.contains("second"));
         assert!(texts.contains("reply2"));
         let full =
-            crate::agents::profile::parse(AgentProvider::Acp, &updates).expect("full acp decode");
+            crate::agents::profile::parse(&AgentProvider::Acp, &updates).expect("full acp decode");
         let full_records = crate::record::WorkRecord::chat_turns(AgentProvider::Acp, &full);
         assert_eq!(full_records.len(), 2);
         assert_eq!(records.len(), full_records.len());

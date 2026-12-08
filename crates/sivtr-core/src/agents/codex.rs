@@ -431,7 +431,7 @@ mod tests {
         std::fs::write(&unrelated, "{\"type\":\"session_meta\",\"payload\":{\"id\":\"other-session\"}}\n{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"text\":\"unrelated\"}]}}\n").unwrap();
 
         let scan = crate::agents::engine::scan_provider(
-            AgentProvider::Codex,
+            &AgentProvider::Codex,
             None,
             true,
             &Default::default(),
@@ -493,7 +493,7 @@ mod tests {
         std::fs::write(&malformed, format!("{broken}\n{{truncated\n")).unwrap();
 
         let scan = crate::agents::engine::scan_provider(
-            AgentProvider::Codex,
+            &AgentProvider::Codex,
             None,
             true,
             &Default::default(),
@@ -956,12 +956,14 @@ mod tests {
         env::set_var("SIVTR_HOME", temp.path().join("data"));
 
         let resolved =
-            crate::agents::profile::find_current_session(AgentProvider::Codex, &cwd_match).unwrap();
+            crate::agents::profile::find_current_session(&AgentProvider::Codex, &cwd_match)
+                .unwrap();
         env::remove_var("CODEX_THREAD_ID");
         let inferred =
-            crate::agents::profile::find_current_session(AgentProvider::Codex, &cwd_match).unwrap();
+            crate::agents::profile::find_current_session(&AgentProvider::Codex, &cwd_match)
+                .unwrap();
         let missing = crate::agents::profile::find_current_session(
-            AgentProvider::Codex,
+            &AgentProvider::Codex,
             &temp.path().join("unrelated"),
         )
         .unwrap();

@@ -345,7 +345,7 @@ fn serve_windows(args: &HotkeyServeArgs) -> Result<()> {
         pid: std::process::id(),
         chord: args.chord.clone(),
         cwd: args.cwd.clone(),
-        provider: args.provider,
+        provider: args.provider.clone(),
         exe: std::env::current_exe()
             .ok()
             .map(|path| path.to_string_lossy().to_string()),
@@ -359,7 +359,7 @@ fn serve_windows(args: &HotkeyServeArgs) -> Result<()> {
         }
 
         if msg.message == WM_HOTKEY && msg.wParam == hotkey_id as usize {
-            let _ = spawn_picker_terminal(&args.cwd, args.provider);
+            let _ = spawn_picker_terminal(&args.cwd, args.provider.clone());
         }
 
         unsafe {

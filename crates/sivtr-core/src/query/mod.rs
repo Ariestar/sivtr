@@ -207,7 +207,7 @@ pub fn load_workspace_source(
         records: selected_indexes,
     } = &selector
     {
-        if let Some(mut records) = load_exact_records(cwd, *provider, session, mode)? {
+        if let Some(mut records) = load_exact_records(cwd, provider.clone(), session, mode)? {
             if let Some(indexes) = selected_indexes {
                 records.retain(|record| indexes.contains(&record.work_ref.index()));
             }
@@ -259,7 +259,7 @@ fn load_exact_records(
     mode: LoadMode,
 ) -> Result<Option<Vec<WorkRecord>>> {
     let connection = crate::archive::open()?;
-    crate::archive::sync::refresh_session(&connection, provider, session_id, cwd)?;
+    crate::archive::sync::refresh_session(&connection, &provider, session_id, cwd)?;
     let Some(meta) = crate::archive::store::session_meta_by_key(
         &connection,
         provider.command_name(),
@@ -290,7 +290,7 @@ fn load_exact_records(
 fn all_agent_providers() -> Vec<AgentProvider> {
     AgentProvider::all()
         .iter()
-        .map(|spec| spec.provider)
+        .map(|spec| spec.provider.clone())
         .collect()
 }
 

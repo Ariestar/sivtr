@@ -70,104 +70,115 @@ pub(crate) struct ProviderColors {
 /// One row per agent: the four curated label colors, selected by the active
 /// palette. Exhaustive by construction — adding a provider to `AgentProvider`
 /// makes the compiler demand its row here.
-pub(crate) const fn provider_colors(provider: AgentProvider) -> ProviderColors {
-    match provider {
-        AgentProvider::Codex => ProviderColors {
+pub(crate) fn provider_colors(provider: &AgentProvider) -> ProviderColors {
+    match provider.as_str() {
+        "codex" => ProviderColors {
             dark: Color::Rgb(129, 140, 248), // indigo-400
             light: Color::Rgb(79, 70, 229),  // indigo-600
             ansi: Color::Blue,
             ansi_light: Color::Blue,
         },
-        AgentProvider::Claude => ProviderColors {
+        "claude" => ProviderColors {
             dark: Color::Rgb(251, 146, 60), // orange-400
             light: Color::Rgb(234, 88, 12), // orange-600
             ansi: Color::Yellow,
             ansi_light: Color::Red,
         },
-        AgentProvider::Cursor => ProviderColors {
+        "cursor" => ProviderColors {
             dark: Color::Rgb(167, 139, 250), // violet-400
             light: Color::Rgb(124, 58, 237), // violet-600
             ansi: Color::Magenta,
             ansi_light: Color::Magenta,
         },
-        AgentProvider::Dsh => ProviderColors {
+        "dsh" => ProviderColors {
             dark: Color::Rgb(77, 107, 254), // DeepSeek blue
             light: Color::Rgb(37, 62, 217), // deeper DeepSeek blue
             ansi: Color::Blue,
             ansi_light: Color::Blue,
         },
-        AgentProvider::OpenCode => ProviderColors {
+        "opencode" => ProviderColors {
             dark: Color::Rgb(45, 212, 191),  // teal-400
             light: Color::Rgb(13, 148, 136), // teal-600
             ansi: Color::Cyan,
             ansi_light: Color::Blue,
         },
-        AgentProvider::OpenClaw => ProviderColors {
+        "openclaw" => ProviderColors {
             dark: Color::Rgb(248, 113, 113), // red-400
             light: Color::Rgb(220, 38, 38),  // red-600
             ansi: Color::Red,
             ansi_light: Color::Red,
         },
-        AgentProvider::Hermes => ProviderColors {
+        "hermes" => ProviderColors {
             dark: Color::Rgb(250, 204, 21), // yellow-400
             light: Color::Rgb(161, 98, 7),  // yellow-700
             ansi: Color::LightYellow,
             ansi_light: Color::DarkGray,
         },
-        AgentProvider::Grok => ProviderColors {
+        "grok" => ProviderColors {
             dark: Color::Rgb(244, 114, 182), // pink-400
             light: Color::Rgb(219, 39, 119), // pink-600
             ansi: Color::LightMagenta,
             ansi_light: Color::DarkGray,
         },
-        AgentProvider::Pi => ProviderColors {
+        "pi" => ProviderColors {
             dark: Color::Rgb(74, 222, 128), // green-400
             light: Color::Rgb(22, 163, 74), // green-600
             ansi: Color::Green,
             ansi_light: Color::Blue,
         },
-        AgentProvider::Qoder => ProviderColors {
+        "qoder" => ProviderColors {
             dark: Color::Rgb(34, 211, 238), // cyan-400
             light: Color::Rgb(8, 145, 178), // cyan-600
             ansi: Color::LightCyan,
             ansi_light: Color::Blue,
         },
-        AgentProvider::QoderCn => ProviderColors {
+        "qoder-cn" => ProviderColors {
             dark: Color::Rgb(125, 211, 252), // sky-300
             light: Color::Rgb(3, 105, 161),  // sky-600
             ansi: Color::LightCyan,
             ansi_light: Color::Blue,
         },
-        AgentProvider::Gemini => ProviderColors {
+        "gemini" => ProviderColors {
             dark: Color::Rgb(96, 165, 250), // blue-400
             light: Color::Rgb(37, 99, 235), // blue-600
             ansi: Color::LightBlue,
             ansi_light: Color::Blue,
         },
-        AgentProvider::Goose => ProviderColors {
+        "goose" => ProviderColors {
             dark: Color::Rgb(251, 191, 36), // amber-400
             light: Color::Rgb(217, 119, 6), // amber-600
             ansi: Color::LightYellow,
             ansi_light: Color::Red,
         },
-        AgentProvider::Qwen => ProviderColors {
+        "qwen" => ProviderColors {
             dark: Color::Rgb(232, 121, 249), // fuchsia-400
             light: Color::Rgb(192, 38, 211), // fuchsia-600
             ansi: Color::LightMagenta,
             ansi_light: Color::Magenta,
         },
-        AgentProvider::Zcode => ProviderColors {
+        "zcode" => ProviderColors {
             dark: Color::Rgb(163, 230, 53), // lime-400
             light: Color::Rgb(63, 98, 18),  // lime-800
             ansi: Color::LightGreen,
             ansi_light: Color::DarkGray,
         },
-        _ => ProviderColors {
-            dark: Color::Rgb(16 + provider as u8, 130, 220),
-            light: Color::Rgb(16 + provider as u8, 80, 150),
-            ansi: Color::White,
-            ansi_light: Color::DarkGray,
-        },
+        unknown => {
+            let slot = AgentProvider::all()
+                .iter()
+                .position(|spec| spec.provider.as_str() == unknown)
+                .map(|index| index as u8)
+                .unwrap_or_else(|| {
+                    unknown
+                        .bytes()
+                        .fold(0_u8, |acc, byte| acc.wrapping_mul(31).wrapping_add(byte))
+                });
+            ProviderColors {
+                dark: Color::Rgb(16_u8.wrapping_add(slot), 130, 220),
+                light: Color::Rgb(16_u8.wrapping_add(slot), 80, 150),
+                ansi: Color::White,
+                ansi_light: Color::DarkGray,
+            }
+        }
     }
 }
 
@@ -557,7 +568,7 @@ pub(crate) fn range_fg() -> Color {
 
 /// Agent label color for the active palette. Reads the per-provider row from
 /// [`provider_colors`] and picks the variant that matches the active scheme.
-pub(crate) fn provider_color(provider: AgentProvider) -> Color {
+pub(crate) fn provider_color(provider: &AgentProvider) -> Color {
     let colors = provider_colors(provider);
     match ACTIVE.get().mode {
         PaletteMode::Dark => colors.dark,
@@ -658,7 +669,7 @@ mod tests {
     fn provider_colors_cover_every_agent_with_distinct_schemes() {
         let mut seen_dark = std::collections::HashSet::new();
         for spec in AgentProvider::all() {
-            let colors = provider_colors(spec.provider);
+            let colors = provider_colors(&spec.provider);
             assert_ne!(
                 colors.dark, colors.light,
                 "{} must have a light variant distinct from its dark one",
@@ -671,15 +682,15 @@ mod tests {
             );
         }
         apply(ThemeMode::Dark);
-        let dark = provider_color(AgentProvider::Hermes);
+        let dark = provider_color(&AgentProvider::Hermes);
         apply(ThemeMode::Light);
-        assert_ne!(provider_color(AgentProvider::Hermes), dark);
+        assert_ne!(provider_color(&AgentProvider::Hermes), dark);
     }
 
     #[test]
     fn ansi_provider_colors_emit_no_rgb() {
         for spec in AgentProvider::all() {
-            let colors = provider_colors(spec.provider);
+            let colors = provider_colors(&spec.provider);
             for color in [colors.ansi, colors.ansi_light] {
                 assert!(
                     !matches!(color, Color::Rgb(..)),
@@ -730,7 +741,7 @@ mod tests {
             assert_dark_foreground(name, color);
         }
         for spec in AgentProvider::all() {
-            assert_dark_foreground(spec.name, provider_colors(spec.provider).ansi_light);
+            assert_dark_foreground(spec.name, provider_colors(&spec.provider).ansi_light);
         }
     }
 
@@ -756,7 +767,7 @@ mod tests {
             (1.0 + 0.05) / (luminance + 0.05)
         };
         for spec in AgentProvider::all() {
-            let light = provider_colors(spec.provider).light;
+            let light = provider_colors(&spec.provider).light;
             assert!(
                 contrast(light) >= 3.0,
                 "{} light color {light:?} has contrast {:.1}:1 on white; darken it",

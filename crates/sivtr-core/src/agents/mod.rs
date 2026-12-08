@@ -52,7 +52,7 @@ pub(crate) fn test_parse(
     provider: AgentProvider,
     path: &std::path::Path,
 ) -> anyhow::Result<AgentSession> {
-    registry::parse(provider, path)
+    registry::parse(&provider, path)
 }
 
 #[cfg(test)]
@@ -94,7 +94,7 @@ pub use jsonl::{
 pub use model::*;
 pub use sqlite::{open_readonly_db, system_time_from_millis, system_time_from_unix_secs};
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct AgentProviderSpec {
     pub provider: AgentProvider,
     pub name: &'static str,
@@ -447,44 +447,40 @@ impl AgentProvider {
         AGENT_PROVIDER_SPECS
     }
 
+    /// The known provider for a command name, or `None` for an unknown token.
     pub fn from_command_name(value: &str) -> Option<Self> {
         Self::all()
             .iter()
             .find(|spec| spec.command_name.eq_ignore_ascii_case(value))
-            .map(|spec| spec.provider)
+            .map(|spec| spec.provider.clone())
     }
 
-    pub fn spec(self) -> &'static AgentProviderSpec {
-        Self::all()
-            .iter()
-            .find(|spec| spec.provider == self)
-            .expect("agent provider registry must contain every AgentProvider variant")
+    /// Registry metadata; `None` for a runtime provider id.
+    pub fn spec(&self) -> Option<&'static AgentProviderSpec> {
+        Self::all().iter().find(|spec| spec.provider == *self)
     }
 
-    pub fn name(self) -> &'static str {
-        self.spec().name
+    pub fn name(&self) -> &str {
+        self.spec().map_or(self.as_str(), |spec| spec.name)
     }
 
-    pub fn command_name(self) -> &'static str {
-        self.spec().command_name
+    pub fn command_name(&self) -> &str {
+        self.spec().map_or(self.as_str(), |spec| spec.command_name)
     }
 
-    pub fn current_transcript_env(self) -> Option<&'static str> {
-        self.spec().current_transcript_env
+    pub fn current_transcript_env(&self) -> Option<&'static str> {
+        self.spec().and_then(|spec| spec.current_transcript_env)
     }
 
-    pub fn current_session_id_env(self) -> Option<&'static str> {
-        self.spec().current_session_id_env
+    pub fn current_session_id_env(&self) -> Option<&'static str> {
+        self.spec().and_then(|spec| spec.current_session_id_env)
     }
 
     /// Whether this provider has a native local source to sync. Web exports
-    /// are imported explicitly and therefore belong to the archive namespace
-    /// without participating in native-source reconciliation. A generic
-    /// provider without a declared transcript format only launches agents.
-    pub fn has_native_source(self) -> bool {
-        if matches!(self, Self::ClaudeAi | Self::ChatGpt | Self::GeminiApps) {
-            return false;
-        }
+    /// are imported explicitly and have no catalog reader, so they never
+    /// participate in native-source reconciliation. A provider without a
+    /// catalog reader only launches agents.
+    pub fn has_native_source(&self) -> bool {
         profile::is_registered(self)
     }
 
@@ -505,6 +501,22 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn provider_ids_accept_runtime_tokens() {
+        assert_eq!(
+            AgentProvider::parse(" Claude ".trim()),
+            Some(AgentProvider::Claude)
+        );
+        assert_eq!(
+            AgentProvider::parse("MyBot"),
+            Some(AgentProvider::parse("mybot").unwrap())
+        );
+        assert!(AgentProvider::parse("bad/name").is_none());
+        assert!(AgentProvider::parse("bad name").is_none());
+        assert!(AgentProvider::parse("").is_none());
+        assert_eq!(AgentProvider::from_command_name("mybot"), None);
+    }
+
+    #[test]
     fn registry_has_unique_expanded_provider_names() {
         let names: HashSet<_> = AgentProvider::command_names().collect();
         assert!(names.len() >= 40);
@@ -512,7 +524,7 @@ mod tests {
         for spec in AgentProvider::all() {
             assert_eq!(
                 AgentProvider::from_command_name(spec.command_name),
-                Some(spec.provider)
+                Some(spec.provider.clone())
             );
         }
     }

@@ -17,7 +17,7 @@ use super::{
 pub(crate) const DECODER_VERSION: i64 = 1;
 
 pub(crate) fn list(
-    provider: AgentProvider,
+    provider: &AgentProvider,
     cwd: Option<&Path>,
 ) -> Result<crate::agents::SessionListing> {
     let Some(reader) = catalog::reader(provider) else {
@@ -29,7 +29,7 @@ pub(crate) fn list(
     }
 }
 
-pub(crate) fn parse(provider: AgentProvider, path: &Path) -> Result<AgentSession> {
+pub(crate) fn parse(provider: &AgentProvider, path: &Path) -> Result<AgentSession> {
     let reader = catalog::reader(provider)
         .ok_or_else(|| anyhow::anyhow!("{} has no registered decoder", provider.command_name()))?;
     Ok(assemble((reader.decode)(path)?))
@@ -46,7 +46,7 @@ pub(crate) fn assemble_for_test(draft: super::AgentDraft) -> AgentSession {
     assemble(draft)
 }
 
-pub(crate) fn merges_siblings(provider: AgentProvider) -> bool {
+pub(crate) fn merges_siblings(provider: &AgentProvider) -> bool {
     catalog::reader(provider).is_some_and(|reader| reader.merge_siblings)
 }
 
@@ -58,8 +58,11 @@ mod tests {
     #[test]
     fn launch_only_providers_list_empty_and_fail_to_parse() {
         for provider in [AgentProvider::Amp, AgentProvider::ClaudeAi] {
-            assert!(list(provider, None).expect("list launch-only").0.is_empty());
-            assert!(parse(provider, std::path::Path::new("missing")).is_err());
+            assert!(list(&provider, None)
+                .expect("list launch-only")
+                .0
+                .is_empty());
+            assert!(parse(&provider, std::path::Path::new("missing")).is_err());
         }
     }
 
@@ -70,7 +73,7 @@ mod tests {
             AgentProvider::Aider,
             AgentProvider::Windsurf,
         ] {
-            assert!(catalog::reader(provider).is_some(), "{provider:?}");
+            assert!(catalog::reader(&provider).is_some(), "{provider:?}");
         }
     }
 }

@@ -706,14 +706,14 @@ fn current_agent_session_paths(
 ) -> Result<HashSet<PathBuf>> {
     let mut paths = HashSet::new();
     for provider in providers {
-        if let Some(path) = current_agent_session_path(*provider, cwd)? {
+        if let Some(path) = current_agent_session_path(provider, cwd)? {
             paths.insert(comparable_path(&path));
         }
     }
     Ok(paths)
 }
 
-fn current_agent_session_path(provider: AgentProvider, cwd: &Path) -> Result<Option<PathBuf>> {
+fn current_agent_session_path(provider: &AgentProvider, cwd: &Path) -> Result<Option<PathBuf>> {
     if let Some(path) = current_agent_transcript_path(provider) {
         return Ok(Some(path));
     }
@@ -725,7 +725,7 @@ fn current_agent_session_path(provider: AgentProvider, cwd: &Path) -> Result<Opt
     crate::agents::profile::find_current_session(provider, cwd)
 }
 
-fn current_agent_transcript_path(provider: AgentProvider) -> Option<PathBuf> {
+fn current_agent_transcript_path(provider: &AgentProvider) -> Option<PathBuf> {
     let env_name = provider.current_transcript_env()?;
     std::env::var(env_name)
         .ok()
@@ -734,7 +734,7 @@ fn current_agent_transcript_path(provider: AgentProvider) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn current_agent_session_id(provider: AgentProvider) -> Option<String> {
+fn current_agent_session_id(provider: &AgentProvider) -> Option<String> {
     let env_name = provider.current_session_id_env()?;
     std::env::var(env_name)
         .ok()

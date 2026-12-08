@@ -77,7 +77,7 @@ pub fn files_fingerprint(files: &[SessionFile]) -> u64 {
 /// `known` maps archived source paths to their last file-set fingerprint. A
 /// group whose fingerprint is unchanged is skipped.
 pub fn scan_provider(
-    provider: AgentProvider,
+    provider: &AgentProvider,
     cwd: Option<&Path>,
     full: bool,
     known: &HashMap<String, u64>,
@@ -143,7 +143,7 @@ pub fn scan_provider(
 /// global freshness TTL. A short prefix is a selector concern and is left to
 /// the caller's selector path; `Ok(None)` keeps the archive untouched.
 pub fn scan_session(
-    provider: AgentProvider,
+    provider: &AgentProvider,
     session_id: &str,
     cwd: Option<&Path>,
 ) -> Result<Option<EngineSession>> {
@@ -180,13 +180,13 @@ fn chronological(infos: &mut [SessionInfo]) -> SessionInfo {
     representative
 }
 
-fn merge_siblings(provider: AgentProvider) -> bool {
+fn merge_siblings(provider: &AgentProvider) -> bool {
     crate::agents::profile::merges_siblings(provider)
 }
 
 /// Archived identity of one listed file: the logical id when the provider
 /// merges siblings, else that file's own source path.
-fn session_key(provider: AgentProvider, info: &SessionInfo) -> String {
+fn session_key(provider: &AgentProvider, info: &SessionInfo) -> String {
     match info
         .id
         .as_deref()
@@ -199,7 +199,7 @@ fn session_key(provider: AgentProvider, info: &SessionInfo) -> String {
 }
 
 fn group_sessions(
-    provider: AgentProvider,
+    provider: &AgentProvider,
     infos: Vec<SessionInfo>,
 ) -> BTreeMap<String, Vec<SessionInfo>> {
     let mut groups: BTreeMap<String, Vec<SessionInfo>> = BTreeMap::new();
@@ -244,7 +244,7 @@ type ParseFailure = (PathBuf, String);
 type ParsedGroup = (AgentSession, Vec<ParseFailure>);
 
 fn parse_group(
-    provider: AgentProvider,
+    provider: &AgentProvider,
     infos: &[SessionInfo],
 ) -> std::result::Result<ParsedGroup, ParseFailure> {
     let representative = infos.first().expect("session group has at least one file");

@@ -54,12 +54,10 @@ static READERS: &[ProviderReader] = &[
         claude::decode_transcript,
     ),
     ProviderReader {
+        provider: AgentProvider::Codex,
         merge_siblings: true,
-        ..entry(
-            AgentProvider::Codex,
-            Listing::Custom(codex::list),
-            codex::decode_transcript,
-        )
+        listing: Listing::Custom(codex::list),
+        decode: codex::decode_transcript,
     },
     entry(
         AgentProvider::CommandCode,
@@ -183,8 +181,8 @@ static READERS: &[ProviderReader] = &[
 ];
 
 /// The reader for one provider, or `None` when this build only launches it.
-pub(crate) fn reader(provider: AgentProvider) -> Option<&'static ProviderReader> {
-    READERS.iter().find(|reader| reader.provider == provider)
+pub(crate) fn reader(provider: &AgentProvider) -> Option<&'static ProviderReader> {
+    READERS.iter().find(|reader| reader.provider == *provider)
 }
 
 #[cfg(test)]
@@ -197,7 +195,7 @@ mod tests {
         let mut seen = HashSet::new();
         for reader in READERS {
             assert!(
-                seen.insert(reader.provider),
+                seen.insert(reader.provider.clone()),
                 "duplicate reader for {:?}",
                 reader.provider
             );
@@ -232,7 +230,7 @@ mod tests {
         let rows: HashSet<_> = READERS
             .iter()
             .filter(|reader| matches!(reader.listing, Listing::Generic))
-            .map(|reader| reader.provider)
+            .map(|reader| reader.provider.clone())
             .collect();
         assert_eq!(
             declared, rows,
@@ -247,7 +245,7 @@ mod tests {
             AgentProvider::ChatGpt,
             AgentProvider::GeminiApps,
         ] {
-            assert!(reader(provider).is_none(), "{provider:?}");
+            assert!(reader(&provider).is_none(), "{provider:?}");
         }
     }
 }

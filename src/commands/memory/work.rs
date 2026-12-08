@@ -126,7 +126,7 @@ fn build_session_items(records: &[WorkRecord]) -> Vec<WorkSessionListItem> {
         positions.insert(group_key, items.len());
         items.push(WorkSessionListItem {
             ref_: display_ref,
-            source: WorkPath::namespace_for(marker.provider).to_string(),
+            source: WorkPath::namespace_for(marker.provider.as_ref()).to_string(),
             session: marker.session,
             session_meta: session_meta(record),
             timestamp: record.time.primary_at().map(str::to_string),
@@ -194,7 +194,7 @@ impl fmt::Display for WorkSessionMarker {
         write!(
             formatter,
             "{}/{}",
-            WorkPath::namespace_for(self.provider),
+            WorkPath::namespace_for(self.provider.as_ref()),
             self.session
         )
     }
