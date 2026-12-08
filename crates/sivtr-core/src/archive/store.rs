@@ -780,19 +780,19 @@ pub fn list_session_rows_matching(
         .prepare(&format!(
             "SELECT {SESSION_ROW_COLUMNS}
              FROM sessions
-             WHERE (?1 IS NULL OR lower(provider) = lower(?1))
+             WHERE (?1 IS NULL OR sivtr_lower(provider) = sivtr_lower(?1))
                AND (?2 IS NULL OR workspace_key = ?2
                     OR (?3 IS NOT NULL AND cwd = ?3))
-               AND (?4 IS NULL OR lower(project) = lower(?4))
+               AND (?4 IS NULL OR sivtr_lower(project) = sivtr_lower(?4))
                AND (?5 IS NULL
-                    OR instr(lower(provider), ?5) > 0
-                    OR instr(lower(session_id), ?5) > 0
-                    OR instr(lower(IFNULL(title, '')), ?5) > 0
-                    OR instr(lower(project), ?5) > 0
-                    OR instr(lower(IFNULL(cwd, '')), ?5) > 0)
+                    OR instr(sivtr_lower(provider), ?5) > 0
+                    OR instr(sivtr_lower(session_id), ?5) > 0
+                    OR instr(sivtr_lower(IFNULL(title, '')), ?5) > 0
+                    OR instr(sivtr_lower(project), ?5) > 0
+                    OR instr(sivtr_lower(IFNULL(cwd, '')), ?5) > 0)
                AND (?6 IS NULL OR starred = ?6)
                AND (?7 IS NULL
-                    OR datetime(COALESCE(ended_at, started_at)) >= datetime(?7))
+                    OR julianday(COALESCE(ended_at, started_at)) >= julianday(?7))
              ORDER BY COALESCE(ended_at, started_at, synced_at) DESC, id DESC
              LIMIT ?8"
         ))

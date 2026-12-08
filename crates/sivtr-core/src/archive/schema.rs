@@ -46,6 +46,19 @@ pub fn open_at(path: &std::path::Path) -> Result<Connection> {
 /// newer than this build means the archive was written by a newer sivtr —
 /// fail with an explicit message instead of misreading unknown columns.
 pub fn init_schema(conn: &Connection) -> Result<()> {
+    // SQLite's built-in lower() is ASCII-only; route metadata search through
+    // Rust's Unicode lowercase so `--query École` matches a stored `École`.
+    conn.create_scalar_function(
+        "sivtr_lower",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8
+            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |context| {
+            let value = context.get::<String>(0)?;
+            Ok(value.to_lowercase())
+        },
+    )
+    .context("Failed to register the Unicode lowercase function")?;
     conn.execute_batch(SCHEMA_SQL)
         .context("Failed to initialize archive schema")?;
     ensure_column(conn, "project", "TEXT NOT NULL DEFAULT ''")?;

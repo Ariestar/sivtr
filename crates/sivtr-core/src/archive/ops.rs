@@ -1083,6 +1083,65 @@ mod tests {
     }
 
     #[test]
+    fn filters_unicode_titles_and_preserves_subsecond_since() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory archive");
+        crate::archive::schema::init_schema(&conn).expect("init schema");
+        let mut record = crate::test_fixtures::terminal_record("unicode", 1, "École", "out");
+        record.time.ended_at = Some("2026-01-01T10:00:00.200Z".to_string());
+        let records = vec![record];
+        store::upsert_session(
+            &conn,
+            &SessionUpsert {
+                provider: "terminal",
+                session_id: "unicode",
+                source_path: Path::new("/repo/terminals/unicode.jsonl"),
+                cwd: Some("/repo"),
+                workspace_key: "repo-key",
+                title: Some("École"),
+                stamp: (1, 0, 0),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("seed session");
+
+        let by_query = session_list_filtered_with_conn(
+            &conn,
+            SessionListFilter {
+                query: Some("école"),
+                limit: 50,
+                ..SessionListFilter::default()
+            },
+        )
+        .expect("query unicode title");
+        assert_eq!(by_query.len(), 1);
+        assert_eq!(by_query[0].session_id, "unicode");
+
+        let too_late = session_list_filtered_with_conn(
+            &conn,
+            SessionListFilter {
+                since: Some("2026-01-01T10:00:00.500Z"),
+                limit: 50,
+                ..SessionListFilter::default()
+            },
+        )
+        .expect("filter with later cutoff");
+        assert!(too_late.is_empty(), "subsecond cutoff is not truncated");
+
+        let in_range = session_list_filtered_with_conn(
+            &conn,
+            SessionListFilter {
+                since: Some("2026-01-01T10:00:00.100Z"),
+                limit: 50,
+                ..SessionListFilter::default()
+            },
+        )
+        .expect("filter with earlier cutoff");
+        assert_eq!(in_range.len(), 1);
+    }
+
+    #[test]
     fn parses_chatgpt_mapping_in_timestamp_order() {
         let sessions = parse_export(
             AgentProvider::ChatGpt,
