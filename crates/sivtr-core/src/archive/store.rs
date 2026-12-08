@@ -1017,7 +1017,9 @@ pub struct ArchiveRepair {
 }
 
 fn count(conn: &Connection, sql: &str) -> Result<usize> {
-    let value: i64 = conn.query_row(sql, [], |row| row.get(0))?;
+    let value: i64 = conn
+        .query_row(sql, [], |row| row.get(0))
+        .with_context(|| format!("Failed to run archive health query: {sql}"))?;
     usize::try_from(value).context("archive health count is out of range")
 }
 
@@ -1026,7 +1028,8 @@ pub fn archive_health(conn: &Connection) -> Result<ArchiveHealth> {
         sessions: count(conn, "SELECT COUNT(*) FROM sessions")?,
         zero_record_sessions: count(
             conn,
-            "SELECT COUNT(*) FROM sessions WHERE record_count = 0",
+            "SELECT COUNT(*) FROM sessions s
+             WHERE NOT EXISTS (SELECT 1 FROM records r WHERE r.session_row = s.id)",
         )?,
         record_count_mismatches: count(
             conn,
@@ -1052,28 +1055,36 @@ pub fn archive_health(conn: &Connection) -> Result<ArchiveHealth> {
 /// Repair only derived bookkeeping. Session rows, records, and user labels
 /// are left alone; zero-record and missing-source sessions stay report-only.
 pub fn repair_archive(conn: &Connection) -> Result<ArchiveRepair> {
-    let tx = conn.unchecked_transaction()?;
-    let stale_cursors_removed = tx.execute(
-        "DELETE FROM session_cursors
-         WHERE NOT EXISTS (SELECT 1 FROM sessions s
-                           WHERE s.provider = session_cursors.provider
-                             AND s.session_id = session_cursors.session_id)",
-        [],
-    )?;
-    let orphan_embeddings_removed = tx.execute(
-        "DELETE FROM record_embeddings
-         WHERE NOT EXISTS (SELECT 1 FROM sessions s
-                           WHERE instr(record_embeddings.record_ref,
-                                       s.provider || '/' || s.session_id || '/') = 1)",
-        [],
-    )?;
-    let record_counts_fixed = tx.execute(
-        "UPDATE sessions SET record_count =
-             (SELECT COUNT(*) FROM records r WHERE r.session_row = sessions.id)
-         WHERE record_count !=
-             (SELECT COUNT(*) FROM records r WHERE r.session_row = sessions.id)",
-        [],
-    )?;
+    let tx = conn
+        .unchecked_transaction()
+        .context("Failed to start the archive repair transaction")?;
+    let stale_cursors_removed = tx
+        .execute(
+            "DELETE FROM session_cursors
+             WHERE NOT EXISTS (SELECT 1 FROM sessions s
+                               WHERE s.provider = session_cursors.provider
+                                 AND s.session_id = session_cursors.session_id)",
+            [],
+        )
+        .context("Failed to remove stale session cursors")?;
+    let orphan_embeddings_removed = tx
+        .execute(
+            "DELETE FROM record_embeddings
+             WHERE NOT EXISTS (SELECT 1 FROM sessions s
+                               WHERE instr(record_embeddings.record_ref,
+                                           s.provider || '/' || s.session_id || '/') = 1)",
+            [],
+        )
+        .context("Failed to remove orphan record embeddings")?;
+    let record_counts_fixed = tx
+        .execute(
+            "UPDATE sessions SET record_count =
+                 (SELECT COUNT(*) FROM records r WHERE r.session_row = sessions.id)
+             WHERE record_count !=
+                 (SELECT COUNT(*) FROM records r WHERE r.session_row = sessions.id)",
+            [],
+        )
+        .context("Failed to recompute session record counts")?;
     tx.commit().context("Failed to commit archive repair")?;
     Ok(ArchiveRepair {
         stale_cursors_removed,
@@ -2133,9 +2144,16 @@ mod tests {
             params![vec![0_u8]],
         )
         .expect("seed orphan embedding");
+        conn.execute(
+            "INSERT INTO sessions(provider, session_id, source_path)
+             VALUES ('codex', 'empty', '/tmp/empty.jsonl')",
+            [],
+        )
+        .expect("seed empty session");
 
         let health = archive_health(&conn).expect("read health");
-        assert_eq!(health.sessions, 1);
+        assert_eq!(health.sessions, 2);
+        assert_eq!(health.zero_record_sessions, 1);
         assert_eq!(health.record_count_mismatches, 1);
         assert_eq!(health.stale_cursors, 1);
         assert_eq!(health.orphan_embeddings, 1);
@@ -2146,6 +2164,8 @@ mod tests {
         assert_eq!(repair.record_counts_fixed, 1);
 
         let health = archive_health(&conn).expect("read repaired health");
+        assert_eq!(health.sessions, 2);
+        assert_eq!(health.zero_record_sessions, 1);
         assert_eq!(health.record_count_mismatches, 0);
         assert_eq!(health.stale_cursors, 0);
         assert_eq!(health.orphan_embeddings, 0);
