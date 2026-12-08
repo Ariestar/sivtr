@@ -540,6 +540,7 @@ fn record_is_better(candidate: &WorkRecord, existing: &WorkRecord) -> bool {
         .is_gt()
 }
 
+#[cfg(test)]
 fn normalize_session_display_ids(records: &mut [WorkRecord]) {
     let mut source_sessions: HashMap<String, Vec<String>> = HashMap::new();
     for record in records.iter() {
