@@ -16,12 +16,23 @@ pub fn execute(command: &SessionCommand) -> Result<()> {
             starred,
             cloud,
             query,
+            provider,
+            workspace,
+            project,
+            since,
             limit,
             remote,
             key_file,
             json,
         } => {
             if *cloud {
+                ensure!(
+                    provider.is_none()
+                        && workspace.is_none()
+                        && project.is_none()
+                        && since.is_none(),
+                    "--provider, --workspace, --project, and --since are local-only"
+                );
                 list_cloud(
                     query.as_deref(),
                     *limit,
@@ -30,11 +41,20 @@ pub fn execute(command: &SessionCommand) -> Result<()> {
                     *json,
                 )
             } else {
-                ensure!(!query.is_some(), "--query requires --cloud");
-                ensure!(*limit == 50, "--limit requires --cloud");
                 ensure!(remote.is_none(), "--remote requires --cloud");
                 ensure!(key_file.is_none(), "--key-file requires --cloud");
-                list(*starred, *json)
+                list(
+                    ops::SessionListFilter {
+                        provider: provider.as_deref(),
+                        workspace: workspace.as_deref().and_then(Path::to_str),
+                        project: project.as_deref(),
+                        query: query.as_deref(),
+                        since: since.as_deref(),
+                        starred: *starred,
+                        limit: *limit,
+                    },
+                    *json,
+                )
             }
         }
         SessionAction::Offload { source, json } => offload(source, *json),
@@ -310,8 +330,8 @@ fn offloaded(json: bool) -> Result<()> {
     Ok(())
 }
 
-fn list(starred: bool, json: bool) -> Result<()> {
-    let sessions = ops::session_list(starred)?;
+fn list(filter: ops::SessionListFilter<'_>, json: bool) -> Result<()> {
+    let sessions = ops::session_list_filtered(filter)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&sessions)?);
         return Ok(());
@@ -320,13 +340,19 @@ fn list(starred: bool, json: bool) -> Result<()> {
     // addresses, not credentials.
     let sessions = serde_json::to_value(&sessions)?;
     for session in sessions.as_array().into_iter().flatten() {
+        let title = session["title"].as_str().unwrap_or("");
+        let project = session["project"].as_str().unwrap_or("");
+        let ended = session["ended_at"].as_str().unwrap_or("-");
         println!(
-            "{} {} {}{}",
+            "{}\t{}\t{}\t{}\t{}\t{} records{}",
             session["provider"].as_str().unwrap_or(""),
             session["session_id"].as_str().unwrap_or(""),
-            session["title"].as_str().unwrap_or(""),
+            title,
+            project,
+            ended,
+            session["record_count"].as_i64().unwrap_or_default(),
             if session["starred"].as_bool().unwrap_or(false) {
-                " ★"
+                "\t★"
             } else {
                 ""
             }
