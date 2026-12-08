@@ -78,16 +78,22 @@ pub fn rank(
     let ids: Vec<i64> = ranked.iter().map(|(id, _)| *id).collect();
     let refs = load_refs(conn, &ids)?;
     ranked.sort_by(|a, b| {
-        b.1.total_cmp(&a.1).then_with(|| {
-            refs.get(&a.0)
-                .map(ToString::to_string)
-                .cmp(&refs.get(&b.0).map(ToString::to_string))
-        })
+        b.1.total_cmp(&a.1)
+            .then_with(|| {
+                refs.get(&b.0)
+                    .map(|(_, time)| time)
+                    .cmp(&refs.get(&a.0).map(|(_, time)| time))
+            })
+            .then_with(|| {
+                refs.get(&a.0)
+                    .map(|(reference, _)| reference)
+                    .cmp(&refs.get(&b.0).map(|(reference, _)| reference))
+            })
     });
     let mut hits: Vec<RankedRecord> = ranked
         .into_iter()
         .filter_map(|(record_id, score)| {
-            refs.get(&record_id).and_then(|reference| {
+            refs.get(&record_id).and_then(|(reference, _)| {
                 reference
                     .parse()
                     .ok()
@@ -378,8 +384,8 @@ fn store_hits(
     Ok(())
 }
 
-fn load_refs(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, String>> {
-    let mut refs: HashMap<i64, String> = HashMap::new();
+fn load_refs(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, (String, String)>> {
+    let mut refs: HashMap<i64, (String, String)> = HashMap::new();
     for chunk in ids.chunks(500) {
         let placeholders = (0..chunk.len())
             .map(|offset| format!("?{}", offset + 1))
@@ -388,7 +394,7 @@ fn load_refs(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, String>> {
         let sql = format!(
             "SELECT r.id, s.provider,
                     COALESCE(NULLIF(s.display_id, ''), NULLIF(s.canonical_id, ''), s.session_id),
-                    r.idx
+                    r.idx, COALESCE(r.ended_at, r.started_at, '')
              FROM records r JOIN sessions s ON s.id = r.session_row
              WHERE r.id IN ({placeholders})"
         );
@@ -402,12 +408,14 @@ fn load_refs(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, String>> {
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
                 ))
             })
             .context("Failed to read the ranked refs")?;
         for row in rows {
-            let (id, provider, session, idx) = row.context("Failed to read the ranked refs")?;
-            refs.insert(id, format!("{provider}/{session}/{idx}"));
+            let (id, provider, session, idx, time) =
+                row.context("Failed to read the ranked refs")?;
+            refs.insert(id, (format!("{provider}/{session}/{idx}"), time));
         }
     }
     Ok(refs)
