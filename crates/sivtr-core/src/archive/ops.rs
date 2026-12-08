@@ -157,6 +157,20 @@ pub fn session_prune(days: u64, apply: bool, keep_starred: bool) -> Result<Prune
     prune_with_conn(&conn, days, apply, keep_starred)
 }
 
+/// Apply retention on an existing connection. The daemon calls this after a
+/// capture pass; the CLI path validates and syncs first.
+pub fn session_prune_with_conn(
+    conn: &rusqlite::Connection,
+    days: u64,
+    apply: bool,
+    keep_starred: bool,
+) -> Result<PruneReport> {
+    if days == 0 {
+        bail!("retention days must be positive");
+    }
+    prune_with_conn(conn, days, apply, keep_starred)
+}
+
 fn prune_with_conn(
     conn: &rusqlite::Connection,
     days: u64,

@@ -241,6 +241,22 @@ fn capture_once() -> Result<CaptureOutcome> {
         }
     }
     let config = sivtr_core::config::SivtrConfig::load()?;
+    if config.retention.enabled {
+        let conn = sivtr_core::archive::open()?;
+        match sivtr_core::archive::ops::session_prune_with_conn(
+            &conn,
+            config.retention.days,
+            true,
+            config.retention.keep_starred,
+        ) {
+            Ok(report) if report.removed > 0 => crate::output::detail(
+                "retention",
+                format!("removed {} local sessions", report.removed),
+            ),
+            Ok(_) => {}
+            Err(error) => warnings.push(format!("retention failed: {error:#}")),
+        }
+    }
     let mut cloud_synced = false;
     let mut backend: Option<Box<dyn sivtr_core::cloud::CloudBackend>> = None;
     let mut key = None;

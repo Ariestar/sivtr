@@ -111,6 +111,25 @@ Values below 5 seconds are raised to 5.
 | `cloud_push` | bool | `true` | Push changed sessions after each clean scan. |
 | `cloud_pull` | bool | `true` | Pull remote sessions that are not offloaded after each push. |
 
+## retention
+
+```toml
+[retention]
+enabled = false
+days = 30
+keep_starred = true
+```
+
+When enabled, the daemon applies `session prune --days <days> --apply` after each
+background capture pass. Only local archive rows are removed: native sources and
+cloud copies stay, and a changed source re-ingests the session.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | Apply retention during background capture. |
+| `days` | integer | `30` | Remove sessions inactive for at least this many days; must be positive. |
+| `keep_starred` | bool | `true` | Keep starred sessions. |
+
 ## embedding
 ```toml
 [embedding]
