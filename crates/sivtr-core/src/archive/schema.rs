@@ -658,6 +658,17 @@ CREATE INDEX IF NOT EXISTS idx_records_ended ON records(ended_at);
 
 -- Record bodies live apart from queryable metadata so metadata scans never
 -- walk payload pages.
+-- Ranked query cache, keyed by the archive revision so any ingest or
+-- deletion invalidates it without touching the cache.
+CREATE TABLE IF NOT EXISTS search_cache (
+    scope    TEXT NOT NULL,
+    query    TEXT NOT NULL,
+    max_hits INTEGER NOT NULL,
+    revision TEXT NOT NULL,
+    hits     TEXT NOT NULL,
+    PRIMARY KEY (scope, query, max_hits)
+) WITHOUT ROWID;
+
 -- Random-access search projection: one row per query term occurrence, kept
 -- transactionally with the records it indexes.
 CREATE TABLE IF NOT EXISTS term_df (

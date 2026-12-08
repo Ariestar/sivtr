@@ -23,19 +23,9 @@ pub struct RankedRecord {
     pub score: f64,
 }
 
-#[derive(Debug, Clone)]
-struct Posting {
-    record_id: i64,
-    passage_id: i64,
-    kind: usize,
-    tf: f64,
-    len: f64,
-}
-
 struct Corpus {
     n: f64,
     avgdl: [f64; 8],
-    postings: HashMap<String, Vec<Posting>>,
     df: HashMap<String, f64>,
 }
 
@@ -51,11 +41,27 @@ pub fn rank(
     if tokens.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
+    let scope = format!(
+        "{}|{}",
+        namespaces.join(","),
+        cwd.map(|path| path.display().to_string())
+            .unwrap_or_default()
+    );
+    let revision: String = conn
+        .query_row(
+            "SELECT COALESCE((SELECT value FROM archive_meta WHERE key = 'search_revision'), '0')",
+            [],
+            |row| row.get(0),
+        )
+        .context("Failed to read the search revision")?;
+    if let Some(hits) = cached_hits(conn, &scope, query, limit, &revision)? {
+        return Ok(hits);
+    }
     let mut terms: Vec<(String, f64)> = tokens.iter().cloned().map(|token| (token, 1.0)).collect();
     let title_weight = if tokens.len() >= 2 { TITLE_WEIGHT } else { 0.0 };
 
     let mut corpus = load_corpus(conn, namespaces, cwd, &terms)?;
-    let mut ranked = corpus.score(&terms, title_weight);
+    let mut ranked = corpus.score(conn, namespaces, cwd, &terms, title_weight)?;
     if PRF_ENABLED {
         let prf = Prf::default();
         if prf.gate(&tokens, |token| corpus.df_ratio(token)) {
@@ -65,7 +71,7 @@ pub fn rank(
                 terms.push((term, prf.lambda));
             }
             corpus = load_corpus(conn, namespaces, cwd, &terms)?;
-            ranked = corpus.score(&terms, title_weight);
+            ranked = corpus.score(conn, namespaces, cwd, &terms, title_weight)?;
         }
     }
     let ids: Vec<i64> = ranked.iter().map(|(id, _)| *id).collect();
@@ -77,17 +83,24 @@ pub fn rank(
                 .cmp(&refs.get(&b.0).map(ToString::to_string))
         })
     });
-    Ok(ranked
+    let hits: Vec<RankedRecord> = ranked
         .into_iter()
         .take(limit)
         .filter_map(|(record_id, score)| {
-            refs.get(&record_id).map(|reference| RankedRecord {
-                record_id,
-                reference: reference.clone(),
-                score,
+            refs.get(&record_id).and_then(|reference| {
+                reference
+                    .parse()
+                    .ok()
+                    .map(|reference: WorkRef| RankedRecord {
+                        record_id,
+                        reference,
+                        score,
+                    })
             })
         })
-        .collect())
+        .collect();
+    store_hits(conn, &scope, query, limit, &revision, &hits)?;
+    Ok(hits)
 }
 
 impl Corpus {
@@ -95,31 +108,78 @@ impl Corpus {
         self.df.get(token).copied().unwrap_or(0.0) / self.n.max(1.0)
     }
 
-    fn score(&self, terms: &[(String, f64)], title_weight: f64) -> Vec<(i64, f64)> {
+    fn score(
+        &self,
+        conn: &Connection,
+        namespaces: &[&str],
+        cwd: Option<&Path>,
+        terms: &[(String, f64)],
+        title_weight: f64,
+    ) -> Result<Vec<(i64, f64)>> {
+        let (filter, base_values) = scope_filter(namespaces, cwd);
+        let mut unique: Vec<String> = terms.iter().map(|(term, _)| term.clone()).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        let placeholders = (0..unique.len())
+            .map(|offset| format!("?{}", offset + base_values.len() + 1))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT p.term, r.id, p.passage_id, p.kind, p.tf, p.len
+             FROM postings p
+             JOIN records r ON r.id = p.record_id
+             JOIN sessions s ON s.id = r.session_row
+             WHERE p.term IN ({placeholders}) {filter}"
+        );
+        let mut values = base_values;
+        values.extend(
+            unique
+                .iter()
+                .map(|term| rusqlite::types::Value::Text(term.clone())),
+        );
+        let weights: HashMap<&str, f64> = terms
+            .iter()
+            .map(|(term, weight)| (term.as_str(), *weight))
+            .collect();
         let mut passage_scores: HashMap<(i64, i64), f64> = HashMap::new();
-        for (token, weight) in terms {
-            let (Some(&df), Some(postings)) = (self.df.get(token), self.postings.get(token)) else {
+        let mut stmt = conn
+            .prepare(&sql)
+            .context("Failed to prepare the postings query")?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })
+            .context("Failed to read the postings query")?;
+        for row in rows {
+            let (term, record_id, passage_id, kind_idx, tf, len) =
+                row.context("Failed to read the postings query")?;
+            let Some(&df) = self.df.get(&term) else {
                 continue;
             };
+            let weight = weights.get(term.as_str()).copied().unwrap_or(1.0);
+            let kind = passage_kind_by_index(kind_idx as usize);
+            let kind_weight = if matches!(
+                kind,
+                super::bm25::PassageKind::Title | super::bm25::PassageKind::Command
+            ) {
+                title_weight
+            } else {
+                kind.weight()
+            };
             let idf = ((self.n - df + 0.5) / (df + 0.5) + 1.0).ln();
-            for posting in postings {
-                let kind = passage_kind_by_index(posting.kind);
-                let kind_weight = if matches!(
-                    kind,
-                    super::bm25::PassageKind::Title | super::bm25::PassageKind::Command
-                ) {
-                    title_weight
-                } else {
-                    kind.weight()
-                };
-                let avgdl = self.avgdl[posting.kind].max(1.0);
-                let sat = posting.tf * (K1 + 1.0)
-                    / (posting.tf + K1 * (1.0 - B + B * posting.len / avgdl));
-                let contribution = idf * (kind_weight * sat + DELTA);
-                *passage_scores
-                    .entry((posting.record_id, posting.passage_id))
-                    .or_insert(0.0) += weight * contribution;
-            }
+            let tf = tf as f64;
+            let len = len as f64;
+            let avgdl = self.avgdl[kind_idx as usize].max(1.0);
+            let sat = tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * len / avgdl));
+            let contribution = idf * (kind_weight * sat + DELTA);
+            *passage_scores.entry((record_id, passage_id)).or_insert(0.0) += weight * contribution;
         }
         let mut record_scores: HashMap<i64, f64> = HashMap::new();
         for ((record_id, _), score) in passage_scores {
@@ -128,7 +188,7 @@ impl Corpus {
                 *entry = score;
             }
         }
-        record_scores.into_iter().collect()
+        Ok(record_scores.into_iter().collect())
     }
 }
 
@@ -214,65 +274,109 @@ fn load_corpus(
     let mut unique: Vec<String> = terms.iter().map(|(term, _)| term.clone()).collect();
     unique.sort_unstable();
     unique.dedup();
-    let term_placeholders = (0..unique.len())
+    let placeholders = (0..unique.len())
         .map(|offset| format!("?{}", offset + values.len() + 1))
         .collect::<Vec<_>>()
         .join(",");
     let sql = format!(
-        "SELECT p.term, r.id, p.passage_id, p.kind, p.tf, p.len
+        "SELECT p.term, COUNT(DISTINCT p.record_id)
          FROM postings p
          JOIN records r ON r.id = p.record_id
          JOIN sessions s ON s.id = r.session_row
-         WHERE p.term IN ({term_placeholders}) {filter}"
+         WHERE p.term IN ({placeholders}) {filter}
+         GROUP BY p.term"
     );
-    let mut all_values = values.clone();
+    let mut all_values = values;
     all_values.extend(
         unique
             .iter()
             .map(|term| rusqlite::types::Value::Text(term.clone())),
     );
-    let mut postings: HashMap<String, Vec<Posting>> = HashMap::new();
-    let mut df: HashMap<String, HashSet<i64>> = HashMap::new();
+    let mut df = HashMap::new();
     let mut stmt = conn
         .prepare(&sql)
-        .context("Failed to prepare the postings query")?;
+        .context("Failed to prepare search statistics")?;
     let rows = stmt
         .query_map(rusqlite::params_from_iter(all_values.iter()), |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-            ))
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
         })
-        .context("Failed to read the postings query")?;
+        .context("Failed to read search statistics")?;
     for row in rows {
-        let (term, record_id, passage_id, kind, tf, len) =
-            row.context("Failed to read the postings query")?;
-        df.entry(term.clone()).or_default().insert(record_id);
-        postings.entry(term).or_default().push(Posting {
-            record_id,
-            passage_id,
-            kind: kind as usize,
-            tf: tf as f64,
-            len: len as f64,
-        });
+        let (term, count) = row.context("Failed to read search statistics")?;
+        df.insert(term, count);
     }
-    Ok(Corpus {
-        n,
-        avgdl,
-        postings,
-        df: df
-            .into_iter()
-            .map(|(term, ids)| (term, ids.len() as f64))
-            .collect(),
-    })
+    Ok(Corpus { n, avgdl, df })
 }
 
-fn load_refs(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, WorkRef>> {
-    let mut refs = HashMap::new();
+fn cached_hits(
+    conn: &Connection,
+    scope: &str,
+    query: &str,
+    limit: usize,
+    revision: &str,
+) -> Result<Option<Vec<RankedRecord>>> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT revision, hits FROM search_cache
+             WHERE scope = ?1 AND query = ?2 AND max_hits = ?3",
+            rusqlite::params![scope, query, limit as i64],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .context("Failed to read the ranked query cache")?;
+    let Some((cached_revision, hits)) = row else {
+        return Ok(None);
+    };
+    if cached_revision != revision {
+        return Ok(None);
+    }
+    let mut records = Vec::new();
+    for line in hits.lines() {
+        let Some((id, reference)) = line.split_once('\t') else {
+            continue;
+        };
+        let Ok(record_id) = id.parse::<i64>() else {
+            continue;
+        };
+        let Ok(reference) = reference.parse() else {
+            continue;
+        };
+        records.push(RankedRecord {
+            record_id,
+            reference,
+            score: 0.0,
+        });
+    }
+    Ok(Some(records))
+}
+
+fn store_hits(
+    conn: &Connection,
+    scope: &str,
+    query: &str,
+    limit: usize,
+    revision: &str,
+    hits: &[RankedRecord],
+) -> Result<()> {
+    let payload = hits
+        .iter()
+        .map(|hit| format!("{}\t{}", hit.record_id, hit.reference))
+        .collect::<Vec<_>>()
+        .join("\n");
+    conn.execute(
+        "INSERT INTO search_cache (scope, query, max_hits, revision, hits)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(scope, query, max_hits) DO UPDATE SET
+             revision = excluded.revision,
+             hits = excluded.hits",
+        rusqlite::params![scope, query, limit as i64, revision, payload],
+    )
+    .context("Failed to store the ranked query cache")?;
+    Ok(())
+}
+
+fn load_refs(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, String>> {
+    let mut refs: HashMap<i64, String> = HashMap::new();
     for chunk in ids.chunks(500) {
         let placeholders = (0..chunk.len())
             .map(|offset| format!("?{}", offset + 1))
@@ -300,13 +404,7 @@ fn load_refs(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, WorkRef>> {
             .context("Failed to read the ranked refs")?;
         for row in rows {
             let (id, provider, session, idx) = row.context("Failed to read the ranked refs")?;
-            let reference = format!("{provider}/{session}/{idx}");
-            refs.insert(
-                id,
-                reference
-                    .parse()
-                    .with_context(|| format!("invalid work ref `{reference}`"))?,
-            );
+            refs.insert(id, format!("{provider}/{session}/{idx}"));
         }
     }
     Ok(refs)

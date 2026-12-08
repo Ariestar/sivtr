@@ -544,6 +544,7 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
         .context("Failed to insert archived record payload")?;
         index_record_postings(tx, tx.last_insert_rowid(), record, &mut touched_terms)?;
     }
+    bump_search_revision(tx)?;
     for term in touched_terms {
         tx.execute(
             "INSERT INTO term_df (term, df)
@@ -553,6 +554,18 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
         )
         .context("Failed to refresh the term document frequency")?;
     }
+    Ok(())
+}
+
+/// Bump the revision every ranked query cache keys on.
+fn bump_search_revision(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "INSERT INTO archive_meta (key, value) VALUES ('search_revision', '1')
+         ON CONFLICT(key) DO UPDATE
+         SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
+        [],
+    )
+    .context("Failed to bump the search revision")?;
     Ok(())
 }
 
