@@ -100,7 +100,15 @@ fn forget_with_conn(
         u32::try_from(row.mtime_nanos).unwrap_or_default(),
         u64::try_from(row.size).unwrap_or_default(),
     );
-    store::ignore_session(conn, provider, &row.session_id, &row.source_path, stamp)?;
+    let fingerprint = u64::try_from(row.files_fingerprint).unwrap_or_default();
+    store::ignore_session(
+        conn,
+        provider,
+        &row.session_id,
+        &row.source_path,
+        stamp,
+        fingerprint,
+    )?;
     let removed = store::delete_local_session(conn, provider, &row.session_id)?;
     Ok(ForgetReport {
         provider: provider.to_string(),
@@ -171,6 +179,7 @@ fn prune_with_conn(
             &row.session_id,
             &row.source_path,
             stamp,
+            u64::try_from(row.files_fingerprint).unwrap_or_default(),
         )?;
         if store::delete_local_session(conn, &row.provider, &row.session_id)? {
             report.removed += 1;
@@ -374,7 +383,8 @@ pub(crate) fn session_list_filtered_with_conn(
                     .project
                     .is_none_or(|project| row.project.eq_ignore_ascii_case(project))
                 && query.as_deref().is_none_or(|needle| {
-                    row.session_id.to_lowercase().contains(needle)
+                    row.provider.to_lowercase().contains(needle)
+                        || row.session_id.to_lowercase().contains(needle)
                         || row
                             .title
                             .as_deref()
@@ -406,7 +416,7 @@ pub(crate) fn session_list_filtered_with_conn(
             starred: row.starred,
         })
         .collect::<Vec<_>>();
-    entries.truncate(filter.limit.max(1));
+    entries.truncate(filter.limit);
     Ok(entries)
 }
 
@@ -549,7 +559,7 @@ pub(crate) fn import_archive_with_conn(
             .as_deref()
             .and_then(|cwd| crate::workspace::repo_identity(Path::new(cwd)))
             .unwrap_or_default();
-        store::upsert_session(
+        store::upsert_imported(
             conn,
             &SessionUpsert {
                 provider: &session.session.provider,
@@ -570,14 +580,12 @@ pub(crate) fn import_archive_with_conn(
                 session.session.provider, session.session.session_id
             )
         })?;
-        if session.session.starred {
-            store::set_session_starred(
-                conn,
-                &session.session.provider,
-                &session.session.session_id,
-                true,
-            )?;
-        }
+        store::set_session_starred(
+            conn,
+            &session.session.provider,
+            &session.session.session_id,
+            session.session.starred,
+        )?;
         report.imported += 1;
     }
     Ok(report)
@@ -958,9 +966,18 @@ mod tests {
             }],
         };
 
-        let report = import_archive_with_conn(&conn, &[exported]).expect("import archive");
+        store::set_session_cursor(&conn, "terminal", "s1", 99, 1).expect("seed stale cursor");
+
+        let report = import_archive_with_conn(&conn, std::slice::from_ref(&exported))
+            .expect("import archive");
         assert_eq!(report.imported, 1);
         assert_eq!(report.skipped, 0);
+        assert!(
+            store::get_session_cursor(&conn, "terminal", "s1")
+                .expect("read cursor")
+                .is_none(),
+            "import invalidates the native source cursor"
+        );
 
         let row = store::session_row_by_key(&conn, "terminal", "s1")
             .expect("read row")
@@ -983,6 +1000,15 @@ mod tests {
             removed, 0,
             "imported sessions are protected from source reconcile"
         );
+
+        let mut unstarred = exported;
+        unstarred.session.starred = false;
+        unstarred.usage_events.clear();
+        import_archive_with_conn(&conn, &[unstarred]).expect("import unstarred archive");
+        let row = store::session_row_by_key(&conn, "terminal", "s1")
+            .expect("read row")
+            .expect("imported row");
+        assert!(!row.starred, "import restores a false starred value");
     }
 
     #[test]
@@ -1036,6 +1062,32 @@ mod tests {
         )
         .expect("limit sessions");
         assert_eq!(limited.len(), 1);
+
+        let provider_query = "terminal";
+        let empty = session_list_filtered_with_conn(
+            &conn,
+            SessionListFilter {
+                query: Some(provider_query),
+                limit: 0,
+                ..SessionListFilter::default()
+            },
+        )
+        .expect("zero limit");
+        assert!(empty.is_empty(), "--limit 0 returns no sessions");
+        assert_eq!(
+            session_list_filtered_with_conn(
+                &conn,
+                SessionListFilter {
+                    query: Some(provider_query),
+                    limit: 50,
+                    ..SessionListFilter::default()
+                },
+            )
+            .expect("query provider")
+            .len(),
+            2,
+            "--query matches the provider name"
+        );
 
         let future = session_list_filtered_with_conn(
             &conn,

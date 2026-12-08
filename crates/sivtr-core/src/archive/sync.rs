@@ -349,7 +349,7 @@ fn sync_acp_provider(conn: &Connection, full: bool) -> SourceSyncReport {
             .unwrap_or_default();
         let usage_events = crate::usage::extract::extract("acp", &info.path).unwrap_or_default();
         let stamp = crate::cache::file_stamp(&info.path).unwrap_or((0, 0, 0));
-        match store::skip_ignored_session(conn, "acp", &session_id, stamp) {
+        match store::skip_ignored_session(conn, "acp", &session_id, stamp, 0) {
             Ok(true) => continue,
             Ok(false) => {}
             Err(error) => {
@@ -513,7 +513,8 @@ fn sync_provider(conn: &Connection, provider: AgentProvider, full: bool) -> Sour
             continue;
         }
         let stamp = crate::agents::engine::ProviderScan::session_stamp(&session);
-        match store::skip_ignored_session(conn, &provider_name, &session.key, stamp) {
+        let fingerprint = crate::agents::engine::files_fingerprint(&session.files);
+        match store::skip_ignored_session(conn, &provider_name, &session.key, stamp, fingerprint) {
             Ok(true) => continue,
             Ok(false) => {}
             Err(error) => {
@@ -646,7 +647,7 @@ fn sync_terminals(conn: &Connection, full: bool) -> SourceSyncReport {
                 counts.unchanged += 1;
                 continue;
             }
-            match store::skip_ignored_session(conn, TERMINAL_NAMESPACE, &session_id, stamp) {
+            match store::skip_ignored_session(conn, TERMINAL_NAMESPACE, &session_id, stamp, 0) {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(error) => {

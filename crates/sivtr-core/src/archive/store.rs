@@ -116,20 +116,28 @@ pub fn upsert_session_versioned(
     conn: &Connection,
     up: &SessionUpsert,
 ) -> Result<(bool, SessionRow)> {
-    upsert_session_versioned_impl(conn, up, false)
+    upsert_session_versioned_impl(conn, up, false, false)
+}
+
+/// Import commits the replacement records and drops the source cursor in one
+/// transaction: an imported prefix must not be combined with the native
+/// source offset that produced the previous, longer record set.
+pub fn upsert_imported(conn: &Connection, up: &SessionUpsert) -> Result<bool> {
+    Ok(upsert_session_versioned_impl(conn, up, false, true)?.0)
 }
 
 /// Cloud materialization commits the session and its cloud-backed marker in
 /// one transaction so a failed marker write cannot expose a row to source
 /// reconciliation.
 pub fn upsert_cloud_backed(conn: &Connection, up: &SessionUpsert) -> Result<(bool, SessionRow)> {
-    upsert_session_versioned_impl(conn, up, true)
+    upsert_session_versioned_impl(conn, up, true, false)
 }
 
 fn upsert_session_versioned_impl(
     conn: &Connection,
     up: &SessionUpsert,
     cloud_backed: bool,
+    clear_cursor: bool,
 ) -> Result<(bool, SessionRow)> {
     let (started_at, ended_at) = session_time_bounds(up.records);
     let cwd_norm = up
@@ -279,6 +287,13 @@ fn upsert_session_versioned_impl(
         params![session_row, cloud_backed as i64],
     )
     .context("Failed to persist the cloud-backed marker")?;
+    if clear_cursor {
+        tx.execute(
+            "DELETE FROM session_cursors WHERE provider = ?1 AND session_id = ?2",
+            params![up.provider, up.session_id],
+        )
+        .context("Failed to invalidate the imported session cursor")?;
+    }
     tx.commit().context("Failed to commit archived session")?;
 
     Ok((
@@ -1112,44 +1127,55 @@ pub fn remove_missing_sessions(
     Ok(conn.execute(&sql, rusqlite::params_from_iter(values))?)
 }
 
-/// Record a local forget/prune marker for the current source stamp.
+/// Record a local forget/prune marker for the current source stamp and
+/// complete file-set fingerprint.
 pub fn ignore_session(
     conn: &Connection,
     provider: &str,
     session_id: &str,
     source_path: &str,
     stamp: Stamp,
+    files_fingerprint: u64,
 ) -> Result<()> {
     conn.execute(
-        "INSERT INTO ignored_sessions(provider, session_id, source_path, stamp_secs, stamp_nanos, size)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO ignored_sessions(provider, session_id, source_path, stamp_secs, stamp_nanos, size, files_fingerprint)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(provider, session_id) DO UPDATE SET
            source_path = excluded.source_path,
            stamp_secs = excluded.stamp_secs,
            stamp_nanos = excluded.stamp_nanos,
-           size = excluded.size",
+           size = excluded.size,
+           files_fingerprint = excluded.files_fingerprint",
         params![
             provider,
             session_id,
             source_path,
             stamp.0 as i64,
             stamp.1 as i64,
-            stamp.2 as i64
+            stamp.2 as i64,
+            files_fingerprint as i64
         ],
     )?;
     Ok(())
 }
 
-pub fn ignored_stamp(conn: &Connection, provider: &str, session_id: &str) -> Result<Option<Stamp>> {
+pub fn ignored_stamp(
+    conn: &Connection,
+    provider: &str,
+    session_id: &str,
+) -> Result<Option<(Stamp, u64)>> {
     conn.query_row(
-        "SELECT stamp_secs, stamp_nanos, size FROM ignored_sessions
+        "SELECT stamp_secs, stamp_nanos, size, files_fingerprint FROM ignored_sessions
          WHERE provider = ?1 AND session_id = ?2",
         params![provider, session_id],
         |row| {
             Ok((
-                row.get::<_, i64>(0)? as u64,
-                row.get::<_, i64>(1)? as u32,
-                row.get::<_, i64>(2)? as u64,
+                (
+                    row.get::<_, i64>(0)? as u64,
+                    row.get::<_, i64>(1)? as u32,
+                    row.get::<_, i64>(2)? as u64,
+                ),
+                row.get::<_, i64>(3)? as u64,
             ))
         },
     )
@@ -1165,16 +1191,22 @@ pub fn clear_ignored_session(conn: &Connection, provider: &str, session_id: &str
     Ok(())
 }
 
-/// True while the native source still matches the local forget/prune stamp.
-/// A changed source clears the marker and is ingested again.
+/// True while the native source still matches the local forget/prune stamp
+/// and file-set fingerprint. A changed source clears the marker and is
+/// ingested again.
 pub fn skip_ignored_session(
     conn: &Connection,
     provider: &str,
     session_id: &str,
     stamp: Stamp,
+    files_fingerprint: u64,
 ) -> Result<bool> {
     match ignored_stamp(conn, provider, session_id)? {
-        Some(ignored) if ignored == stamp => Ok(true),
+        Some((ignored, ignored_fingerprint))
+            if ignored == stamp && ignored_fingerprint == files_fingerprint =>
+        {
+            Ok(true)
+        }
         Some(_) => {
             clear_ignored_session(conn, provider, session_id)?;
             Ok(false)
@@ -1197,6 +1229,7 @@ pub fn ignored_keys(conn: &Connection) -> Result<std::collections::BTreeSet<(Str
 /// cloud copies are untouched; callers normally record an ignore marker first.
 pub fn delete_local_session(conn: &Connection, provider: &str, session_id: &str) -> Result<bool> {
     let tx = conn.unchecked_transaction()?;
+    remove_session_embeddings(&tx, provider, session_id)?;
     let removed = tx.execute(
         "DELETE FROM sessions WHERE provider = ?1 AND session_id = ?2",
         params![provider, session_id],

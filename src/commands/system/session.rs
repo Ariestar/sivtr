@@ -46,7 +46,12 @@ pub fn execute(command: &SessionCommand) -> Result<()> {
                 list(
                     ops::SessionListFilter {
                         provider: provider.as_deref(),
-                        workspace: workspace.as_deref().and_then(Path::to_str),
+                        workspace: match workspace.as_deref() {
+                            Some(path) => Some(path.to_str().with_context(|| {
+                                format!("--workspace must be valid UTF-8: {}", path.display())
+                            })?),
+                            None => None,
+                        },
                         project: project.as_deref(),
                         query: query.as_deref(),
                         since: since.as_deref(),
