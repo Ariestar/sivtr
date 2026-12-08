@@ -26,7 +26,7 @@ use super::types::{Field, FilterMode, PartKind, Sort};
 /// gate suppresses it for common-word queries). RRF fusion was tried, measured
 /// ndcg@5 0.830 -> 0.813 on the frozen eval, and dropped (see
 /// docs/retrieval-literature.md).
-const PRF_ENABLED: bool = true;
+pub(crate) const PRF_ENABLED: bool = true;
 
 /// One search hit: the anchor plus its BM25 relevance score when ranking by
 /// relevance (None otherwise).
@@ -104,6 +104,32 @@ impl Filter {
             || self.mode == FilterMode::Parts
             || self.kind.is_some()
             || matches!(self.in_field, Field::Input | Field::Output | Field::Command)
+    }
+
+    /// Query and limit for a pure relevance query that can be answered from
+    /// the postings projection, or `None` when any body-dependent filter or
+    /// window remains.
+    pub fn ranked_window(&self) -> Option<(&str, usize)> {
+        if self.sort != Sort::Relevance
+            || self.mode != FilterMode::Anchors
+            || self.pattern.is_some()
+            || self.exclude_regex.is_some()
+            || self.kind.is_some()
+            || self.status.is_some()
+            || self.exit_code.is_some()
+            || self.min_duration_ms.is_some()
+            || self.max_duration_ms.is_some()
+            || self.since.is_some()
+            || self.until.is_some()
+            || self.exclude_current
+            || self.latest.is_some()
+            || !matches!(self.in_field, Field::Content)
+        {
+            return None;
+        }
+        let query = self.rank.as_deref()?;
+        let limit = self.limit?;
+        Some((query, limit.max(1)))
     }
 
     /// Records a pure newest window needs before any body-dependent filter.

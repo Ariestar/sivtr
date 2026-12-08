@@ -386,12 +386,65 @@ fn capture_stamp(size: usize) -> Result<Stamp> {
     ))
 }
 
+/// Rebuild one record's postings and per-kind stats. Terms are added to
+/// `touched_terms` so document frequencies can be refreshed once per session.
+fn index_record_postings(
+    tx: &Transaction<'_>,
+    record_id: i64,
+    record: &WorkRecord,
+    touched_terms: &mut HashSet<String>,
+) -> Result<()> {
+    tx.execute("DELETE FROM postings WHERE record_id = ?1", [record_id])
+        .context("Failed to clear record postings")?;
+    tx.execute(
+        "DELETE FROM record_kind_stats WHERE record_id = ?1",
+        [record_id],
+    )
+    .context("Failed to clear record kind stats")?;
+    let passages = crate::search::bm25::record_passages(record);
+    let mut kind_passages: HashMap<usize, (i64, i64)> = HashMap::new();
+    let mut insert = tx
+        .prepare_cached(
+            "INSERT INTO postings (term, record_id, passage_id, kind, tf, len)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .context("Failed to prepare record postings")?;
+    for (passage_id, passage) in passages.iter().enumerate() {
+        let entry = kind_passages.entry(passage_id).or_default();
+        entry.0 += 1;
+        entry.1 += i64::from(passage.len);
+        for (term, tf) in &passage.tf {
+            touched_terms.insert(term.clone());
+            insert
+                .execute(params![
+                    term,
+                    record_id,
+                    passage_id as i64,
+                    passage.kind as i64,
+                    i64::from(*tf),
+                    i64::from(passage.len),
+                ])
+                .context("Failed to insert record postings")?;
+        }
+    }
+    drop(insert);
+    for (kind, (passages, tokens)) in kind_passages {
+        tx.execute(
+            "INSERT INTO record_kind_stats (record_id, kind, passages, tokens)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![record_id, kind as i64, passages, tokens],
+        )
+        .context("Failed to insert record kind stats")?;
+    }
+    Ok(())
+}
+
 /// Replace one session's record rows inside a transaction.
 fn ensure_display_id(
     conn: &Connection,
     row: i64,
     provider: &str,
-    workspace_key: &str,
+    _workspace_key: &str,
     canonical_id: &str,
     session_key: &str,
 ) -> Result<()> {
@@ -403,17 +456,30 @@ fn ensure_display_id(
         )
         .optional()
         .context("Failed to read the frozen display id")?;
-    if existing.is_some() {
-        return Ok(());
+    if let Some(existing) = existing {
+        // A workspace move keeps the id only while no other canonical session
+        // in this provider already reserves it.
+        let conflict: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions
+                 WHERE provider = ?1 AND display_id = ?2 AND id != ?3
+                   AND (canonical_id != ?4 OR canonical_id = ''))",
+                params![provider, existing, row, canonical_id],
+                |row| row.get(0),
+            )
+            .context("Failed to check the frozen display id")?;
+        if !conflict {
+            return Ok(());
+        }
     }
     // Duplicate copies of one canonical session share its display id.
     let shared: Option<String> = conn
         .query_row(
             "SELECT display_id FROM sessions
-             WHERE provider = ?1 AND workspace_key = ?2 AND id != ?3
-               AND canonical_id = ?4 AND canonical_id != '' AND display_id != ''
+             WHERE provider = ?1 AND id != ?2
+               AND canonical_id = ?3 AND canonical_id != '' AND display_id != ''
              LIMIT 1",
-            params![provider, workspace_key, row, canonical_id],
+            params![provider, row, canonical_id],
             |row| row.get(0),
         )
         .optional()
@@ -425,15 +491,13 @@ fn ensure_display_id(
                 let mut stmt = conn
                     .prepare(
                         "SELECT display_id FROM sessions
-                         WHERE provider = ?1 AND workspace_key = ?2 AND id != ?3
+                         WHERE provider = ?1 AND id != ?2
                            AND display_id != ''
-                           AND (canonical_id != ?4 OR canonical_id = '')",
+                           AND (canonical_id != ?3 OR canonical_id = '')",
                     )
                     .context("Failed to prepare the display id lookup")?;
                 let rows = stmt
-                    .query_map(params![provider, workspace_key, row, canonical_id], |row| {
-                        row.get(0)
-                    })
+                    .query_map(params![provider, row, canonical_id], |row| row.get(0))
                     .context("Failed to read used display ids")?;
                 rows.collect::<std::result::Result<_, _>>()
                     .context("Failed to read used display ids")?
@@ -452,6 +516,7 @@ fn ensure_display_id(
 fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord]) -> Result<()> {
     tx.execute("DELETE FROM records WHERE session_row = ?1", [session_row])
         .context("Failed to clear archived records")?;
+    let mut touched_terms: HashSet<String> = HashSet::new();
     for record in records {
         let (outcome, exit_code) = record
             .status
@@ -488,7 +553,30 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
             ],
         )
         .context("Failed to insert archived record payload")?;
+        index_record_postings(tx, tx.last_insert_rowid(), record, &mut touched_terms)?;
     }
+    bump_search_revision(tx)?;
+    for term in touched_terms {
+        tx.execute(
+            "INSERT INTO term_df (term, df)
+             VALUES (?1, (SELECT COUNT(DISTINCT record_id) FROM postings WHERE term = ?1))
+             ON CONFLICT(term) DO UPDATE SET df = excluded.df",
+            [&term],
+        )
+        .context("Failed to refresh the term document frequency")?;
+    }
+    Ok(())
+}
+
+/// Bump the revision every ranked query cache keys on.
+fn bump_search_revision(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "INSERT INTO archive_meta (key, value) VALUES ('search_revision', '1')
+         ON CONFLICT(key) DO UPDATE
+         SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
+        [],
+    )
+    .context("Failed to bump the search revision")?;
     Ok(())
 }
 
@@ -1571,9 +1659,11 @@ pub fn offload_session(
         ],
     )
     .context("Failed to record the offloaded session tombstone")?;
+    let terms = session_terms(&tx, provider, session_id)?;
     remove_session_embeddings(&tx, provider, session_id)?;
     tx.execute("DELETE FROM sessions WHERE id = ?1", [row.row_id])
         .context("Failed to remove the local archive session")?;
+    recount_terms(&tx, &terms)?;
     tx.commit()
         .context("Failed to commit the session offload")?;
     offloaded_session(conn, provider, session_id)?
@@ -2000,6 +2090,7 @@ pub fn ignored_keys(conn: &Connection) -> Result<std::collections::BTreeSet<(Str
 /// cloud copies are untouched; callers normally record an ignore marker first.
 pub fn delete_local_session(conn: &Connection, provider: &str, session_id: &str) -> Result<bool> {
     let tx = conn.unchecked_transaction()?;
+    let terms = session_terms(&tx, provider, session_id)?;
     remove_session_embeddings(&tx, provider, session_id)?;
     let removed = tx.execute(
         "DELETE FROM sessions WHERE provider = ?1 AND session_id = ?2",
@@ -2009,8 +2100,40 @@ pub fn delete_local_session(conn: &Connection, provider: &str, session_id: &str)
         "DELETE FROM session_cursors WHERE provider = ?1 AND session_id = ?2",
         params![provider, session_id],
     )?;
+    recount_terms(&tx, &terms)?;
     tx.commit()?;
     Ok(removed)
+}
+
+/// Distinct postings terms owned by one session, read before its rows go.
+fn session_terms(conn: &Connection, provider: &str, session_id: &str) -> Result<Vec<String>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT p.term FROM postings p
+             JOIN records r ON r.id = p.record_id
+             JOIN sessions s ON s.id = r.session_row
+             WHERE s.provider = ?1 AND s.session_id = ?2",
+        )
+        .context("Failed to prepare the session term lookup")?;
+    let rows = stmt
+        .query_map(params![provider, session_id], |row| row.get(0))
+        .context("Failed to read the session term lookup")?;
+    rows.collect::<std::result::Result<_, _>>()
+        .context("Failed to read the session term lookup")
+}
+
+/// Refresh document frequencies for terms whose postings changed.
+fn recount_terms(conn: &Connection, terms: &[String]) -> Result<()> {
+    for term in terms {
+        conn.execute(
+            "INSERT INTO term_df (term, df)
+             VALUES (?1, (SELECT COUNT(DISTINCT record_id) FROM postings WHERE term = ?1))
+             ON CONFLICT(term) DO UPDATE SET df = excluded.df",
+            [term],
+        )
+        .context("Failed to refresh the term document frequency")?;
+    }
+    Ok(())
 }
 
 pub fn set_session_starred(
@@ -2226,6 +2349,193 @@ pub fn session_source_state(
     )
     .optional()
     .context("Failed to read archived session source state")
+}
+
+/// Build the postings projection for an archive that predates it. Runs once;
+/// the marker makes later opens cheap.
+pub(crate) fn rebuild_postings(conn: &Connection) -> Result<()> {
+    const KEY: &str = "postings_version";
+    const VERSION: i64 = 1;
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM archive_meta WHERE key = ?1",
+            params![KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("Failed to read the postings version")?;
+    if stored
+        .as_deref()
+        .and_then(|value| value.parse::<i64>().ok())
+        .is_some_and(|version| version >= VERSION)
+    {
+        return Ok(());
+    }
+    let tx = conn
+        .unchecked_transaction()
+        .context("Failed to start the postings rebuild")?;
+    tx.execute("DELETE FROM postings", [])
+        .context("Failed to clear postings for rebuild")?;
+    tx.execute("DELETE FROM term_df", [])
+        .context("Failed to clear term frequencies for rebuild")?;
+    tx.execute("DELETE FROM record_kind_stats", [])
+        .context("Failed to clear kind stats for rebuild")?;
+    let rows: Vec<(i64, Vec<u8>)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT r.id, p.full FROM records r
+                 JOIN record_payloads p ON p.record_id = r.id",
+            )
+            .context("Failed to prepare the postings rebuild")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .context("Failed to read records for the postings rebuild")?;
+        rows.collect::<std::result::Result<_, _>>()
+            .context("Failed to read records for the postings rebuild")?
+    };
+    let mut touched = HashSet::new();
+    for (id, blob) in rows {
+        let record: WorkRecord = match rmp_serde::from_slice(&blob) {
+            Ok(record) => record,
+            Err(error) => {
+                crate::diagnostics::warn(format!(
+                    "skipped corrupt record {id} during the postings rebuild: {error}"
+                ));
+                continue;
+            }
+        };
+        index_record_postings(&tx, id, &record, &mut touched)?;
+    }
+    for term in touched {
+        tx.execute(
+            "INSERT INTO term_df (term, df)
+             VALUES (?1, (SELECT COUNT(DISTINCT record_id) FROM postings WHERE term = ?1))
+             ON CONFLICT(term) DO UPDATE SET df = excluded.df",
+            [&term],
+        )
+        .context("Failed to refresh the term document frequency")?;
+    }
+    tx.execute(
+        "INSERT INTO archive_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![KEY, VERSION],
+    )
+    .context("Failed to stamp the postings version")?;
+    tx.commit()
+        .context("Failed to commit the postings rebuild")?;
+    Ok(())
+}
+
+/// Record ids in one scope, ordered by their ref string, excluding ids the
+/// caller already ranked. Used to fill a relevance window with zero-score
+/// records exactly as the corpus path does.
+pub fn list_scope_record_ids(
+    conn: &Connection,
+    namespaces: &[&str],
+    cwd: Option<&Path>,
+    limit: usize,
+    excluded: &HashSet<i64>,
+) -> Result<Vec<i64>> {
+    if limit == 0 || namespaces.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = (0..namespaces.len())
+        .map(|offset| format!("?{}", offset + 4))
+        .collect::<Vec<_>>()
+        .join(",");
+    let browsing_key = cwd
+        .and_then(crate::workspace::repo_identity)
+        .unwrap_or_default();
+    let cwd_norm = cwd
+        .map(crate::agents::normalize_path_for_match)
+        .unwrap_or_default();
+    let sql = format!(
+        "SELECT r.id FROM records r JOIN sessions s ON s.id = r.session_row
+         WHERE s.provider IN ({placeholders})
+           AND (?1 = 1 OR s.cwd_norm = ?2 OR (?3 != '' AND s.workspace_key = ?3))
+         ORDER BY s.provider ASC,
+                  COALESCE(NULLIF(s.display_id, ''), NULLIF(s.canonical_id, ''), s.session_id) ASC,
+                  CAST(r.idx AS TEXT) ASC
+         LIMIT ?{}",
+        namespaces.len() + 4
+    );
+    let mut values = vec![
+        rusqlite::types::Value::Integer(cwd.is_none() as i64),
+        rusqlite::types::Value::Text(cwd_norm),
+        rusqlite::types::Value::Text(browsing_key),
+    ];
+    values.extend(
+        namespaces
+            .iter()
+            .map(|namespace| rusqlite::types::Value::Text((*namespace).to_string())),
+    );
+    values.push(rusqlite::types::Value::Integer(
+        i64::try_from(limit + excluded.len()).unwrap_or(i64::MAX),
+    ));
+    let mut stmt = conn
+        .prepare(&sql)
+        .context("Failed to prepare the relevance filler")?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+            row.get::<_, i64>(0)
+        })
+        .context("Failed to read the relevance filler")?;
+    let mut ids = Vec::new();
+    for row in rows {
+        let id = row.context("Failed to read the relevance filler")?;
+        if !excluded.contains(&id) {
+            ids.push(id);
+            if ids.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// Load records by their archive row ids. Used by indexed ranking, which
+/// only hydrates the top-k hits.
+pub fn load_records_by_ids(
+    conn: &Connection,
+    ids: &[i64],
+    mode: BlobMode,
+) -> Result<HashMap<i64, WorkRecord>> {
+    let column = match mode {
+        BlobMode::Full => "full",
+        BlobMode::Light => "light",
+    };
+    let mut records = HashMap::new();
+    for chunk in ids.chunks(500) {
+        let placeholders = (0..chunk.len())
+            .map(|offset| format!("?{}", offset + 1))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT r.id, p.{column} FROM records r
+             JOIN record_payloads p ON p.record_id = r.id
+             WHERE r.id IN ({placeholders})"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .context("Failed to prepare the ranked record load")?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .context("Failed to read ranked records")?;
+        for row in rows {
+            let (id, blob) = row.context("Failed to read ranked records")?;
+            match rmp_serde::from_slice(&blob) {
+                Ok(record) => {
+                    records.insert(id, record);
+                }
+                Err(error) => {
+                    crate::diagnostics::warn(format!("skipped corrupt ranked record {id}: {error}"))
+                }
+            }
+        }
+    }
+    Ok(records)
 }
 
 /// One record by archive key and ref index. Exact-ref reads must not decode
