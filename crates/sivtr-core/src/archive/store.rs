@@ -460,8 +460,8 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
             .unwrap_or((None, None));
         tx.execute(
             "INSERT INTO records (session_row, idx, title, started_at, ended_at,
-             outcome, exit_code, duration_ms, blob, blob_light)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             outcome, exit_code, duration_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 session_row,
                 record.work_ref.index() as i64,
@@ -475,11 +475,19 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
                     .duration_ms
                     .map(|value| i64::try_from(value).unwrap_or(i64::MAX))
                     .unwrap_or(0),
+            ],
+        )
+        .context("Failed to insert archived record")?;
+        tx.execute(
+            "INSERT INTO record_payloads (record_id, codec, full, light)
+             VALUES (?1, 'msgpack', ?2, ?3)",
+            params![
+                tx.last_insert_rowid(),
                 encode_record(record, false)?,
                 encode_record(record, true)?,
             ],
         )
-        .context("Failed to insert archived record")?;
+        .context("Failed to insert archived record payload")?;
     }
     Ok(())
 }
@@ -625,8 +633,8 @@ pub fn load_records_batch(
     mode: BlobMode,
 ) -> Result<BatchedRecords> {
     let column = match mode {
-        BlobMode::Full => "blob",
-        BlobMode::Light => "blob_light",
+        BlobMode::Full => "full",
+        BlobMode::Light => "light",
     };
     let mut per_row: HashMap<i64, Vec<WorkRecord>> = HashMap::new();
     let mut failed = HashSet::new();
@@ -635,8 +643,9 @@ pub fn load_records_batch(
             .collect::<Vec<_>>()
             .join(",");
         let statement = format!(
-            "SELECT session_row, {column} FROM records
-             WHERE session_row IN ({placeholders}) ORDER BY session_row, idx"
+            "SELECT r.session_row, p.{column} FROM records r
+             JOIN record_payloads p ON p.record_id = r.id
+             WHERE r.session_row IN ({placeholders}) ORDER BY r.session_row, r.idx"
         );
         let mut stmt = conn
             .prepare(&statement)
@@ -671,10 +680,14 @@ pub fn load_records_by_row(
     mode: BlobMode,
 ) -> Result<Vec<WorkRecord>> {
     let column = match mode {
-        BlobMode::Full => "blob",
-        BlobMode::Light => "blob_light",
+        BlobMode::Full => "full",
+        BlobMode::Light => "light",
     };
-    let statement = format!("SELECT {column} FROM records WHERE session_row = ?1 ORDER BY idx ASC");
+    let statement = format!(
+        "SELECT p.{column} FROM records r
+         JOIN record_payloads p ON p.record_id = r.id
+         WHERE r.session_row = ?1 ORDER BY r.idx ASC"
+    );
     let mut stmt = conn
         .prepare(&statement)
         .with_context(|| "Failed to prepare archived record load")?;
@@ -785,8 +798,8 @@ fn list_recent_records_snapshot(
         return Ok((Vec::new(), Vec::new()));
     }
     let column = match mode {
-        BlobMode::Full => "blob",
-        BlobMode::Light => "blob_light",
+        BlobMode::Full => "full",
+        BlobMode::Light => "light",
     };
     let placeholders = (0..namespaces.len())
         .map(|offset| format!("?{}", offset + 4))
@@ -854,8 +867,9 @@ fn list_recent_records_snapshot(
             .collect::<Vec<_>>()
             .join(",");
         let blob_statement = format!(
-            "SELECT session_row, idx, {column} FROM records
-             WHERE (session_row, idx) IN ({pairs})"
+            "SELECT r.session_row, r.idx, p.{column} FROM records r
+             JOIN record_payloads p ON p.record_id = r.id
+             WHERE (r.session_row, r.idx) IN ({pairs})"
         );
         let mut blob_stmt = conn
             .prepare(&blob_statement)
@@ -940,12 +954,14 @@ fn list_recent_records_snapshot(
 /// session once, before counting any of its records.
 fn session_records_are_intact(conn: &Connection, session_row: i64, mode: BlobMode) -> Result<bool> {
     let column = match mode {
-        BlobMode::Full => "blob",
-        BlobMode::Light => "blob_light",
+        BlobMode::Full => "full",
+        BlobMode::Light => "light",
     };
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT {column} FROM records WHERE session_row = ?1"
+            "SELECT p.{column} FROM records r
+             JOIN record_payloads p ON p.record_id = r.id
+             WHERE r.session_row = ?1"
         ))
         .context("Failed to prepare the session integrity check")?;
     let rows = stmt
@@ -2222,11 +2238,13 @@ pub fn load_record_at(
     mode: BlobMode,
 ) -> Result<Option<WorkRecord>> {
     let column = match mode {
-        BlobMode::Full => "r.blob",
-        BlobMode::Light => "r.blob_light",
+        BlobMode::Full => "full",
+        BlobMode::Light => "light",
     };
     let statement = format!(
-        "SELECT {column} FROM records r JOIN sessions s ON s.id = r.session_row
+        "SELECT p.{column} FROM records r
+         JOIN sessions s ON s.id = r.session_row
+         JOIN record_payloads p ON p.record_id = r.id
          WHERE s.provider = ?1 AND s.session_id = ?2 AND r.idx = ?3"
     );
     let blob: Option<Vec<u8>> = conn
@@ -3017,7 +3035,8 @@ mod tests {
         assert!(groups.iter().all(|(_, records)| records.len() == 1));
 
         conn.execute(
-            "UPDATE records SET blob = X'00' WHERE session_row = ?1",
+            "UPDATE record_payloads SET full = X'00'
+             WHERE record_id IN (SELECT id FROM records WHERE session_row = ?1)",
             [rows[0]],
         )
         .expect("corrupt one session blob");
@@ -3077,9 +3096,12 @@ mod tests {
         )
         .expect("seed other session");
         conn.execute(
-            "UPDATE records SET blob = X'00'
-             WHERE session_row = (SELECT id FROM sessions WHERE session_id = 'session_1')
-               AND idx = 1",
+            "UPDATE record_payloads SET full = X'00'
+             WHERE record_id IN (
+                 SELECT r.id FROM records r
+                 WHERE r.session_row = (SELECT id FROM sessions WHERE session_id = 'session_1')
+                   AND r.idx = 1
+             )",
             [],
         )
         .expect("corrupt an older record outside the limit");
@@ -3158,8 +3180,11 @@ mod tests {
         )
         .expect("seed newer session");
         conn.execute(
-            "UPDATE records SET blob = X'00'
-             WHERE session_row = (SELECT id FROM sessions WHERE session_id = 'session_2')",
+            "UPDATE record_payloads SET full = X'00'
+             WHERE record_id IN (
+                 SELECT r.id FROM records r
+                 WHERE r.session_row = (SELECT id FROM sessions WHERE session_id = 'session_2')
+             )",
             [],
         )
         .expect("corrupt newest blob");

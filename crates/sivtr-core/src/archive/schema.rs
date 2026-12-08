@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -147,6 +147,9 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
                 db_path().display()
             );
         }
+        Some(8) => {
+            migrate_v8_to_v9(conn)?;
+        }
         Some(version) if version < SCHEMA_VERSION => {
             // The archive is a derived store of the source session files, so
             // a breaking schema change rebuilds it from scratch: the previous
@@ -186,6 +189,55 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     backfill_record_durations(conn)?;
     backfill_canonical_session_ids(conn)?;
     backfill_display_ids(conn)?;
+    Ok(())
+}
+
+/// v8 stored record bodies in the `records` table. Move them into
+/// `record_payloads` and rebuild `records` without the blob columns while
+/// preserving every row id, session, star, and tag.
+fn migrate_v8_to_v9(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE records_v9 (
+             id          INTEGER PRIMARY KEY,
+             session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+             idx         INTEGER NOT NULL,
+             title       TEXT NOT NULL,
+             started_at  TEXT,
+             ended_at    TEXT,
+             outcome     TEXT,
+             exit_code   INTEGER,
+             duration_ms INTEGER NOT NULL DEFAULT 0,
+             UNIQUE(session_row, idx)
+         );
+         INSERT INTO records_v9 (id, session_row, idx, title, started_at, ended_at,
+                                 outcome, exit_code, duration_ms)
+         SELECT id, session_row, idx, title, started_at, ended_at,
+                outcome, exit_code, duration_ms
+         FROM records;
+         CREATE TEMP TABLE record_payload_tmp AS
+             SELECT id, blob, blob_light FROM records;
+         DROP TABLE IF EXISTS record_payloads;
+         DROP TABLE records;
+         ALTER TABLE records_v9 RENAME TO records;
+         CREATE INDEX idx_records_session ON records(session_row);
+         CREATE INDEX idx_records_ended ON records(ended_at);
+         CREATE TABLE record_payloads (
+             record_id    INTEGER PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
+             codec        TEXT NOT NULL,
+             full         BLOB NOT NULL,
+             light        BLOB NOT NULL,
+             content_hash TEXT NOT NULL DEFAULT ''
+         );
+         INSERT INTO record_payloads (record_id, codec, full, light, content_hash)
+         SELECT id, 'msgpack', blob, blob_light, '' FROM record_payload_tmp;
+         DROP TABLE record_payload_tmp;",
+    )
+    .context("Failed to migrate record payloads to schema v9")?;
+    conn.execute(
+        "UPDATE archive_meta SET value = ?1 WHERE key = 'schema_version'",
+        [SCHEMA_VERSION],
+    )
+    .context("Failed to stamp the v9 schema version")?;
     Ok(())
 }
 
@@ -236,7 +288,11 @@ fn backfill_record_durations(conn: &Connection) -> Result<()> {
     }
     let rows: Vec<(i64, Vec<u8>)> = {
         let mut stmt = conn
-            .prepare("SELECT id, blob FROM records WHERE duration_ms = 0")
+            .prepare(
+                "SELECT r.id, p.full FROM records r
+                 JOIN record_payloads p ON p.record_id = r.id
+                 WHERE r.duration_ms = 0",
+            )
             .context("Failed to prepare the record duration backfill")?;
         let rows = stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -289,9 +345,10 @@ fn backfill_canonical_session_ids(conn: &Connection) -> Result<()> {
     let rows: Vec<(i64, Vec<u8>)> = {
         let mut stmt = conn
             .prepare(
-                "SELECT session_row, blob FROM records
-                 WHERE session_row IN (SELECT id FROM sessions WHERE canonical_id = '')
-                 ORDER BY session_row, idx",
+                "SELECT r.session_row, p.full FROM records r
+                 JOIN record_payloads p ON p.record_id = r.id
+                 WHERE r.session_row IN (SELECT id FROM sessions WHERE canonical_id = '')
+                 ORDER BY r.session_row, r.idx",
             )
             .context("Failed to prepare the canonical id backfill")?;
         let rows = stmt
@@ -593,12 +650,20 @@ CREATE TABLE IF NOT EXISTS records (
     outcome     TEXT,
     exit_code   INTEGER,
     duration_ms INTEGER NOT NULL DEFAULT 0,
-    blob        BLOB NOT NULL,
-    blob_light  BLOB NOT NULL,
     UNIQUE(session_row, idx)
 );
 CREATE INDEX IF NOT EXISTS idx_records_session ON records(session_row);
 CREATE INDEX IF NOT EXISTS idx_records_ended ON records(ended_at);
+
+-- Record bodies live apart from queryable metadata so metadata scans never
+-- walk payload pages.
+CREATE TABLE IF NOT EXISTS record_payloads (
+    record_id    INTEGER PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
+    codec        TEXT NOT NULL,
+    full         BLOB NOT NULL,
+    light        BLOB NOT NULL,
+    content_hash TEXT NOT NULL DEFAULT ''
+);
 
 CREATE TABLE IF NOT EXISTS secret_findings (
     session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,

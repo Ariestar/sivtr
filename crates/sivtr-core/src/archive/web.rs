@@ -215,7 +215,9 @@ pub fn session_records(
     )?;
     let records = connection
         .prepare(
-            "SELECT idx, blob FROM records WHERE session_row = ?1 ORDER BY idx LIMIT ?2 OFFSET ?3",
+            "SELECT r.idx, p.full FROM records r
+             JOIN record_payloads p ON p.record_id = r.id
+             WHERE r.session_row = ?1 ORDER BY r.idx LIMIT ?2 OFFSET ?3",
         )?
         .query_map(rusqlite::params![session_row, limit, offset], |row| {
             Ok(SessionRecordRow {
