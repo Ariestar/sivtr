@@ -811,10 +811,17 @@ pub(crate) fn refresh_provider(
             .find(|(path, _)| path_matches_source(path, expected))
             .map(|(path, reason)| format!("{}: {reason}", path.display()))
     });
-    let error = report.error.clone().or_else(|| session_failure.clone());
+    // Persist every provider failure so status and backoff stay accurate,
+    // even when the requested session itself is healthy.
+    let persisted = report.error.clone().or_else(|| {
+        report
+            .failures
+            .first()
+            .map(|(path, reason)| format!("{}: {reason}", path.display()))
+    });
     // Record the backoff first, then tell the exact-read caller why its
     // session is missing instead of serving the stale archived copy.
-    store::record_source_sync(conn, &report.source, max_age_secs, error.as_deref())?;
+    store::record_source_sync(conn, &report.source, max_age_secs, persisted.as_deref())?;
     if let Some(error) = report.error {
         anyhow::bail!("{error}");
     }
@@ -826,10 +833,16 @@ pub(crate) fn refresh_provider(
 
 /// A virtual source path can share the physical database path as a prefix.
 fn path_matches_source(candidate: &Path, expected: &Path) -> bool {
-    candidate == expected
-        || expected
-            .to_string_lossy()
-            .starts_with(&*candidate.to_string_lossy())
+    if candidate == expected {
+        return true;
+    }
+    let candidate = candidate.to_string_lossy();
+    let expected = expected.to_string_lossy();
+    expected
+        .strip_prefix(candidate.as_ref())
+        .is_some_and(|rest| {
+            rest.starts_with('#') || rest.starts_with('/') || rest.starts_with('\\')
+        })
 }
 
 /// Refresh one session for an exact ref read without the global freshness TTL.
