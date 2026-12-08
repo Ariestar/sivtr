@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use chrono::{SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::Serialize;
 
@@ -231,6 +232,20 @@ fn upsert_session_versioned_impl(
                 ],
             )
             .with_context(|| format!("Failed to update archived session {}", up.session_id))?;
+            // User labels keyed by the previous id follow the adopted id when
+            // the same source path identifies the row.
+            tx.execute(
+                "UPDATE OR IGNORE ignored_sessions SET session_id = ?2
+                 WHERE provider = ?1 AND session_id != ?2 AND source_path = ?3",
+                params![up.provider, up.session_id, up.source_path.to_string_lossy()],
+            )
+            .context("Failed to migrate the ignored session key")?;
+            tx.execute(
+                "UPDATE OR IGNORE offloaded_sessions SET session_id = ?2
+                 WHERE provider = ?1 AND session_id != ?2 AND source_path = ?3",
+                params![up.provider, up.session_id, up.source_path.to_string_lossy()],
+            )
+            .context("Failed to migrate the offloaded session key")?;
             (row, next_revision, starred != 0, persisted_cloud_backed)
         }
         None => {
@@ -381,8 +396,8 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
             .unwrap_or((None, None));
         tx.execute(
             "INSERT INTO records (session_row, idx, title, started_at, ended_at,
-             outcome, exit_code, blob, blob_light)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             outcome, exit_code, duration_ms, blob, blob_light)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 session_row,
                 record.work_ref.index() as i64,
@@ -391,6 +406,11 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
                 record.time.ended_at,
                 outcome.map(outcome_label),
                 exit_code,
+                record
+                    .time
+                    .duration_ms
+                    .map(|value| i64::try_from(value).unwrap_or(i64::MAX))
+                    .unwrap_or(0),
                 encode_record(record, false)?,
                 encode_record(record, true)?,
             ],
@@ -529,6 +549,57 @@ fn load_records_for_deleted_source(
     }
 }
 
+/// Per-session record groups plus the rows that failed to decode.
+pub type BatchedRecords = (Vec<(i64, Vec<WorkRecord>)>, Vec<i64>);
+
+/// Load many sessions' records in one pass. Returns the records and the rows
+/// whose blobs failed to decode, so callers can skip whole sessions without
+/// issuing one query (and one statement prepare) per session.
+pub fn load_records_batch(
+    conn: &Connection,
+    session_rows: &[i64],
+    mode: BlobMode,
+) -> Result<BatchedRecords> {
+    let column = match mode {
+        BlobMode::Full => "blob",
+        BlobMode::Light => "blob_light",
+    };
+    let mut per_row: HashMap<i64, Vec<WorkRecord>> = HashMap::new();
+    let mut failed = HashSet::new();
+    for chunk in session_rows.chunks(500) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let statement = format!(
+            "SELECT session_row, {column} FROM records
+             WHERE session_row IN ({placeholders}) ORDER BY session_row, idx"
+        );
+        let mut stmt = conn
+            .prepare(&statement)
+            .with_context(|| "Failed to prepare archived record batch load")?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .context("Failed to read archived record batch")?;
+        for row in rows {
+            let (session_row, blob) = row.context("Failed to read archived record batch")?;
+            if failed.contains(&session_row) {
+                continue;
+            }
+            match rmp_serde::from_slice::<WorkRecord>(&blob) {
+                Ok(record) => per_row.entry(session_row).or_default().push(record),
+                Err(_) => {
+                    // A session with one unreadable blob is skipped whole.
+                    failed.insert(session_row);
+                    per_row.remove(&session_row);
+                }
+            }
+        }
+    }
+    Ok((per_row.into_iter().collect(), failed.into_iter().collect()))
+}
+
 /// Load one session's records by archive row.
 pub fn load_records_by_row(
     conn: &Connection,
@@ -616,6 +687,72 @@ pub fn list_workspace_sessions(
         }));
     }
     Ok(listed)
+}
+
+/// Newest records across namespaces, limited in SQL before bodies are
+/// decoded. Used by browse/`--latest` queries that need only the head of the
+/// recency order.
+pub fn list_recent_records(
+    conn: &Connection,
+    namespaces: &[&str],
+    cwd: Option<&Path>,
+    limit: usize,
+    mode: BlobMode,
+) -> Result<Vec<WorkRecord>> {
+    if namespaces.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let column = match mode {
+        BlobMode::Full => "r.blob",
+        BlobMode::Light => "r.blob_light",
+    };
+    let placeholders = (0..namespaces.len())
+        .map(|offset| format!("?{}", offset + 5))
+        .collect::<Vec<_>>()
+        .join(",");
+    let browsing_key = cwd
+        .and_then(crate::workspace::repo_identity)
+        .unwrap_or_default();
+    let cwd_norm = cwd
+        .map(crate::agents::normalize_path_for_match)
+        .unwrap_or_default();
+    let statement = format!(
+        "SELECT {column} FROM records r JOIN sessions s ON s.id = r.session_row
+         WHERE s.provider IN ({placeholders})
+           AND (?1 = 1 OR s.cwd_norm = ?2 OR (?3 != '' AND s.workspace_key = ?3))
+         ORDER BY COALESCE(r.ended_at, r.started_at, s.ended_at, s.started_at) DESC,
+                  s.provider ASC, s.session_id ASC, CAST(r.idx AS TEXT) ASC
+         LIMIT ?4"
+    );
+    let mut stmt = conn
+        .prepare(&statement)
+        .with_context(|| "Failed to prepare the newest record window")?;
+    let no_filter = cwd.is_none() as i64;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut values: Vec<rusqlite::types::Value> = vec![
+        rusqlite::types::Value::Integer(no_filter),
+        rusqlite::types::Value::Text(cwd_norm),
+        rusqlite::types::Value::Text(browsing_key),
+        rusqlite::types::Value::Integer(limit),
+    ];
+    values.extend(
+        namespaces
+            .iter()
+            .map(|namespace| rusqlite::types::Value::Text((*namespace).to_string())),
+    );
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+            row.get::<_, Vec<u8>>(0)
+        })
+        .context("Failed to read the newest record window")?;
+    let mut records = Vec::new();
+    for row in rows {
+        let blob = row.context("Failed to read the newest record window")?;
+        let record: WorkRecord = rmp_serde::from_slice(&blob)
+            .context("Failed to decode a record from the newest record window")?;
+        records.push(record);
+    }
+    Ok(records)
 }
 
 /// Every archived session of one provider, as the sync engine sees it:
@@ -1609,6 +1746,21 @@ pub fn provider_counts(conn: &Connection) -> Result<Vec<ProviderCount>> {
 }
 
 /// One session's metadata by its archive key.
+/// Native source path recorded for one archive key.
+pub fn session_source_path(
+    conn: &Connection,
+    provider: &str,
+    session_id: &str,
+) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT source_path FROM sessions WHERE provider = ?1 AND session_id = ?2",
+        params![provider, session_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .context("Failed to read archived session source path")
+}
+
 pub fn session_meta_by_key(
     conn: &Connection,
     provider: &str,
@@ -1758,6 +1910,99 @@ pub fn load_usage_events(
 }
 
 /// Read/write the archive_meta key/value table (sync bookkeeping).
+/// When one source may be scanned again, from its per-source freshness row.
+pub fn source_sync_next(conn: &Connection, source: &str) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT next_sync_at FROM source_sync WHERE source = ?1",
+        params![source],
+        |row| row.get(0),
+    )
+    .optional()
+    .context("Failed to read source sync state")
+}
+
+/// Record one source scan: success advances by the configured max age, failure
+/// backs off exponentially so a broken file cannot tax every command.
+pub fn record_source_sync(
+    conn: &Connection,
+    source: &str,
+    max_age_secs: u64,
+    error: Option<&str>,
+) -> Result<()> {
+    let previous: i64 = conn
+        .query_row(
+            "SELECT failures FROM source_sync WHERE source = ?1",
+            params![source],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("Failed to read source sync failures")?
+        .unwrap_or(0);
+    let (failures, delay) = match error {
+        None => (0, i64::try_from(max_age_secs.max(1)).unwrap_or(i64::MAX)),
+        Some(_) => {
+            let failures = previous.saturating_add(1);
+            let exponent = u32::try_from(failures.min(6)).unwrap_or(6);
+            let delay = 30_i64.saturating_mul(1_i64 << exponent).min(3600);
+            (failures, delay)
+        }
+    };
+    let now = Utc::now();
+    let next = now + chrono::Duration::seconds(delay);
+    conn.execute(
+        "INSERT INTO source_sync (source, synced_at, next_sync_at, failures, last_error)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(source) DO UPDATE SET
+             synced_at = excluded.synced_at,
+             next_sync_at = excluded.next_sync_at,
+             failures = excluded.failures,
+             last_error = excluded.last_error",
+        params![
+            source,
+            now.to_rfc3339_opts(SecondsFormat::Millis, true),
+            next.to_rfc3339_opts(SecondsFormat::Millis, true),
+            failures,
+            error,
+        ],
+    )
+    .context("Failed to record source sync state")?;
+    Ok(())
+}
+
+/// Mark every known source fresh for `fresh_for_secs`. Used by fixtures and
+/// by tools that already ran an explicit full pass.
+pub fn mark_all_sources_synced(conn: &Connection, fresh_for_secs: u64) -> Result<()> {
+    let next =
+        Utc::now() + chrono::Duration::seconds(i64::try_from(fresh_for_secs).unwrap_or(i64::MAX));
+    let next = next.to_rfc3339_opts(SecondsFormat::Millis, true);
+    conn.execute(
+        "INSERT INTO source_sync (source, synced_at, next_sync_at, failures, last_error)
+         VALUES (?1, ?2, ?2, 0, NULL)
+         ON CONFLICT(source) DO UPDATE SET
+             synced_at = excluded.synced_at,
+             next_sync_at = excluded.next_sync_at,
+             failures = 0,
+             last_error = NULL",
+        params![crate::archive::sync::TERMINAL_NAMESPACE, next],
+    )?;
+    for spec in crate::agents::AgentProvider::all() {
+        if !spec.provider.has_native_source() {
+            continue;
+        }
+        conn.execute(
+            "INSERT INTO source_sync (source, synced_at, next_sync_at, failures, last_error)
+             VALUES (?1, ?2, ?2, 0, NULL)
+             ON CONFLICT(source) DO UPDATE SET
+                 synced_at = excluded.synced_at,
+                 next_sync_at = excluded.next_sync_at,
+                 failures = 0,
+                 last_error = NULL",
+            params![spec.provider.command_name(), next],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn meta_get(conn: &Connection, key: &str) -> Result<Option<String>> {
     conn.query_row(
         "SELECT value FROM archive_meta WHERE key = ?1",
@@ -2223,6 +2468,96 @@ mod tests {
             1
         );
         std::env::remove_var("SIVTR_HOME");
+    }
+
+    #[test]
+    fn batch_loads_group_sessions_and_report_corrupt_rows() {
+        let conn = Connection::open_in_memory().expect("open in-memory archive");
+        crate::archive::schema::init_schema(&conn).expect("init schema");
+        let records = vec![terminal_record("session_1", 1, "output")];
+        upsert_session(&conn, &sample_upsert(&records)).expect("seed first session");
+        let more = vec![terminal_record("session_2", 1, "output")];
+        upsert_session(
+            &conn,
+            &named_upsert(
+                "session_2",
+                Path::new("/repo/terminals/session_2.jsonl"),
+                &more,
+            ),
+        )
+        .expect("seed second session");
+        let rows: Vec<i64> = {
+            let mut stmt = conn
+                .prepare("SELECT id FROM sessions ORDER BY id")
+                .expect("prepare session rows");
+            stmt.query_map([], |row| row.get(0))
+                .expect("query session rows")
+                .collect::<std::result::Result<_, _>>()
+                .expect("collect session rows")
+        };
+        let (groups, failed) =
+            load_records_batch(&conn, &rows, BlobMode::Full).expect("batch load");
+        assert_eq!(groups.len(), 2);
+        assert!(failed.is_empty());
+        assert!(groups.iter().all(|(_, records)| records.len() == 1));
+
+        conn.execute(
+            "UPDATE records SET blob = X'00' WHERE session_row = ?1",
+            [rows[0]],
+        )
+        .expect("corrupt one session blob");
+        let (groups, failed) =
+            load_records_batch(&conn, &rows, BlobMode::Full).expect("batch load");
+        assert_eq!(failed, vec![rows[0]]);
+        assert_eq!(groups.len(), 1);
+    }
+
+    #[test]
+    fn newest_record_window_orders_and_limits_in_sql() {
+        let conn = Connection::open_in_memory().expect("open in-memory archive");
+        crate::archive::schema::init_schema(&conn).expect("init schema");
+        let mut older = terminal_record("session_1", 1, "older");
+        older.time.ended_at = Some("2026-01-01T00:00:00Z".into());
+        let mut newer = terminal_record("session_2", 1, "newer");
+        newer.time.ended_at = Some("2026-02-01T00:00:00Z".into());
+        upsert_session(&conn, &sample_upsert(&[older])).expect("seed older session");
+        upsert_session(
+            &conn,
+            &named_upsert(
+                "session_2",
+                Path::new("/repo/terminals/session_2.jsonl"),
+                &[newer],
+            ),
+        )
+        .expect("seed newer session");
+        let records =
+            list_recent_records(&conn, &["terminal"], None, 1, BlobMode::Full).expect("window");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].title, "record 1");
+        assert!(records[0]
+            .time
+            .primary_at()
+            .is_some_and(|time| time.starts_with("2026-02")));
+    }
+
+    #[test]
+    fn source_sync_backs_off_failures_and_resets_on_success() {
+        let conn = Connection::open_in_memory().expect("open in-memory archive");
+        crate::archive::schema::init_schema(&conn).expect("init schema");
+        record_source_sync(&conn, "codex", 15, Some("bad file")).expect("record failure");
+        let first = source_sync_next(&conn, "codex")
+            .expect("read sync state")
+            .expect("failure stamps a row");
+        record_source_sync(&conn, "codex", 15, Some("bad file")).expect("record failure");
+        let second = source_sync_next(&conn, "codex")
+            .expect("read sync state")
+            .expect("failure stamps a row");
+        assert!(second > first, "repeated failures grow the backoff window");
+        record_source_sync(&conn, "codex", 15, None).expect("record success");
+        let reset = source_sync_next(&conn, "codex")
+            .expect("read sync state")
+            .expect("success stamps a row");
+        assert!(reset < second, "success returns to the normal TTL");
     }
 
     #[test]

@@ -114,7 +114,9 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     ensure_column(conn, "project", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column(conn, "starred", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(conn, "files_fingerprint", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "duration_ms", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(conn, "content_revision", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_table_column(conn, "records", "duration_ms", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(conn, "cloud_backed", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_table_column(
         conn,
@@ -129,6 +131,8 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         "INTEGER NOT NULL DEFAULT 0",
     )?;
     migrate_cloud_backed_markers(conn)?;
+    migrate_session_identity(conn)?;
+    backfill_record_durations(conn)?;
     let stored = stored_schema_version(conn)?;
     match stored {
         None => {
@@ -205,6 +209,86 @@ fn stored_schema_version(conn: &Connection) -> Result<Option<i64>> {
     )
     .optional()
     .context("Failed to read archive schema version")
+}
+
+/// Archive keys now follow the canonical session id carried by the records
+/// instead of the source path. Existing rows are adopted in place on their
+/// next scan; clearing fingerprints forces that one-time reparse without
+/// dropping stars, tags, or ignored markers.
+fn migrate_session_identity(conn: &Connection) -> Result<()> {
+    const KEY: &str = "session_identity_version";
+    const VERSION: i64 = 1;
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM archive_meta WHERE key = ?1",
+            params![KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("Failed to read the session identity version")?;
+    if stored
+        .as_deref()
+        .and_then(|value| value.parse::<i64>().ok())
+        .is_some_and(|version| version >= VERSION)
+    {
+        return Ok(());
+    }
+    conn.execute("UPDATE sessions SET files_fingerprint = 0", [])
+        .context("Failed to invalidate session fingerprints for identity migration")?;
+    conn.execute("DELETE FROM source_sync", [])
+        .context("Failed to reset source freshness for identity migration")?;
+    conn.execute(
+        "INSERT INTO archive_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![KEY, VERSION],
+    )
+    .context("Failed to stamp the session identity version")?;
+    Ok(())
+}
+
+/// Populate the new `records.duration_ms` column once, so stats never has to
+/// decode record blobs again.
+fn backfill_record_durations(conn: &Connection) -> Result<()> {
+    const KEY: &str = "record_duration_backfill";
+    let has_marker: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM archive_meta WHERE key = ?1)",
+            params![KEY],
+            |row| row.get(0),
+        )
+        .context("Failed to read the record duration backfill marker")?;
+    if has_marker {
+        return Ok(());
+    }
+    let rows: Vec<(i64, Vec<u8>)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, blob FROM records WHERE duration_ms = 0")
+            .context("Failed to prepare the record duration backfill")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .context("Failed to read records for the duration backfill")?;
+        rows.collect::<std::result::Result<_, _>>()
+            .context("Failed to read records for the duration backfill")?
+    };
+    for (id, blob) in rows {
+        let record: crate::record::WorkRecord =
+            rmp_serde::from_slice(&blob).context("Failed to decode a record during backfill")?;
+        if let Some(duration) = record.time.duration_ms {
+            let duration = i64::try_from(duration).unwrap_or(i64::MAX);
+            conn.execute(
+                "UPDATE records SET duration_ms = ?2 WHERE id = ?1",
+                params![id, duration],
+            )
+            .context("Failed to store a backfilled record duration")?;
+        }
+    }
+    conn.execute(
+        "INSERT INTO archive_meta (key, value) VALUES (?1, '1')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![KEY],
+    )
+    .context("Failed to mark the record duration backfill")?;
+    Ok(())
 }
 
 fn migrate_cloud_backed_markers(conn: &Connection) -> Result<()> {
@@ -409,6 +493,16 @@ SELECT
         END
     ) AS session_ref
 FROM record_embeddings;
+
+-- Per-source freshness bookkeeping. Each source advances independently so a
+-- single failing file cannot pin every read to a full archive scan.
+CREATE TABLE IF NOT EXISTS source_sync (
+    source       TEXT PRIMARY KEY,
+    synced_at    TEXT NOT NULL,
+    next_sync_at TEXT NOT NULL,
+    failures     INTEGER NOT NULL DEFAULT 0,
+    last_error   TEXT
+);
 
 -- Locally forgotten/pruned sessions. The source stamp lets a later sync
 -- re-ingest the session only after its native source changes.

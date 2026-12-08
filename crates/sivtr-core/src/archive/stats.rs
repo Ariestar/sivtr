@@ -1,6 +1,6 @@
 //! Archive analytics used by the CLI, Web API, and MCP.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
@@ -111,7 +111,7 @@ pub fn compute(conn: &Connection, query: &StatsQuery) -> Result<StatsSummary> {
         unknown: 0,
     };
     let mut stmt = conn.prepare(
-        "SELECT r.ended_at, r.outcome, r.blob, r.session_row, r.idx
+        "SELECT r.ended_at, r.outcome, r.duration_ms
          FROM records r JOIN sessions s ON s.id = r.session_row
          WHERE (?1 IS NULL OR s.provider = ?1)
            AND (?2 IS NULL OR date(COALESCE(s.ended_at, s.started_at)) >= date(?2))
@@ -121,17 +121,13 @@ pub fn compute(conn: &Connection, query: &StatsQuery) -> Result<StatsSummary> {
         Ok((
             row.get::<_, Option<String>>(0)?,
             row.get::<_, Option<String>>(1)?,
-            row.get::<_, Vec<u8>>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, i64>(4)?,
+            row.get::<_, i64>(2)?,
         ))
     })?;
     for row in rows {
-        let (ended_at, outcome, blob, session_row, idx) = row?;
-        let record: crate::record::WorkRecord = rmp_serde::from_slice(&blob).with_context(|| {
-            format!("failed to decode record while computing stats (session_row={session_row}, idx={idx})")
-        })?;
-        total_duration_ms = total_duration_ms.saturating_add(record.time.duration_ms.unwrap_or(0));
+        let (ended_at, outcome, duration_ms) = row?;
+        total_duration_ms =
+            total_duration_ms.saturating_add(u64::try_from(duration_ms).unwrap_or(0));
         match outcome.as_deref() {
             Some("success") => outcomes.success = outcomes.success.saturating_add(1),
             Some("failure") => outcomes.failure = outcomes.failure.saturating_add(1),

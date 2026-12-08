@@ -6,7 +6,7 @@
 //! transport (`sivtr serve`). Callers decide how to surface
 //! [`QueryResult::skipped`] parse failures — the core does no printing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -106,20 +106,48 @@ pub fn load_workspace_records(
     recent_sessions: Option<usize>,
     mode: LoadMode,
 ) -> Result<QueryResult> {
+    load_workspace_records_window(providers, cwd, recent_sessions, mode, None)
+}
+
+/// [`load_workspace_records`] with an optional newest-record window that is
+/// applied inside SQLite. Browse and `--latest` queries decode only the head
+/// of the recency order instead of the whole corpus.
+pub fn load_workspace_records_window(
+    providers: &[AgentProvider],
+    cwd: &Path,
+    recent_sessions: Option<usize>,
+    mode: LoadMode,
+    window: Option<usize>,
+) -> Result<QueryResult> {
     let mut namespaces = Vec::with_capacity(providers.len() + 1);
-    namespaces.push("terminal");
-    namespaces.extend(providers.iter().map(|provider| provider.command_name()));
+    namespaces.push("terminal".to_string());
+    namespaces.extend(
+        providers
+            .iter()
+            .map(|provider| provider.command_name().to_string()),
+    );
     let conn = crate::archive::open()?;
     let sync_skipped = crate::archive::sync::ensure_fresh_with_conn(&conn)?;
-    let listed = crate::archive::store::list_workspace_sessions(
-        &conn,
-        &namespaces,
-        Some(cwd),
-        recent_sessions,
-    )?;
-
+    let blob_mode = crate::archive::store::BlobMode::from(mode);
     let mut result = QueryResult::default();
-    result.records = decode_archived_sessions(&conn, &listed, mode, &mut result.skipped)?;
+    if let Some(limit) = window {
+        let namespace_refs: Vec<&str> = namespaces.iter().map(String::as_str).collect();
+        result.records = crate::archive::store::list_recent_records(
+            &conn,
+            &namespace_refs,
+            Some(cwd),
+            limit,
+            blob_mode,
+        )?;
+    } else {
+        let listed = crate::archive::store::list_workspace_sessions(
+            &conn,
+            &namespaces.iter().map(String::as_str).collect::<Vec<_>>(),
+            Some(cwd),
+            recent_sessions,
+        )?;
+        result.records = decode_archived_sessions(&conn, &listed, mode, &mut result.skipped)?;
+    }
     result.skipped.extend(sync_skipped);
     dedup_records(&mut result.records);
     normalize_session_display_ids(&mut result.records);
@@ -138,15 +166,22 @@ fn decode_archived_sessions(
     skipped: &mut Vec<SkippedSession>,
 ) -> Result<Vec<WorkRecord>> {
     let blob_mode = crate::archive::store::BlobMode::from(mode);
+    let rows: Vec<i64> = listed.iter().map(|session| session.row_id).collect();
+    let (groups, failed_rows) = crate::archive::store::load_records_batch(conn, &rows, blob_mode)?;
+    let failed: HashSet<i64> = failed_rows.into_iter().collect();
+    let mut by_row: HashMap<i64, Vec<WorkRecord>> = groups.into_iter().collect();
     let mut records = Vec::new();
     for session in listed {
-        match crate::archive::store::load_records_by_row(conn, session.row_id, blob_mode) {
-            Ok(session_records) => records.extend(session_records),
-            Err(error) => skipped.push(SkippedSession {
+        if failed.contains(&session.row_id) {
+            skipped.push(SkippedSession {
                 namespace: session.provider.clone(),
                 path: PathBuf::from(&session.source_path),
-                error: format!("{error:#}"),
-            }),
+                error: "failed to decode archived records".to_string(),
+            });
+            continue;
+        }
+        if let Some(session_records) = by_row.remove(&session.row_id) {
+            records.extend(session_records);
         }
     }
     Ok(records)
@@ -160,6 +195,18 @@ pub fn load_workspace_source(
     cwd: &Path,
     source: &str,
     mode: LoadMode,
+) -> Result<SourceQueryResult> {
+    load_workspace_source_window(cwd, source, mode, None)
+}
+
+/// [`load_workspace_source`] with an optional newest-record window. Only an
+/// unconstrained selector may use it: a session/record selector needs the
+/// archive's full index to resolve its target.
+pub fn load_workspace_source_window(
+    cwd: &Path,
+    source: &str,
+    mode: LoadMode,
+    window: Option<usize>,
 ) -> Result<SourceQueryResult> {
     if let Ok(reference) = source.parse::<WorkRef>() {
         if !reference.is_local() {
@@ -225,7 +272,12 @@ pub fn load_workspace_source(
         }
     }
     let providers = selector.providers();
-    let result = load_workspace_records(&providers, cwd, None, mode)?;
+    let effective_window = if selector.unconstrained() {
+        window
+    } else {
+        None
+    };
+    let result = load_workspace_records_window(&providers, cwd, None, mode, effective_window)?;
     let mut records = Vec::new();
     let mut anchors = Vec::new();
 
@@ -391,16 +443,31 @@ fn record_is_better(candidate: &WorkRecord, existing: &WorkRecord) -> bool {
 }
 
 fn normalize_session_display_ids(records: &mut [WorkRecord]) {
+    // One pass groups the canonical ids per source; a second pass maps each id
+    // to its shortest unique prefix and rewrites the records. The previous
+    // shape rescanned every session for every record, which is quadratic on
+    // large archives.
     let mut source_sessions: HashMap<String, Vec<String>> = HashMap::new();
-
     for record in records.iter() {
         let Some(canonical_id) = record.session.canonical_id.as_deref() else {
             continue;
         };
-        let source_key = session_source_key(&record.work_ref);
-        let sessions = source_sessions.entry(source_key).or_default();
-        if !sessions.iter().any(|existing| existing == canonical_id) {
-            sessions.push(canonical_id.to_string());
+        source_sessions
+            .entry(session_source_key(&record.work_ref))
+            .or_default()
+            .push(canonical_id.to_string());
+    }
+    let mut display_ids: HashMap<(String, String), String> = HashMap::new();
+    for (source_key, mut sessions) in source_sessions {
+        sessions.sort_unstable();
+        sessions.dedup();
+        for (position, canonical_id) in sessions.iter().enumerate() {
+            let display_id = compact_unique_session_id(
+                canonical_id,
+                sessions.get(position.wrapping_sub(1)).map(String::as_str),
+                sessions.get(position + 1).map(String::as_str),
+            );
+            display_ids.insert((source_key.clone(), canonical_id.clone()), display_id);
         }
     }
 
@@ -409,12 +476,11 @@ fn normalize_session_display_ids(records: &mut [WorkRecord]) {
             continue;
         };
         let source_key = session_source_key(&record.work_ref);
-        let Some(all_sessions) = source_sessions.get(&source_key) else {
+        let Some(display_id) = display_ids.get(&(source_key, canonical_id.to_string())) else {
             continue;
         };
-        let display_id = compact_unique_session_id(canonical_id, all_sessions);
-        if record.session.id != display_id {
-            rewrite_record_session_display_id(record, &display_id);
+        if record.session.id != *display_id {
+            rewrite_record_session_display_id(record, display_id);
         }
     }
 }
@@ -423,7 +489,14 @@ fn session_source_key(reference: &WorkRef) -> String {
     reference.path.namespace().to_string()
 }
 
-fn compact_unique_session_id(canonical_id: &str, all_sessions: &[String]) -> String {
+/// Shortest prefix that is unique among the sorted neighbours. A prefix can
+/// only collide with the ids immediately before or after in sorted order, so
+/// two comparisons per length replace a scan over every session.
+fn compact_unique_session_id(
+    canonical_id: &str,
+    previous: Option<&str>,
+    next: Option<&str>,
+) -> String {
     let canonical_len = canonical_id.chars().count();
     if canonical_len <= 8 {
         return canonical_id.to_string();
@@ -431,10 +504,11 @@ fn compact_unique_session_id(canonical_id: &str, all_sessions: &[String]) -> Str
 
     for prefix_len in 8..=canonical_len {
         let candidate = prefix_chars(canonical_id, prefix_len);
-        let unique = all_sessions
-            .iter()
-            .all(|other| other == canonical_id || prefix_chars(other, prefix_len) != candidate);
-        if unique {
+        let collides = [previous, next]
+            .into_iter()
+            .flatten()
+            .any(|other| other != canonical_id && prefix_chars(other, prefix_len) == candidate);
+        if !collides {
             return candidate;
         }
     }
@@ -658,12 +732,7 @@ mod tests {
             .unwrap();
         }
         let connection = crate::archive::open().unwrap();
-        crate::archive::store::meta_set(
-            &connection,
-            "last_sync_at",
-            &chrono::Utc::now().to_rfc3339(),
-        )
-        .unwrap();
+        crate::archive::store::mark_all_sources_synced(&connection, 3600).unwrap();
         let result =
             load_workspace_source(&workspace, &format!("codex/{canonical}"), LoadMode::Full)
                 .unwrap();
@@ -793,12 +862,7 @@ mod tests {
                 .unwrap();
         }
         let connection = crate::archive::open().unwrap();
-        crate::archive::store::meta_set(
-            &connection,
-            "last_sync_at",
-            &chrono::Utc::now().to_rfc3339(),
-        )
-        .unwrap();
+        crate::archive::store::mark_all_sources_synced(&connection, 3600).unwrap();
         let result = load_workspace_source(&workspace, "codex/01234567", LoadMode::Full).unwrap();
         assert_eq!(result.records.len(), 2);
         assert_ne!(

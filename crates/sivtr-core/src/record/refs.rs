@@ -154,6 +154,17 @@ pub enum WorkRefSelector {
 }
 
 impl WorkRefSelector {
+    /// Whether the selector addresses a whole source (no session/record
+    /// narrowing), so SQL can choose a newest window before decoding bodies.
+    pub fn unconstrained(&self) -> bool {
+        match self {
+            Self::Terminal { session, records } => session.is_none() && records.is_none(),
+            Self::Agent {
+                session, records, ..
+            } => session.is_none() && records.is_none(),
+        }
+    }
+
     pub fn providers(&self) -> Vec<AgentProvider> {
         match self {
             Self::Terminal { .. } => Vec::new(),
@@ -556,6 +567,18 @@ fn segment_matches(expected: &str, actual: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selectors_report_whether_they_bound_sessions() {
+        let whole: WorkRefSelector = "claude".parse().unwrap();
+        assert!(whole.unconstrained());
+        let agent: WorkRefSelector = "agent".parse().unwrap();
+        assert!(agent.unconstrained());
+        let session: WorkRefSelector = "claude/session-1".parse().unwrap();
+        assert!(!session.unconstrained());
+        let terminal: WorkRefSelector = "terminal/current/3".parse().unwrap();
+        assert!(!terminal.unconstrained());
+    }
 
     #[test]
     fn round_trips_runtime_provider_ids() {

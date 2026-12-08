@@ -137,6 +137,33 @@ pub fn scan_provider(
     Ok(scan)
 }
 
+/// Load one already-identified session file without listing its provider.
+///
+/// Used for exact refs and refreshes: the archive row names the source path,
+/// so opening one session costs one file parse instead of a provider scan.
+pub fn load_session_file(
+    provider: &AgentProvider,
+    key: String,
+    path: &Path,
+) -> Result<Option<EngineSession>> {
+    let Some(stamp) = crate::cache::file_stamp(path) else {
+        return Ok(None);
+    };
+    let session = crate::agents::registry::parse(provider, path)?;
+    Ok(Some(EngineSession {
+        key,
+        path: path.to_path_buf(),
+        cwd: session.cwd.clone(),
+        title: session.title.clone(),
+        session,
+        files: vec![SessionFile {
+            path: path.to_path_buf(),
+            physical_path: path.to_path_buf(),
+            stamp,
+        }],
+    }))
+}
+
 /// Find one session by its full id.
 ///
 /// Used by exact-ref reads so the archive can refresh one session without the

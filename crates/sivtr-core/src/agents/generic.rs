@@ -322,6 +322,18 @@ impl GenericProvider {
         let mut paths = Vec::new();
         let mut seen = HashSet::new();
         for root in self.roots()? {
+            if profile.discovery == Discovery::Runs {
+                // Run-splitting formats keep their history in one named file at
+                // the project root. Walking the whole working tree here made
+                // every sync scan build artifacts and dependency trees.
+                if let Some(Leaf::Named(name)) = profile.leaf {
+                    let candidate = root.join(name);
+                    if candidate.is_file() && seen.insert(candidate.clone()) {
+                        paths.push(candidate);
+                    }
+                }
+                continue;
+            }
             collect_candidates(profile, &root, &mut paths, &mut seen)?;
         }
         paths.sort();
@@ -410,9 +422,24 @@ fn collect_candidates(
         return Ok(());
     }
     if metadata.is_dir() {
-        // Installed packages are never transcripts, and editor storage roots
-        // hold whole dependency trees of unrelated extensions.
-        if path.file_name().is_some_and(|name| name == "node_modules") {
+        // Installed packages, build trees, and VCS internals are never
+        // transcripts; skipping them keeps recursive discovery bounded.
+        if path.file_name().is_some_and(|name| {
+            matches!(
+                name.to_str().unwrap_or_default(),
+                "node_modules"
+                    | "target"
+                    | ".git"
+                    | ".svn"
+                    | ".hg"
+                    | "dist"
+                    | "build"
+                    | "vendor"
+                    | ".venv"
+                    | "venv"
+                    | "__pycache__"
+            )
+        }) {
             return Ok(());
         }
         if directory_layout_matches(&profile.provider, path) {
