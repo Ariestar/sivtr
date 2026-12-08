@@ -24,6 +24,8 @@ pub struct SivtrConfig {
     pub share: ShareConfig,
     /// Background provider capture.
     pub capture: CaptureConfig,
+    /// Scheduled local retention.
+    pub retention: RetentionConfig,
 }
 
 /// Editor configuration.
@@ -145,6 +147,32 @@ impl Default for CaptureConfig {
             interval_secs: 60,
             cloud_push: true,
             cloud_pull: true,
+        }
+    }
+}
+
+/// Scheduled local retention.
+///
+/// When enabled, the daemon applies `session prune --days <days> --apply`
+/// after each background capture pass. Only local archive rows are removed;
+/// native sources and cloud copies stay.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetentionConfig {
+    /// Apply retention during background capture.
+    pub enabled: bool,
+    /// Remove sessions inactive for at least this many days.
+    pub days: u64,
+    /// Keep starred sessions.
+    pub keep_starred: bool,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            days: 30,
+            keep_starred: true,
         }
     }
 }
@@ -332,6 +360,22 @@ mod tests {
         assert!(toml.contains("[sync]"));
         assert!(toml.contains("max_age_secs = 120"));
         assert_eq!(SivtrConfig::default().sync.max_age_secs, 15);
+    }
+
+    #[test]
+    fn retention_defaults_off_and_serializes() {
+        let config = SivtrConfig::default();
+        assert!(!config.retention.enabled);
+        assert_eq!(config.retention.days, 30);
+        assert!(config.retention.keep_starred);
+        let toml = to_toml_string(&config).expect("serialize retention config");
+        assert!(toml.contains("[retention]"));
+        assert!(toml.contains("days = 30"));
+        let parsed: SivtrConfig =
+            toml::from_str("[retention]\nenabled = true\ndays = 7\n").expect("parse retention");
+        assert!(parsed.retention.enabled);
+        assert_eq!(parsed.retention.days, 7);
+        assert!(parsed.retention.keep_starred);
     }
 
     #[test]
