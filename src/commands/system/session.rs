@@ -74,6 +74,7 @@ pub fn execute(command: &SessionCommand) -> Result<()> {
             json,
         } => prune(*days, *apply, *keep_starred, *json),
         SessionAction::Recall { source, json } => recall(source, *json),
+        SessionAction::Health { fix, json } => health(*fix, *json),
         SessionAction::Delete {
             source,
             yes,
@@ -236,6 +237,41 @@ fn recall(source: &str, json: bool) -> Result<()> {
         output::success(format!(
             "recalled {source} from its native source ({})",
             if restored { "archived" } else { "not found" }
+        ));
+    }
+    Ok(())
+}
+
+fn health(fix: bool, json: bool) -> Result<()> {
+    let report = ops::session_health(fix)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    output::detail("sessions", report.health.sessions.to_string());
+    output::detail(
+        "zero records",
+        report.health.zero_record_sessions.to_string(),
+    );
+    output::detail(
+        "record count drift",
+        report.health.record_count_mismatches.to_string(),
+    );
+    output::detail("stale cursors", report.health.stale_cursors.to_string());
+    output::detail(
+        "orphan embeddings",
+        report.health.orphan_embeddings.to_string(),
+    );
+    output::detail(
+        "ignored sessions",
+        report.health.ignored_sessions.to_string(),
+    );
+    if let Some(repair) = report.repair {
+        output::success(format!(
+            "repaired: {} stale cursors, {} orphan embeddings, {} record counts",
+            repair.stale_cursors_removed,
+            repair.orphan_embeddings_removed,
+            repair.record_counts_fixed
         ));
     }
     Ok(())

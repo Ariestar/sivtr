@@ -813,6 +813,7 @@ sivtr session forget <PROVIDER/SESSION> --yes
 sivtr session prune --days <N> [--apply] [--keep-starred]
 sivtr session recall <PROVIDER/SESSION>
 sivtr session diff <LEFT> <RIGHT> [--json]
+sivtr session health [--fix] [--json]
 sivtr session offloaded [--json]
 ```
 
@@ -824,7 +825,9 @@ provider/workspace/project/since 过滤仅本地生效。`--cloud` 浏览远端 
 `keep-local` 保留本地。`delete` 删除本地与 catalog，并记录 tombstone，未变化的
 本地副本不会复活它。`forget`/`prune` 只隐藏本地 archive 行，不动 native source
 和云端副本；source 变化后会自动重新导入。`recall` 清除隐藏标记。`diff` 按
-record index 对齐两个 session，报告新增、删除和变化。
+record index 对齐两个 session，报告新增、删除和变化。`health` 报告零记录 session、
+record_count 漂移、过期 cursor、孤儿 embedding 和 ignore 标记；`--fix` 只清派生行
+（cursor、embedding）并重算 record_count，不动 session、record 和标签。
 
 ## export
 
