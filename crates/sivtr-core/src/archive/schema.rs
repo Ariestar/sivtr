@@ -442,33 +442,28 @@ fn backfill_display_ids(conn: &Connection) -> Result<()> {
         rows.collect::<std::result::Result<_, _>>()
             .context("Failed to read sessions for the display id backfill")?
     };
-    let mut used: std::collections::HashMap<(String, String), Vec<String>> =
+    let mut used: std::collections::HashMap<String, std::collections::HashSet<String>> =
         std::collections::HashMap::new();
-    let mut canonical_display: std::collections::HashMap<(String, String, String), String> =
+    let mut canonical_display: std::collections::HashMap<(String, String), String> =
         std::collections::HashMap::new();
-    for (id, provider, workspace_key, canonical_id, session_id, display_id) in rows {
-        let scope = (provider.clone(), workspace_key.clone());
+    for (id, provider, _workspace_key, canonical_id, session_id, display_id) in rows {
+        let scope = provider.clone();
         if !display_id.is_empty() {
             used.entry(scope.clone())
                 .or_default()
-                .push(display_id.clone());
+                .insert(display_id.clone());
             if !canonical_id.is_empty() {
-                canonical_display
-                    .insert((provider, workspace_key, canonical_id.clone()), display_id);
+                canonical_display.insert((provider, canonical_id.clone()), display_id);
             }
             continue;
         }
-        let key = (
-            provider.clone(),
-            workspace_key.clone(),
-            canonical_id.clone(),
-        );
+        let key = (provider.clone(), canonical_id.clone());
         let display = if let Some(existing) = canonical_display.get(&key) {
             existing.clone()
         } else {
             let displays = used.entry(scope).or_default();
-            let display = assign_display_id(displays, &canonical_id, &session_id);
-            displays.push(display.clone());
+            let display = assign_display_id_set(displays, &canonical_id, &session_id);
+            displays.insert(display.clone());
             if !canonical_id.is_empty() {
                 canonical_display.insert(key, display.clone());
             }
@@ -495,6 +490,36 @@ fn backfill_display_ids(conn: &Connection) -> Result<()> {
     tx.commit()
         .context("Failed to commit the display id backfill")?;
     Ok(())
+}
+
+/// HashSet-backed allocation for bulk backfills.
+fn assign_display_id_set(
+    used: &std::collections::HashSet<String>,
+    canonical_id: &str,
+    session_key: &str,
+) -> String {
+    let base = if canonical_id.trim().is_empty() {
+        session_key
+    } else {
+        canonical_id
+    };
+    let chars: Vec<char> = base.chars().collect();
+    let mut length = chars.len().min(8);
+    while length <= chars.len() {
+        let candidate: String = chars.iter().take(length).collect();
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+        length += 1;
+    }
+    let mut suffix = used.len();
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
 }
 
 /// Allocate a display id that no other canonical session in the scope uses.
