@@ -131,6 +131,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     )?;
     migrate_cloud_backed_markers(conn)?;
     ensure_column(conn, "canonical_id", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "display_id", "TEXT NOT NULL DEFAULT ''")?;
     let stored = stored_schema_version(conn)?;
     match stored {
         None => {
@@ -184,6 +185,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     .context("Failed to index canonical session ids")?;
     backfill_record_durations(conn)?;
     backfill_canonical_session_ids(conn)?;
+    backfill_display_ids(conn)?;
     Ok(())
 }
 
@@ -330,6 +332,107 @@ fn backfill_canonical_session_ids(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Freeze one display id per session: the shortest canonical prefix that is
+/// unique inside its provider/workspace scope. Existing rows are assigned
+/// once; new sessions extend on collision and never rename old ones.
+fn backfill_display_ids(conn: &Connection) -> Result<()> {
+    const KEY: &str = "display_id_backfill";
+    let done: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM archive_meta WHERE key = ?1)",
+            params![KEY],
+            |row| row.get(0),
+        )
+        .context("Failed to read the display id backfill marker")?;
+    if done {
+        return Ok(());
+    }
+    let rows: Vec<(i64, String, String, String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, provider, workspace_key, canonical_id, session_id
+                 FROM sessions WHERE display_id = ''",
+            )
+            .context("Failed to prepare the display id backfill")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .context("Failed to read sessions for the display id backfill")?;
+        rows.collect::<std::result::Result<_, _>>()
+            .context("Failed to read sessions for the display id backfill")?
+    };
+    let mut assigned: std::collections::HashMap<(String, String), Vec<String>> =
+        std::collections::HashMap::new();
+    for (id, provider, workspace_key, canonical_id, session_id) in rows {
+        let display = assign_display_id(
+            &mut assigned,
+            &provider,
+            &workspace_key,
+            &canonical_id,
+            &session_id,
+        );
+        conn.execute(
+            "UPDATE sessions SET display_id = ?2 WHERE id = ?1",
+            params![id, display],
+        )
+        .context("Failed to store a backfilled display id")?;
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_display
+             ON sessions(provider, workspace_key, display_id)
+             WHERE display_id != '';",
+    )
+    .context("Failed to index frozen display ids")?;
+    conn.execute(
+        "INSERT INTO archive_meta (key, value) VALUES (?1, '1')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![KEY],
+    )
+    .context("Failed to mark the display id backfill")?;
+    Ok(())
+}
+
+/// Assign a frozen display id for one scope. Prefixes start at eight chars;
+/// a collision extends only the new id.
+pub(crate) fn assign_display_id(
+    assigned: &mut std::collections::HashMap<(String, String), Vec<String>>,
+    provider: &str,
+    workspace_key: &str,
+    canonical_id: &str,
+    session_key: &str,
+) -> String {
+    let key = (provider.to_string(), workspace_key.to_string());
+    let used = assigned.entry(key).or_default();
+    let base = if canonical_id.is_empty() {
+        session_key.to_string()
+    } else {
+        canonical_id.to_string()
+    };
+    let chars: Vec<char> = base.chars().collect();
+    let mut length = chars.len().min(8);
+    loop {
+        let candidate: String = chars.iter().take(length).collect();
+        if !used.iter().any(|existing| existing == &candidate) {
+            used.push(candidate.clone());
+            return candidate;
+        }
+        if length >= chars.len() {
+            // Extremely unlikely: fall back to the full key plus a suffix.
+            let fallback = format!("{base}-{}", used.len());
+            used.push(fallback.clone());
+            return fallback;
+        }
+        length += 1;
+    }
+}
+
 fn migrate_cloud_backed_markers(conn: &Connection) -> Result<()> {
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cloud_restored_sessions')",
@@ -392,6 +495,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     provider      TEXT NOT NULL,
     session_id    TEXT NOT NULL,
     canonical_id  TEXT NOT NULL DEFAULT '',
+    display_id    TEXT NOT NULL DEFAULT '',
     source_path   TEXT NOT NULL,
     cwd           TEXT,
     cwd_norm      TEXT NOT NULL DEFAULT '',
