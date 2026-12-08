@@ -403,27 +403,31 @@ fn index_record_postings(
     .context("Failed to clear record kind stats")?;
     let passages = crate::search::bm25::record_passages(record);
     let mut kind_passages: HashMap<usize, (i64, i64)> = HashMap::new();
+    let mut insert = tx
+        .prepare_cached(
+            "INSERT INTO postings (term, record_id, passage_id, kind, tf, len)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .context("Failed to prepare record postings")?;
     for (passage_id, passage) in passages.iter().enumerate() {
         let entry = kind_passages.entry(passage_id).or_default();
         entry.0 += 1;
         entry.1 += i64::from(passage.len);
         for (term, tf) in &passage.tf {
             touched_terms.insert(term.clone());
-            tx.execute(
-                "INSERT INTO postings (term, record_id, passage_id, kind, tf, len)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
+            insert
+                .execute(params![
                     term,
                     record_id,
                     passage_id as i64,
                     passage.kind as i64,
                     i64::from(*tf),
                     i64::from(passage.len),
-                ],
-            )
-            .context("Failed to insert record postings")?;
+                ])
+                .context("Failed to insert record postings")?;
         }
     }
+    drop(insert);
     for (kind, (passages, tokens)) in kind_passages {
         tx.execute(
             "INSERT INTO record_kind_stats (record_id, kind, passages, tokens)
