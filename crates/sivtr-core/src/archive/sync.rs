@@ -741,9 +741,6 @@ fn sync_engine_session(
     session: &crate::agents::engine::EngineSession,
 ) -> Result<bool> {
     let records = WorkRecord::chat_turns(provider.clone(), &session.session);
-    // Archive identity is the canonical session id the records carry, with the
-    // listing key as fallback. A path-keyed row is adopted to that id in place.
-    let archive_id = derive_session_id(&records, Some(&session.key))?;
     let usage_events = crate::usage::extract::extract(provider.command_name(), &session.path)?;
     let workspace_key = session
         .cwd
@@ -756,7 +753,7 @@ fn sync_engine_session(
         conn,
         &SessionUpsert {
             provider: provider.command_name(),
-            session_id: &archive_id,
+            session_id: &session.key,
             source_path: &session.path,
             cwd: session.cwd.as_deref(),
             workspace_key: &workspace_key,
@@ -779,7 +776,7 @@ fn sync_engine_session(
     store::set_session_cursor(
         conn,
         provider.command_name(),
-        &archive_id,
+        &session.key,
         cursor,
         crate::agents::registry::DECODER_VERSION,
     )?;
@@ -799,14 +796,19 @@ pub(crate) fn refresh_session(
         return Ok(());
     }
     // Exact refs resolve through the archive: the stored source path opens one
-    // file instead of listing every session of the provider. Sibling-merging
-    // providers still need their scan because one logical session spans files.
+    // file instead of listing every session of the provider. An unchanged file
+    // needs no parse at all. Sibling-merging providers still need their scan
+    // because one logical session spans files.
     if !crate::agents::profile::merges_siblings(provider) {
         if let Some(full_id) = store::resolve_session_id(conn, provider.command_name(), session_id)?
         {
-            if let Some(path) = store::session_source_path(conn, provider.command_name(), &full_id)?
+            if let Some((path, stamp)) =
+                store::session_source_state(conn, provider.command_name(), &full_id)?
             {
                 let path = PathBuf::from(path);
+                if crate::cache::file_stamp(&path) == Some(stamp) {
+                    return Ok(());
+                }
                 if let Some(session) =
                     crate::agents::engine::load_session_file(provider, full_id, &path)?
                 {

@@ -213,13 +213,11 @@ pub fn load_workspace_source_window(
             anyhow::bail!("remote aliases are not valid inside a served source");
         }
         if let Some(provider) = reference.provider() {
-            if let Some(mut records) = load_exact_records(cwd, provider, reference.session(), mode)?
-            {
-                normalize_session_display_ids(&mut records);
-                if let Some(record) = records
-                    .into_iter()
-                    .find(|record| record.work_ref.index() == reference.index())
-                {
+            match load_exact_record(cwd, &provider, reference.session(), reference.index(), mode)? {
+                ExactRecord::Record(record) => {
+                    let mut records = vec![*record];
+                    normalize_session_display_ids(&mut records);
+                    let record = records.pop().expect("one record");
                     let anchor = record.work_ref.with_at(reference.at);
                     return Ok(SourceQueryResult {
                         records: vec![record],
@@ -227,7 +225,10 @@ pub fn load_workspace_source_window(
                         skipped: Vec::new(),
                     });
                 }
-                anyhow::bail!("No record found for ref `{source}`");
+                ExactRecord::OutsideWorkspace => {
+                    anyhow::bail!("No record found for ref `{source}`");
+                }
+                ExactRecord::NoArchiveRow => {}
             }
         }
         let providers = reference
@@ -337,6 +338,57 @@ fn load_exact_records(
         )?
         .unwrap_or_default(),
     ))
+}
+
+enum ExactRecord {
+    Record(Box<WorkRecord>),
+    OutsideWorkspace,
+    NoArchiveRow,
+}
+
+/// Refresh one session and decode only the requested record.
+fn load_exact_record(
+    cwd: &Path,
+    provider: &AgentProvider,
+    session_id: &str,
+    index: usize,
+    mode: LoadMode,
+) -> Result<ExactRecord> {
+    let connection = crate::archive::open()?;
+    crate::archive::sync::refresh_session(&connection, provider, session_id, cwd)?;
+    let Some(full_id) = crate::archive::store::resolve_session_id(
+        &connection,
+        provider.command_name(),
+        session_id,
+    )?
+    else {
+        return Ok(ExactRecord::NoArchiveRow);
+    };
+    let Some(meta) =
+        crate::archive::store::session_meta_by_key(&connection, provider.command_name(), &full_id)?
+    else {
+        return Ok(ExactRecord::NoArchiveRow);
+    };
+    let target = crate::agents::model::WorkspaceMatchTarget::new(cwd);
+    if !meta
+        .cwd
+        .as_deref()
+        .is_some_and(|path| target.matches(Path::new(path)))
+    {
+        return Ok(ExactRecord::OutsideWorkspace);
+    }
+    Ok(
+        match crate::archive::store::load_record_at(
+            &connection,
+            provider.command_name(),
+            &full_id,
+            index,
+            mode.into(),
+        )? {
+            Some(record) => ExactRecord::Record(Box::new(record)),
+            None => ExactRecord::OutsideWorkspace,
+        },
+    )
 }
 
 fn all_agent_providers() -> Vec<AgentProvider> {

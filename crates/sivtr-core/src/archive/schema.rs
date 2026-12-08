@@ -131,8 +131,14 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         "INTEGER NOT NULL DEFAULT 0",
     )?;
     migrate_cloud_backed_markers(conn)?;
-    migrate_session_identity(conn)?;
+    ensure_column(conn, "canonical_id", "TEXT NOT NULL DEFAULT ''")?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_canonical
+             ON sessions(provider, canonical_id);",
+    )
+    .context("Failed to index canonical session ids")?;
     backfill_record_durations(conn)?;
+    backfill_canonical_session_ids(conn)?;
     let stored = stored_schema_version(conn)?;
     match stored {
         None => {
@@ -211,41 +217,6 @@ fn stored_schema_version(conn: &Connection) -> Result<Option<i64>> {
     .context("Failed to read archive schema version")
 }
 
-/// Archive keys now follow the canonical session id carried by the records
-/// instead of the source path. Existing rows are adopted in place on their
-/// next scan; clearing fingerprints forces that one-time reparse without
-/// dropping stars, tags, or ignored markers.
-fn migrate_session_identity(conn: &Connection) -> Result<()> {
-    const KEY: &str = "session_identity_version";
-    const VERSION: i64 = 1;
-    let stored: Option<String> = conn
-        .query_row(
-            "SELECT value FROM archive_meta WHERE key = ?1",
-            params![KEY],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("Failed to read the session identity version")?;
-    if stored
-        .as_deref()
-        .and_then(|value| value.parse::<i64>().ok())
-        .is_some_and(|version| version >= VERSION)
-    {
-        return Ok(());
-    }
-    conn.execute("UPDATE sessions SET files_fingerprint = 0", [])
-        .context("Failed to invalidate session fingerprints for identity migration")?;
-    conn.execute("DELETE FROM source_sync", [])
-        .context("Failed to reset source freshness for identity migration")?;
-    conn.execute(
-        "INSERT INTO archive_meta (key, value) VALUES (?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![KEY, VERSION],
-    )
-    .context("Failed to stamp the session identity version")?;
-    Ok(())
-}
-
 /// Populate the new `records.duration_ms` column once, so stats never has to
 /// decode record blobs again.
 fn backfill_record_durations(conn: &Connection) -> Result<()> {
@@ -288,6 +259,59 @@ fn backfill_record_durations(conn: &Connection) -> Result<()> {
         params![KEY],
     )
     .context("Failed to mark the record duration backfill")?;
+    Ok(())
+}
+
+/// Backfill the canonical session id (the id records and work refs carry)
+/// once, so exact refs resolve without listing the provider.
+fn backfill_canonical_session_ids(conn: &Connection) -> Result<()> {
+    const KEY: &str = "canonical_id_backfill";
+    let done: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM archive_meta WHERE key = ?1)",
+            params![KEY],
+            |row| row.get(0),
+        )
+        .context("Failed to read the canonical id backfill marker")?;
+    if done {
+        return Ok(());
+    }
+    let rows: Vec<(i64, Vec<u8>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_row, blob FROM records
+                 WHERE session_row IN (SELECT id FROM sessions WHERE canonical_id = '')
+                 ORDER BY session_row, idx",
+            )
+            .context("Failed to prepare the canonical id backfill")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .context("Failed to read records for the canonical id backfill")?;
+        rows.collect::<std::result::Result<_, _>>()
+            .context("Failed to read records for the canonical id backfill")?
+    };
+    let mut updated = std::collections::HashSet::new();
+    for (session_row, blob) in rows {
+        if !updated.insert(session_row) {
+            continue;
+        }
+        let record: crate::record::WorkRecord = rmp_serde::from_slice(&blob)
+            .context("Failed to decode a record during canonical id backfill")?;
+        let Some(canonical_id) = record.session.canonical_id else {
+            continue;
+        };
+        conn.execute(
+            "UPDATE sessions SET canonical_id = ?2 WHERE id = ?1",
+            params![session_row, canonical_id],
+        )
+        .context("Failed to store a backfilled canonical session id")?;
+    }
+    conn.execute(
+        "INSERT INTO archive_meta (key, value) VALUES (?1, '1')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![KEY],
+    )
+    .context("Failed to mark the canonical id backfill")?;
     Ok(())
 }
 
@@ -352,6 +376,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     id            INTEGER PRIMARY KEY,
     provider      TEXT NOT NULL,
     session_id    TEXT NOT NULL,
+    canonical_id  TEXT NOT NULL DEFAULT '',
     source_path   TEXT NOT NULL,
     cwd           TEXT,
     cwd_norm      TEXT NOT NULL DEFAULT '',

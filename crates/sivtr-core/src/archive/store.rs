@@ -138,6 +138,11 @@ fn upsert_session_versioned_impl(
         .map(|cwd| crate::agents::normalize_path_for_match(Path::new(cwd)))
         .unwrap_or_default();
     let project = project_from_cwd(up.cwd);
+    let canonical_id = up
+        .records
+        .iter()
+        .find_map(|record| record.session.canonical_id.clone())
+        .unwrap_or_default();
 
     let tx = conn
         .unchecked_transaction()
@@ -206,15 +211,17 @@ fn upsert_session_versioned_impl(
         Some((row, revision, starred, persisted_cloud_backed)) => {
             let next_revision = revision.saturating_add(1);
             tx.execute(
-                "UPDATE sessions SET session_id = ?2, source_path = ?3, cwd = ?4, cwd_norm = ?5,
-                 workspace_key = ?6, title = ?7, started_at = ?8, ended_at = ?9, record_count = ?10,
-                 project = ?11, mtime_secs = ?12, mtime_nanos = ?13, size = ?14,
-                 files_fingerprint = ?15, content_revision = ?16,
+                "UPDATE sessions SET session_id = ?2, canonical_id = ?3, source_path = ?4,
+                 cwd = ?5, cwd_norm = ?6, workspace_key = ?7, title = ?8, started_at = ?9,
+                 ended_at = ?10, record_count = ?11, project = ?12, mtime_secs = ?13,
+                 mtime_nanos = ?14, size = ?15, files_fingerprint = ?16,
+                 content_revision = ?17,
                  synced_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
                  WHERE id = ?1",
                 params![
                     row,
                     up.session_id,
+                    canonical_id,
                     up.source_path.to_string_lossy(),
                     up.cwd,
                     cwd_norm,
@@ -232,33 +239,20 @@ fn upsert_session_versioned_impl(
                 ],
             )
             .with_context(|| format!("Failed to update archived session {}", up.session_id))?;
-            // User labels keyed by the previous id follow the adopted id when
-            // the same source path identifies the row.
-            tx.execute(
-                "UPDATE OR IGNORE ignored_sessions SET session_id = ?2
-                 WHERE provider = ?1 AND session_id != ?2 AND source_path = ?3",
-                params![up.provider, up.session_id, up.source_path.to_string_lossy()],
-            )
-            .context("Failed to migrate the ignored session key")?;
-            tx.execute(
-                "UPDATE OR IGNORE offloaded_sessions SET session_id = ?2
-                 WHERE provider = ?1 AND session_id != ?2 AND source_path = ?3",
-                params![up.provider, up.session_id, up.source_path.to_string_lossy()],
-            )
-            .context("Failed to migrate the offloaded session key")?;
             (row, next_revision, starred != 0, persisted_cloud_backed)
         }
         None => {
             tx.execute(
-                "INSERT INTO sessions (provider, session_id, source_path, cwd, cwd_norm,
+                "INSERT INTO sessions (provider, session_id, canonical_id, source_path, cwd, cwd_norm,
                  workspace_key, title, started_at, ended_at, record_count, project,
                  mtime_secs, mtime_nanos, size, files_fingerprint, content_revision,
                  synced_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                 ?15, 1, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1,
+                 strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
                 params![
                     up.provider,
                     up.session_id,
+                    canonical_id,
                     up.source_path.to_string_lossy(),
                     up.cwd,
                     cwd_norm,
@@ -1647,7 +1641,9 @@ pub fn resolve_session_id(
 ) -> Result<Option<String>> {
     let exact: Option<String> = conn
         .query_row(
-            "SELECT session_id FROM sessions WHERE provider = ?1 AND session_id = ?2",
+            "SELECT session_id FROM sessions
+             WHERE provider = ?1 AND (session_id = ?2 OR canonical_id = ?2)
+             LIMIT 1",
             params![provider, session_id],
             |row| row.get(0),
         )
@@ -1656,7 +1652,8 @@ pub fn resolve_session_id(
         return Ok(exact);
     }
     let mut stmt = conn.prepare(
-        "SELECT session_id FROM sessions WHERE provider = ?1 AND session_id LIKE ?2 || '%'
+        "SELECT session_id FROM sessions
+         WHERE provider = ?1 AND (session_id LIKE ?2 || '%' OR canonical_id LIKE ?2 || '%')
          ORDER BY 1 LIMIT 2",
     )?;
     let mut rows = stmt
@@ -1746,6 +1743,64 @@ pub fn provider_counts(conn: &Connection) -> Result<Vec<ProviderCount>> {
 }
 
 /// One session's metadata by its archive key.
+/// Native source path and last synced file stamp for one archive key.
+pub fn session_source_state(
+    conn: &Connection,
+    provider: &str,
+    session_id: &str,
+) -> Result<Option<(String, Stamp)>> {
+    conn.query_row(
+        "SELECT source_path, mtime_secs, mtime_nanos, size FROM sessions
+         WHERE provider = ?1 AND session_id = ?2",
+        params![provider, session_id],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                (
+                    row.get::<_, i64>(1)? as u64,
+                    row.get::<_, i64>(2)? as u32,
+                    row.get::<_, i64>(3)? as u64,
+                ),
+            ))
+        },
+    )
+    .optional()
+    .context("Failed to read archived session source state")
+}
+
+/// One record by archive key and ref index. Exact-ref reads must not decode
+/// every record of a large session.
+pub fn load_record_at(
+    conn: &Connection,
+    provider: &str,
+    session_id: &str,
+    index: usize,
+    mode: BlobMode,
+) -> Result<Option<WorkRecord>> {
+    let column = match mode {
+        BlobMode::Full => "r.blob",
+        BlobMode::Light => "r.blob_light",
+    };
+    let statement = format!(
+        "SELECT {column} FROM records r JOIN sessions s ON s.id = r.session_row
+         WHERE s.provider = ?1 AND s.session_id = ?2 AND r.idx = ?3"
+    );
+    let blob: Option<Vec<u8>> = conn
+        .query_row(
+            &statement,
+            params![provider, session_id, index as i64],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("Failed to read the archived record")?;
+    match blob {
+        Some(blob) => Ok(Some(
+            rmp_serde::from_slice(&blob).context("Failed to decode the archived record")?,
+        )),
+        None => Ok(None),
+    }
+}
+
 /// Native source path recorded for one archive key.
 pub fn session_source_path(
     conn: &Connection,
