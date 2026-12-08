@@ -1057,7 +1057,7 @@ pub fn archive_health(conn: &Connection) -> Result<ArchiveHealth> {
                                     WHERE s.provider = r.provider
                                       AND s.session_id = r.session_ref))
                 OR (length(r.session_ref) >= 8
-                    AND NOT EXISTS (SELECT 1 FROM sessions s
+                    AND NOT EXISTS (SELECT 1 FROM sessions s INDEXED BY idx_sessions_display_ref
                                     WHERE s.provider = r.provider
                                       AND substr(s.session_id, 1, 8) = substr(r.session_ref, 1, 8)
                                       AND substr(s.session_id, 1, length(r.session_ref)) = r.session_ref))",
@@ -1093,7 +1093,7 @@ pub fn repair_archive(conn: &Connection) -> Result<ArchiveRepair> {
                                         WHERE s.provider = r.provider
                                           AND s.session_id = r.session_ref))
                     OR (length(r.session_ref) >= 8
-                        AND NOT EXISTS (SELECT 1 FROM sessions s
+                        AND NOT EXISTS (SELECT 1 FROM sessions s INDEXED BY idx_sessions_display_ref
                                         WHERE s.provider = r.provider
                                           AND substr(s.session_id, 1, 8) = substr(r.session_ref, 1, 8)
                                           AND substr(s.session_id, 1, length(r.session_ref)) = r.session_ref)))",
