@@ -272,43 +272,42 @@ fn load_corpus(
 }
 
 fn load_refs(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, WorkRef>> {
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let placeholders = (0..ids.len())
-        .map(|offset| format!("?{}", offset + 1))
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!(
-        "SELECT r.id, s.provider,
-                COALESCE(NULLIF(s.display_id, ''), NULLIF(s.canonical_id, ''), s.session_id),
-                r.idx
-         FROM records r JOIN sessions s ON s.id = r.session_row
-         WHERE r.id IN ({placeholders})"
-    );
-    let mut stmt = conn
-        .prepare(&sql)
-        .context("Failed to prepare the ranked refs")?;
-    let rows = stmt
-        .query_map(rusqlite::params_from_iter(ids.iter()), |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })
-        .context("Failed to read the ranked refs")?;
     let mut refs = HashMap::new();
-    for row in rows {
-        let (id, provider, session, idx) = row.context("Failed to read the ranked refs")?;
-        let reference = format!("{provider}/{session}/{idx}");
-        refs.insert(
-            id,
-            reference
-                .parse()
-                .with_context(|| format!("invalid work ref `{reference}`"))?,
+    for chunk in ids.chunks(500) {
+        let placeholders = (0..chunk.len())
+            .map(|offset| format!("?{}", offset + 1))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT r.id, s.provider,
+                    COALESCE(NULLIF(s.display_id, ''), NULLIF(s.canonical_id, ''), s.session_id),
+                    r.idx
+             FROM records r JOIN sessions s ON s.id = r.session_row
+             WHERE r.id IN ({placeholders})"
         );
+        let mut stmt = conn
+            .prepare(&sql)
+            .context("Failed to prepare the ranked refs")?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .context("Failed to read the ranked refs")?;
+        for row in rows {
+            let (id, provider, session, idx) = row.context("Failed to read the ranked refs")?;
+            let reference = format!("{provider}/{session}/{idx}");
+            refs.insert(
+                id,
+                reference
+                    .parse()
+                    .with_context(|| format!("invalid work ref `{reference}`"))?,
+            );
+        }
     }
     Ok(refs)
 }
