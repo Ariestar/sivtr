@@ -309,10 +309,26 @@ pub fn load_workspace_source_window(
         mode,
         effective_window,
     )?;
+    let mut exact = match &selector {
+        WorkRefSelector::Terminal { session, .. } | WorkRefSelector::Agent { session, .. } => {
+            session.as_deref()
+        }
+    };
+    let mut loaded = result.records;
+    if let Some(exact_session) = exact.take() {
+        if loaded
+            .iter()
+            .any(|record| record.session.id == exact_session)
+        {
+            // An emitted display id wins over prefix expansion: a longer id in
+            // the same namespace must not pull in its sibling.
+            loaded.retain(|record| record.session.id == exact_session);
+        }
+    }
     let mut records = Vec::new();
     let mut anchors = Vec::new();
 
-    for record in result.records {
+    for record in loaded {
         if !selector.matches_work_ref(&record.work_ref) {
             continue;
         }
@@ -620,15 +636,20 @@ fn normalize_session_display_ids_from_archive(
 fn unique_prefix_against(canonical_id: &str, taken: &[String]) -> String {
     let chars: Vec<char> = canonical_id.chars().collect();
     let mut length = chars.len().min(8);
-    loop {
+    while length <= chars.len() {
         let candidate: String = chars.iter().take(length).collect();
         if !taken.iter().any(|existing| existing == &candidate) {
             return candidate;
         }
-        if length >= chars.len() {
-            return canonical_id.to_string();
-        }
         length += 1;
+    }
+    let mut suffix = taken.len();
+    loop {
+        let candidate = format!("{canonical_id}-{suffix}");
+        if !taken.iter().any(|existing| existing == &candidate) {
+            return candidate;
+        }
+        suffix += 1;
     }
 }
 
@@ -1086,7 +1107,11 @@ mod tests {
         }
         let connection = crate::archive::open().unwrap();
         crate::archive::store::mark_all_sources_synced(&connection, 3600).unwrap();
-        let result = load_workspace_source(&workspace, "codex/01234567", LoadMode::Full).unwrap();
+        // An exact frozen display id wins over prefix expansion.
+        let exact = load_workspace_source(&workspace, "codex/01234567", LoadMode::Full).unwrap();
+        assert_eq!(exact.records.len(), 1);
+        // A prefix with no exact display id still selects every sibling.
+        let result = load_workspace_source(&workspace, "codex/0123456", LoadMode::Full).unwrap();
         assert_eq!(result.records.len(), 2);
         assert_ne!(
             result.records[0].session.canonical_id,

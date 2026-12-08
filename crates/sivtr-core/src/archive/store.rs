@@ -406,28 +406,41 @@ fn ensure_display_id(
     if existing.is_some() {
         return Ok(());
     }
-    let used: Vec<String> = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT display_id FROM sessions
-                 WHERE provider = ?1 AND workspace_key = ?2 AND id != ?3 AND display_id != ''",
-            )
-            .context("Failed to prepare the display id lookup")?;
-        let rows = stmt
-            .query_map(params![provider, workspace_key, row], |row| row.get(0))
-            .context("Failed to read used display ids")?;
-        rows.collect::<std::result::Result<_, _>>()
-            .context("Failed to read used display ids")?
+    // Duplicate copies of one canonical session share its display id.
+    let shared: Option<String> = conn
+        .query_row(
+            "SELECT display_id FROM sessions
+             WHERE provider = ?1 AND workspace_key = ?2 AND id != ?3
+               AND canonical_id = ?4 AND canonical_id != '' AND display_id != ''
+             LIMIT 1",
+            params![provider, workspace_key, row, canonical_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("Failed to read the shared display id")?;
+    let display = match shared {
+        Some(display) => display,
+        None => {
+            let used: Vec<String> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT display_id FROM sessions
+                         WHERE provider = ?1 AND workspace_key = ?2 AND id != ?3
+                           AND display_id != ''
+                           AND (canonical_id != ?4 OR canonical_id = '')",
+                    )
+                    .context("Failed to prepare the display id lookup")?;
+                let rows = stmt
+                    .query_map(params![provider, workspace_key, row, canonical_id], |row| {
+                        row.get(0)
+                    })
+                    .context("Failed to read used display ids")?;
+                rows.collect::<std::result::Result<_, _>>()
+                    .context("Failed to read used display ids")?
+            };
+            crate::archive::schema::assign_display_id(&used, canonical_id, session_key)
+        }
     };
-    let mut assigned = std::collections::HashMap::new();
-    assigned.insert((provider.to_string(), workspace_key.to_string()), used);
-    let display = crate::archive::schema::assign_display_id(
-        &mut assigned,
-        provider,
-        workspace_key,
-        canonical_id,
-        session_key,
-    );
     conn.execute(
         "UPDATE sessions SET display_id = ?2 WHERE id = ?1",
         params![row, display],
