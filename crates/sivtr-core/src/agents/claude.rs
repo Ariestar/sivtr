@@ -10,9 +10,6 @@ use crate::agents::{
 
 const PROVIDER_NAME: &str = "Claude";
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ClaudeProvider;
-
 pub(crate) fn list_transcripts(
     _provider: AgentProvider,
     cwd: Option<&Path>,

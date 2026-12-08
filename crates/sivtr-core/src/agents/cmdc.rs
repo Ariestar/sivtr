@@ -49,9 +49,6 @@ const PROVIDER_NAME: &str = "Command Code";
 const META_MAX_LINES: usize = 200;
 
 /// Command Code session provider.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CmdcProvider;
-
 pub(crate) fn list_transcripts(
     _provider: AgentProvider,
     cwd: Option<&Path>,

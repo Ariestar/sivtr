@@ -29,9 +29,6 @@ use crate::agents::{
 const SESSION_PATH_PREFIX: &str = "goose-session-";
 const SESSION_PATH_SUFFIX: &str = ".sqlite";
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct GooseProvider;
-
 pub(crate) fn find_session_by_id(id: &str) -> Result<Option<PathBuf>> {
     let db_path = goose_db_path();
     if !db_path.exists() {

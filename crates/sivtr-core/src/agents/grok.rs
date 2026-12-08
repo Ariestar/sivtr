@@ -20,9 +20,6 @@ const SUMMARY_FILE: &str = "summary.json";
 ///   summary.json    ← id, cwd, title
 ///   updates.jsonl   ← ACP stream, the session record
 /// ```
-#[derive(Debug, Clone, Copy, Default)]
-pub struct GrokProvider;
-
 pub(crate) fn list_transcripts(
     _provider: AgentProvider,
     cwd: Option<&Path>,

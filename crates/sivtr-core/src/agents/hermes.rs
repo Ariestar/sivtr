@@ -16,9 +16,6 @@ const SESSION_PATH_SUFFIX: &str = ".sqlite";
 /// Hermes session provider.
 ///
 /// Current Hermes store: `$HERMES_HOME/state.db` tables `sessions` + `messages`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct HermesProvider;
-
 pub(crate) fn list_transcripts(
     _provider: AgentProvider,
     cwd: Option<&Path>,

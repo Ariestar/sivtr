@@ -24,9 +24,6 @@ const SESSION_ID_PREFIX: &str = "sess_";
 ///   `state.input` (object) plus `state.output` (completed) or `state.error`
 ///   (failed). Parts with `"synthetic": true` are system reminders injected
 ///   into the model context, not user dialogue.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ZcodeProvider;
-
 pub(crate) fn list_transcripts(
     _provider: AgentProvider,
     cwd: Option<&Path>,
