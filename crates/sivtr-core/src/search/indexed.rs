@@ -62,6 +62,7 @@ pub fn rank(
 
     let mut corpus = load_corpus(conn, namespaces, cwd, &terms)?;
     let mut ranked = corpus.score(conn, namespaces, cwd, &terms, title_weight)?;
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
     if PRF_ENABLED {
         let prf = Prf::default();
         if prf.gate(&tokens, |token| corpus.df_ratio(token)) {
@@ -83,9 +84,8 @@ pub fn rank(
                 .cmp(&refs.get(&b.0).map(ToString::to_string))
         })
     });
-    let hits: Vec<RankedRecord> = ranked
+    let mut hits: Vec<RankedRecord> = ranked
         .into_iter()
-        .take(limit)
         .filter_map(|(record_id, score)| {
             refs.get(&record_id).and_then(|reference| {
                 reference
@@ -99,6 +99,9 @@ pub fn rank(
             })
         })
         .collect();
+    let mut seen = HashSet::new();
+    hits.retain(|hit| seen.insert(hit.reference.to_string()));
+    hits.truncate(limit);
     store_hits(conn, &scope, query, limit, &revision, &hits)?;
     Ok(hits)
 }

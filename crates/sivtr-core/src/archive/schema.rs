@@ -410,6 +410,16 @@ fn backfill_display_ids(conn: &Connection) -> Result<()> {
     let tx = conn
         .unchecked_transaction()
         .context("Failed to start the display id backfill")?;
+    let raced: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM archive_meta WHERE key = ?1)",
+            params![KEY],
+            |row| row.get(0),
+        )
+        .context("Failed to re-check the display id backfill marker")?;
+    if raced {
+        return Ok(());
+    }
     let rows: Vec<(i64, String, String, String, String, String)> = {
         let mut stmt = tx
             .prepare(

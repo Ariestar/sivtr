@@ -252,8 +252,13 @@ pub fn load_ranked_workspace(
     );
     let namespace_refs: Vec<&str> = namespaces.iter().map(String::as_str).collect();
     let conn = crate::archive::open()?;
-    let _ = crate::archive::sync::ensure_fresh_with_conn(&conn)?;
-    let ranked = crate::search::indexed::rank(&conn, &namespace_refs, Some(cwd), query, limit)?;
+    let tx = conn
+        .unchecked_transaction()
+        .context("Failed to start the ranked query")?;
+    let sync_skipped = crate::archive::sync::ensure_fresh_with_conn(&tx)?;
+    let mut ranked = crate::search::indexed::rank(&tx, &namespace_refs, Some(cwd), query, limit)?;
+    let mut seen = HashSet::new();
+    ranked.retain(|hit| seen.insert(hit.reference.to_string()));
     if ranked.is_empty() {
         let built: bool = conn
             .query_row("SELECT EXISTS(SELECT 1 FROM postings)", [], |row| {
@@ -266,17 +271,17 @@ pub fn load_ranked_workspace(
     }
     let ids: Vec<i64> = ranked.iter().map(|hit| hit.record_id).collect();
     let ranked_ids: std::collections::HashSet<i64> = ids.iter().copied().collect();
-    let loaded = crate::archive::store::load_records_by_ids(&conn, &ids, mode.into())?;
+    let loaded = crate::archive::store::load_records_by_ids(&tx, &ids, mode.into())?;
     let mut records = Vec::with_capacity(loaded.len());
     for hit in ranked {
         if let Some(record) = loaded.get(&hit.record_id) {
             records.push(record.clone());
         }
     }
-    normalize_session_display_ids_from_archive(&conn, &mut records, &namespaces, Some(cwd))?;
+    normalize_session_display_ids_from_archive(&tx, &mut records, &namespaces, Some(cwd))?;
     if records.len() < limit {
         let filler = crate::archive::store::list_scope_record_ids(
-            &conn,
+            &tx,
             &namespace_refs,
             Some(cwd),
             limit - records.len(),
@@ -288,17 +293,19 @@ pub fn load_ranked_workspace(
             .iter()
             .filter_map(|id| filler_records.get(id).cloned())
             .collect();
-        normalize_session_display_ids_from_archive(&conn, &mut fillers, &namespaces, Some(cwd))?;
+        normalize_session_display_ids_from_archive(&tx, &mut fillers, &namespaces, Some(cwd))?;
         records.extend(fillers);
     }
     let anchors = records
         .iter()
         .map(|record| record.work_ref.whole())
         .collect();
+    let skipped = sync_skipped;
+    tx.commit().context("Failed to finish the ranked query")?;
     Ok(Some(SourceQueryResult {
         records,
         anchors,
-        skipped: Vec::new(),
+        skipped,
     }))
 }
 
@@ -393,14 +400,29 @@ pub fn load_workspace_source_window(
     };
     let mut loaded = result.records;
     if let Some(exact_session) = exact.take() {
-        if loaded
-            .iter()
-            .any(|record| record.session.id == exact_session)
-        {
-            // An emitted display id wins over prefix expansion: a longer id in
-            // the same namespace must not pull in its sibling.
-            loaded.retain(|record| record.session.id == exact_session);
+        // Exact precedence applies per provider: a canonical match beats a
+        // display-id match, and providers without an exact match keep their
+        // prefix expansion.
+        let mut canonical_exact = HashSet::new();
+        let mut display_exact = HashSet::new();
+        for record in &loaded {
+            let namespace = record.work_ref.path.namespace().to_string();
+            if record.session.canonical_id.as_deref() == Some(exact_session) {
+                canonical_exact.insert(namespace);
+            } else if record.session.id == exact_session {
+                display_exact.insert(namespace);
+            }
         }
+        loaded.retain(|record| {
+            let namespace = record.work_ref.path.namespace();
+            if canonical_exact.contains(namespace) {
+                record.session.canonical_id.as_deref() == Some(exact_session)
+            } else if display_exact.contains(namespace) {
+                record.session.id == exact_session
+            } else {
+                true
+            }
+        });
     }
     let mut records = Vec::new();
     let mut anchors = Vec::new();

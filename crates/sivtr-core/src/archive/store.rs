@@ -444,7 +444,7 @@ fn ensure_display_id(
     conn: &Connection,
     row: i64,
     provider: &str,
-    workspace_key: &str,
+    _workspace_key: &str,
     canonical_id: &str,
     session_key: &str,
 ) -> Result<()> {
@@ -456,17 +456,30 @@ fn ensure_display_id(
         )
         .optional()
         .context("Failed to read the frozen display id")?;
-    if existing.is_some() {
-        return Ok(());
+    if let Some(existing) = existing {
+        // A workspace move keeps the id only while no other canonical session
+        // in this provider already reserves it.
+        let conflict: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions
+                 WHERE provider = ?1 AND display_id = ?2 AND id != ?3
+                   AND (canonical_id != ?4 OR canonical_id = ''))",
+                params![provider, existing, row, canonical_id],
+                |row| row.get(0),
+            )
+            .context("Failed to check the frozen display id")?;
+        if !conflict {
+            return Ok(());
+        }
     }
     // Duplicate copies of one canonical session share its display id.
     let shared: Option<String> = conn
         .query_row(
             "SELECT display_id FROM sessions
-             WHERE provider = ?1 AND workspace_key = ?2 AND id != ?3
-               AND canonical_id = ?4 AND canonical_id != '' AND display_id != ''
+             WHERE provider = ?1 AND id != ?2
+               AND canonical_id = ?3 AND canonical_id != '' AND display_id != ''
              LIMIT 1",
-            params![provider, workspace_key, row, canonical_id],
+            params![provider, row, canonical_id],
             |row| row.get(0),
         )
         .optional()
@@ -478,15 +491,13 @@ fn ensure_display_id(
                 let mut stmt = conn
                     .prepare(
                         "SELECT display_id FROM sessions
-                         WHERE provider = ?1 AND workspace_key = ?2 AND id != ?3
+                         WHERE provider = ?1 AND id != ?2
                            AND display_id != ''
-                           AND (canonical_id != ?4 OR canonical_id = '')",
+                           AND (canonical_id != ?3 OR canonical_id = '')",
                     )
                     .context("Failed to prepare the display id lookup")?;
                 let rows = stmt
-                    .query_map(params![provider, workspace_key, row, canonical_id], |row| {
-                        row.get(0)
-                    })
+                    .query_map(params![provider, row, canonical_id], |row| row.get(0))
                     .context("Failed to read used display ids")?;
                 rows.collect::<std::result::Result<_, _>>()
                     .context("Failed to read used display ids")?
@@ -2384,8 +2395,15 @@ pub(crate) fn rebuild_postings(conn: &Connection) -> Result<()> {
     };
     let mut touched = HashSet::new();
     for (id, blob) in rows {
-        let record: WorkRecord = rmp_serde::from_slice(&blob)
-            .context("Failed to decode a record during the postings rebuild")?;
+        let record: WorkRecord = match rmp_serde::from_slice(&blob) {
+            Ok(record) => record,
+            Err(error) => {
+                crate::diagnostics::warn(format!(
+                    "skipped corrupt record {id} during the postings rebuild: {error}"
+                ));
+                continue;
+            }
+        };
         index_record_postings(&tx, id, &record, &mut touched)?;
     }
     for term in touched {
@@ -2439,7 +2457,7 @@ pub fn list_scope_record_ids(
                   COALESCE(NULLIF(s.display_id, ''), NULLIF(s.canonical_id, ''), s.session_id) ASC,
                   CAST(r.idx AS TEXT) ASC
          LIMIT ?{}",
-        namespaces.len() + 5
+        namespaces.len() + 4
     );
     let mut values = vec![
         rusqlite::types::Value::Integer(cwd.is_none() as i64),
@@ -2482,35 +2500,40 @@ pub fn load_records_by_ids(
     ids: &[i64],
     mode: BlobMode,
 ) -> Result<HashMap<i64, WorkRecord>> {
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
     let column = match mode {
         BlobMode::Full => "full",
         BlobMode::Light => "light",
     };
-    let placeholders = (0..ids.len())
-        .map(|offset| format!("?{}", offset + 1))
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!(
-        "SELECT r.id, p.{column} FROM records r
-         JOIN record_payloads p ON p.record_id = r.id
-         WHERE r.id IN ({placeholders})"
-    );
-    let mut stmt = conn
-        .prepare(&sql)
-        .context("Failed to prepare the ranked record load")?;
-    let rows = stmt
-        .query_map(rusqlite::params_from_iter(ids.iter()), |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })
-        .context("Failed to read ranked records")?;
     let mut records = HashMap::new();
-    for row in rows {
-        let (id, blob) = row.context("Failed to read ranked records")?;
-        let record = rmp_serde::from_slice(&blob).context("Failed to decode a ranked record")?;
-        records.insert(id, record);
+    for chunk in ids.chunks(500) {
+        let placeholders = (0..chunk.len())
+            .map(|offset| format!("?{}", offset + 1))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT r.id, p.{column} FROM records r
+             JOIN record_payloads p ON p.record_id = r.id
+             WHERE r.id IN ({placeholders})"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .context("Failed to prepare the ranked record load")?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .context("Failed to read ranked records")?;
+        for row in rows {
+            let (id, blob) = row.context("Failed to read ranked records")?;
+            match rmp_serde::from_slice(&blob) {
+                Ok(record) => {
+                    records.insert(id, record);
+                }
+                Err(error) => {
+                    crate::diagnostics::warn(format!("skipped corrupt ranked record {id}: {error}"))
+                }
+            }
+        }
     }
     Ok(records)
 }
