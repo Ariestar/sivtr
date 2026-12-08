@@ -386,6 +386,25 @@ CREATE TABLE IF NOT EXISTS record_embeddings (
     PRIMARY KEY (record_ref)
 );
 
+-- Embedding refs carry the display session id (the short, unique prefix that
+-- query normalization assigns), while `sessions.session_id` keeps the
+-- canonical id. Parse the ref once so health checks and cleanup resolve
+-- ownership without assuming the two ids are equal.
+CREATE VIEW IF NOT EXISTS embedding_refs AS
+SELECT
+    record_ref,
+    substr(record_ref, 1, instr(record_ref, '/') - 1) AS provider,
+    substr(
+        record_ref,
+        instr(record_ref, '/') + 1,
+        CASE
+            WHEN instr(substr(record_ref, instr(record_ref, '/') + 1), '/') = 0
+                THEN length(record_ref)
+            ELSE instr(substr(record_ref, instr(record_ref, '/') + 1), '/') - 1
+        END
+    ) AS session_ref
+FROM record_embeddings;
+
 -- Locally forgotten/pruned sessions. The source stamp lets a later sync
 -- re-ingest the session only after its native source changes.
 CREATE TABLE IF NOT EXISTS ignored_sessions (
