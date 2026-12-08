@@ -1801,21 +1801,6 @@ pub fn load_record_at(
     }
 }
 
-/// Native source path recorded for one archive key.
-pub fn session_source_path(
-    conn: &Connection,
-    provider: &str,
-    session_id: &str,
-) -> Result<Option<String>> {
-    conn.query_row(
-        "SELECT source_path FROM sessions WHERE provider = ?1 AND session_id = ?2",
-        params![provider, session_id],
-        |row| row.get(0),
-    )
-    .optional()
-    .context("Failed to read archived session source path")
-}
-
 pub fn session_meta_by_key(
     conn: &Connection,
     provider: &str,
