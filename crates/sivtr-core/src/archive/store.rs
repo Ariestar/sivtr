@@ -755,6 +755,68 @@ pub fn list_session_rows(
     Ok(rows)
 }
 
+/// Filters applied inside SQLite so a bounded session listing does not load
+/// every row into the caller first.
+#[derive(Debug, Clone, Default)]
+pub struct SessionListQuery<'a> {
+    pub provider: Option<&'a str>,
+    pub workspace_key: Option<&'a str>,
+    pub workspace_path: Option<&'a str>,
+    pub project: Option<&'a str>,
+    /// Already lowercased; matched with `instr()` so `%` and `_` are literal.
+    pub query: Option<&'a str>,
+    pub starred: Option<bool>,
+    /// UTC `YYYY-MM-DD HH:MM:SS.mmm`, compared against the normalized row time.
+    pub since: Option<&'a str>,
+    pub limit: usize,
+}
+
+pub fn list_session_rows_matching(
+    conn: &Connection,
+    filter: &SessionListQuery<'_>,
+) -> Result<Vec<SessionRow>> {
+    let limit = i64::try_from(filter.limit).context("session list limit is too large")?;
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {SESSION_ROW_COLUMNS}
+             FROM sessions
+             WHERE (?1 IS NULL OR lower(provider) = lower(?1))
+               AND (?2 IS NULL OR workspace_key = ?2
+                    OR (?3 IS NOT NULL AND cwd = ?3))
+               AND (?4 IS NULL OR lower(project) = lower(?4))
+               AND (?5 IS NULL
+                    OR instr(lower(provider), ?5) > 0
+                    OR instr(lower(session_id), ?5) > 0
+                    OR instr(lower(IFNULL(title, '')), ?5) > 0
+                    OR instr(lower(project), ?5) > 0
+                    OR instr(lower(IFNULL(cwd, '')), ?5) > 0)
+               AND (?6 IS NULL OR starred = ?6)
+               AND (?7 IS NULL
+                    OR datetime(COALESCE(ended_at, started_at)) >= datetime(?7))
+             ORDER BY COALESCE(ended_at, started_at, synced_at) DESC, id DESC
+             LIMIT ?8"
+        ))
+        .context("Failed to prepare filtered session listing")?;
+    let rows = stmt
+        .query_map(
+            params![
+                filter.provider,
+                filter.workspace_key,
+                filter.workspace_path,
+                filter.project,
+                filter.query,
+                filter.starred.map(i64::from),
+                filter.since,
+                limit,
+            ],
+            session_row_from,
+        )
+        .context("Failed to query filtered sessions")?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("Failed to read filtered session row")?;
+    Ok(rows)
+}
+
 pub fn session_row_by_key(
     conn: &Connection,
     provider: &str,
