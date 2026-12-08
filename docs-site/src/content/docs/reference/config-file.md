@@ -121,7 +121,8 @@ keep_starred = true
 ```
 
 When enabled, the daemon applies `session prune --days <days> --apply` after each
-background capture pass. Only local archive rows are removed: native sources and
+background capture pass, once the pass has no source failures and any configured
+cloud push has completed. Only local archive rows are removed: native sources and
 cloud copies stay, and a changed source re-ingests the session.
 
 | Key | Type | Default | Meaning |

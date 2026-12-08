@@ -231,6 +231,13 @@ struct CaptureOutcome {
 /// SQLite.
 fn capture_once() -> Result<CaptureOutcome> {
     let report = sivtr_core::archive::sync::sync_all(false)?;
+    // Retention works from archived activity timestamps. A source that failed
+    // to scan or parse may hold a session that resumed recently, so prune only
+    // after a fully clean pass.
+    let sync_failed = report
+        .sources
+        .iter()
+        .any(|source| source.error.is_some() || !source.failures.is_empty());
     let mut warnings = Vec::new();
     for source in report.sources {
         if let Some(error) = source.error {
@@ -241,23 +248,8 @@ fn capture_once() -> Result<CaptureOutcome> {
         }
     }
     let config = sivtr_core::config::SivtrConfig::load()?;
-    if config.retention.enabled {
-        let conn = sivtr_core::archive::open()?;
-        match sivtr_core::archive::ops::session_prune_with_conn(
-            &conn,
-            config.retention.days,
-            true,
-            config.retention.keep_starred,
-        ) {
-            Ok(report) if report.removed > 0 => crate::output::detail(
-                "retention",
-                format!("removed {} local sessions", report.removed),
-            ),
-            Ok(_) => {}
-            Err(error) => warnings.push(format!("retention failed: {error:#}")),
-        }
-    }
     let mut cloud_synced = false;
+    let mut push_incomplete = false;
     let mut backend: Option<Box<dyn sivtr_core::cloud::CloudBackend>> = None;
     let mut key = None;
     if let Some(settings) = sivtr_core::cloud::load_settings()? {
@@ -273,6 +265,7 @@ fn capture_once() -> Result<CaptureOutcome> {
                 if config.capture.cloud_push || config.capture.cloud_pull {
                     if let Some(library_key) = &library_key {
                         let conn = sivtr_core::archive::open()?;
+                        let mut push_completed = false;
                         let sync_result = (|| -> anyhow::Result<()> {
                             if config.capture.cloud_push {
                                 match sivtr_core::cloud::ensure_write_format(&settings) {
@@ -286,6 +279,7 @@ fn capture_once() -> Result<CaptureOutcome> {
                                             &sivtr_core::cloud::device_id()?,
                                             &attached,
                                         )?;
+                                        push_completed = true;
                                     }
                                     Err(error) => {
                                         warnings.push(format!("cloud push skipped: {error:#}"))
@@ -307,24 +301,64 @@ fn capture_once() -> Result<CaptureOutcome> {
                             Ok(())
                         })();
                         match sync_result {
-                            Ok(()) => cloud_synced = true,
+                            Ok(()) => {
+                                cloud_synced = true;
+                                if config.capture.cloud_push && !push_completed {
+                                    push_incomplete = true;
+                                }
+                            }
                             Err(error) => {
                                 warnings.push(format!("cloud sync failed: {error:#}"));
+                                if config.capture.cloud_push {
+                                    push_incomplete = true;
+                                }
                             }
                         }
                     } else {
                         warnings.push("cloud sync skipped: library key unavailable".to_string());
+                        if config.capture.cloud_push {
+                            push_incomplete = true;
+                        }
                     }
                 }
                 backend = Some(opened);
                 key = library_key;
             }
-            Err(error) => warnings.push(format!("cloud backend unavailable: {error:#}")),
+            Err(error) => {
+                warnings.push(format!("cloud backend unavailable: {error:#}"));
+                if config.capture.cloud_push {
+                    push_incomplete = true;
+                }
+            }
         }
     }
     match sivtr_core::share::refresh_live_shares(backend.as_deref(), key.as_ref()) {
         Ok(report) => warnings.extend(report.errors),
         Err(error) => warnings.push(format!("share refresh failed: {error:#}")),
+    }
+    // Retention runs last: sessions from this pass must reach the cloud copy
+    // before their local rows are hidden, and a failed push keeps them.
+    if config.retention.enabled {
+        if sync_failed {
+            warnings.push("retention skipped: source sync had failures".to_string());
+        } else if push_incomplete {
+            warnings.push("retention skipped: cloud push did not complete".to_string());
+        } else {
+            let conn = sivtr_core::archive::open()?;
+            match sivtr_core::archive::ops::session_prune_with_conn(
+                &conn,
+                config.retention.days,
+                true,
+                config.retention.keep_starred,
+            ) {
+                Ok(report) if report.removed > 0 => crate::output::detail(
+                    "retention",
+                    format!("removed {} local sessions", report.removed),
+                ),
+                Ok(_) => {}
+                Err(error) => warnings.push(format!("retention failed: {error:#}")),
+            }
+        }
     }
     Ok(CaptureOutcome {
         warnings,
