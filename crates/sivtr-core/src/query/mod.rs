@@ -309,10 +309,26 @@ pub fn load_workspace_source_window(
         mode,
         effective_window,
     )?;
+    let mut exact = match &selector {
+        WorkRefSelector::Terminal { session, .. } | WorkRefSelector::Agent { session, .. } => {
+            session.as_deref()
+        }
+    };
+    let mut loaded = result.records;
+    if let Some(exact_session) = exact.take() {
+        if loaded
+            .iter()
+            .any(|record| record.session.id == exact_session)
+        {
+            // An emitted display id wins over prefix expansion: a longer id in
+            // the same namespace must not pull in its sibling.
+            loaded.retain(|record| record.session.id == exact_session);
+        }
+    }
     let mut records = Vec::new();
     let mut anchors = Vec::new();
 
-    for record in result.records {
+    for record in loaded {
         if !selector.matches_work_ref(&record.work_ref) {
             continue;
         }
@@ -565,28 +581,79 @@ fn normalize_session_display_ids_from_archive(
     cwd: Option<&Path>,
 ) -> Result<()> {
     let namespace_refs: Vec<&str> = namespaces.iter().map(String::as_str).collect();
-    let mut source_sessions: HashMap<String, Vec<String>> = HashMap::new();
-    for (provider, canonical_id) in
-        crate::archive::store::canonical_ids_for_workspace(conn, &namespace_refs, cwd)?
+    let mut display_ids: HashMap<(String, String), String> = HashMap::new();
+    let mut used: HashMap<String, Vec<String>> = HashMap::new();
+    for (provider, canonical_id, display_id) in
+        crate::archive::store::display_ids_for_workspace(conn, &namespace_refs, cwd)?
     {
-        source_sessions
-            .entry(provider)
+        used.entry(provider.clone())
             .or_default()
-            .push(canonical_id);
+            .push(display_id.clone());
+        display_ids.insert((provider, canonical_id), display_id);
     }
+    // Records that have not synced yet have no frozen id; derive one that does
+    // not collide with the stored prefixes.
+    let mut missing: HashMap<String, Vec<String>> = HashMap::new();
     for record in records.iter() {
         let Some(canonical_id) = record.session.canonical_id.as_deref() else {
             continue;
         };
-        source_sessions
-            .entry(session_source_key(&record.work_ref))
-            .or_default()
-            .push(canonical_id.to_string());
+        let namespace = session_source_key(&record.work_ref);
+        if display_ids.contains_key(&(namespace.clone(), canonical_id.to_string())) {
+            continue;
+        }
+        let ids = missing.entry(namespace).or_default();
+        if !ids.iter().any(|existing| existing == canonical_id) {
+            ids.push(canonical_id.to_string());
+        }
     }
-    apply_session_display_ids(records, source_sessions);
+    for (namespace, mut canonicals) in missing {
+        canonicals.sort_unstable();
+        canonicals.dedup();
+        let mut taken = used.remove(&namespace).unwrap_or_default();
+        for canonical_id in canonicals {
+            let display = unique_prefix_against(&canonical_id, &taken);
+            taken.push(display.clone());
+            display_ids.insert((namespace.clone(), canonical_id), display);
+        }
+    }
+    for record in records.iter_mut() {
+        let Some(canonical_id) = record.session.canonical_id.as_deref() else {
+            continue;
+        };
+        let source_key = session_source_key(&record.work_ref);
+        let Some(display_id) = display_ids.get(&(source_key, canonical_id.to_string())) else {
+            continue;
+        };
+        if record.session.id != *display_id {
+            rewrite_record_session_display_id(record, display_id);
+        }
+    }
     Ok(())
 }
 
+/// Shortest prefix not already used by a frozen display id.
+fn unique_prefix_against(canonical_id: &str, taken: &[String]) -> String {
+    let chars: Vec<char> = canonical_id.chars().collect();
+    let mut length = chars.len().min(8);
+    while length <= chars.len() {
+        let candidate: String = chars.iter().take(length).collect();
+        if !taken.iter().any(|existing| existing == &candidate) {
+            return candidate;
+        }
+        length += 1;
+    }
+    let mut suffix = taken.len();
+    loop {
+        let candidate = format!("{canonical_id}-{suffix}");
+        if !taken.iter().any(|existing| existing == &candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+#[cfg(test)]
 fn apply_session_display_ids(
     records: &mut [WorkRecord],
     mut source_sessions: HashMap<String, Vec<String>>,
@@ -626,6 +693,7 @@ fn session_source_key(reference: &WorkRef) -> String {
 /// Shortest prefix that is unique among the sorted neighbours. A prefix can
 /// only collide with the ids immediately before or after in sorted order, so
 /// two comparisons per length replace a scan over every session.
+#[cfg(test)]
 fn compact_unique_session_id(
     canonical_id: &str,
     previous: Option<&str>,
@@ -650,6 +718,7 @@ fn compact_unique_session_id(
     canonical_id.to_string()
 }
 
+#[cfg(test)]
 fn prefix_chars(value: &str, len: usize) -> String {
     value.chars().take(len).collect()
 }
@@ -810,7 +879,7 @@ mod tests {
             Some(Path::new("/repo")),
         )
         .unwrap();
-        assert_eq!(records[0].session.id, "abcdef123");
+        assert_eq!(records[0].session.id, "abcdef12");
         assert_eq!(records[1].session.id, "abcdef129");
     }
 
@@ -1038,7 +1107,11 @@ mod tests {
         }
         let connection = crate::archive::open().unwrap();
         crate::archive::store::mark_all_sources_synced(&connection, 3600).unwrap();
-        let result = load_workspace_source(&workspace, "codex/01234567", LoadMode::Full).unwrap();
+        // An exact frozen display id wins over prefix expansion.
+        let exact = load_workspace_source(&workspace, "codex/01234567", LoadMode::Full).unwrap();
+        assert_eq!(exact.records.len(), 1);
+        // A prefix with no exact display id still selects every sibling.
+        let result = load_workspace_source(&workspace, "codex/0123456", LoadMode::Full).unwrap();
         assert_eq!(result.records.len(), 2);
         assert_ne!(
             result.records[0].session.canonical_id,

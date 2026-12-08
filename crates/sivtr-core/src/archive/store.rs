@@ -275,6 +275,14 @@ fn upsert_session_versioned_impl(
     let cloud_backed = cloud_backed || persisted_cloud_backed;
     let inserted = existing_row.is_none();
 
+    ensure_display_id(
+        &tx,
+        session_row,
+        up.provider,
+        up.workspace_key,
+        &canonical_id,
+        up.session_id,
+    )?;
     replace_records(&tx, session_row, up.records)?;
     replace_secret_findings(&tx, session_row, up.records)?;
     replace_usage_events(&tx, session_row, up.usage_events)?;
@@ -379,6 +387,68 @@ fn capture_stamp(size: usize) -> Result<Stamp> {
 }
 
 /// Replace one session's record rows inside a transaction.
+fn ensure_display_id(
+    conn: &Connection,
+    row: i64,
+    provider: &str,
+    workspace_key: &str,
+    canonical_id: &str,
+    session_key: &str,
+) -> Result<()> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT display_id FROM sessions WHERE id = ?1 AND display_id != ''",
+            [row],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("Failed to read the frozen display id")?;
+    if existing.is_some() {
+        return Ok(());
+    }
+    // Duplicate copies of one canonical session share its display id.
+    let shared: Option<String> = conn
+        .query_row(
+            "SELECT display_id FROM sessions
+             WHERE provider = ?1 AND workspace_key = ?2 AND id != ?3
+               AND canonical_id = ?4 AND canonical_id != '' AND display_id != ''
+             LIMIT 1",
+            params![provider, workspace_key, row, canonical_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("Failed to read the shared display id")?;
+    let display = match shared {
+        Some(display) => display,
+        None => {
+            let used: Vec<String> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT display_id FROM sessions
+                         WHERE provider = ?1 AND workspace_key = ?2 AND id != ?3
+                           AND display_id != ''
+                           AND (canonical_id != ?4 OR canonical_id = '')",
+                    )
+                    .context("Failed to prepare the display id lookup")?;
+                let rows = stmt
+                    .query_map(params![provider, workspace_key, row, canonical_id], |row| {
+                        row.get(0)
+                    })
+                    .context("Failed to read used display ids")?;
+                rows.collect::<std::result::Result<_, _>>()
+                    .context("Failed to read used display ids")?
+            };
+            crate::archive::schema::assign_display_id(&used, canonical_id, session_key)
+        }
+    };
+    conn.execute(
+        "UPDATE sessions SET display_id = ?2 WHERE id = ?1",
+        params![row, display],
+    )
+    .context("Failed to store the frozen display id")?;
+    Ok(())
+}
+
 fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord]) -> Result<()> {
     tx.execute("DELETE FROM records WHERE session_row = ?1", [session_row])
         .context("Failed to clear archived records")?;
@@ -949,7 +1019,7 @@ pub fn session_ids_matching_in_workspace(
         .prepare(
             "SELECT session_id FROM sessions
              WHERE provider = ?1
-               AND (session_id = ?2 OR canonical_id = ?2)
+               AND (session_id = ?2 OR canonical_id = ?2 OR display_id = ?2)
                AND (?3 = 1 OR cwd_norm = ?4 OR (?5 != '' AND workspace_key = ?5))
              ORDER BY session_id LIMIT 64",
         )
@@ -975,7 +1045,8 @@ pub fn session_ids_matching_in_workspace(
         .prepare(
             "SELECT session_id FROM sessions
              WHERE provider = ?1
-               AND (session_id LIKE ?2 || '%' OR canonical_id LIKE ?2 || '%')
+               AND (session_id LIKE ?2 || '%' OR canonical_id LIKE ?2 || '%'
+                    OR display_id LIKE ?2 || '%')
                AND (?3 = 1 OR cwd_norm = ?4 OR (?5 != '' AND workspace_key = ?5))
              ORDER BY session_id LIMIT 64",
         )
@@ -1044,6 +1115,54 @@ pub fn canonical_ids_for_workspace(
         .context("Failed to read the canonical id lookup")?
         .collect::<std::result::Result<_, _>>()
         .context("Failed to read the canonical id lookup")?;
+    Ok(rows)
+}
+
+/// Frozen display ids for one workspace/namespace set.
+pub fn display_ids_for_workspace(
+    conn: &Connection,
+    namespaces: &[&str],
+    cwd: Option<&Path>,
+) -> Result<Vec<(String, String, String)>> {
+    if namespaces.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = (0..namespaces.len())
+        .map(|offset| format!("?{}", offset + 4))
+        .collect::<Vec<_>>()
+        .join(",");
+    let browsing_key = cwd
+        .and_then(crate::workspace::repo_identity)
+        .unwrap_or_default();
+    let cwd_norm = cwd
+        .map(crate::agents::normalize_path_for_match)
+        .unwrap_or_default();
+    let statement = format!(
+        "SELECT provider, canonical_id, display_id FROM sessions
+         WHERE provider IN ({placeholders}) AND canonical_id != '' AND display_id != ''
+           AND (?1 = 1 OR cwd_norm = ?2 OR (?3 != '' AND workspace_key = ?3))
+         ORDER BY provider, canonical_id"
+    );
+    let mut stmt = conn
+        .prepare(&statement)
+        .context("Failed to prepare the display id lookup")?;
+    let mut values: Vec<rusqlite::types::Value> = vec![
+        rusqlite::types::Value::Integer(cwd.is_none() as i64),
+        rusqlite::types::Value::Text(cwd_norm),
+        rusqlite::types::Value::Text(browsing_key),
+    ];
+    values.extend(
+        namespaces
+            .iter()
+            .map(|namespace| rusqlite::types::Value::Text((*namespace).to_string())),
+    );
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .context("Failed to read the display id lookup")?
+        .collect::<std::result::Result<_, _>>()
+        .context("Failed to read the display id lookup")?;
     Ok(rows)
 }
 
