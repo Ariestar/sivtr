@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::{
     extract_content_text, filter_sessions_by_workspace, open_readonly_db, pretty_json_value,
-    push_block, system_time_from_millis, AgentBlockKind, AgentDraft, AgentProvider, SessionInfo,
-    SessionListing,
+    push_block, system_time_from_millis, AgentBlockKind, AgentDraft, SessionInfo, SessionListing,
 };
 
 const SESSION_PATH_PREFIX: &str = "openclaw-session-";
@@ -18,17 +17,14 @@ const AGENT_DB_NAME: &str = "openclaw-agent.sqlite";
 ///
 /// Store: `~/.openclaw/agents/<agentId>/agent/openclaw-agent.sqlite`
 /// tables `session_entries` + `transcript_events`.
-pub(crate) fn list_transcripts(
-    _provider: AgentProvider,
-    cwd: Option<&Path>,
-) -> Result<SessionListing> {
+pub(crate) fn list(cwd: Option<&Path>) -> Result<SessionListing> {
     let mut sessions = list_sqlite_sessions()?;
     sessions.sort_by_key(|session| session.modified);
     sessions.reverse();
     Ok((filter_sessions_by_workspace(sessions, cwd), Vec::new()))
 }
 
-pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
+pub(crate) fn decode_transcript(path: &Path) -> Result<AgentDraft> {
     let (agent_id, session_id) = session_ids_from_path(path).with_context(|| {
         format!(
             "OpenClaw session path `{}` is not a state database session",

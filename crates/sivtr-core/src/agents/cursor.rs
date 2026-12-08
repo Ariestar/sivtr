@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::{
     extract_content_text, list_recent_jsonl_sessions_outcome, parse_jsonl_meta,
-    parse_jsonl_session, pretty_json_value, push_block, AgentBlockKind, AgentDraft, AgentProvider,
+    parse_jsonl_session, pretty_json_value, push_block, AgentBlockKind, AgentDraft,
     AgentSessionMeta, SessionListing,
 };
 
@@ -16,10 +16,7 @@ const PROVIDER_NAME: &str = "Cursor";
 /// `~/.cursor/projects/<project-id>/agent-transcripts/**/*.jsonl`
 ///
 /// When no transcripts exist, returns empty rather than inventing content.
-pub(crate) fn list_transcripts(
-    _provider: AgentProvider,
-    cwd: Option<&Path>,
-) -> Result<SessionListing> {
+pub(crate) fn list(cwd: Option<&Path>) -> Result<SessionListing> {
     list_recent_jsonl_sessions_outcome(
         PROVIDER_NAME,
         &cursor_transcripts_root(),
@@ -28,7 +25,7 @@ pub(crate) fn list_transcripts(
     )
 }
 
-pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
+pub(crate) fn decode_transcript(path: &Path) -> Result<AgentDraft> {
     parse_jsonl_session(path, PROVIDER_NAME, apply_event)
 }
 
@@ -244,7 +241,7 @@ fn push_text(
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_event, list_transcripts};
+    use super::{apply_event, list};
     use crate::agents::{AgentBlockKind, AgentDraft, AgentProvider};
     use serde_json::json;
     use std::path::PathBuf;
@@ -276,12 +273,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(
-            list_transcripts(AgentProvider::Cursor, Some(&dir.path().join("shared")))
-                .unwrap()
-                .0
-                .is_empty()
-        );
+        assert!(list(Some(&dir.path().join("shared"))).unwrap().0.is_empty());
         let missing = crate::agents::profile::find_current_session(
             AgentProvider::Cursor,
             &dir.path().join("shared"),
@@ -292,13 +284,7 @@ mod tests {
             &dir.path().join("other"),
         )
         .unwrap();
-        assert_eq!(
-            list_transcripts(AgentProvider::Cursor, None)
-                .unwrap()
-                .0
-                .len(),
-            2
-        );
+        assert_eq!(list(None).unwrap().0.len(), 2);
 
         assert_eq!(missing, None);
         assert_eq!(matching, Some(projects.join("other.jsonl")));

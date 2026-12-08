@@ -1,19 +1,18 @@
 //! Provider registry façade.
 //!
-//! The descriptor table lives in [`super::registry`]; this module exposes the
+//! The reader table lives in [`super::catalog`]; this module exposes the
 //! lookup, listing, parsing, and session-id helpers used by archive sync.
 
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-use super::{codex, goose, opencode, registry, AgentProvider, AgentSession, SessionListing};
+use super::{
+    catalog, codex, goose, opencode, registry, AgentProvider, AgentSession, SessionListing,
+};
 
 /// A provider whose current format this build can read.
 pub fn is_registered(provider: AgentProvider) -> bool {
-    matches!(
-        registry::source(provider),
-        registry::ProviderSource::Native(_) | registry::ProviderSource::Generic
-    )
+    catalog::reader(provider).is_some()
 }
 
 pub fn merges_siblings(provider: AgentProvider) -> bool {
@@ -70,24 +69,11 @@ pub fn parse(provider: AgentProvider, path: &Path) -> Result<AgentSession> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents::generic;
 
     #[test]
     fn generic_layouts_are_registered() {
         assert!(is_registered(AgentProvider::Zed));
         assert!(is_registered(AgentProvider::Aider));
-        assert!(generic::is_supported(AgentProvider::Zed));
-    }
-
-    #[test]
-    fn every_registered_provider_resolves_once() {
-        for spec in AgentProvider::all() {
-            let provider = spec.provider;
-            let registered = matches!(
-                registry::source(provider),
-                registry::ProviderSource::Native(_) | registry::ProviderSource::Generic
-            );
-            assert_eq!(registered, is_registered(provider), "{provider:?}");
-        }
+        assert!(!is_registered(AgentProvider::Amp));
     }
 }

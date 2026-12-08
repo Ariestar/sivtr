@@ -1,8 +1,10 @@
 //! Agent session providers and shared parsing skeletons.
 //!
 //! - [`model`]: shared session/block types and trait
+//! - [`catalog`]: the one reader table (listing + decoder per provider)
 //! - [`jsonl`]: JSONL discovery/parsing helpers (Claude/Codex/Hermes/Grok/Pi)
 //! - [`sqlite`]: readonly SQLite helpers (OpenCode/OpenClaw)
+//! - [`paths`]: shared provider-root path helpers
 //! - per-provider modules keep only storage paths + schema mapping
 
 pub mod acp;
@@ -19,6 +21,8 @@ pub mod generic;
 #[cfg(test)]
 mod golden;
 
+mod catalog;
+mod paths;
 #[cfg(test)]
 pub(crate) fn test_session<T: IntoTestSession>(value: T) -> AgentSession {
     value.into_test_session()

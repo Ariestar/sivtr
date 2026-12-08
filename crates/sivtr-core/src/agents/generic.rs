@@ -39,8 +39,8 @@ pub struct GenericProfile {
     /// Override root variable, read before `default_roots`.
     pub env: Option<&'static str>,
     pub default_roots: &'static [&'static str],
-    pub decode: crate::agents::registry::DecodeFn,
-    pub list: Option<crate::agents::registry::ListSessionsFn>,
+    pub decode: crate::agents::catalog::DecodeFn,
+    pub list: Option<crate::agents::catalog::ListSessionsFn>,
     pub discovery: Discovery,
     /// Which file names under a root are session leaves. Unused for
     /// directory discovery.
@@ -108,14 +108,15 @@ const CONFIGURATION_FILE_NAMES: &[&str] = &[
 
 /// One provider's declared current format, or `None` when this build cannot
 /// declare it. `None` providers never sync.
-pub fn profile_for(provider: AgentProvider) -> Option<&'static GenericProfile> {
+pub(crate) fn profile_for(provider: AgentProvider) -> Option<&'static GenericProfile> {
     GENERIC_SOURCES
         .iter()
         .find(|profile| profile.provider == provider)
 }
 
-pub fn is_supported(provider: AgentProvider) -> bool {
-    profile_for(provider).is_some()
+#[cfg(test)]
+pub(crate) fn declared_profiles() -> impl Iterator<Item = AgentProvider> {
+    GENERIC_SOURCES.iter().map(|profile| profile.provider)
 }
 
 const GENERIC_SOURCES: &[GenericProfile] = &[
@@ -327,17 +328,16 @@ impl GenericProvider {
 }
 
 pub(crate) fn list_provider(provider: AgentProvider, cwd: Option<&Path>) -> Result<SessionListing> {
-    if !is_supported(provider) {
+    let Some(profile) = profile_for(provider) else {
         return Ok((Vec::new(), Vec::new()));
-    }
+    };
     let source = GenericProvider::new(provider);
-    let profile = source.profile()?;
     let mut sessions = Vec::new();
     let mut failures = Vec::new();
     for path in source.candidates()? {
         // One unreadable file must not drop the provider's whole listing:
         // report it so the sync engine keeps the archived copy.
-        if let Err(error) = source.list_candidate(profile, &path, &mut sessions) {
+        if let Err(error) = list_candidate(profile, &path, &mut sessions) {
             failures.push((path, format!("{error:#}")));
         }
     }
@@ -346,39 +346,31 @@ pub(crate) fn list_provider(provider: AgentProvider, cwd: Option<&Path>) -> Resu
     Ok((filter_sessions_by_workspace(sessions, cwd), failures))
 }
 
-pub(crate) fn parse_provider(provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
-    let profile = GenericProvider::new(provider).profile()?;
-    (profile.decode)(path)
+pub(crate) fn parse_codex_rollout(path: &Path) -> Result<AgentDraft> {
+    crate::agents::codex::decode_transcript(path)
 }
 
-fn parse_codex_rollout(path: &Path) -> Result<AgentDraft> {
-    crate::agents::codex::decode_transcript(AgentProvider::Codex, path)
-}
-
-impl GenericProvider {
-    fn list_candidate(
-        self,
-        profile: &GenericProfile,
-        path: &Path,
-        sessions: &mut Vec<SessionInfo>,
-    ) -> Result<()> {
-        match profile.discovery {
-            Discovery::Runs => sessions.extend(list_aider_sessions(path)?),
-            Discovery::Directory => {
-                let session = parse_provider(self.provider, path)?;
-                sessions.push(session_info(path, session, true)?);
-            }
-            Discovery::File => {
-                if let Some(list) = profile.list {
-                    sessions.extend(list(path)?);
-                } else {
-                    let session = parse_provider(self.provider, path)?;
-                    sessions.push(session_info(path, session, false)?);
-                }
+fn list_candidate(
+    profile: &GenericProfile,
+    path: &Path,
+    sessions: &mut Vec<SessionInfo>,
+) -> Result<()> {
+    match profile.discovery {
+        Discovery::Runs => sessions.extend(list_aider_sessions(path)?),
+        Discovery::Directory => {
+            let session = (profile.decode)(path)?;
+            sessions.push(session_info(path, session, true)?);
+        }
+        Discovery::File => {
+            if let Some(list) = profile.list {
+                sessions.extend(list(path)?);
+            } else {
+                let session = (profile.decode)(path)?;
+                sessions.push(session_info(path, session, false)?);
             }
         }
-        Ok(())
     }
+    Ok(())
 }
 
 fn session_info(path: &Path, session: AgentDraft, directory: bool) -> Result<SessionInfo> {
@@ -446,7 +438,7 @@ fn collect_candidates(
     Ok(())
 }
 
-fn parse_aider(path: &Path) -> Result<AgentDraft> {
+pub(crate) fn parse_aider(path: &Path) -> Result<AgentDraft> {
     let (physical, selected) = split_aider_virtual_path(path);
     let text = fs::read_to_string(&physical)
         .with_context(|| format!("failed to read Aider history {}", physical.display()))?;
@@ -585,7 +577,7 @@ fn aider_timestamp(value: &str) -> Option<String> {
 }
 
 /// `wire.jsonl`: one turn event per line, each carrying its own channel.
-fn parse_kimi(path: &Path) -> Result<AgentDraft> {
+pub(crate) fn parse_kimi(path: &Path) -> Result<AgentDraft> {
     let mut session = empty_session(path);
     session.id = Some(kimi_id(path));
     for value in read_json_values(path)? {
@@ -686,7 +678,7 @@ fn kimi_id(path: &Path) -> String {
 }
 
 /// `<conversation>/base_state.json` plus ordered `events/*.json`.
-fn parse_openhands(path: &Path) -> Result<AgentDraft> {
+pub(crate) fn parse_openhands(path: &Path) -> Result<AgentDraft> {
     let mut session = empty_session(path);
     let base = path.join("base_state.json");
     let value: Value = serde_json::from_str(
@@ -762,7 +754,7 @@ fn apply_openhands_event(session: &mut AgentDraft, value: &Value) {
 }
 
 /// `<task>/history_item.json` metadata plus `ui_messages.json` ask/say items.
-fn parse_roocode(path: &Path) -> Result<AgentDraft> {
+pub(crate) fn parse_roocode(path: &Path) -> Result<AgentDraft> {
     let mut session = empty_session(path);
     let history = path.join("history_item.json");
     let metadata: Value = serde_json::from_str(
@@ -831,7 +823,7 @@ fn parse_roocode(path: &Path) -> Result<AgentDraft> {
 
 /// `*.ndjson` events: `session.input`, `assistant_message.end`, `thought.end`,
 /// `tool_call.parsed`, `tool_call.result`.
-fn parse_poolside(path: &Path) -> Result<AgentDraft> {
+pub(crate) fn parse_poolside(path: &Path) -> Result<AgentDraft> {
     let mut session = empty_session(path);
     for value in read_json_values(path)? {
         update_identity(&mut session, &value);
@@ -883,7 +875,7 @@ fn parse_poolside(path: &Path) -> Result<AgentDraft> {
 }
 
 /// `*.jsonl` events with `kind: Prompt | AssistantMessage | ToolResults`.
-fn parse_kiro(path: &Path) -> Result<AgentDraft> {
+pub(crate) fn parse_kiro(path: &Path) -> Result<AgentDraft> {
     let mut session = empty_session(path);
     for value in read_json_values(path)? {
         update_identity(&mut session, &value);
@@ -907,7 +899,7 @@ fn parse_kiro(path: &Path) -> Result<AgentDraft> {
 }
 
 /// `*.json` session documents with `requests[].message` / `requests[].response`.
-fn parse_vscode_session(path: &Path) -> Result<AgentDraft> {
+pub(crate) fn parse_vscode_session(path: &Path) -> Result<AgentDraft> {
     let mut session = empty_session(path);
     for value in read_json_values(path)? {
         update_identity(&mut session, &value);
@@ -1020,7 +1012,7 @@ fn zed_cwd(folder_paths: Option<&str>) -> Option<String> {
     Some(text.to_string())
 }
 
-fn parse_zed(path: &Path) -> Result<AgentDraft> {
+pub(crate) fn parse_zed(path: &Path) -> Result<AgentDraft> {
     let (physical, only_session) = split_sqlite_virtual_path(path);
     let conn = open_readonly_db(&physical)?;
     let mut session = empty_session(path);
@@ -1120,7 +1112,7 @@ fn list_windsurf_sessions(path: &Path) -> Result<Vec<SessionInfo>> {
     Ok(sessions)
 }
 
-fn parse_windsurf(path: &Path) -> Result<AgentDraft> {
+pub(crate) fn parse_windsurf(path: &Path) -> Result<AgentDraft> {
     let (physical, only_session) = split_sqlite_virtual_path(path);
     let conn = open_readonly_db(&physical)?;
     let mut session = empty_session(path);
@@ -1511,10 +1503,10 @@ mod tests {
         let profile = profile_for(AgentProvider::TraeX).expect("TraeX profile");
         assert!(std::ptr::fn_addr_eq(
             profile.decode,
-            parse_codex_rollout as crate::agents::registry::DecodeFn
+            parse_codex_rollout as crate::agents::catalog::DecodeFn
         ));
         // Undeclared formats stay registered but never sync.
-        assert!(!is_supported(AgentProvider::Amp));
+        assert!(profile_for(AgentProvider::Amp).is_none());
         assert_eq!(
             list_provider(AgentProvider::Amp, None).unwrap().0,
             Vec::new()
@@ -1621,8 +1613,10 @@ mod tests {
                 .expect("list OpenHands conversations"),
             vec![conversation.clone()]
         );
-        let parsed = parse_provider(AgentProvider::OpenHands, &conversation)
-            .expect("parse OpenHands conversation");
+        let parsed = (profile_for(AgentProvider::OpenHands)
+            .expect("OpenHands profile")
+            .decode)(&conversation)
+        .expect("parse OpenHands conversation");
         assert_eq!(parsed.id.as_deref(), Some("conv-1"));
         assert_eq!(crate::agents::test_session(parsed.clone()).blocks.len(), 1);
         assert_eq!(

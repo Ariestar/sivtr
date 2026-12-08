@@ -5,8 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::{
     extract_content_text, filter_sessions_by_workspace, open_readonly_db, pretty_json_value,
-    push_block, system_time_from_millis, AgentBlockKind, AgentDraft, AgentProvider, SessionInfo,
-    SessionListing,
+    push_block, system_time_from_millis, AgentBlockKind, AgentDraft, SessionInfo, SessionListing,
 };
 
 const PROVIDER_NAME: &str = "OpenCode";
@@ -70,14 +69,11 @@ fn session_table(conn: &Connection) -> Result<Option<&'static str>> {
     }
 }
 
-pub(crate) fn list_transcripts(
-    _provider: AgentProvider,
-    cwd: Option<&Path>,
-) -> Result<SessionListing> {
+pub(crate) fn list(cwd: Option<&Path>) -> Result<SessionListing> {
     list_with_db(cwd, None)
 }
 
-pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
+pub(crate) fn decode_transcript(path: &Path) -> Result<AgentDraft> {
     parse_at(None, path)
 }
 

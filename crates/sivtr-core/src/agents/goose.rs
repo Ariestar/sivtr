@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use crate::agents::{
     extract_content_text, filter_sessions_by_workspace, open_readonly_db, pretty_json_value,
     push_block, push_tool_block, system_time_from_unix_secs, AgentBlockKind, AgentDraft,
-    AgentProvider, SessionInfo, SessionListing,
+    SessionInfo, SessionListing,
 };
 
 const SESSION_PATH_PREFIX: &str = "goose-session-";
@@ -58,10 +58,7 @@ pub(crate) fn find_session_by_id(id: &str) -> Result<Option<PathBuf>> {
     Ok(prefix_match.map(|id| goose_session_path(&id)))
 }
 
-pub(crate) fn list_transcripts(
-    _provider: AgentProvider,
-    cwd: Option<&Path>,
-) -> Result<SessionListing> {
+pub(crate) fn list(cwd: Option<&Path>) -> Result<SessionListing> {
     let db_path = goose_db_path();
     if !db_path.exists() {
         return Ok((Vec::new(), Vec::new()));
@@ -97,7 +94,7 @@ pub(crate) fn list_transcripts(
     Ok((filter_sessions_by_workspace(sessions, cwd), Vec::new()))
 }
 
-pub(crate) fn decode_transcript(_provider: AgentProvider, path: &Path) -> Result<AgentDraft> {
+pub(crate) fn decode_transcript(path: &Path) -> Result<AgentDraft> {
     let session_id = session_id_from_path(path).with_context(|| {
         format!(
             "Goose session path `{}` does not contain a session id",
@@ -305,6 +302,7 @@ fn apply_content(session: &mut AgentDraft, role: &str, timestamp: Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::AgentProvider;
     use rusqlite::Connection;
 
     #[cfg(not(windows))]
@@ -457,7 +455,7 @@ mod tests {
         let _guard = crate::test_env_lock();
         std::env::set_var("GOOSE_PATH_ROOT", dir.path());
 
-        let sessions = list_transcripts(AgentProvider::Goose, None).unwrap().0;
+        let sessions = list(None).unwrap().0;
 
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id.as_deref(), Some("s1"));
