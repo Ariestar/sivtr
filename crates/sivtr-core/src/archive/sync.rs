@@ -787,6 +787,22 @@ fn sync_engine_session(
     Ok(inserted)
 }
 
+/// Refresh one provider now, ignoring its freshness deadline. Used by exact
+/// reads whose source path is virtual (no file to parse directly) and by ACP,
+/// whose committed-turn cursor must stay on the sync path.
+pub(crate) fn refresh_provider(conn: &Connection, provider: &AgentProvider) -> Result<()> {
+    let max_age_secs = sync_max_age_secs()?;
+    let report = sync_provider(conn, provider, false);
+    let error = report.error.clone().or_else(|| {
+        report
+            .failures
+            .first()
+            .map(|(path, reason)| format!("{}: {reason}", path.display()))
+    });
+    store::record_source_sync(conn, &report.source, max_age_secs, error.as_deref())?;
+    Ok(())
+}
+
 /// Refresh one session for an exact ref read without the global freshness TTL.
 /// A missing live session leaves the archive untouched; parse and storage
 /// errors propagate.
@@ -803,6 +819,10 @@ pub(crate) fn refresh_session(
     // file instead of listing every session of the provider. An unchanged file
     // needs no parse at all. Sibling-merging providers still need their scan
     // because one logical session spans files.
+    if provider == &AgentProvider::Acp {
+        refresh_provider(conn, provider)?;
+        return Ok(());
+    }
     if !crate::agents::profile::merges_siblings(provider) {
         let matches = store::session_ids_matching_in_workspace(
             conn,
@@ -815,6 +835,12 @@ pub(crate) fn refresh_session(
                 store::session_source_state(conn, provider.command_name(), full_id)?
             {
                 let path = PathBuf::from(path);
+                // Virtual paths (for example Zed's threads.db#id) have no file
+                // to stat or parse; run the provider sync that owns them.
+                if !path.exists() {
+                    refresh_provider(conn, provider)?;
+                    return Ok(());
+                }
                 // Directory-backed sessions can change below the directory
                 // stamp, so only single files may skip the parse.
                 if path.is_file() && crate::cache::file_stamp(&path) == Some(stamp) {

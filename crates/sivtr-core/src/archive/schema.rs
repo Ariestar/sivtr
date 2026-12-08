@@ -243,8 +243,14 @@ fn backfill_record_durations(conn: &Connection) -> Result<()> {
             .context("Failed to read records for the duration backfill")?
     };
     for (id, blob) in rows {
-        let Ok(record) = rmp_serde::from_slice::<crate::record::WorkRecord>(&blob) else {
-            continue;
+        let record = match rmp_serde::from_slice::<crate::record::WorkRecord>(&blob) {
+            Ok(record) => record,
+            Err(error) => {
+                crate::diagnostics::warn(format!(
+                    "skipped corrupt record {id} during duration backfill: {error}"
+                ));
+                continue;
+            }
         };
         if let Some(duration) = record.time.duration_ms {
             let duration = i64::try_from(duration).unwrap_or(i64::MAX);
@@ -297,8 +303,14 @@ fn backfill_canonical_session_ids(conn: &Connection) -> Result<()> {
         if !updated.insert(session_row) {
             continue;
         }
-        let Ok(record) = rmp_serde::from_slice::<crate::record::WorkRecord>(&blob) else {
-            continue;
+        let record = match rmp_serde::from_slice::<crate::record::WorkRecord>(&blob) {
+            Ok(record) => record,
+            Err(error) => {
+                crate::diagnostics::warn(format!(
+                    "skipped corrupt session row {session_row} during canonical id backfill: {error}"
+                ));
+                continue;
+            }
         };
         let Some(canonical_id) = record.session.canonical_id else {
             continue;

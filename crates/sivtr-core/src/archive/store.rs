@@ -697,13 +697,15 @@ pub fn list_recent_records(
         return Ok((Vec::new(), Vec::new()));
     }
     let column = match mode {
-        BlobMode::Full => "r.blob",
-        BlobMode::Light => "r.blob_light",
+        BlobMode::Full => "blob",
+        BlobMode::Light => "blob_light",
     };
     let placeholders = (0..namespaces.len())
         .map(|offset| format!("?{}", offset + 4))
         .collect::<Vec<_>>()
         .join(",");
+    let limit_param = namespaces.len() + 4;
+    let offset_param = namespaces.len() + 5;
     let browsing_key = cwd
         .and_then(crate::workspace::repo_identity)
         .unwrap_or_default();
@@ -711,60 +713,133 @@ pub fn list_recent_records(
         .map(crate::agents::normalize_path_for_match)
         .unwrap_or_default();
     // Order by the record's own timestamp, exactly like WorkTime::primary_at.
-    // The tie order uses the display id (the canonical id, or the archive key
-    // when none) and the textual record index, matching the previous ref
-    // string comparison.
-    let statement = format!(
-        "SELECT r.session_row, {column} FROM records r JOIN sessions s ON s.id = r.session_row
+    // Ties use the display id (canonical id, or archive key when none) and the
+    // textual index, matching ref-string order; the row id keeps paging
+    // deterministic.
+    let metadata_statement = format!(
+        "SELECT r.session_row, r.idx FROM records r JOIN sessions s ON s.id = r.session_row
          WHERE s.provider IN ({placeholders})
            AND (?1 = 1 OR s.cwd_norm = ?2 OR (?3 != '' AND s.workspace_key = ?3))
          ORDER BY COALESCE(r.ended_at, r.started_at) DESC,
                   s.provider ASC,
                   COALESCE(NULLIF(s.canonical_id, ''), s.session_id) ASC,
-                  CAST(r.idx AS TEXT) ASC"
+                  CAST(r.idx AS TEXT) ASC,
+                  r.id ASC
+         LIMIT ?{limit_param} OFFSET ?{offset_param}"
     );
-    let mut stmt = conn
-        .prepare(&statement)
+    let mut metadata = conn
+        .prepare(&metadata_statement)
         .with_context(|| "Failed to prepare the newest record window")?;
-    let no_filter = cwd.is_none() as i64;
-    let mut values: Vec<rusqlite::types::Value> = vec![
-        rusqlite::types::Value::Integer(no_filter),
+    let mut page_values: Vec<rusqlite::types::Value> = vec![
+        rusqlite::types::Value::Integer(cwd.is_none() as i64),
         rusqlite::types::Value::Text(cwd_norm),
         rusqlite::types::Value::Text(browsing_key),
     ];
-    values.extend(
+    page_values.extend(
         namespaces
             .iter()
             .map(|namespace| rusqlite::types::Value::Text((*namespace).to_string())),
     );
-    let rows = stmt
-        .query_map(rusqlite::params_from_iter(values.iter()), |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })
-        .context("Failed to read the newest record window")?;
-    let mut records = Vec::new();
+
+    const PAGE: usize = 256;
+    let mut records: Vec<(i64, String, WorkRecord)> = Vec::new();
     let mut failed = HashSet::new();
-    let mut seen = HashSet::new();
-    for row in rows {
-        let (session_row, blob) = row.context("Failed to read the newest record window")?;
-        if failed.contains(&session_row) {
-            continue;
+    let mut offset = 0_i64;
+    loop {
+        let mut values = page_values.clone();
+        values.push(rusqlite::types::Value::Integer(PAGE as i64));
+        values.push(rusqlite::types::Value::Integer(offset));
+        let candidates: Vec<(i64, i64)> = metadata
+            .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .context("Failed to read the newest record window")?
+            .collect::<std::result::Result<_, _>>()
+            .context("Failed to read the newest record window")?;
+        if candidates.is_empty() {
+            break;
         }
-        let Ok(record) = rmp_serde::from_slice::<WorkRecord>(&blob) else {
-            // A corrupt session is skipped whole, and the window continues so
-            // it cannot hide healthy records behind it.
-            failed.insert(session_row);
-            continue;
-        };
-        if !seen.insert(record.work_ref.whole()) {
-            continue;
+        offset += candidates.len() as i64;
+
+        let pairs = std::iter::repeat_n("(?, ?)", candidates.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let blob_statement = format!(
+            "SELECT session_row, idx, {column} FROM records
+             WHERE (session_row, idx) IN ({pairs})"
+        );
+        let mut blob_stmt = conn
+            .prepare(&blob_statement)
+            .with_context(|| "Failed to prepare the window page blobs")?;
+        let mut blob_values = Vec::with_capacity(candidates.len() * 2);
+        for (session_row, idx) in &candidates {
+            blob_values.push(rusqlite::types::Value::Integer(*session_row));
+            blob_values.push(rusqlite::types::Value::Integer(*idx));
         }
-        records.push(record);
-        if records.len() >= limit {
+        let mut blobs = HashMap::with_capacity(candidates.len());
+        for row in blob_stmt
+            .query_map(rusqlite::params_from_iter(blob_values.iter()), |row| {
+                Ok((
+                    (row.get::<_, i64>(0)?, row.get::<_, i64>(1)?),
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .context("Failed to read the window page blobs")?
+        {
+            let (key, blob) = row.context("Failed to read the window page blobs")?;
+            blobs.insert(key, blob);
+        }
+
+        for (session_row, idx) in &candidates {
+            if failed.contains(session_row) {
+                continue;
+            }
+            let Some(blob) = blobs.remove(&(*session_row, *idx)) else {
+                failed.insert(*session_row);
+                records.retain(|(row, _, _)| row != session_row);
+                continue;
+            };
+            let Ok(record) = rmp_serde::from_slice::<WorkRecord>(&blob) else {
+                // A corrupt session is skipped whole: drop any of its records
+                // already collected in this page and keep refilling.
+                failed.insert(*session_row);
+                records.retain(|(row, _, _)| row != session_row);
+                continue;
+            };
+            let identity = record_identity(&record);
+            if records.iter().any(|(_, existing, _)| *existing == identity) {
+                continue;
+            }
+            records.push((*session_row, identity, record));
+            if records.len() >= limit {
+                return Ok((
+                    records.into_iter().map(|(_, _, record)| record).collect(),
+                    failed.into_iter().collect(),
+                ));
+            }
+        }
+        if candidates.len() < PAGE {
             break;
         }
     }
-    Ok((records, failed.into_iter().collect()))
+    Ok((
+        records.into_iter().map(|(_, _, record)| record).collect(),
+        failed.into_iter().collect(),
+    ))
+}
+
+/// Logical identity for window deduplication: namespace, canonical id and
+/// index. Agent work refs only carry an eight-character session prefix, so
+/// two sessions can print the same ref; the canonical id keeps them distinct.
+fn record_identity(record: &WorkRecord) -> String {
+    match record.session.canonical_id.as_deref() {
+        Some(canonical_id) => format!(
+            "{}:{canonical_id}:{}",
+            record.work_ref.path.namespace(),
+            record.work_ref.path.index()
+        ),
+        None => record.work_ref.whole().to_string(),
+    }
 }
 
 /// Session ids that match an exact id or canonical id, then a unique-prefix

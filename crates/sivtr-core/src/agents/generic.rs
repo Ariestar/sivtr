@@ -423,6 +423,14 @@ fn collect_candidates(
         return Ok(());
     }
     if metadata.is_dir() {
+        // A recognized session directory wins over incidental-name pruning: a
+        // valid session may legitimately be named `build`.
+        if directory_layout_matches(&profile.provider, path) {
+            if seen.insert(path.to_path_buf()) {
+                output.push(path.to_path_buf());
+            }
+            return Ok(());
+        }
         // Installed packages, build trees, and VCS internals are never
         // transcripts; skipping them keeps recursive discovery bounded.
         if !is_root
@@ -443,12 +451,6 @@ fn collect_candidates(
                 )
             })
         {
-            return Ok(());
-        }
-        if directory_layout_matches(&profile.provider, path) {
-            if seen.insert(path.to_path_buf()) {
-                output.push(path.to_path_buf());
-            }
             return Ok(());
         }
         for entry in
