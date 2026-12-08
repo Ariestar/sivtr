@@ -189,6 +189,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     backfill_record_durations(conn)?;
     backfill_canonical_session_ids(conn)?;
     backfill_display_ids(conn)?;
+    crate::archive::store::rebuild_postings(conn)?;
     Ok(())
 }
 

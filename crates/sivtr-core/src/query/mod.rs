@@ -225,6 +225,76 @@ pub fn load_workspace_source(
     load_workspace_source_window(cwd, source, mode, None)
 }
 
+/// Rank a whole-source query from the postings projection and hydrate only
+/// the top-k records. Returns `None` when the index cannot answer it (for
+/// example an archive that predates the projection), so callers fall back to
+/// the corpus path.
+pub fn load_ranked_workspace(
+    cwd: &Path,
+    source: &str,
+    query: &str,
+    limit: usize,
+    mode: LoadMode,
+) -> Result<Option<SourceQueryResult>> {
+    let selector: WorkRefSelector = source.parse()?;
+    if !selector.unconstrained() {
+        return Ok(None);
+    }
+    let providers = selector.providers();
+    let mut namespaces = Vec::with_capacity(providers.len() + 1);
+    if selector.includes_terminal() {
+        namespaces.push("terminal".to_string());
+    }
+    namespaces.extend(
+        providers
+            .iter()
+            .map(|provider| provider.command_name().to_string()),
+    );
+    let namespace_refs: Vec<&str> = namespaces.iter().map(String::as_str).collect();
+    let conn = crate::archive::open()?;
+    let _ = crate::archive::sync::ensure_fresh_with_conn(&conn)?;
+    let ranked = crate::search::indexed::rank(&conn, &namespace_refs, Some(cwd), query, limit)?;
+    if ranked.is_empty() {
+        return Ok(None);
+    }
+    let ids: Vec<i64> = ranked.iter().map(|hit| hit.record_id).collect();
+    let ranked_ids: std::collections::HashSet<i64> = ids.iter().copied().collect();
+    let loaded = crate::archive::store::load_records_by_ids(&conn, &ids, mode.into())?;
+    let mut records = Vec::with_capacity(loaded.len());
+    for hit in ranked {
+        if let Some(record) = loaded.get(&hit.record_id) {
+            records.push(record.clone());
+        }
+    }
+    normalize_session_display_ids_from_archive(&conn, &mut records, &namespaces, Some(cwd))?;
+    if records.len() < limit {
+        let filler = crate::archive::store::list_scope_record_ids(
+            &conn,
+            &namespace_refs,
+            Some(cwd),
+            limit - records.len(),
+            &ranked_ids,
+        )?;
+        let filler_records =
+            crate::archive::store::load_records_by_ids(&conn, &filler, mode.into())?;
+        let mut fillers: Vec<WorkRecord> = filler
+            .iter()
+            .filter_map(|id| filler_records.get(id).cloned())
+            .collect();
+        normalize_session_display_ids_from_archive(&conn, &mut fillers, &namespaces, Some(cwd))?;
+        records.extend(fillers);
+    }
+    let anchors = records
+        .iter()
+        .map(|record| record.work_ref.whole())
+        .collect();
+    Ok(Some(SourceQueryResult {
+        records,
+        anchors,
+        skipped: Vec::new(),
+    }))
+}
+
 /// [`load_workspace_source`] with an optional newest-record window. Only an
 /// unconstrained selector may use it: a session/record selector needs the
 /// archive's full index to resolve its target.

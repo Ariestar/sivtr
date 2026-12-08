@@ -40,11 +40,11 @@ use crate::record::{
 /// saturation lets a relevant turn that mentions the keyword many times (tf
 /// 30-90 in thinking/assistant parts) outscore an incidental mention in a
 /// short terminal-output passage (tf 2-3).
-const K1: f64 = 2.0;
-const B: f64 = 0.75;
+pub(crate) const K1: f64 = 2.0;
+pub(crate) const B: f64 = 0.75;
 
 /// BM25+ lower bound added to every matching query term (Lv & Zhai, CIKM 2011).
-const DELTA: f64 = 1.0;
+pub(crate) const DELTA: f64 = 1.0;
 
 /// Safety bound for a single passage: genuinely huge parts (rare) get a
 /// head+tail window within the part so their contribution stays bounded. Most
@@ -70,7 +70,7 @@ pub const TITLE_WEIGHT: f64 = 3.0;
 /// output down-weighted; thinking sits between. Error/output stay 1.0: they
 /// only occur in terminal records and error queries are known-sensitive there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum PassageKind {
+pub(crate) enum PassageKind {
     Title = 0,
     Command = 1,
     Output = 2,
@@ -82,7 +82,7 @@ enum PassageKind {
 }
 
 impl PassageKind {
-    fn weight(self) -> f64 {
+    pub(crate) fn weight(self) -> f64 {
         match self {
             Self::Title => 3.0,
             Self::Command => 3.0,
@@ -102,7 +102,7 @@ impl PassageKind {
     const COUNT: usize = 8;
 }
 
-fn passage_kind_by_index(index: usize) -> PassageKind {
+pub(crate) fn passage_kind_by_index(index: usize) -> PassageKind {
     match index {
         0 => PassageKind::Title,
         1 => PassageKind::Command,

@@ -409,6 +409,20 @@ fn local_load_mode(selector: &str, filter: &Filter) -> LoadMode {
 }
 
 fn run_local(source: &str, root: &Path, filter: Filter, mode: LoadMode) -> Result<WorkSet> {
+    if let Some((query, limit)) = filter.ranked_window() {
+        if selector_unconstrained(source) {
+            if let Some(result) =
+                sivtr_core::query::load_ranked_workspace(root, source, query, limit, mode)?
+            {
+                warn_skipped(&result.skipped);
+                return Ok(WorkSet::from_parts(
+                    root.display().to_string(),
+                    result.records,
+                    result.anchors,
+                ));
+            }
+        }
+    }
     // Whole-source recency queries take their window in SQLite; any pattern,
     // ranking, part filter, or narrowed selector still needs the full load.
     let window = filter
