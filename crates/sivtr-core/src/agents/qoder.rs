@@ -1,3 +1,15 @@
+//! Qoder CLI sessions (global channel, `qodercli`) and the CN channel
+//! (`qoderclicn`). The global CLI shares its home with the Qoder IDE, so one
+//! provider covers both.
+//!
+//! Layout (default `~/.qoder`):
+//! ```text
+//! projects/<cwd-slug>/<session-uuid>.jsonl
+//! ```
+//! The cwd slug replaces path separators with `--` (e.g. `D:\Coding\sivtr` →
+//! `D--Coding-sivtr`). The CN channel uses the same schema under `~/.qoder-cn`;
+//! only the home directory differs.
+
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::fs;
@@ -10,24 +22,6 @@ use crate::agents::{
 };
 
 const PROVIDER_NAME: &str = "Qoder";
-
-/// Qoder CLI sessions (global channel, `qodercli`).
-///
-/// The global CLI shares its home with the Qoder IDE, so one provider covers
-/// both. Layout (default `~/.qoder`):
-/// ```text
-/// projects/<cwd-slug>/<session-uuid>.jsonl
-/// ```
-/// The cwd slug replaces path separators with `--` (e.g. `D:\Coding\sivtr` → `D--Coding-sivtr`).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct QoderProvider;
-
-/// Qoder CLI CN sessions (`qoderclicn`).
-///
-/// Same JSONL schema as the global CLI, separate home (default `~/.qoder-cn`);
-/// only the home directory differs.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct QoderCnProvider;
 
 pub(crate) fn list_transcripts(
     _provider: AgentProvider,

@@ -101,14 +101,6 @@ pub fn set_session_cursor(
     Ok(())
 }
 
-pub fn delete_session_cursor(conn: &Connection, provider: &str, session_id: &str) -> Result<()> {
-    conn.execute(
-        "DELETE FROM session_cursors WHERE provider = ?1 AND session_id = ?2",
-        params![provider, session_id],
-    )?;
-    Ok(())
-}
-
 /// Upsert one session and return the committed row identity. Cloud restore
 /// uses the returned revision for its hash cache instead of reading the row
 /// again after another connection could have replaced it.

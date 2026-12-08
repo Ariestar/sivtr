@@ -16,9 +16,6 @@ const PROVIDER_NAME: &str = "Cursor";
 /// `~/.cursor/projects/<project-id>/agent-transcripts/**/*.jsonl`
 ///
 /// When no transcripts exist, returns empty rather than inventing content.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CursorProvider;
-
 pub(crate) fn list_transcripts(
     _provider: AgentProvider,
     cwd: Option<&Path>,

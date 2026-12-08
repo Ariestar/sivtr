@@ -29,9 +29,6 @@ const PROVIDER_NAME: &str = "Qwen";
 /// Lines scanned for listing metadata (header + first messages).
 const META_SCAN_LINES: usize = 40;
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct QwenProvider;
-
 pub(crate) fn list_transcripts(
     _provider: AgentProvider,
     cwd: Option<&Path>,

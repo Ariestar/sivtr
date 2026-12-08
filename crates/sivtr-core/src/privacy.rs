@@ -80,18 +80,6 @@ pub struct TextPrivacyReport {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PrivacyReport {
-    pub redactions: usize,
-    pub warnings: Vec<PrivacyWarning>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PrivacyWarning {
-    pub kind: String,
-    pub item_index: usize,
-}
-
 /// Redact high-signal credentials and report non-mutating disclosure risks.
 pub fn redact_text_with_report(value: &str) -> Result<(String, TextPrivacyReport)> {
     let mut current = value.to_string();
@@ -147,17 +135,6 @@ pub fn redact_json(value: &mut Value) -> Result<()> {
 
 pub fn is_manual_warning(kind: &str) -> bool {
     matches!(kind, "absolute_path" | "email" | "internal_url")
-}
-
-/// Count warning-only risks in a public item and attach the item position.
-pub fn warnings_for_item(text: &str, item_index: usize) -> Result<Vec<PrivacyWarning>> {
-    let (_, report) = redact_text_with_report(text)?;
-    Ok(report
-        .warnings
-        .into_iter()
-        .filter(|kind| is_manual_warning(kind))
-        .map(|kind| PrivacyWarning { kind, item_index })
-        .collect())
 }
 
 /// Redact every string in one work record: title, labels, message bodies,

@@ -18,9 +18,6 @@ const AGENT_DB_NAME: &str = "openclaw-agent.sqlite";
 ///
 /// Store: `~/.openclaw/agents/<agentId>/agent/openclaw-agent.sqlite`
 /// tables `session_entries` + `transcript_events`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct OpenClawProvider;
-
 pub(crate) fn list_transcripts(
     _provider: AgentProvider,
     cwd: Option<&Path>,

@@ -7,14 +7,6 @@ pub fn is_interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
-/// Fail if stdin/stderr are not attached to a TTY.
-pub fn require_interactive(action: &str) -> Result<()> {
-    if is_interactive() {
-        return Ok(());
-    }
-    bail!("refusing to {action} non-interactively; re-run in a terminal");
-}
-
 /// Confirm a yes/no question. Defaults to `default` when input is empty.
 /// Returns `Ok(default)` if stdin is not interactive.
 pub fn confirm(prompt: &str, default: bool) -> Result<bool> {

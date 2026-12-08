@@ -24,20 +24,6 @@ pub use inspect::*;
 pub use service::*;
 pub use sync::*;
 
-// Sibling modules resolve private helpers through the crate-visible glob.
-#[allow(unused_imports)]
-pub(crate) use bundle::*;
-#[allow(unused_imports)]
-pub(crate) use capability::*;
-#[allow(unused_imports)]
-pub(crate) use catalog::*;
-#[allow(unused_imports)]
-pub(crate) use crypto::*;
-#[allow(unused_imports)]
-pub(crate) use service::*;
-#[allow(unused_imports)]
-pub(crate) use sync::*;
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
@@ -75,12 +61,7 @@ pub use settings::{
     CloudSettings, CURRENT_FORMAT_VERSION,
 };
 
-#[allow(unused_imports)]
-pub(crate) use backend::*;
-#[allow(unused_imports)]
 pub(crate) use lock::*;
-#[allow(unused_imports)]
-pub(crate) use settings::*;
 
 #[cfg(test)]
 mod tests;

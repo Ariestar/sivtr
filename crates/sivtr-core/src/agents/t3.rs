@@ -17,9 +17,6 @@ const SESSION_PATH_SUFFIX: &str = ".json";
 /// T3 stores every thread (including imported ACP sessions) in
 /// `<home>/.t3/userdata/statev2.sqlite`. `SIVTR_T3_DB` overrides the database
 /// path, `T3_HOME` overrides the home directory.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct T3Provider;
-
 pub(crate) fn list_transcripts(
     _provider: AgentProvider,
     cwd: Option<&Path>,

@@ -67,10 +67,6 @@ impl SessionEntry {
         render_entry_ansi(self)
     }
 
-    pub fn has_ansi(&self) -> bool {
-        self.prompt_ansi.is_some() || self.output_ansi.is_some()
-    }
-
     fn from_raw(prompt: String, command: String, output: String) -> Self {
         let prompt = normalize_newlines(&prompt);
         let command = normalize_newlines(&command);

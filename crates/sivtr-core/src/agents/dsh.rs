@@ -54,9 +54,6 @@ const META_MAX_LINES: usize = 1000;
 /// with a high-level zstd CLI. Decoding is local, trusted input.
 const MAX_ZSTD_WINDOW: u64 = 256 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DshProvider;
-
 pub(crate) fn list_transcripts(
     _provider: AgentProvider,
     cwd: Option<&Path>,

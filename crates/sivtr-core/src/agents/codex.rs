@@ -10,9 +10,6 @@ use crate::agents::{
 
 const PROVIDER_NAME: &str = "Codex";
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CodexProvider;
-
 pub(crate) fn find_session_by_id(id: &str) -> Result<Option<PathBuf>> {
     for path in local_session_files()? {
         if path

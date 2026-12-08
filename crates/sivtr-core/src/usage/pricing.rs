@@ -10,7 +10,6 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use anyhow::Result;
 use serde::Deserialize;
 
 use super::Money;
@@ -182,13 +181,6 @@ fn priced_tokens(tokens: u64, rate: Option<i64>) -> Option<i128> {
         (_, Some(rate)) => Some(tokens as i128 * rate as i128),
         (_, None) => None,
     }
-}
-
-/// Load the embedded snapshot outside of a request (error context for
-/// tooling such as `sivtr pricing check`).
-pub fn verify_embedded_snapshot() -> Result<usize> {
-    let catalog = catalog();
-    Ok(catalog.len())
 }
 
 #[cfg(test)]

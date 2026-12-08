@@ -34,9 +34,6 @@ const META_READ_LIMIT: usize = 64 * 1024;
 /// Lines scanned for the first user message when no summary exists.
 const META_SCAN_LINES: usize = 30;
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct GeminiProvider;
-
 pub(crate) fn list_transcripts(
     _provider: AgentProvider,
     cwd: Option<&Path>,

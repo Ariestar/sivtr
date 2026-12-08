@@ -1,7 +1,6 @@
 use super::refs::{WorkAt, WorkRef};
 use crate::agents::{
-    format_structured_block, select_blocks, AgentBlock, AgentBlockKind, AgentProvider,
-    AgentSelection, AgentSession,
+    format_structured_block, AgentBlock, AgentBlockKind, AgentProvider, AgentSession,
 };
 use crate::session::SessionEntry;
 use crate::time::{derive_ended_at, derive_started_at, duration_between_ms, normalize_timestamp};
@@ -20,14 +19,6 @@ pub enum RecordTextMode {
 pub struct RecordText {
     pub plain: String,
     pub ansi: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkRecordCopyParts {
-    pub input: RecordText,
-    pub output: RecordText,
-    pub block: RecordText,
-    pub command: RecordText,
 }
 
 impl Default for RecordText {
@@ -53,23 +44,6 @@ impl RecordText {
             self.ansi.as_deref().unwrap_or(&self.plain)
         } else {
             &self.plain
-        }
-    }
-}
-
-impl Default for WorkRecordCopyParts {
-    fn default() -> Self {
-        Self::from_block(RecordText::default())
-    }
-}
-
-impl WorkRecordCopyParts {
-    pub fn from_block(block: RecordText) -> Self {
-        Self {
-            input: block.clone(),
-            output: block.clone(),
-            block,
-            command: RecordText::default(),
         }
     }
 }
@@ -127,12 +101,6 @@ pub struct WorkSessionRef {
     pub canonical_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-}
-
-impl WorkSessionRef {
-    pub fn matches_id(&self, value: &str) -> bool {
-        self.id == value || self.canonical_id.as_deref() == Some(value)
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -589,22 +557,6 @@ impl WorkRecord {
         })
     }
 
-    pub fn selected_chat_records(
-        provider: AgentProvider,
-        session: &AgentSession,
-        selection: AgentSelection,
-    ) -> Vec<Self> {
-        match selection {
-            AgentSelection::LastTurn => Self::chat_turns(provider, session),
-            AgentSelection::LastAssistant => selected_block_records(provider, session, selection),
-            AgentSelection::LastUser => selected_block_records(provider, session, selection),
-            AgentSelection::LastTool => selected_block_records(provider, session, selection),
-            AgentSelection::LastBlocks(_) | AgentSelection::All => {
-                selected_group_record(provider, session, selection)
-            }
-        }
-    }
-
     pub fn copy_text(
         &self,
         mode: RecordTextMode,
@@ -670,15 +622,6 @@ impl WorkRecord {
             } => Some(prompt.clone()),
             _ => None,
         })
-    }
-
-    pub fn copy_parts(&self, include_prompt: bool) -> WorkRecordCopyParts {
-        WorkRecordCopyParts {
-            input: self.copy_text(RecordTextMode::Input, include_prompt, None),
-            output: self.copy_text(RecordTextMode::Output, include_prompt, None),
-            block: self.copy_text(RecordTextMode::Combined, include_prompt, None),
-            command: self.copy_text(RecordTextMode::Command, false, None),
-        }
     }
 
     pub fn combined_text(&self) -> String {
@@ -807,79 +750,6 @@ fn render_prompt_override(prompt: &str, command: &str) -> String {
     } else {
         format!("{prompt} {command}")
     }
-}
-
-fn selected_block_records(
-    provider: AgentProvider,
-    session: &AgentSession,
-    selection: AgentSelection,
-) -> Vec<WorkRecord> {
-    select_blocks(session, selection)
-        .into_iter()
-        .enumerate()
-        .filter(|(_, block)| !block.text.trim().is_empty())
-        .map(|(index, block)| selected_block_record(provider, session, index, block))
-        .collect()
-}
-
-fn selected_block_record(
-    provider: AgentProvider,
-    session: &AgentSession,
-    index: usize,
-    block: AgentBlock,
-) -> WorkRecord {
-    let parts = agent_parts(std::slice::from_ref(&block));
-    let title = title_from_parts(&parts);
-    let session_ref_id = agent_session_ref_id(session.id.as_deref(), &session.path);
-    let canonical_id = agent_session_canonical_id(session.id.as_deref(), &session.path);
-    let work_ref = WorkRef::agent(provider, session_ref_id.clone(), index + 1);
-    let block_timestamp = block.timestamp.as_deref().and_then(normalize_timestamp);
-    WorkRecord {
-        schema_version: RECORD_SCHEMA_VERSION,
-        work_ref,
-        session: WorkSessionRef {
-            id: session_ref_id,
-            canonical_id,
-            path: Some(session.path.display().to_string()),
-        },
-        cwd: non_empty(session.cwd.clone().unwrap_or_default()),
-        time: WorkTime::from_components(block_timestamp.clone(), None, None),
-        status: None,
-        title,
-        parts,
-    }
-}
-
-fn selected_group_record(
-    provider: AgentProvider,
-    session: &AgentSession,
-    selection: AgentSelection,
-) -> Vec<WorkRecord> {
-    let blocks = select_blocks(session, selection);
-    let parts = agent_parts(&blocks);
-    if parts.is_empty() {
-        return Vec::new();
-    }
-
-    let session_ref_id = agent_session_ref_id(session.id.as_deref(), &session.path);
-    let canonical_id = agent_session_canonical_id(session.id.as_deref(), &session.path);
-    let work_ref = WorkRef::agent(provider, session_ref_id.clone(), 1);
-    let started_at = first_timestamp(&blocks).and_then(|timestamp| normalize_timestamp(&timestamp));
-    let ended_at = last_timestamp(&blocks).and_then(|timestamp| normalize_timestamp(&timestamp));
-    vec![WorkRecord {
-        schema_version: RECORD_SCHEMA_VERSION,
-        work_ref,
-        session: WorkSessionRef {
-            id: session_ref_id,
-            canonical_id,
-            path: Some(session.path.display().to_string()),
-        },
-        cwd: non_empty(session.cwd.clone().unwrap_or_default()),
-        time: WorkTime::from_components(started_at, ended_at, None),
-        status: None,
-        title: title_from_parts(&parts),
-        parts,
-    }]
 }
 
 /// Group consecutive requests until an assistant responds, retaining pending user-only turns.
