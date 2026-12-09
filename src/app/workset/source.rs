@@ -430,10 +430,9 @@ fn run_local(source: &str, root: &Path, filter: Filter, mode: LoadMode) -> Resul
         .filter(|_| selector_unconstrained(source));
     let result = sivtr_core::query::load_workspace_source_window(root, source, mode, window)?;
     warn_skipped(&result.skipped);
-    apply_loaded(
-        WorkSet::from_parts(root.display().to_string(), result.records, result.anchors),
-        filter,
-    )
+    // Filter the raw corpus first: building a WorkSet over every loaded anchor
+    // canonicalizes the whole corpus before the filter throws it away.
+    sivtr_core::workset::apply_filter(root.to_path_buf(), result.records, result.anchors, filter)
 }
 
 fn selector_unconstrained(source: &str) -> bool {

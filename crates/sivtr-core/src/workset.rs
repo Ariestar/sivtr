@@ -102,37 +102,85 @@ impl WorkSet {
     }
 
     fn normalize_anchors(&mut self) {
-        let mut canonical = Vec::with_capacity(self.anchors.len());
+        // Canonical anchor form in one linear pass: a Whole anchor evicts every
+        // earlier anchor of its record and moves to the end; a Part anchor is
+        // dropped when the same part or its Whole is already present. Evicted
+        // slots become holes and are compacted before the collapse pass.
+        let mut slots: Vec<Option<WorkRef>> = Vec::with_capacity(self.anchors.len());
+        let mut positions: HashMap<WorkRef, Vec<usize>> = HashMap::new();
+        let mut wholes: HashSet<WorkRef> = HashSet::new();
+        let mut parts: HashSet<WorkRef> = HashSet::new();
         for anchor in self.anchors.drain(..) {
             let whole = anchor.whole();
-            if anchor.at == WorkAt::Whole {
-                canonical.retain(|existing: &WorkRef| existing.whole() != whole);
-                canonical.push(anchor);
-            } else if !canonical.iter().any(|existing| {
-                existing == &anchor || (existing.at == WorkAt::Whole && existing.whole() == whole)
-            }) {
-                canonical.push(anchor);
+            match anchor.at {
+                WorkAt::Whole => {
+                    if let Some(evicted) = positions.get(&whole) {
+                        for &position in evicted {
+                            slots[position] = None;
+                        }
+                    }
+                    slots.push(Some(anchor));
+                    positions
+                        .entry(whole.clone())
+                        .or_default()
+                        .push(slots.len() - 1);
+                    wholes.insert(whole);
+                }
+                WorkAt::Part(_) => {
+                    if wholes.contains(&whole) || !parts.insert(anchor.clone()) {
+                        continue;
+                    }
+                    slots.push(Some(anchor));
+                    positions.entry(whole).or_default().push(slots.len() - 1);
+                }
             }
         }
+        let mut canonical: Vec<WorkRef> = slots.into_iter().flatten().collect();
+
+        // A record whose every part is anchored collapses to one Whole anchor
+        // at the first anchor position. Collapses are disjoint per record, so
+        // one rebuild pass reproduces the sequential remove-and-insert result.
+        let mut first_position: HashMap<WorkRef, usize> = HashMap::new();
+        let mut anchored_parts: HashSet<WorkRef> = HashSet::new();
+        let mut anchored_wholes: HashSet<WorkRef> = HashSet::new();
+        for (position, anchor) in canonical.iter().enumerate() {
+            let whole = anchor.whole();
+            first_position.entry(whole.clone()).or_insert(position);
+            match anchor.at {
+                WorkAt::Whole => {
+                    anchored_wholes.insert(whole);
+                }
+                WorkAt::Part(_) => {
+                    anchored_parts.insert(anchor.clone());
+                }
+            }
+        }
+        let mut collapse: HashSet<WorkRef> = HashSet::new();
         for record in &self.records {
             if record.parts.is_empty() {
                 continue;
             }
             let whole = record.work_ref.whole();
-            let complete = record.parts.iter().all(|part| {
-                canonical
+            if !anchored_wholes.contains(&whole)
+                && record
+                    .parts
                     .iter()
-                    .any(|anchor| anchor.at == WorkAt::Part(part.seq) && anchor.whole() == whole)
-            });
-            if !complete || canonical.iter().any(|anchor| anchor == &whole) {
-                continue;
+                    .all(|part| anchored_parts.contains(&record.work_ref.with_part(part.seq)))
+            {
+                collapse.insert(whole);
             }
-            let first = canonical
-                .iter()
-                .position(|anchor| anchor.whole() == whole)
-                .expect("complete parts must have a matching anchor");
-            canonical.retain(|anchor| anchor.whole() != whole);
-            canonical.insert(first, whole);
+        }
+        if !collapse.is_empty() {
+            let mut rebuilt = Vec::with_capacity(canonical.len());
+            for (position, anchor) in canonical.into_iter().enumerate() {
+                let whole = anchor.whole();
+                if !collapse.contains(&whole) {
+                    rebuilt.push(anchor);
+                } else if first_position.get(&whole).copied() == Some(position) {
+                    rebuilt.push(whole);
+                }
+            }
+            canonical = rebuilt;
         }
         self.anchors = canonical;
     }
@@ -175,23 +223,39 @@ impl WorkSet {
                 WORKSET_SCHEMA_VERSION
             );
         }
-        for (index, anchor) in self.anchors.iter().enumerate() {
-            if self.anchors[..index].contains(anchor) {
+        let mut seen: HashSet<&WorkRef> = HashSet::with_capacity(self.anchors.len());
+        let mut parts_by_whole: HashMap<WorkRef, HashSet<usize>> = HashMap::new();
+        for anchor in &self.anchors {
+            if let WorkAt::Part(seq) = anchor.at {
+                parts_by_whole
+                    .entry(anchor.whole())
+                    .or_default()
+                    .insert(seq);
+            }
+        }
+        let mut records_by_whole: HashMap<WorkRef, HashSet<usize>> = HashMap::new();
+        for record in &self.records {
+            records_by_whole.insert(
+                record.work_ref.whole(),
+                record.parts.iter().map(|part| part.seq).collect(),
+            );
+        }
+        for anchor in &self.anchors {
+            if !seen.insert(anchor) {
                 bail!("WorkSet contains duplicate anchor");
             }
             if anchor.at == WorkAt::Whole
-                && self
-                    .anchors
-                    .iter()
-                    .any(|other| other.at != WorkAt::Whole && other.whole() == anchor.whole())
+                && parts_by_whole
+                    .get(&anchor.whole())
+                    .is_some_and(|parts| !parts.is_empty())
             {
                 bail!("WorkSet contains Part anchors shadowed by Whole");
             }
-            let Some(record) = find_record([self.records.as_slice()], anchor) else {
+            let Some(parts) = records_by_whole.get(&anchor.whole()) else {
                 bail!("WorkSet anchor has no backing record");
             };
             if let WorkAt::Part(seq) = anchor.at {
-                if !record.parts.iter().any(|part| part.seq == seq) {
+                if !parts.contains(&seq) {
                     bail!("WorkSet Part anchor has no matching part");
                 }
             }
@@ -479,4 +543,105 @@ where
 {
     find_record(record_sets, anchor)
         .with_context(|| format!("No record found for ref `{}`", anchor.whole()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record::MessageRole;
+    use crate::test_fixtures::{message_part, terminal_record};
+
+    fn records() -> Vec<WorkRecord> {
+        (0..6)
+            .map(|index| {
+                let mut record = terminal_record("s1", index + 1, "title", "");
+                record.parts = (1..=3)
+                    .map(|seq| message_part(seq, MessageRole::Assistant, "body"))
+                    .collect();
+                record
+            })
+            .collect()
+    }
+
+    /// The pre-linear implementation, kept as the semantic oracle.
+    fn legacy_normalize(set: &mut WorkSet) {
+        let mut canonical = Vec::with_capacity(set.anchors.len());
+        for anchor in set.anchors.drain(..) {
+            let whole = anchor.whole();
+            if anchor.at == WorkAt::Whole {
+                canonical.retain(|existing: &WorkRef| existing.whole() != whole);
+                canonical.push(anchor);
+            } else if !canonical.iter().any(|existing| {
+                existing == &anchor || (existing.at == WorkAt::Whole && existing.whole() == whole)
+            }) {
+                canonical.push(anchor);
+            }
+        }
+        for record in &set.records {
+            if record.parts.is_empty() {
+                continue;
+            }
+            let whole = record.work_ref.whole();
+            let complete = record.parts.iter().all(|part| {
+                canonical
+                    .iter()
+                    .any(|anchor| anchor.at == WorkAt::Part(part.seq) && anchor.whole() == whole)
+            });
+            if !complete || canonical.contains(&whole) {
+                continue;
+            }
+            let first = canonical
+                .iter()
+                .position(|anchor| anchor.whole() == whole)
+                .expect("complete parts must have a matching anchor");
+            canonical.retain(|anchor| anchor.whole() != whole);
+            canonical.insert(first, whole);
+        }
+        set.anchors = canonical;
+    }
+
+    #[test]
+    fn normalization_preserves_legacy_semantics() {
+        let records = records();
+        let mut state = 0x9E37_79B9_u64;
+        for _ in 0..400 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let mut anchors = Vec::new();
+            let count = (state % 24) as usize;
+            for _ in 0..count {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let record = &records[(state % records.len() as u64) as usize];
+                anchors.push(if state & 0x100 != 0 {
+                    record.work_ref.whole()
+                } else {
+                    record
+                        .work_ref
+                        .with_part((state as usize % record.parts.len()) + 1)
+                });
+            }
+            let mut expected = WorkSet {
+                schema_version: WORKSET_SCHEMA_VERSION,
+                created_at: String::new(),
+                cwd: String::new(),
+                name: None,
+                records: records.clone(),
+                anchors: anchors.clone(),
+            };
+            legacy_normalize(&mut expected);
+            let mut actual = WorkSet {
+                schema_version: WORKSET_SCHEMA_VERSION,
+                created_at: String::new(),
+                cwd: String::new(),
+                name: None,
+                records: records.clone(),
+                anchors,
+            };
+            actual.normalize_anchors();
+            assert_eq!(actual.anchors, expected.anchors);
+        }
+    }
 }

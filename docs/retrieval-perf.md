@@ -39,3 +39,21 @@ Corpus: 10,000 records, one 300-word message part each.
 quadratic and dwarfs the actual search in every full-corpus query path.
 Fixing it is the first performance change; everything after that targets the
 remaining linear costs (corpus decode, SQLite postings, sync).
+
+## After linear anchor normalization (same corpus)
+
+| Scenario | Time |
+|---|---|
+| `from_parts` 1,250 anchors | 1.0 ms |
+| `from_parts` 2,500 anchors | 1.6 ms |
+| `from_parts` 5,000 anchors | 4.0 ms |
+| `from_parts` 10,000 anchors | 9.0 ms |
+| `from_parts` 10,000 anchors + records | 9.8 ms |
+| full-corpus pattern (no hits) | 6.9 ms |
+| full-corpus kind | 49.9 ms |
+| rank (cold, builds BM25 index) | 559.0 ms |
+| rank (warm index) | 91.0 ms |
+| `Bm25Index::build` | 417.4 ms |
+
+The full CLI query path now spends its time in corpus loading and filtering,
+not in anchor bookkeeping.
