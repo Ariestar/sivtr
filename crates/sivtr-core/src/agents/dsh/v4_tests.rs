@@ -203,13 +203,17 @@ fn parses_v4_zstd_frames_and_retains_complete_events_before_a_torn_tail() {
 }
 
 #[test]
-fn refuses_unknown_required_v4_events_but_accepts_explicitly_ignorable_trace() {
+fn skips_unknown_non_transcript_v4_events_but_refuses_unknown_transcript_events() {
     let path = Path::new("session.v4.jsonl");
-    let unknown = json!({"type":"future/history-rewrite", "seq":13, "time":1013, "data":{}});
-    let error = parse_log_text(path, &format!("{FIXTURE}{unknown}\n")).unwrap_err();
+    let job = json!({"type":"job/registered", "seq":13, "time":1013, "data":{"job":"nightly"}});
+    let session = parse_log_text(path, &format!("{FIXTURE}{job}\n")).unwrap();
+    assert_eq!(session.events.len(), 8);
+
+    let unknown_message = json!({"type":"future/message","seq":14,"time":1014,"data":{"message":{"role":"user","content":[]}}});
+    let error = parse_log_text(path, &format!("{FIXTURE}{unknown_message}\n")).unwrap_err();
     assert!(format!("{error:#}").contains("unsupported Dsh v4 event type"));
 
-    let mut trace = unknown;
+    let mut trace = job;
     trace["ignorable"] = json!(true);
     let session = parse_log_text(path, &format!("{FIXTURE}{trace}\n")).unwrap();
     assert_eq!(session.events.len(), 8);
