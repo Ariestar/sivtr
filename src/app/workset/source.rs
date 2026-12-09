@@ -422,6 +422,17 @@ fn run_local(source: &str, root: &Path, filter: Filter, mode: LoadMode) -> Resul
             }
         }
     }
+    if filter.projected_text_scan() && selector_unconstrained(source) {
+        if let Some(result) =
+            sivtr_core::query::load_workspace_source_projected(root, source, &filter)?
+        {
+            warn_skipped(&result.skipped);
+            return apply_loaded(
+                WorkSet::from_parts(root.display().to_string(), result.records, result.anchors),
+                filter,
+            );
+        }
+    }
     // Whole-source recency queries take their window in SQLite; any pattern,
     // ranking, part filter, or narrowed selector still needs the full load.
     let window = filter

@@ -339,6 +339,163 @@ pub fn load_ranked_workspace(
     }))
 }
 
+/// Answer a pattern/exclude filter from the part-text projection: scan text
+/// rows, keep the matching record ids, then hydrate just those records for the
+/// caller's final Searcher pass. `None` means the archive or filter is not
+/// eligible and the corpus path must run.
+pub fn load_workspace_source_projected(
+    cwd: &Path,
+    source: &str,
+    filter: &crate::search::Filter,
+) -> Result<Option<SourceQueryResult>> {
+    if !filter.projected_text_scan() {
+        return Ok(None);
+    }
+    let selector: WorkRefSelector = source.parse()?;
+    if !selector.unconstrained() {
+        return Ok(None);
+    }
+    let mut namespaces = Vec::new();
+    if selector.includes_terminal() {
+        namespaces.push("terminal".to_string());
+    }
+    namespaces.extend(
+        selector
+            .providers()
+            .iter()
+            .map(|provider| provider.command_name().to_string()),
+    );
+    let conn = crate::archive::open()?;
+    let sync_skipped = crate::archive::sync::ensure_fresh_with_conn(&conn)?;
+    let projected: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM archive_meta WHERE key = 'part_text_backfill')",
+            [],
+            |row| row.get(0),
+        )
+        .context("Failed to read the part text marker")?;
+    if !projected {
+        return Ok(None);
+    }
+    let pattern = compile_ci_line(filter.pattern.as_deref())?;
+    let exclude = compile_ci_line(filter.exclude_regex.as_deref())?;
+    let placeholders = (0..namespaces.len())
+        .map(|offset| format!("?{}", offset + 4))
+        .collect::<Vec<_>>()
+        .join(",");
+    let browsing_key = crate::workspace::repo_identity(cwd).unwrap_or_default();
+    let cwd_norm = crate::agents::normalize_path_for_match(cwd);
+    let sql = format!(
+        "SELECT pt.record_id, pt.role, pt.target, pt.text
+         FROM part_text pt
+         JOIN records r ON r.id = pt.record_id
+         JOIN sessions s ON s.id = r.session_row
+         WHERE s.provider IN ({placeholders})
+           AND (?1 = 1 OR s.cwd_norm = ?2 OR (?3 != '' AND s.workspace_key = ?3))"
+    );
+    let mut values = vec![
+        rusqlite::types::Value::Integer(0),
+        rusqlite::types::Value::Text(cwd_norm),
+        rusqlite::types::Value::Text(browsing_key),
+    ];
+    values.extend(
+        namespaces
+            .iter()
+            .map(|namespace| rusqlite::types::Value::Text(namespace.clone())),
+    );
+    let mut matched = HashSet::new();
+    let mut excluded = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare(&sql)
+            .context("Failed to prepare the part text scan")?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .context("Failed to read the part text scan")?;
+        for row in rows {
+            let (record_id, role, target, text) =
+                row.context("Failed to read the part text scan")?;
+            if let Some(exclude) = &exclude {
+                if line_matches(&text, exclude) {
+                    excluded.insert(record_id);
+                }
+            }
+            let kind_matches = filter
+                .kind
+                .is_none_or(|kind| projected_kind_matches(kind, &role, &target));
+            match &pattern {
+                Some(pattern) => {
+                    if kind_matches && line_matches(&text, pattern) {
+                        matched.insert(record_id);
+                    }
+                }
+                None => {
+                    if kind_matches {
+                        matched.insert(record_id);
+                    }
+                }
+            }
+        }
+    }
+    matched.retain(|id| !excluded.contains(id));
+    let ids: Vec<i64> = matched.into_iter().collect();
+    if ids.is_empty() {
+        return Ok(Some(SourceQueryResult {
+            skipped: sync_skipped,
+            ..SourceQueryResult::default()
+        }));
+    }
+    let loaded = crate::archive::store::load_records_by_ids(&conn, &ids, LoadMode::Full.into())?;
+    let mut records: Vec<WorkRecord> = ids
+        .iter()
+        .filter_map(|id| loaded.get(id).cloned())
+        .collect();
+    normalize_session_display_ids_from_archive(&conn, &mut records, &namespaces, Some(cwd))?;
+    let anchors = records
+        .iter()
+        .map(|record| record.work_ref.whole())
+        .collect();
+    Ok(Some(SourceQueryResult {
+        records,
+        anchors,
+        skipped: sync_skipped,
+        matches: Vec::new(),
+        truncated: false,
+    }))
+}
+
+fn compile_ci_line(value: Option<&str>) -> Result<Option<regex::Regex>> {
+    value
+        .map(|pattern| regex::Regex::new(&format!("(?i){pattern}")))
+        .transpose()
+        .context("Invalid filter regex")
+}
+
+fn line_matches(text: &str, pattern: &regex::Regex) -> bool {
+    text.lines().any(|line| pattern.is_match(line))
+}
+
+fn projected_kind_matches(kind: crate::search::PartKind, role: &str, target: &str) -> bool {
+    use crate::search::PartKind;
+    match kind {
+        PartKind::Message => !role.is_empty(),
+        PartKind::Action => !target.is_empty(),
+        PartKind::User => role == "user",
+        PartKind::Assistant => role == "assistant",
+        PartKind::Reasoning => role == "reasoning",
+        PartKind::System => role == "system",
+        PartKind::Shell => target == "shell",
+        PartKind::Tool => matches!(target, "tool" | "mcp" | "agent"),
+    }
+}
+
 /// [`load_workspace_source`] with an optional newest-record window. Only an
 /// unconstrained selector may use it: a session/record selector needs the
 /// archive's full index to resolve its target.
@@ -1648,6 +1805,99 @@ mod tests {
                 .any(|record| record.combined_text().contains("secondmarker")),
             "a due source must be ingested before the read snapshot"
         );
+    }
+
+    #[test]
+    fn projected_text_scan_matches_the_corpus_filter() {
+        let _environment = crate::test_fixtures::EnvGuard::capture(&["SIVTR_HOME"]);
+        let directory = tempfile::tempdir().unwrap();
+        std::env::set_var("SIVTR_HOME", directory.path().join("archive"));
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let conn = crate::archive::open().unwrap();
+        crate::archive::store::mark_all_sources_synced(&conn, 3600).unwrap();
+
+        let mut shell = crate::test_fixtures::terminal_record("s1", 1, "one", "alpha one");
+        shell.cwd = Some(workspace.display().to_string());
+        let mut chat = crate::test_fixtures::terminal_record("s1", 2, "two", "beta needle");
+        chat.cwd = Some(workspace.display().to_string());
+        chat.parts = vec![crate::test_fixtures::message_part(
+            1,
+            crate::record::MessageRole::Assistant,
+            "beta needle dialogue",
+        )];
+        let mut clean = crate::test_fixtures::terminal_record("s1", 3, "three", "clean only");
+        clean.cwd = Some(workspace.display().to_string());
+        clean.parts = vec![crate::test_fixtures::shell_part(
+            1,
+            Some("echo clean"),
+            Some("clean output"),
+        )];
+        let records = vec![shell, chat, clean];
+        let cwd_text = workspace.display().to_string();
+        let up = crate::archive::store::SessionUpsert {
+            provider: "terminal",
+            session_id: "s1",
+            source_path: Path::new("/repo/s1.jsonl"),
+            cwd: Some(cwd_text.as_str()),
+            workspace_key: "repo-key",
+            title: None,
+            stamp: (1, 0, 0),
+            fingerprint: 0,
+            records: &records,
+            usage_events: &[],
+        };
+        crate::archive::store::upsert_session(&conn, &up).unwrap();
+
+        let filtered = |records: Vec<WorkRecord>, filter: &crate::search::Filter| {
+            let anchors = records
+                .iter()
+                .map(|record| record.work_ref.whole())
+                .collect();
+            let set =
+                crate::workset::apply_filter(workspace.clone(), records, anchors, filter.clone())
+                    .unwrap();
+            let mut refs: Vec<String> = set.anchors().iter().map(ToString::to_string).collect();
+            refs.sort();
+            refs
+        };
+        let corpus = || {
+            load_workspace_source_window(&workspace, "terminal", LoadMode::Full, None)
+                .unwrap()
+                .records
+        };
+        let filters = [
+            crate::search::Filter {
+                pattern: Some("needle".into()),
+                limit: Some(5),
+                ..crate::search::Filter::default()
+            },
+            crate::search::Filter {
+                exclude_regex: Some("clean".into()),
+                limit: Some(5),
+                ..crate::search::Filter::default()
+            },
+            crate::search::Filter {
+                pattern: Some("needle".into()),
+                kind: Some(crate::search::PartKind::Assistant),
+                ..crate::search::Filter::default()
+            },
+            crate::search::Filter {
+                pattern: Some("needle".into()),
+                kind: Some(crate::search::PartKind::Shell),
+                ..crate::search::Filter::default()
+            },
+        ];
+        for filter in filters {
+            let projected = load_workspace_source_projected(&workspace, "terminal", &filter)
+                .unwrap()
+                .expect("projection path");
+            assert_eq!(
+                filtered(projected.records, &filter),
+                filtered(corpus(), &filter),
+                "projected scan must match the corpus filter"
+            );
+        }
     }
 }
 
