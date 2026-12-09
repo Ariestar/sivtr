@@ -124,6 +124,9 @@ pub struct ShowParams {
     /// full | timeline | compact | md | refs (default full)
     #[serde(default)]
     pub mode: Option<String>,
+    /// Per-item character cap for full content (default 16384; 0 disables).
+    #[serde(default)]
+    pub max_chars: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -141,6 +144,7 @@ pub struct ZoomParams {
     pub cwd: Option<String>,
     #[serde(default)]
     pub save: Option<String>,
+    /// refs | timeline | workset (default workset: zoom returns the context)
     #[serde(default)]
     pub detail: Option<String>,
 }
@@ -227,6 +231,10 @@ pub struct ShowContent {
     #[serde(rename = "ref")]
     pub reference: String,
     pub content: String,
+    /// Whether `max_chars` cut this item; request the part refs for the rest.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    pub total_chars: usize,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -425,8 +433,15 @@ pub fn memory_result(
     })
 }
 
-pub fn show_result(set: &WorkSet, mode: Option<&str>) -> anyhow::Result<ShowResult> {
+pub const DEFAULT_SHOW_MAX_CHARS: usize = 16_384;
+
+pub fn show_result(
+    set: &WorkSet,
+    mode: Option<&str>,
+    max_chars: Option<usize>,
+) -> anyhow::Result<ShowResult> {
     let mode = mode.unwrap_or("full");
+    let max_chars = max_chars.unwrap_or(DEFAULT_SHOW_MAX_CHARS);
     let anchors = set
         .anchors()
         .iter()
@@ -465,9 +480,20 @@ pub fn show_result(set: &WorkSet, mode: Option<&str>) -> anyhow::Result<ShowResu
         _ => {
             let contents = show::render_full_items(set)?
                 .into_iter()
-                .map(|(reference, content)| ShowContent {
-                    reference: reference.to_string(),
-                    content,
+                .map(|(reference, content)| {
+                    let total_chars = content.chars().count();
+                    let truncated = max_chars > 0 && total_chars > max_chars;
+                    let content = if truncated {
+                        content.chars().take(max_chars).collect()
+                    } else {
+                        content
+                    };
+                    ShowContent {
+                        reference: reference.to_string(),
+                        content,
+                        truncated,
+                        total_chars,
+                    }
                 })
                 .collect();
             Ok(ShowResult {
@@ -602,5 +628,25 @@ mod tests {
         assert_eq!(items[0].matched_part, Some(1));
         assert!(items[0].score.is_some_and(|score| score > 0.0));
         assert!(items[0].snippet.contains("needle"));
+    }
+
+    #[test]
+    fn show_truncates_long_content_at_the_requested_cap() {
+        use sivtr_core::record::MessageRole;
+
+        let record = crate::test_fixtures::chat_record(
+            1,
+            vec![crate::test_fixtures::message_part(
+                1,
+                MessageRole::Assistant,
+                &"x".repeat(200),
+            )],
+        );
+        let set = WorkSet::from_parts(".", vec![record.clone()], vec![record.work_ref.whole()]);
+        let result = show_result(&set, Some("full"), Some(10)).expect("show result");
+        let content = &result.contents.expect("contents")[0];
+        assert!(content.truncated);
+        assert_eq!(content.content.chars().count(), 10);
+        assert!(content.total_chars > 10);
     }
 }
