@@ -335,6 +335,9 @@ pub enum Commands {
     /// Benchmark retrieval quality against golden queries
     Eval(EvalArgs),
 
+    /// Build the embedding index used by semantic search
+    Embed(EmbedArgs),
+
     /// Filter a WorkSet stream or selector
     Filter(FilterArgs),
 
@@ -612,6 +615,13 @@ impl std::fmt::Display for EvalMethod {
             Self::Hybrid => "hybrid",
         })
     }
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct EmbedArgs {
+    /// Workspace directory (defaults to the current directory)
+    #[arg(long, value_name = "PATH")]
+    pub cwd: Option<PathBuf>,
 }
 
 #[derive(Args, Debug, Clone)]
