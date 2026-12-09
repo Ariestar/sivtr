@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -147,13 +147,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
                 db_path().display()
             );
         }
-        Some(8) => {
-            migrate_v8_to_v9(conn)?;
-        }
-        Some(9) => {
-            migrate_v9_to_v10(conn)?;
-        }
-        Some(version) if version < SCHEMA_VERSION => {
+        Some(version) if version < 8 => {
             // The archive is a derived store of the source session files, so
             // a breaking schema change rebuilds it from scratch: the previous
             // record blobs decode under the old model only. Sessions are
@@ -179,6 +173,20 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
                 [SCHEMA_VERSION],
             )
             .context("Failed to stamp archive schema version")?;
+        }
+        Some(version) if version < SCHEMA_VERSION => {
+            let mut version = version;
+            while version < SCHEMA_VERSION {
+                match version {
+                    8 => migrate_v8_to_v9(conn)?,
+                    9 => migrate_v9_to_v10(conn)?,
+                    10 => migrate_v10_to_v11(conn)?,
+                    other => anyhow::bail!(
+                        "no migration path from archive schema v{other}; run `sivtr sync` to rebuild"
+                    ),
+                }
+                version += 1;
+            }
         }
         Some(_) => {}
     }
@@ -223,7 +231,6 @@ fn migrate_v8_to_v9(conn: &Connection) -> Result<()> {
          DROP TABLE IF EXISTS record_payloads;
          DROP TABLE records;
          ALTER TABLE records_v9 RENAME TO records;
-         CREATE INDEX idx_records_session ON records(session_row);
          CREATE INDEX idx_records_ended ON records(ended_at);
          CREATE TABLE record_payloads (
              record_id    INTEGER PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
@@ -239,12 +246,11 @@ fn migrate_v8_to_v9(conn: &Connection) -> Result<()> {
     .context("Failed to migrate record payloads to schema v9")?;
     conn.execute(
         "UPDATE archive_meta SET value = ?1 WHERE key = 'schema_version'",
-        [SCHEMA_VERSION],
+        [9],
     )
     .context("Failed to stamp the v9 schema version")?;
     Ok(())
 }
-
 /// v9 maintained a `term_df` table on every ingest but no query ever read it.
 /// Drop the derived table; postings stay the single source of document
 /// frequencies.
@@ -252,10 +258,23 @@ fn migrate_v9_to_v10(conn: &Connection) -> Result<()> {
     conn.execute_batch("DROP TABLE IF EXISTS term_df;")
         .context("Failed to drop the unused term frequency table")?;
     conn.execute(
-        "UPDATE archive_meta SET value = ?1 WHERE key = 'schema_version'",
-        [SCHEMA_VERSION],
+        "UPDATE archive_meta SET value = '10' WHERE key = 'schema_version'",
+        [],
     )
     .context("Failed to stamp the v10 schema version")?;
+    Ok(())
+}
+
+/// v10 carried `idx_records_session`, already covered by the UNIQUE
+/// (session_row, idx) constraint on the same table.
+fn migrate_v10_to_v11(conn: &Connection) -> Result<()> {
+    conn.execute_batch("DROP INDEX IF EXISTS idx_records_session;")
+        .context("Failed to drop the redundant record session index")?;
+    conn.execute(
+        "UPDATE archive_meta SET value = '11' WHERE key = 'schema_version'",
+        [],
+    )
+    .context("Failed to stamp the v11 schema version")?;
     Ok(())
 }
 
@@ -705,7 +724,6 @@ CREATE TABLE IF NOT EXISTS records (
     duration_ms INTEGER NOT NULL DEFAULT 0,
     UNIQUE(session_row, idx)
 );
-CREATE INDEX IF NOT EXISTS idx_records_session ON records(session_row);
 CREATE INDEX IF NOT EXISTS idx_records_ended ON records(ended_at);
 
 -- Record bodies live apart from queryable metadata so metadata scans never
@@ -854,12 +872,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v9_to_v10_drops_term_df_and_keeps_archive_rows() {
+    fn v9_archive_migrates_without_losing_rows() {
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
         conn.execute_batch(
             "CREATE TABLE term_df (term TEXT PRIMARY KEY, df INTEGER NOT NULL) WITHOUT ROWID;
              INSERT INTO term_df VALUES ('error', 1);
+             CREATE INDEX idx_records_session ON records(session_row);
              INSERT INTO sessions (provider, session_id, source_path)
                  VALUES ('claude', 's', 'p');
              UPDATE archive_meta SET value = '9' WHERE key = 'schema_version';",
@@ -880,6 +899,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(term_df, 0, "the unused term frequency table is dropped");
+        let redundant_index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_records_session'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            redundant_index, 0,
+            "the duplicated records index is dropped"
+        );
         let version: String = conn
             .query_row(
                 "SELECT value FROM archive_meta WHERE key = 'schema_version'",

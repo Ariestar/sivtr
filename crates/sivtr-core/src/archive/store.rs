@@ -388,8 +388,8 @@ fn capture_stamp(size: usize) -> Result<Stamp> {
 
 /// Rebuild one record's postings and per-kind stats.
 fn index_record_postings(tx: &Transaction<'_>, record_id: i64, record: &WorkRecord) -> Result<()> {
-    tx.execute("DELETE FROM postings WHERE record_id = ?1", [record_id])
-        .context("Failed to clear record postings")?;
+    // The record row is new (replace_records deleted the old rows, cascade
+    // removed their postings; rebuild clears the table first).
     tx.execute(
         "DELETE FROM record_kind_stats WHERE record_id = ?1",
         [record_id],
