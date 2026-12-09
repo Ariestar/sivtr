@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -201,6 +201,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
                     11 => migrate_v11_to_v12(conn)?,
                     12 => migrate_v12_to_v13(conn)?,
                     13 => migrate_v13_to_v14(conn)?,
+                    14 => migrate_v14_to_v15(conn)?,
                     other => anyhow::bail!(
                         "no migration path from archive schema v{other}; run `sivtr sync` to rebuild"
                     ),
@@ -449,6 +450,19 @@ fn migrate_v13_to_v14(conn: &Connection) -> Result<()> {
         [],
     )
     .context("Failed to stamp the v14 schema version")?;
+    Ok(())
+}
+
+/// v14 kept per-record kind counters only to roll them up per session. The
+/// session rollup now updates by delta, so the per-record table is dead.
+fn migrate_v14_to_v15(conn: &Connection) -> Result<()> {
+    conn.execute_batch("DROP TABLE IF EXISTS record_kind_stats;")
+        .context("Failed to drop the per-record kind stats")?;
+    conn.execute(
+        "UPDATE archive_meta SET value = '15' WHERE key = 'schema_version'",
+        [],
+    )
+    .context("Failed to stamp the v15 schema version")?;
     Ok(())
 }
 
@@ -907,15 +921,8 @@ CREATE TABLE IF NOT EXISTS postings (
     PRIMARY KEY(term, record_id, passage_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_postings_record ON postings(record_id);
-CREATE TABLE IF NOT EXISTS record_kind_stats (
-    record_id INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
-    kind      INTEGER NOT NULL,
-    passages  INTEGER NOT NULL,
-    tokens    INTEGER NOT NULL,
-    PRIMARY KEY(record_id, kind)
-) WITHOUT ROWID;
--- Per-session rollup of record_kind_stats: ranked queries read corpus length
--- statistics in O(sessions) instead of scanning every record.
+-- Per-session rollup of passage counts and token totals: ranked queries read
+-- corpus length statistics in O(sessions) instead of scanning every record.
 CREATE TABLE IF NOT EXISTS session_kind_stats (
     session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     kind        INTEGER NOT NULL,
@@ -1056,6 +1063,13 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE term_df (term TEXT PRIMARY KEY, df INTEGER NOT NULL) WITHOUT ROWID;
              INSERT INTO term_df VALUES ('error', 1);
+             CREATE TABLE record_kind_stats (
+                 record_id INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+                 kind      INTEGER NOT NULL,
+                 passages  INTEGER NOT NULL,
+                 tokens    INTEGER NOT NULL,
+                 PRIMARY KEY(record_id, kind)
+             ) WITHOUT ROWID;
              CREATE INDEX idx_records_session ON records(session_row);
              INSERT INTO sessions (provider, session_id, source_path)
                  VALUES ('claude', 's', 'p');
