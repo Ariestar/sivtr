@@ -386,10 +386,11 @@ fn capture_stamp(size: usize) -> Result<Stamp> {
     ))
 }
 
-/// Rebuild one record's postings and per-kind stats.
+/// Rebuild one record's postings and per-kind stats. A new row has none; an
+/// updated row replaces its old postings.
 fn index_record_postings(tx: &Transaction<'_>, record_id: i64, record: &WorkRecord) -> Result<()> {
-    // The record row is new (replace_records deleted the old rows, cascade
-    // removed their postings; rebuild clears the table first).
+    tx.execute("DELETE FROM postings WHERE record_id = ?1", [record_id])
+        .context("Failed to clear record postings")?;
     tx.execute(
         "DELETE FROM record_kind_stats WHERE record_id = ?1",
         [record_id],
@@ -509,46 +510,124 @@ fn ensure_display_id(
     Ok(())
 }
 
+/// Index columns derived from a record, shared by insert and update paths.
+fn record_columns(record: &WorkRecord) -> (Option<&'static str>, Option<i32>, i64) {
+    let (outcome, exit_code) = record
+        .status
+        .as_ref()
+        .map(|status| (Some(status.outcome), status.exit_code))
+        .unwrap_or((None, None));
+    let duration = record
+        .time
+        .duration_ms
+        .map(|value| i64::try_from(value).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    (outcome.map(outcome_label), exit_code, duration)
+}
+
+/// Upsert one session's record rows: unchanged records keep their row id and
+/// postings; only appended or edited records are re-encoded and re-indexed.
+/// Rows whose index disappeared from the session are deleted.
 fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord]) -> Result<()> {
-    tx.execute("DELETE FROM records WHERE session_row = ?1", [session_row])
-        .context("Failed to clear archived records")?;
+    let existing: HashMap<i64, (i64, Vec<u8>)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT r.idx, r.id, p.full FROM records r
+                 JOIN record_payloads p ON p.record_id = r.id
+                 WHERE r.session_row = ?1",
+            )
+            .context("Failed to prepare archived record lookup")?;
+        let rows = stmt
+            .query_map([session_row], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .context("Failed to read archived records")?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to read archived records")?
+            .into_iter()
+            .map(|(idx, id, full)| (idx, (id, full)))
+            .collect()
+    };
+    let mut kept = HashSet::new();
     for record in records {
-        let (outcome, exit_code) = record
-            .status
-            .as_ref()
-            .map(|status| (Some(status.outcome), status.exit_code))
-            .unwrap_or((None, None));
-        tx.execute(
-            "INSERT INTO records (session_row, idx, title, started_at, ended_at,
-             outcome, exit_code, duration_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                session_row,
-                record.work_ref.index() as i64,
-                record.title,
-                record.time.started_at,
-                record.time.ended_at,
-                outcome.map(outcome_label),
-                exit_code,
-                record
-                    .time
-                    .duration_ms
-                    .map(|value| i64::try_from(value).unwrap_or(i64::MAX))
-                    .unwrap_or(0),
-            ],
-        )
-        .context("Failed to insert archived record")?;
-        tx.execute(
-            "INSERT INTO record_payloads (record_id, codec, full, light)
-             VALUES (?1, 'msgpack', ?2, ?3)",
-            params![
-                tx.last_insert_rowid(),
-                encode_record(record, false)?,
-                encode_record(record, true)?,
-            ],
-        )
-        .context("Failed to insert archived record payload")?;
-        index_record_postings(tx, tx.last_insert_rowid(), record)?;
+        let idx = record.work_ref.index() as i64;
+        kept.insert(idx);
+        let (outcome, exit_code, duration) = record_columns(record);
+        match existing.get(&idx) {
+            Some((id, blob))
+                if rmp_serde::from_slice::<WorkRecord>(blob).is_ok_and(|old| old == *record) =>
+            {
+                continue;
+            }
+            Some((id, _)) => {
+                tx.execute(
+                    "UPDATE records SET title = ?2, started_at = ?3, ended_at = ?4,
+                     outcome = ?5, exit_code = ?6, duration_ms = ?7
+                     WHERE id = ?1",
+                    params![
+                        id,
+                        record.title,
+                        record.time.started_at,
+                        record.time.ended_at,
+                        outcome,
+                        exit_code,
+                        duration,
+                    ],
+                )
+                .context("Failed to update archived record")?;
+                tx.execute(
+                    "UPDATE record_payloads SET codec = 'msgpack', full = ?2, light = ?3
+                     WHERE record_id = ?1",
+                    params![
+                        id,
+                        encode_record(record, false)?,
+                        encode_record(record, true)?,
+                    ],
+                )
+                .context("Failed to update archived record payload")?;
+                index_record_postings(tx, *id, record)?;
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO records (session_row, idx, title, started_at, ended_at,
+                     outcome, exit_code, duration_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        session_row,
+                        idx,
+                        record.title,
+                        record.time.started_at,
+                        record.time.ended_at,
+                        outcome,
+                        exit_code,
+                        duration,
+                    ],
+                )
+                .context("Failed to insert archived record")?;
+                let id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO record_payloads (record_id, codec, full, light)
+                     VALUES (?1, 'msgpack', ?2, ?3)",
+                    params![
+                        id,
+                        encode_record(record, false)?,
+                        encode_record(record, true)?,
+                    ],
+                )
+                .context("Failed to insert archived record payload")?;
+                index_record_postings(tx, id, record)?;
+            }
+        }
+    }
+    for (idx, (id, _)) in existing {
+        if !kept.contains(&idx) {
+            tx.execute("DELETE FROM records WHERE id = ?1", [id])
+                .context("Failed to delete archived record")?;
+        }
     }
     bump_search_revision(tx)?;
     Ok(())
@@ -2911,6 +2990,67 @@ mod tests {
         .row_id;
         let light = load_records_by_row(&conn, session_row, BlobMode::Light).unwrap();
         assert!(light[0].parts.is_empty());
+        std::env::remove_var("SIVTR_HOME");
+    }
+
+    #[test]
+    fn reupsert_keeps_unchanged_record_ids_and_reindexes_edits() {
+        let _guard = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("SIVTR_HOME", dir.path());
+        let conn = crate::archive::open().unwrap();
+        let first = vec![
+            terminal_record("session_1", 1, "alpha marker"),
+            terminal_record("session_1", 2, "obsolete token"),
+        ];
+        assert!(upsert_session(&conn, &sample_upsert(&first)).unwrap());
+
+        let stored = |conn: &Connection| -> Vec<(i64, i64)> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT r.idx, r.id FROM records r
+                     JOIN sessions s ON s.id = r.session_row
+                     WHERE s.provider = 'terminal' AND s.session_id = 'session_1'
+                     ORDER BY r.idx",
+                )
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap()
+        };
+        let before = stored(&conn);
+
+        let mut edited = first.clone();
+        edited[1] = terminal_record("session_1", 2, "beta changed");
+        edited.push(terminal_record("session_1", 3, "gamma marker"));
+        assert!(!upsert_session(&conn, &sample_upsert(&edited)).unwrap());
+        let after = stored(&conn);
+        assert_eq!(after[0], before[0], "unchanged record keeps its row id");
+        assert_eq!(after[1].0, 2);
+        assert_eq!(after[1].1, before[1].1, "edited record keeps its row id");
+        assert_eq!(after[2].0, 3);
+        let changed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM postings WHERE record_id = ?1 AND term = 'changed'",
+                [after[1].1],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(changed, 1, "edited record is re-indexed");
+        let stale: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM postings WHERE record_id = ?1 AND term = 'obsolete'",
+                [after[1].1],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale, 0, "old postings for the edited record are gone");
+
+        let mut truncated = edited.clone();
+        truncated.pop();
+        upsert_session(&conn, &sample_upsert(&truncated)).unwrap();
+        assert_eq!(stored(&conn).len(), 2, "removed tail record is deleted");
         std::env::remove_var("SIVTR_HOME");
     }
 
