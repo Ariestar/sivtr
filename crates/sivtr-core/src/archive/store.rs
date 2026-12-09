@@ -15,7 +15,7 @@ use chrono::{SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::Serialize;
 
-use crate::record::{MessageRole, WorkOutcome, WorkPartBody, WorkRecord, WorkTarget};
+use crate::record::{record_identity, WorkOutcome, WorkRecord};
 
 /// Virtual source-path prefix for one-shot terminal captures. These rows live
 /// in the terminal namespace but are not owned by the terminal log sync.
@@ -484,22 +484,17 @@ fn ensure_display_id(
     let display = match shared {
         Some(display) => display,
         None => {
-            let used: Vec<String> = {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT display_id FROM sessions
-                         WHERE provider = ?1 AND id != ?2
-                           AND display_id != ''
-                           AND (canonical_id != ?3 OR canonical_id = '')",
-                    )
-                    .context("Failed to prepare the display id lookup")?;
-                let rows = stmt
-                    .query_map(params![provider, row, canonical_id], |row| row.get(0))
-                    .context("Failed to read used display ids")?;
-                rows.collect::<std::result::Result<_, _>>()
-                    .context("Failed to read used display ids")?
-            };
-            crate::archive::schema::assign_display_id(&used, canonical_id, session_key)
+            let base = crate::workspace::display_id_base(canonical_id, session_key);
+            crate::workspace::unique_session_prefix(base, |candidate| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions
+                     WHERE provider = ?1 AND display_id = ?2 AND id != ?3
+                       AND (canonical_id != ?4 OR canonical_id = ''))",
+                    params![provider, candidate, row, canonical_id],
+                    |row| row.get(0),
+                )
+                .context("Failed to check the display id")
+            })?
         }
     };
     conn.execute(
@@ -515,37 +510,25 @@ fn ensure_display_id(
 pub(crate) fn index_part_text(
     conn: &Connection,
     record_id: i64,
+    session_row: i64,
     record: &WorkRecord,
 ) -> Result<()> {
     conn.execute("DELETE FROM part_text WHERE record_id = ?1", [record_id])
         .context("Failed to clear record part text")?;
     let mut insert = conn
         .prepare_cached(
-            "INSERT INTO part_text (record_id, part_seq, role, target, text)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO part_text (record_id, part_seq, session_row, role, target, text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )
         .context("Failed to prepare record part text")?;
     for part in &record.parts {
-        let role = match part.message_role() {
-            Some(MessageRole::User) => "user",
-            Some(MessageRole::Assistant) => "assistant",
-            Some(MessageRole::Reasoning) => "reasoning",
-            Some(MessageRole::System) => "system",
-            None => "",
-        };
-        let target = match &part.body {
-            WorkPartBody::Action { target, .. } => match target {
-                WorkTarget::Shell => "shell",
-                WorkTarget::Tool { .. } => "tool",
-                WorkTarget::Mcp { .. } => "mcp",
-                WorkTarget::Agent { .. } => "agent",
-            },
-            WorkPartBody::Message { .. } => "",
-        };
+        let role = crate::search::role_label(part);
+        let target = crate::search::target_label(part);
         insert
             .execute(params![
                 record_id,
                 part.seq as i64,
+                session_row,
                 role,
                 target,
                 part.text().as_ref()
@@ -574,10 +557,10 @@ fn record_columns(record: &WorkRecord) -> (Option<&'static str>, Option<i32>, i6
 /// postings; only appended or edited records are re-encoded and re-indexed.
 /// Rows whose index disappeared from the session are deleted.
 fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord]) -> Result<()> {
-    let existing: HashMap<i64, (i64, Vec<u8>)> = {
+    let existing: HashMap<i64, (i64, String)> = {
         let mut stmt = tx
             .prepare(
-                "SELECT r.idx, r.id, p.full FROM records r
+                "SELECT r.idx, r.id, p.content_hash FROM records r
                  JOIN record_payloads p ON p.record_id = r.id
                  WHERE r.session_row = ?1",
             )
@@ -587,14 +570,14 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, i64>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, String>(2)?,
                 ))
             })
             .context("Failed to read archived records")?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .context("Failed to read archived records")?
             .into_iter()
-            .map(|(idx, id, full)| (idx, (id, full)))
+            .map(|(idx, id, hash)| (idx, (id, hash)))
             .collect()
     };
     let mut kept = HashSet::new();
@@ -602,13 +585,31 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
         let idx = record.work_ref.index() as i64;
         kept.insert(idx);
         let (outcome, exit_code, duration) = record_columns(record);
+        let full = encode_record(record, false)?;
+        let hash = payload_hash(&full);
         match existing.get(&idx) {
-            Some((id, blob))
-                if rmp_serde::from_slice::<WorkRecord>(blob).is_ok_and(|old| old == *record) =>
-            {
-                continue;
-            }
-            Some((id, _)) => {
+            Some((id, stored_hash)) if stored_hash == &hash => continue,
+            Some((id, stored_hash)) => {
+                // Legacy rows carry no hash; decode once to decide, then stamp.
+                let unchanged = stored_hash.is_empty()
+                    && tx
+                        .query_row(
+                            "SELECT full FROM record_payloads WHERE record_id = ?1",
+                            [id],
+                            |row| row.get::<_, Vec<u8>>(0),
+                        )
+                        .ok()
+                        .and_then(|old| rmp_serde::from_slice::<WorkRecord>(&old).ok())
+                        .is_some_and(|old| old == *record);
+                if unchanged {
+                    tx.execute(
+                        "UPDATE record_payloads SET content_hash = ?2 WHERE record_id = ?1",
+                        params![id, hash],
+                    )
+                    .context("Failed to stamp the record content hash")?;
+                    continue;
+                }
+                let light = encode_record(record, true)?;
                 tx.execute(
                     "UPDATE records SET title = ?2, started_at = ?3, ended_at = ?4,
                      outcome = ?5, exit_code = ?6, duration_ms = ?7
@@ -625,17 +626,14 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
                 )
                 .context("Failed to update archived record")?;
                 tx.execute(
-                    "UPDATE record_payloads SET codec = 'msgpack', full = ?2, light = ?3
+                    "UPDATE record_payloads
+                     SET codec = 'msgpack', full = ?2, light = ?3, content_hash = ?4
                      WHERE record_id = ?1",
-                    params![
-                        id,
-                        encode_record(record, false)?,
-                        encode_record(record, true)?,
-                    ],
+                    params![id, full, light, hash],
                 )
                 .context("Failed to update archived record payload")?;
                 index_record_postings(tx, *id, record)?;
-                index_part_text(tx, *id, record)?;
+                index_part_text(tx, *id, session_row, record)?;
             }
             None => {
                 tx.execute(
@@ -655,18 +653,15 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
                 )
                 .context("Failed to insert archived record")?;
                 let id = tx.last_insert_rowid();
+                let light = encode_record(record, true)?;
                 tx.execute(
-                    "INSERT INTO record_payloads (record_id, codec, full, light)
-                     VALUES (?1, 'msgpack', ?2, ?3)",
-                    params![
-                        id,
-                        encode_record(record, false)?,
-                        encode_record(record, true)?,
-                    ],
+                    "INSERT INTO record_payloads (record_id, codec, full, light, content_hash)
+                     VALUES (?1, 'msgpack', ?2, ?3, ?4)",
+                    params![id, full, light, hash],
                 )
                 .context("Failed to insert archived record payload")?;
                 index_record_postings(tx, id, record)?;
-                index_part_text(tx, id, record)?;
+                index_part_text(tx, id, session_row, record)?;
             }
         }
     }
@@ -716,6 +711,21 @@ fn bump_revision_key(conn: &Connection, key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Drop ranked-cache rows whose revision no longer exists (removed workspace,
+/// format change). Keeps the cache bounded across renamed/deleted scopes.
+pub fn prune_search_cache(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM search_cache
+         WHERE revision NOT IN (
+             SELECT value FROM archive_meta
+             WHERE key = 'search_revision' OR key LIKE 'search_revision:%'
+         )",
+        [],
+    )
+    .context("Failed to prune the ranked query cache")?;
+    Ok(())
+}
+
 /// Bump the global revision and the workspace-scoped one that cached queries
 /// key on, so an ingest in one workspace does not invalidate every other.
 fn bump_search_revision(conn: &Connection, session_row: i64) -> Result<()> {
@@ -741,6 +751,19 @@ fn outcome_label(outcome: WorkOutcome) -> &'static str {
         WorkOutcome::Failure => "failure",
         WorkOutcome::Unknown => "unknown",
     }
+}
+
+/// Content hash of an encoded payload, used to detect unchanged records
+/// without decoding them.
+pub(crate) fn payload_hash(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn encode_record(record: &WorkRecord, light: bool) -> Result<Vec<u8>> {
@@ -1268,20 +1291,6 @@ fn record_is_richer(candidate: &WorkRecord, existing: &WorkRecord) -> bool {
         .is_gt()
 }
 
-/// Logical identity for window deduplication: namespace, canonical id and
-/// index. Agent work refs only carry an eight-character session prefix, so
-/// two sessions can print the same ref; the canonical id keeps them distinct.
-fn record_identity(record: &WorkRecord) -> String {
-    match record.session.canonical_id.as_deref() {
-        Some(canonical_id) => format!(
-            "{}:{canonical_id}:{}",
-            record.work_ref.path.namespace(),
-            record.work_ref.path.index()
-        ),
-        None => record.work_ref.whole().to_string(),
-    }
-}
-
 /// Session ids that match an exact id or canonical id, then a unique-prefix
 /// lookup. Unlike [`resolve_session_id`] this never treats a prefix collision
 /// as fatal: callers can fall back to the full selector path.
@@ -1456,6 +1465,69 @@ pub fn display_ids_for_workspace(
         .context("Failed to read the display id lookup")?
         .collect::<std::result::Result<_, _>>()
         .context("Failed to read the display id lookup")?;
+    Ok(rows)
+}
+
+/// Frozen display ids for the given canonical ids only: a query that touches a
+/// few records must not load every session in the workspace.
+pub fn display_ids_for_canonical_ids(
+    conn: &Connection,
+    namespaces: &[&str],
+    cwd: Option<&Path>,
+    canonical_ids: &[String],
+) -> Result<Vec<(String, String, String)>> {
+    if namespaces.is_empty() || canonical_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let namespace_placeholders = (0..namespaces.len())
+        .map(|offset| format!("?{}", offset + 4))
+        .collect::<Vec<_>>()
+        .join(",");
+    let browsing_key = cwd
+        .and_then(crate::workspace::repo_identity)
+        .unwrap_or_default();
+    let cwd_norm = cwd
+        .map(crate::agents::normalize_path_for_match)
+        .unwrap_or_default();
+    let mut rows = Vec::new();
+    for chunk in canonical_ids.chunks(500) {
+        let id_placeholders = (0..chunk.len())
+            .map(|offset| format!("?{}", offset + namespaces.len() + 4))
+            .collect::<Vec<_>>()
+            .join(",");
+        let statement = format!(
+            "SELECT provider, canonical_id, display_id FROM sessions
+             WHERE provider IN ({namespace_placeholders}) AND canonical_id != '' AND display_id != ''
+               AND (?1 = 1 OR cwd_norm = ?2 OR (?3 != '' AND workspace_key = ?3))
+               AND canonical_id IN ({id_placeholders})"
+        );
+        let mut stmt = conn
+            .prepare(&statement)
+            .context("Failed to prepare the display id lookup")?;
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Integer(cwd.is_none() as i64),
+            rusqlite::types::Value::Text(cwd_norm.clone()),
+            rusqlite::types::Value::Text(browsing_key.clone()),
+        ];
+        values.extend(
+            namespaces
+                .iter()
+                .map(|namespace| rusqlite::types::Value::Text((*namespace).to_string())),
+        );
+        values.extend(
+            chunk
+                .iter()
+                .map(|canonical_id| rusqlite::types::Value::Text(canonical_id.clone())),
+        );
+        rows.extend(
+            stmt.query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .context("Failed to read the display id lookup")?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to read the display id lookup")?,
+        );
+    }
     Ok(rows)
 }
 
@@ -2546,20 +2618,20 @@ pub(crate) fn rebuild_postings(conn: &Connection) -> Result<()> {
         .context("Failed to clear kind stats for rebuild")?;
     tx.execute("DELETE FROM part_text", [])
         .context("Failed to clear part text for rebuild")?;
-    let rows: Vec<(i64, Vec<u8>)> = {
+    let rows: Vec<(i64, i64, Vec<u8>)> = {
         let mut stmt = tx
             .prepare(
-                "SELECT r.id, p.full FROM records r
+                "SELECT r.id, r.session_row, p.full FROM records r
                  JOIN record_payloads p ON p.record_id = r.id",
             )
             .context("Failed to prepare the postings rebuild")?;
         let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .context("Failed to read records for the postings rebuild")?;
         rows.collect::<std::result::Result<_, _>>()
             .context("Failed to read records for the postings rebuild")?
     };
-    for (id, blob) in rows {
+    for (id, session_row, blob) in rows {
         let record: WorkRecord = match rmp_serde::from_slice(&blob) {
             Ok(record) => record,
             Err(error) => {
@@ -2570,7 +2642,7 @@ pub(crate) fn rebuild_postings(conn: &Connection) -> Result<()> {
             }
         };
         index_record_postings(&tx, id, &record)?;
-        index_part_text(&tx, id, &record)?;
+        index_part_text(&tx, id, session_row, &record)?;
     }
     tx.execute("DELETE FROM session_kind_stats", [])
         .context("Failed to clear session kind stats for rebuild")?;

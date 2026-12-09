@@ -7,6 +7,40 @@ use std::path::{Path, PathBuf};
 
 const WORKSPACES_DIR: &str = "workspaces";
 
+/// Base a display id is derived from: the canonical id, else the archive key.
+pub(crate) fn display_id_base<'a>(canonical_id: &'a str, session_key: &'a str) -> &'a str {
+    if canonical_id.trim().is_empty() {
+        session_key
+    } else {
+        canonical_id
+    }
+}
+
+/// Shortest prefix (at least 8 chars) that `is_taken` accepts, with a suffixed
+/// fallback. One implementation for ingest, backfill and query paths.
+pub(crate) fn unique_session_prefix(
+    base: &str,
+    mut is_taken: impl FnMut(&str) -> Result<bool>,
+) -> Result<String> {
+    let chars: Vec<char> = base.chars().collect();
+    let mut length = chars.len().min(8);
+    while length <= chars.len() {
+        let candidate: String = chars.iter().take(length).collect();
+        if !is_taken(&candidate)? {
+            return Ok(candidate);
+        }
+        length += 1;
+    }
+    let mut suffix = 0usize;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !is_taken(&candidate)? {
+            return Ok(candidate);
+        }
+        suffix += 1;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceMetadata {
     pub key: String,
@@ -693,8 +727,8 @@ mod tests {
     use super::{
         git_root, home_dir, inspect_workspace_keys, legacy_home_paths, migrate_workspace_keys,
         move_path, paths_for_root, real_path, rename_workspace, repo_identity,
-        terminal_session_id_from_path, workspace_alias, workspace_identity, workspace_key,
-        WorkspaceMetadata,
+        terminal_session_id_from_path, unique_session_prefix, workspace_alias, workspace_identity,
+        workspace_key, WorkspaceMetadata,
     };
     use crate::test_fixtures::{make_repo, make_worktree};
     use std::path::{Path, PathBuf};
@@ -713,6 +747,21 @@ mod tests {
     #[test]
     fn workspace_key_normalizes_case_and_separators() {
         assert_eq!(workspace_key("D:\\sivtr"), workspace_key("d:/sivtr"));
+    }
+
+    #[test]
+    fn unique_session_prefix_skips_taken_names() {
+        let taken = ["abcdef12", "abcdef123"];
+        let display = unique_session_prefix("abcdef1234567890", |candidate| {
+            Ok(taken.contains(&candidate))
+        })
+        .unwrap();
+        assert_eq!(display, "abcdef1234");
+        let suffixed = unique_session_prefix("ab", |candidate| {
+            Ok(candidate == "ab" || candidate == "ab-0")
+        })
+        .unwrap();
+        assert_eq!(suffixed, "ab-1");
     }
 
     #[test]

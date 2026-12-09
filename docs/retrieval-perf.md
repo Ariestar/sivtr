@@ -71,10 +71,8 @@ remaining linear costs (corpus decode, SQLite postings, sync).
 | `Bm25Index::build` | 410.6 ms |
 
 The CLI full-corpus path now spends its time in corpus loading and filtering,
-not in anchor bookkeeping. Remaining planned work is the SQL-side text
-projection (the corpus decode is still O(records) for pattern queries) and the
-ranked top-k layout; both are tracked as follow-ups, not regressions.
-
-
-The full CLI query path now spends its time in corpus loading and filtering,
-not in anchor bookkeeping.
+not in anchor bookkeeping. Pattern/exclude queries with `in_field=content` are
+answered from the persisted `part_text` projection (no payload decode), and
+ranked queries select a dedup-safe top-k instead of sorting the whole tail.
+Costs accepted for those wins: the projection stores a second copy of part
+text on disk, and semantic search requires one `sivtr embed` pass first.

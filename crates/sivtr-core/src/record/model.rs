@@ -1405,6 +1405,20 @@ pub fn format_shell_action(part: &WorkPart, slice: ProjectionSlice) -> String {
     rendered
 }
 
+/// Logical identity used to deduplicate copies of one record across sources:
+/// namespace, canonical session id, record index. Falls back to the whole ref
+/// when a record carries no canonical id.
+pub fn record_identity(record: &WorkRecord) -> String {
+    match record.session.canonical_id.as_deref() {
+        Some(canonical_id) => format!(
+            "{}:{canonical_id}:{}",
+            record.work_ref.path.namespace(),
+            record.work_ref.path.index()
+        ),
+        None => record.work_ref.whole().to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

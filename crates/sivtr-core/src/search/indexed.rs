@@ -351,10 +351,13 @@ fn cached_hits(
     }
     let mut records = Vec::new();
     for line in hits.lines() {
-        let Some((id, reference)) = line.split_once('\t') else {
+        let mut fields = line.splitn(3, '\t');
+        let (Some(id), Some(score), Some(reference)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
             continue;
         };
-        let Ok(record_id) = id.parse::<i64>() else {
+        let (Ok(record_id), Ok(score)) = (id.parse::<i64>(), score.parse::<f64>()) else {
             continue;
         };
         let Ok(reference) = reference.parse() else {
@@ -363,7 +366,7 @@ fn cached_hits(
         records.push(RankedRecord {
             record_id,
             reference,
-            score: 0.0,
+            score,
             time: String::new(),
         });
     }
@@ -387,7 +390,7 @@ fn store_hits(
     .context("Failed to prune the ranked query cache")?;
     let payload = hits
         .iter()
-        .map(|hit| format!("{}\t{}", hit.record_id, hit.reference))
+        .map(|hit| format!("{}\t{}\t{}", hit.record_id, hit.score, hit.reference))
         .collect::<Vec<_>>()
         .join("\n");
     conn.execute(
@@ -529,6 +532,16 @@ mod tests {
         for (got, want) in top.iter().zip(actual.iter()) {
             assert_eq!(got.reference.to_string(), want.reference.to_string());
             assert!((got.score - want.score).abs() < 1e-9);
+        }
+        // A cache hit must keep the real scores, not zero them.
+        let cached = rank(&conn, &["terminal"], Some(Path::new("/repo")), query, 10).unwrap();
+        assert_eq!(cached.len(), actual.len());
+        for (got, want) in cached.iter().zip(actual.iter()) {
+            assert_eq!(got.reference.to_string(), want.reference.to_string());
+            assert!(
+                (got.score - want.score).abs() < 1e-9,
+                "cache lost the score"
+            );
         }
     }
 }

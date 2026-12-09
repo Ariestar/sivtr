@@ -56,7 +56,13 @@ pub fn run(args: &SearchArgs) -> Result<WorkSet> {
         .pop()
         .context("embedding service returned no query vector")?;
     let conn = sivtr_core::archive::open()?;
-    embedding_store::ensure_index(&conn, &client.model, query_vector.len())?;
+    match embedding_store::index_state(&conn)? {
+        Some((model, dimensions)) if model == client.model && dimensions == query_vector.len() => {}
+        Some(_) => {
+            bail!("embedding index uses a different model or dimensions; run `sivtr embed` first")
+        }
+        None => bail!("embedding index is not built; run `sivtr embed` first"),
+    }
     let embeddings = embedding_store::load_embeddings(&conn)?;
 
     let missing = records
