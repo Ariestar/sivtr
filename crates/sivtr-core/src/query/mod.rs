@@ -413,13 +413,15 @@ pub fn load_workspace_source_projected(
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
+                    row.get::<_, Vec<u8>>(3)?,
                 ))
             })
             .context("Failed to read the part text scan")?;
         for row in rows {
-            let (record_id, role, target, text) =
+            let (record_id, role, target, blob) =
                 row.context("Failed to read the part text scan")?;
+            let text = crate::archive::store::decompress_text(&blob)
+                .context("Failed to decompress part text")?;
             if let Some(exclude) = &exclude {
                 if line_matches(&text, exclude) {
                     excluded.insert(record_id);

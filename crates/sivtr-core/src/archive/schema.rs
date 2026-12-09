@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 18;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -203,6 +203,8 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
                     13 => migrate_v13_to_v14(conn)?,
                     14 => migrate_v14_to_v15(conn)?,
                     15 => migrate_v15_to_v16(conn)?,
+                    16 => migrate_v16_to_v17(conn)?,
+                    17 => migrate_v17_to_v18(conn)?,
                     other => anyhow::bail!(
                         "no migration path from archive schema v{other}; run `sivtr sync` to rebuild"
                     ),
@@ -231,6 +233,26 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     )
     .context("Failed to stamp the part text projection")?;
     crate::archive::store::rebuild_postings(conn)?;
+    ensure_part_text_session_index(conn)?;
+    Ok(())
+}
+
+/// v12/v13 archives lack the scope column until their migration runs, so the
+/// index is created after migrations rather than in `SCHEMA_SQL`.
+fn ensure_part_text_session_index(conn: &Connection) -> Result<()> {
+    let has_session_row: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('part_text') WHERE name = 'session_row')",
+            [],
+            |row| row.get(0),
+        )
+        .context("Failed to inspect the part text projection")?;
+    if has_session_row {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_part_text_session ON part_text(session_row);",
+        )
+        .context("Failed to index part text by session")?;
+    }
     Ok(())
 }
 
@@ -339,17 +361,17 @@ fn migrate_v11_to_v12(conn: &Connection) -> Result<()> {
 /// text once so those queries scan text without touching the blobs.
 fn migrate_v12_to_v13(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS part_text (
+        "DROP TABLE IF EXISTS part_text;
+         CREATE TABLE part_text (
              record_id   INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
              part_seq    INTEGER NOT NULL,
              session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
              role        TEXT NOT NULL DEFAULT '',
              target      TEXT NOT NULL DEFAULT '',
-             text        TEXT NOT NULL,
+             text        BLOB NOT NULL,
              PRIMARY KEY(record_id, part_seq)
          ) WITHOUT ROWID;
-         CREATE INDEX IF NOT EXISTS idx_part_text_session ON part_text(session_row);
-         DELETE FROM part_text;",
+         CREATE INDEX IF NOT EXISTS idx_part_text_session ON part_text(session_row);",
     )
     .context("Failed to create the part text projection")?;
     backfill_part_text(conn)?;
@@ -486,6 +508,197 @@ fn migrate_v15_to_v16(conn: &Connection) -> Result<()> {
         [],
     )
     .context("Failed to stamp the v16 schema version")?;
+    Ok(())
+}
+
+/// v16 stored part text as plain TEXT. Compress it per row; rows already
+/// written by the current writer are BLOB and must not be compressed twice.
+fn migrate_v16_to_v17(conn: &Connection) -> Result<()> {
+    let tx = conn
+        .unchecked_transaction()
+        .context("Failed to start the part text compression")?;
+    tx.execute_batch(
+        "CREATE TABLE part_text_v17 (
+             record_id   INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+             part_seq    INTEGER NOT NULL,
+             session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+             role        TEXT NOT NULL DEFAULT '',
+             target      TEXT NOT NULL DEFAULT '',
+             text        BLOB NOT NULL,
+             PRIMARY KEY(record_id, part_seq)
+         ) WITHOUT ROWID;",
+    )
+    .context("Failed to create the compressed part text table")?;
+    let rows: Vec<(i64, i64, i64, String, String, rusqlite::types::Value)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT record_id, part_seq, session_row, role, target, text
+                 FROM part_text",
+            )
+            .context("Failed to prepare the part text compression")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .context("Failed to read part text for compression")?;
+        rows.collect::<std::result::Result<_, _>>()
+            .context("Failed to read part text for compression")?
+    };
+    let mut insert = tx
+        .prepare(
+            "INSERT INTO part_text_v17
+             (record_id, part_seq, session_row, role, target, text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .context("Failed to prepare compressed part text")?;
+    for (record_id, part_seq, session_row, role, target, text) in rows {
+        let blob = match text {
+            rusqlite::types::Value::Text(text) => crate::archive::store::compress_text(&text)?,
+            rusqlite::types::Value::Blob(blob) => blob,
+            _ => anyhow::bail!("part text has an unsupported storage class"),
+        };
+        insert
+            .execute(params![
+                record_id,
+                part_seq,
+                session_row,
+                role,
+                target,
+                blob
+            ])
+            .context("Failed to write compressed part text")?;
+    }
+    drop(insert);
+    tx.execute_batch(
+        "DROP TABLE part_text;
+         ALTER TABLE part_text_v17 RENAME TO part_text;
+         CREATE INDEX IF NOT EXISTS idx_part_text_session ON part_text(session_row);",
+    )
+    .context("Failed to replace the part text projection")?;
+    tx.execute(
+        "UPDATE archive_meta SET value = '17' WHERE key = 'schema_version'",
+        [],
+    )
+    .context("Failed to stamp the v17 schema version")?;
+    tx.commit()
+        .context("Failed to commit the part text compression")?;
+    Ok(())
+}
+
+/// v17 keyed embeddings by display ref without a foreign key. Re-key them by
+/// record id (cascade on delete) while keeping the ref as a lookup key.
+fn migrate_v17_to_v18(conn: &Connection) -> Result<()> {
+    let tx = conn
+        .unchecked_transaction()
+        .context("Failed to start the embedding re-key")?;
+    let sessions: Vec<(i64, String, String, String, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT id, provider, session_id, canonical_id, display_id FROM sessions")
+            .context("Failed to read sessions for the embedding re-key")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .context("Failed to read sessions for the embedding re-key")?;
+        rows.collect::<std::result::Result<_, _>>()
+            .context("Failed to read sessions for the embedding re-key")?
+    };
+    let mut by_session = std::collections::HashMap::new();
+    let mut by_canonical = std::collections::HashMap::new();
+    let mut by_display = std::collections::HashMap::new();
+    for (row, provider, session_id, canonical_id, display_id) in sessions {
+        by_session.insert((provider.clone(), session_id), row);
+        if !canonical_id.is_empty() {
+            by_canonical.insert((provider.clone(), canonical_id), row);
+        }
+        if !display_id.is_empty() {
+            by_display.insert((provider, display_id), row);
+        }
+    }
+    let records: std::collections::HashMap<(i64, i64), i64> = {
+        let mut stmt = tx
+            .prepare("SELECT id, session_row, idx FROM records")
+            .context("Failed to read records for the embedding re-key")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .context("Failed to read records for the embedding re-key")?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to read records for the embedding re-key")?
+            .into_iter()
+            .map(|(id, session_row, idx)| ((session_row, idx), id))
+            .collect()
+    };
+    let embeddings: Vec<(String, String, Vec<u8>)> = {
+        let mut stmt = tx
+            .prepare("SELECT record_ref, content_hash, vector FROM record_embeddings")
+            .context("Failed to read embeddings for the re-key")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .context("Failed to read embeddings for the re-key")?;
+        rows.collect::<std::result::Result<_, _>>()
+            .context("Failed to read embeddings for the re-key")?
+    };
+    tx.execute_batch(
+        "ALTER TABLE record_embeddings RENAME TO record_embeddings_old;
+         CREATE TABLE record_embeddings (
+             record_id    INTEGER PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
+             record_ref   TEXT NOT NULL UNIQUE,
+             content_hash TEXT NOT NULL,
+             vector       BLOB NOT NULL
+         );",
+    )
+    .context("Failed to recreate the embedding table")?;
+    let mut insert = tx
+        .prepare(
+            "INSERT INTO record_embeddings (record_id, record_ref, content_hash, vector)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(record_ref) DO NOTHING",
+        )
+        .context("Failed to prepare the embedding re-key")?;
+    for (record_ref, hash, vector) in embeddings {
+        let Ok(reference) = record_ref.parse::<crate::record::WorkRef>() else {
+            continue;
+        };
+        let provider = reference.path.namespace().to_string();
+        let session = reference.path.session().to_string();
+        let idx = reference.path.index() as i64;
+        let session_row = by_display
+            .get(&(provider.clone(), session.clone()))
+            .or_else(|| by_canonical.get(&(provider.clone(), session.clone())))
+            .or_else(|| by_session.get(&(provider, session)));
+        let Some(session_row) = session_row else {
+            continue;
+        };
+        let Some(record_id) = records.get(&(*session_row, idx)) else {
+            continue;
+        };
+        insert
+            .execute(params![record_id, record_ref, hash, vector])
+            .context("Failed to re-key an embedding")?;
+    }
+    drop(insert);
+    tx.execute_batch("DROP TABLE record_embeddings_old;")
+        .context("Failed to drop the old embedding table")?;
+    tx.execute(
+        "UPDATE archive_meta SET value = '18' WHERE key = 'schema_version'",
+        [],
+    )
+    .context("Failed to stamp the v18 schema version")?;
+    tx.commit()
+        .context("Failed to commit the embedding re-key")?;
     Ok(())
 }
 
@@ -963,16 +1176,18 @@ CREATE TABLE IF NOT EXISTS record_payloads (
 
 -- Part text projection for regex filters: queries scan text without decoding
 -- every record payload. `role`/`target` carry the part kind discriminators.
+-- shortcut: text is zstd-compressed per row but still scanned linearly
+-- within the scope; upgrade to an FTS5 trigram table when archives pass
+-- ~100k records.
 CREATE TABLE IF NOT EXISTS part_text (
     record_id   INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
     part_seq    INTEGER NOT NULL,
     session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     role        TEXT NOT NULL DEFAULT '',
     target      TEXT NOT NULL DEFAULT '',
-    text        TEXT NOT NULL,
+    text        BLOB NOT NULL,
     PRIMARY KEY(record_id, part_seq)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_part_text_session ON part_text(session_row);
 
 CREATE TABLE IF NOT EXISTS secret_findings (
     session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -1010,11 +1225,13 @@ CREATE TABLE IF NOT EXISTS embedding_state (
     model      TEXT NOT NULL,
     dimensions INTEGER NOT NULL
 );
+-- Keyed by record id so record/session deletion cascades; the display ref is
+-- kept as a unique lookup key for semantic queries.
 CREATE TABLE IF NOT EXISTS record_embeddings (
-    record_ref    TEXT NOT NULL,
-    content_hash  TEXT NOT NULL,
-    vector        BLOB NOT NULL,
-    PRIMARY KEY (record_ref)
+    record_id    INTEGER PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
+    record_ref   TEXT NOT NULL UNIQUE,
+    content_hash TEXT NOT NULL,
+    vector       BLOB NOT NULL
 );
 
 -- Embedding refs carry the display session id (the short, unique prefix that
@@ -1171,6 +1388,126 @@ mod tests {
             )
             .unwrap();
         assert_eq!(index, 1);
+    }
+
+    #[test]
+    fn v12_to_v13_backfills_projected_part_text() {
+        use serde::Serialize;
+
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let record = crate::test_fixtures::terminal_record("s1", 1, "title", "body text");
+        let mut serializer = rmp_serde::encode::Serializer::new(Vec::new()).with_struct_map();
+        record.serialize(&mut serializer).unwrap();
+        let blob = serializer.into_inner();
+        conn.execute_batch(
+            "INSERT INTO sessions (provider, session_id, source_path)
+                 VALUES ('terminal', 's1', 'p');
+             INSERT INTO records (session_row, idx, title) VALUES (1, 1, 'title');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO record_payloads (record_id, codec, full, content_hash)
+             VALUES (1, 'msgpack', ?1, '')",
+            [&blob],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "DELETE FROM part_text;
+             UPDATE archive_meta SET value = '12' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+
+        let projected: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM part_text WHERE record_id = 1 AND session_row = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(projected > 0, "payloads are projected with their session");
+        let blobs: Vec<Vec<u8>> = {
+            let mut stmt = conn
+                .prepare("SELECT text FROM part_text WHERE record_id = 1")
+                .unwrap();
+            let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+            rows.collect::<std::result::Result<_, _>>().unwrap()
+        };
+        assert!(
+            blobs.iter().any(|blob| {
+                crate::archive::store::decompress_text(blob)
+                    .unwrap()
+                    .contains("body text")
+            }),
+            "projected text round-trips through compression"
+        );
+    }
+
+    #[test]
+    fn v12_with_old_part_text_shape_migrates() {
+        use serde::Serialize;
+
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let record = crate::test_fixtures::terminal_record("s1", 1, "title", "body text");
+        let mut serializer = rmp_serde::encode::Serializer::new(Vec::new()).with_struct_map();
+        record.serialize(&mut serializer).unwrap();
+        let blob = serializer.into_inner();
+        conn.execute_batch(
+            "INSERT INTO sessions (provider, session_id, source_path)
+                 VALUES ('terminal', 's1', 'p');
+             INSERT INTO records (session_row, idx, title) VALUES (1, 1, 'title');
+             DROP TABLE part_text;
+             CREATE TABLE part_text (
+                 record_id INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+                 part_seq  INTEGER NOT NULL,
+                 role      TEXT NOT NULL DEFAULT '',
+                 target    TEXT NOT NULL DEFAULT '',
+                 text      TEXT NOT NULL,
+                 PRIMARY KEY(record_id, part_seq)
+             ) WITHOUT ROWID;
+             INSERT INTO part_text VALUES (1, 1, '', '', 'stale projected row');
+             UPDATE archive_meta SET value = '12' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO record_payloads (record_id, codec, full, content_hash)
+             VALUES (1, 'msgpack', ?1, '')",
+            [&blob],
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+
+        let has_session_row: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('part_text')
+                 WHERE name = 'session_row')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            has_session_row,
+            "the projection is rebuilt in the new shape"
+        );
+        let blobs: Vec<Vec<u8>> = {
+            let mut stmt = conn
+                .prepare("SELECT text FROM part_text WHERE record_id = 1")
+                .unwrap();
+            let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+            rows.collect::<std::result::Result<_, _>>().unwrap()
+        };
+        assert!(
+            blobs.iter().any(|blob| {
+                crate::archive::store::decompress_text(blob)
+                    .unwrap()
+                    .contains("body text")
+            }),
+            "the derived table is re-projected from payloads"
+        );
     }
 
     #[test]

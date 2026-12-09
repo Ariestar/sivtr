@@ -75,48 +75,9 @@ pub struct SearchParams {
     /// Agent session id to exclude (the host session), when known.
     #[serde(default)]
     pub current_session: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-pub struct FilterParams {
-    /// Source; defaults to @last (MCP has no stdin pipe)
-    #[serde(default)]
-    pub source: Option<String>,
+    /// Filter mode for the filter tool: parts instead of whole records.
     #[serde(default)]
     pub parts: Option<bool>,
-    #[serde(default)]
-    pub match_regex: Option<String>,
-    #[serde(default)]
-    pub exclude: Option<String>,
-    #[serde(default)]
-    #[schemars(with = "Option<String>")]
-    pub in_field: Option<Field>,
-    #[serde(default)]
-    #[schemars(with = "Option<String>")]
-    pub kind: Option<PartKind>,
-    #[serde(default)]
-    #[schemars(with = "Option<String>")]
-    pub status: Option<WorkOutcome>,
-    #[serde(default)]
-    pub exit_code: Option<i32>,
-    #[serde(default)]
-    pub since: Option<String>,
-    #[serde(default)]
-    pub until: Option<String>,
-    #[serde(default)]
-    pub last: Option<String>,
-    #[serde(default)]
-    pub latest: Option<usize>,
-    #[serde(default)]
-    pub limit: Option<usize>,
-    #[serde(default)]
-    pub cwd: Option<String>,
-    #[serde(default)]
-    pub save: Option<String>,
-    #[serde(default)]
-    pub detail: Option<String>,
-    #[serde(default)]
-    pub exclude_current: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -305,30 +266,32 @@ pub fn to_search_args(params: &SearchParams) -> Result<SearchArgs, String> {
     })
 }
 
-pub fn to_filter_args(params: &FilterParams) -> Result<FilterArgs, String> {
+pub fn to_filter_args(params: &SearchParams) -> Result<FilterArgs, String> {
+    let search = to_search_args(params)?;
     Ok(FilterArgs {
         source: params.source.clone().unwrap_or_else(|| "@last".to_string()),
         parts: params.parts.unwrap_or(false),
-        match_: params.match_regex.clone(),
-        exclude: params.exclude.clone(),
-        in_field: params.in_field.unwrap_or_default(),
-        kind: params.kind,
-        status: params.status,
-        exit_code: params.exit_code,
-        min_duration: None,
-        max_duration: None,
-        sort: None,
-        cwd: params.cwd.as_deref().map(PathBuf::from),
-        since: params.since.clone(),
-        until: params.until.clone(),
-        last: params.last.clone(),
-        latest: params.latest,
-        limit: params.limit,
+        match_: search.match_,
+        exclude: search.exclude,
+        in_field: search.in_field,
+        kind: search.kind,
+        status: search.status,
+        exit_code: search.exit_code,
+        min_duration: search.min_duration,
+        max_duration: search.max_duration,
+        sort: search.sort,
+        cwd: search.cwd,
+        since: search.since,
+        until: search.until,
+        last: search.last,
+        latest: search.latest,
+        limit: search.limit,
+        // The filter tool defaults to including the current session.
         exclude_current: params.exclude_current.unwrap_or(false),
-        format: None,
-        json: false,
-        refs: false,
-        save: params.save.clone(),
+        format: search.format,
+        json: search.json,
+        refs: search.refs,
+        save: search.save,
     })
 }
 
@@ -411,17 +374,13 @@ pub fn memory_result(
                                 .and_then(|record| record.parts.iter().find(|part| part.seq == seq))
                         })
                         .map(|part| show::summary_text(&part.text()))
-                        .unwrap_or(item.snippet);
-                    MemoryHit {
-                        reference: item.reference,
+                        .unwrap_or_else(|| item.snippet.clone());
+                    memory_hit(
+                        item,
                         matched_part,
-                        score: meta.and_then(|meta| meta.score),
-                        title: item.title,
-                        time: item.time,
-                        source: item.source,
-                        status: item.status,
-                        snippet,
-                    }
+                        meta.and_then(|meta| meta.score),
+                        Some(snippet),
+                    )
                 })
                 .collect();
             (Some(items), None)
@@ -436,6 +395,34 @@ pub fn memory_result(
         workset,
         saved_as,
     })
+}
+
+/// One summary row with optional ranking evidence, so both result renderers
+/// shape hits the same way.
+fn memory_hit(
+    item: crate::app::memory::show::SummaryItem,
+    matched_part: Option<usize>,
+    score: Option<f32>,
+    snippet: Option<String>,
+) -> MemoryHit {
+    let crate::app::memory::show::SummaryItem {
+        reference,
+        title,
+        time,
+        source,
+        status,
+        snippet: default_snippet,
+    } = item;
+    MemoryHit {
+        reference,
+        matched_part,
+        score,
+        title,
+        time,
+        source,
+        status,
+        snippet: snippet.unwrap_or(default_snippet),
+    }
 }
 
 pub const DEFAULT_SHOW_MAX_CHARS: usize = 16_384;
@@ -464,16 +451,7 @@ pub fn show_result(
         "timeline" | "compact" | "md" => {
             let items = show::render_summary_items(set)?
                 .into_iter()
-                .map(|item| MemoryHit {
-                    reference: item.reference,
-                    matched_part: None,
-                    score: None,
-                    title: item.title,
-                    time: item.time,
-                    source: item.source,
-                    status: item.status,
-                    snippet: item.snippet,
-                })
+                .map(|item| memory_hit(item, None, None, None))
                 .collect();
             Ok(ShowResult {
                 count,
@@ -538,6 +516,7 @@ mod tests {
             detail: Some("timeline".into()),
             exclude_current: Some(true),
             current_session: Some("session-x".into()),
+            parts: None,
         })
         .expect("map");
         assert_eq!(args.source, "terminal");
@@ -572,6 +551,7 @@ mod tests {
             detail: None,
             exclude_current: None,
             current_session: None,
+            parts: None,
         })
         .expect("map");
         assert_eq!(args.latest, None);
@@ -581,9 +561,11 @@ mod tests {
 
     #[test]
     fn filter_defaults_to_last() {
-        let args = to_filter_args(&FilterParams {
+        let args = to_filter_args(&SearchParams {
             source: None,
-            parts: None,
+            query: None,
+            semantic: None,
+            hybrid: None,
             match_regex: None,
             exclude: None,
             in_field: None,
@@ -599,6 +581,8 @@ mod tests {
             save: None,
             detail: None,
             exclude_current: None,
+            current_session: None,
+            parts: None,
         })
         .expect("map");
         assert_eq!(args.source, "@last");

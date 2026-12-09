@@ -551,6 +551,17 @@ fn ensure_display_id(
 
 /// Project one record's part text for regex filters. `role`/`target` carry
 /// the part-kind discriminators so kind bounds stay exact.
+/// Percent-free text compression for the part-text projection.
+pub(crate) fn compress_text(text: &str) -> Result<Vec<u8>> {
+    zstd::bulk::compress(text.as_bytes(), 3).context("Failed to compress part text")
+}
+
+/// Inverse of [`compress_text`].
+pub(crate) fn decompress_text(blob: &[u8]) -> Result<String> {
+    let bytes = zstd::decode_all(blob).context("Failed to decompress part text")?;
+    String::from_utf8(bytes).context("Part text is not valid UTF-8")
+}
+
 pub(crate) fn index_part_text(
     conn: &Connection,
     record_id: i64,
@@ -575,7 +586,7 @@ pub(crate) fn index_part_text(
                 session_row,
                 role,
                 target,
-                part.text().as_ref()
+                compress_text(&part.text())?
             ])
             .context("Failed to insert record part text")?;
     }
@@ -1234,7 +1245,7 @@ fn list_recent_records_snapshot(
             // before its first record can take a window slot, so corruption
             // outside the requested count cannot leak a partial session.
             if !validated.contains(session_row) {
-                if !session_records_are_intact(conn, *session_row, mode)? {
+                if !session_records_are_intact(conn, *session_row)? {
                     failed.insert(*session_row);
                     records.retain(|(row, _, _)| row != session_row);
                     continue;
@@ -1286,7 +1297,7 @@ fn list_recent_records_snapshot(
 
 /// Whether every stored blob of one session decodes. The window validates a
 /// session once, before counting any of its records.
-fn session_records_are_intact(conn: &Connection, session_row: i64, mode: BlobMode) -> Result<bool> {
+fn session_records_are_intact(conn: &Connection, session_row: i64) -> Result<bool> {
     // Light mode decodes the full blob and strips parts in memory: the light
     // copy duplicated metadata the records/sessions columns already hold.
     let column = "full";
@@ -1562,6 +1573,74 @@ pub fn display_ids_for_canonical_ids(
         );
     }
     Ok(rows)
+}
+
+/// Resolve display refs to archive record ids in one pass (sessions + records
+/// maps), so embedding writes can carry the foreign key.
+pub fn record_ids_for_refs(conn: &Connection, refs: &[String]) -> Result<HashMap<String, i64>> {
+    let mut by_session = HashMap::new();
+    let mut by_canonical = HashMap::new();
+    let mut by_display = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id, provider, session_id, canonical_id, display_id FROM sessions")
+            .context("Failed to read sessions for ref resolution")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .context("Failed to read sessions for ref resolution")?;
+        for row in rows {
+            let (id, provider, session_id, canonical_id, display_id) =
+                row.context("Failed to read sessions for ref resolution")?;
+            by_session.insert((provider.clone(), session_id), id);
+            if !canonical_id.is_empty() {
+                by_canonical.insert((provider.clone(), canonical_id), id);
+            }
+            if !display_id.is_empty() {
+                by_display.insert((provider, display_id), id);
+            }
+        }
+    }
+    let records: HashMap<(i64, i64), i64> = {
+        let mut stmt = conn
+            .prepare("SELECT id, session_row, idx FROM records")
+            .context("Failed to read records for ref resolution")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .context("Failed to read records for ref resolution")?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to read records for ref resolution")?
+            .into_iter()
+            .map(|(id, session_row, idx)| ((session_row, idx), id))
+            .collect()
+    };
+    let mut ids = HashMap::new();
+    for reference in refs {
+        let Ok(parsed) = reference.parse::<crate::record::WorkRef>() else {
+            continue;
+        };
+        let provider = parsed.path.namespace().to_string();
+        let session = parsed.path.session().to_string();
+        let idx = parsed.path.index() as i64;
+        let session_row = by_display
+            .get(&(provider.clone(), session.clone()))
+            .or_else(|| by_canonical.get(&(provider.clone(), session.clone())))
+            .or_else(|| by_session.get(&(provider, session)));
+        let Some(session_row) = session_row else {
+            continue;
+        };
+        if let Some(record_id) = records.get(&(*session_row, idx)) {
+            ids.insert(reference.clone(), *record_id);
+        }
+    }
+    Ok(ids)
 }
 
 /// Provider/source identity for skipped rows in a bounded window.
@@ -1965,9 +2044,8 @@ pub fn offload_session(
 
 /// Remove vectors whose record ref belongs to one session. Refs carry the
 /// display id (a short prefix of the canonical id), so ownership matches both
-/// the exact id and a prefix of at least 8 characters.
-/// `record_embeddings` has no foreign key, so space-reclaiming deletion paths
-/// call this explicitly.
+/// the exact id and a prefix of at least 8 characters. Record deletion already
+/// cascades; this also covers rows added before the foreign key existed.
 pub fn remove_session_embeddings(
     conn: &Connection,
     provider: &str,
@@ -3296,6 +3374,18 @@ mod tests {
         truncated.pop();
         upsert_session(&conn, &sample_upsert(&truncated)).unwrap();
         assert_eq!(stored(&conn).len(), 2, "removed tail record is deleted");
+        // The session rollup tracks the delta: two records, each contributes
+        // title + command + output passages.
+        let passages: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(k.passages), 0) FROM session_kind_stats k
+                 JOIN sessions s ON s.id = k.session_row
+                 WHERE s.session_id = 'session_1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(passages, 6, "removed and edited records update the rollup");
         std::env::remove_var("SIVTR_HOME");
     }
 
@@ -4003,9 +4093,11 @@ mod tests {
             [],
         )
         .expect("seed stale cursor");
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")
+            .expect("disable fk for the legacy orphan seed");
         conn.execute(
-            "INSERT INTO record_embeddings(record_ref, content_hash, vector)
-             VALUES ('ghost/gone/1', 'hash', ?1)",
+            "INSERT INTO record_embeddings(record_id, record_ref, content_hash, vector)
+             VALUES (0, 'ghost/gone/1', 'hash', ?1)",
             params![vec![0_u8]],
         )
         .expect("seed orphan embedding");
@@ -4022,11 +4114,13 @@ mod tests {
         )
         .expect("seed session with a display-shortened ref");
         conn.execute(
-            "INSERT INTO record_embeddings(record_ref, content_hash, vector)
-             VALUES ('codex/019df7fb/1', 'hash', ?1)",
+            "INSERT INTO record_embeddings(record_id, record_ref, content_hash, vector)
+             VALUES (-1, 'codex/019df7fb/1', 'hash', ?1)",
             params![vec![0_u8]],
         )
         .expect("seed display-id embedding");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("restore fk after the legacy orphan seed");
         conn.execute(
             "INSERT INTO offloaded_sessions(provider, session_id)
              VALUES ('acp', 'gone')",

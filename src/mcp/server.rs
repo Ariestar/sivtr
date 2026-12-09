@@ -15,8 +15,8 @@ use rmcp::{
 use serde::Serialize;
 
 use super::types::{
-    FilterParams, ProviderStatus, SearchParams, ShowParams, StatsParams, StatusParams,
-    StatusResult, UsageParams, VarStatus, ZoomParams,
+    ProviderStatus, SearchParams, ShowParams, StatsParams, StatusParams, StatusResult, UsageParams,
+    VarStatus, ZoomParams,
 };
 
 #[derive(Clone)]
@@ -75,7 +75,7 @@ impl SivtrMcp {
     )]
     fn sivtr_filter(
         &self,
-        Parameters(params): Parameters<FilterParams>,
+        Parameters(params): Parameters<SearchParams>,
     ) -> Result<CallToolResult, McpError> {
         ok_json(run_tool("filter", &params)?)
     }
