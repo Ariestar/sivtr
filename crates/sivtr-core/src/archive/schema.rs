@@ -89,6 +89,9 @@ fn connect(path: &std::path::Path) -> Result<Connection> {
         .context("Failed to enable foreign keys on the archive")?;
     conn.busy_timeout(std::time::Duration::from_millis(5_000))
         .context("Failed to set archive busy timeout")?;
+    // Reuse a bounded WAL file instead of letting it grow with the archive.
+    conn.pragma_update(None, "journal_size_limit", 32_i64 * 1024 * 1024)
+        .context("Failed to bound the archive WAL size")?;
     Ok(conn)
 }
 
@@ -934,6 +937,10 @@ mod tests {
             assert_eq!(count, 0);
         }
         let reopened = open().expect("reopen is idempotent");
+        let wal_limit: i64 = reopened
+            .query_row("PRAGMA journal_size_limit", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(wal_limit, 32 * 1024 * 1024);
         let version: i64 = reopened
             .query_row(
                 "SELECT value FROM archive_meta WHERE key = 'schema_version'",
