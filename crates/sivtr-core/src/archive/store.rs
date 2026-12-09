@@ -629,19 +629,47 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
                 .context("Failed to delete archived record")?;
         }
     }
-    bump_search_revision(tx)?;
+    bump_search_revision(tx, session_row)?;
     Ok(())
 }
 
-/// Bump the revision every ranked query cache keys on.
-fn bump_search_revision(conn: &Connection) -> Result<()> {
+/// Archive-meta key of the ranked-query cache revision for one scope. Queries
+/// scoped to a repository only invalidate when that repository's archive
+/// changes; unscoped queries use the global key.
+pub(crate) fn search_revision_key(cwd: Option<&Path>) -> String {
+    match cwd.and_then(crate::workspace::repo_identity) {
+        Some(key) if !key.is_empty() => format!("search_revision:{key}"),
+        _ => "search_revision".to_string(),
+    }
+}
+
+fn bump_revision_key(conn: &Connection, key: &str) -> Result<()> {
     conn.execute(
-        "INSERT INTO archive_meta (key, value) VALUES ('search_revision', '1')
+        "INSERT INTO archive_meta (key, value) VALUES (?1, '1')
          ON CONFLICT(key) DO UPDATE
          SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
-        [],
+        [key],
     )
-    .context("Failed to bump the search revision")?;
+    .with_context(|| format!("Failed to bump the search revision {key}"))?;
+    Ok(())
+}
+
+/// Bump the global revision and the workspace-scoped one that cached queries
+/// key on, so an ingest in one workspace does not invalidate every other.
+fn bump_search_revision(conn: &Connection, session_row: i64) -> Result<()> {
+    let workspace_key: String = conn
+        .query_row(
+            "SELECT workspace_key FROM sessions WHERE id = ?1",
+            [session_row],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("Failed to read the session workspace key")?
+        .unwrap_or_default();
+    bump_revision_key(conn, "search_revision")?;
+    if !workspace_key.is_empty() {
+        bump_revision_key(conn, &format!("search_revision:{workspace_key}"))?;
+    }
     Ok(())
 }
 
@@ -1725,6 +1753,7 @@ pub fn offload_session(
     )
     .context("Failed to record the offloaded session tombstone")?;
     remove_session_embeddings(&tx, provider, session_id)?;
+    bump_search_revision(&tx, row.row_id)?;
     tx.execute("DELETE FROM sessions WHERE id = ?1", [row.row_id])
         .context("Failed to remove the local archive session")?;
     tx.commit()
@@ -2154,6 +2183,17 @@ pub fn ignored_keys(conn: &Connection) -> Result<std::collections::BTreeSet<(Str
 pub fn delete_local_session(conn: &Connection, provider: &str, session_id: &str) -> Result<bool> {
     let tx = conn.unchecked_transaction()?;
     remove_session_embeddings(&tx, provider, session_id)?;
+    // Cached ranked results must not keep returning a deleted session.
+    if let Some(row) = tx
+        .query_row(
+            "SELECT id FROM sessions WHERE provider = ?1 AND session_id = ?2",
+            params![provider, session_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        bump_search_revision(&tx, row)?;
+    }
     let removed = tx.execute(
         "DELETE FROM sessions WHERE provider = ?1 AND session_id = ?2",
         params![provider, session_id],
@@ -3051,6 +3091,32 @@ mod tests {
         truncated.pop();
         upsert_session(&conn, &sample_upsert(&truncated)).unwrap();
         assert_eq!(stored(&conn).len(), 2, "removed tail record is deleted");
+        std::env::remove_var("SIVTR_HOME");
+    }
+
+    #[test]
+    fn ingest_bumps_global_and_workspace_revisions() {
+        let _guard = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("SIVTR_HOME", dir.path());
+        let conn = crate::archive::open().unwrap();
+        let records = vec![terminal_record("session_1", 1, "one")];
+        upsert_session(&conn, &sample_upsert(&records)).unwrap();
+        let revision = |key: &str| -> Option<String> {
+            conn.query_row(
+                "SELECT value FROM archive_meta WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+        };
+        assert!(revision("search_revision").is_some());
+        assert!(revision("search_revision:repo-key").is_some());
+        assert!(
+            revision("search_revision:other-key").is_none(),
+            "other workspaces keep their caches"
+        );
         std::env::remove_var("SIVTR_HOME");
     }
 
