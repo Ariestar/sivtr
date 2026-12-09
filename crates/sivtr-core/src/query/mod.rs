@@ -252,10 +252,12 @@ pub fn load_ranked_workspace(
     );
     let namespace_refs: Vec<&str> = namespaces.iter().map(String::as_str).collect();
     let conn = crate::archive::open()?;
+    // Refresh on the plain connection: sync upserts open their own write
+    // transactions, and a transaction started here would reject them.
+    let sync_skipped = crate::archive::sync::ensure_fresh_with_conn(&conn)?;
     let tx = conn
         .unchecked_transaction()
         .context("Failed to start the ranked query")?;
-    let sync_skipped = crate::archive::sync::ensure_fresh_with_conn(&tx)?;
     let mut ranked = crate::search::indexed::rank(&tx, &namespace_refs, Some(cwd), query, limit)?;
     let mut seen = HashSet::new();
     ranked.retain(|hit| seen.insert(hit.reference.to_string()));
@@ -1542,6 +1544,73 @@ mod tests {
         );
         assert_eq!(record.project(Projection::Input).len(), 3);
         assert_eq!(record.project(Projection::Commands).len(), 1);
+    }
+
+    /// A due source must be ingested before the ranked read snapshot starts:
+    /// sync opens its own write transactions, so running it inside the read
+    /// transaction made every new session fail to upsert and stay invisible.
+    #[test]
+    fn ranked_query_ingests_due_sources_before_snapshot() {
+        let _environment =
+            crate::test_fixtures::EnvGuard::capture(&["SIVTR_HOME", "CLAUDE_CONFIG_DIR"]);
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("claude");
+        let archive = directory.path().join("archive");
+        let workspace = directory.path().join("workspace");
+        let projects = home.join("projects").join("workspace");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::env::set_var("CLAUDE_CONFIG_DIR", &home);
+        std::env::set_var("SIVTR_HOME", &archive);
+
+        let write_session = |name: &str, marker: &str| {
+            let events = [
+                serde_json::json!({"type":"user","sessionId":name,"cwd":workspace,"message":{"role":"user","content":format!("{marker} question")}}),
+                serde_json::json!({"type":"assistant","sessionId":name,"cwd":workspace,"message":{"role":"assistant","content":[{"type":"text","text":format!("{marker} answer")}]}}),
+            ];
+            let text = events
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            std::fs::write(projects.join(format!("{name}.jsonl")), text).unwrap();
+        };
+        let make_claude_due = || {
+            let conn = crate::archive::open().unwrap();
+            crate::archive::store::mark_all_sources_synced(&conn, 3600).unwrap();
+            conn.execute(
+                "INSERT INTO source_sync (source, synced_at, next_sync_at, failures)
+                 VALUES ('claude', '2000-01-01T00:00:00Z', '2000-01-01T00:00:00Z', 0)
+                 ON CONFLICT(source) DO UPDATE SET synced_at = excluded.synced_at,
+                     next_sync_at = excluded.next_sync_at, failures = 0",
+                [],
+            )
+            .unwrap();
+        };
+
+        write_session("first", "onemarker");
+        make_claude_due();
+        let first = load_ranked_workspace(&workspace, "claude", "onemarker", 5, LoadMode::Full)
+            .unwrap()
+            .expect("postings path");
+        assert!(first
+            .records
+            .iter()
+            .any(|record| record.combined_text().contains("onemarker")));
+
+        write_session("second", "secondmarker");
+        make_claude_due();
+        let second = load_ranked_workspace(&workspace, "claude", "secondmarker", 5, LoadMode::Full)
+            .unwrap()
+            .expect("postings path");
+        assert!(
+            second
+                .records
+                .iter()
+                .any(|record| record.combined_text().contains("secondmarker")),
+            "a due source must be ingested before the read snapshot"
+        );
     }
 }
 
