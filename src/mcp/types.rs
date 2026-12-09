@@ -69,8 +69,12 @@ pub struct SearchParams {
     /// refs | timeline | workset (default timeline)
     #[serde(default)]
     pub detail: Option<String>,
+    /// Exclude the host's current agent session (default true).
     #[serde(default)]
     pub exclude_current: Option<bool>,
+    /// Agent session id to exclude (the host session), when known.
+    #[serde(default)]
+    pub current_session: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -292,7 +296,8 @@ pub fn to_search_args(params: &SearchParams) -> Result<SearchArgs, String> {
         last: params.last.clone(),
         latest: params.latest,
         limit: params.limit,
-        exclude_current: params.exclude_current.unwrap_or(false),
+        exclude_current: params.exclude_current.unwrap_or(true),
+        current_session: params.current_session.clone(),
         format: None,
         json: false,
         refs: false,
@@ -532,6 +537,7 @@ mod tests {
             save: Some("failures".into()),
             detail: Some("timeline".into()),
             exclude_current: Some(true),
+            current_session: Some("session-x".into()),
         })
         .expect("map");
         assert_eq!(args.source, "terminal");
@@ -565,6 +571,7 @@ mod tests {
             save: None,
             detail: None,
             exclude_current: None,
+            current_session: None,
         })
         .expect("map");
         assert_eq!(args.latest, None);

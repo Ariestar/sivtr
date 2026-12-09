@@ -77,6 +77,9 @@ pub struct Filter {
     /// Client-only; forced false when applied on a remote peer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exclude_current: bool,
+    /// Agent session id to exclude (client-only; cleared for remote peers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_session: Option<String>,
     #[serde(default)]
     pub sort: Sort,
     /// Newest-first window applied before the final sort.
@@ -183,6 +186,7 @@ impl Filter {
     pub fn for_remote_peer(&self) -> Self {
         let mut filter = self.clone();
         filter.exclude_current = false;
+        filter.exclude_session = None;
         filter
     }
 
@@ -291,6 +295,7 @@ impl<'a> Searcher<'a> {
         } else {
             HashSet::new()
         };
+        let excluded_ids: HashSet<String> = filter.exclude_session.iter().cloned().collect();
 
         let index = RecordIndex::new(self.records);
         let mut hits = Vec::new();
@@ -298,7 +303,13 @@ impl<'a> Searcher<'a> {
             let Some(record) = index.resolve(anchor) else {
                 continue;
             };
-            if !record_matches_metadata(record, filter, time_range.as_ref(), &excluded_sessions) {
+            if !record_matches_metadata(
+                record,
+                filter,
+                time_range.as_ref(),
+                &excluded_sessions,
+                &excluded_ids,
+            ) {
                 continue;
             }
             for hit in matching_hits(record, anchor, filter, pattern.as_ref()) {
@@ -492,8 +503,9 @@ fn record_matches_metadata(
     filter: &Filter,
     time_range: Option<&TimeRange>,
     excluded_sessions: &HashSet<PathBuf>,
+    excluded_ids: &HashSet<String>,
 ) -> bool {
-    !excluded_session_matches(record, excluded_sessions)
+    !excluded_session_matches(record, excluded_sessions, excluded_ids)
         && status_matches(
             filter.status,
             record
@@ -877,8 +889,25 @@ fn current_agent_session_id(provider: &AgentProvider) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn excluded_session_matches(record: &WorkRecord, excluded_sessions: &HashSet<PathBuf>) -> bool {
-    if excluded_sessions.is_empty() || record.is_terminal() {
+fn excluded_session_matches(
+    record: &WorkRecord,
+    excluded_sessions: &HashSet<PathBuf>,
+    excluded_ids: &HashSet<String>,
+) -> bool {
+    if record.is_terminal() {
+        return false;
+    }
+    if !excluded_ids.is_empty()
+        && (excluded_ids.contains(&record.session.id)
+            || record
+                .session
+                .canonical_id
+                .as_deref()
+                .is_some_and(|id| excluded_ids.contains(id)))
+    {
+        return true;
+    }
+    if excluded_sessions.is_empty() {
         return false;
     }
     record
@@ -1144,16 +1173,35 @@ mod tests {
     }
 
     #[test]
-    fn for_remote_peer_only_clears_exclude_current() {
+    fn for_remote_peer_only_clears_client_only_flags() {
         let filter = Filter {
             exclude_current: true,
+            exclude_session: Some("session-x".into()),
             rank: Some("rollback".into()),
             sort: Sort::Relevance,
             ..Filter::none()
         };
         let peer = filter.for_remote_peer();
         assert!(!peer.exclude_current);
+        assert!(peer.exclude_session.is_none());
         assert_eq!(peer.rank.as_deref(), Some("rollback"));
         assert_eq!(peer.sort, Sort::Relevance);
+    }
+
+    #[test]
+    fn exclude_session_drops_matching_agent_records() {
+        let mut agent = record("s1", 1, "a", "needle");
+        agent.work_ref = WorkRef::agent(AgentProvider::Claude, "session-x", 1);
+        agent.session.canonical_id = Some("session-x".into());
+        let records = vec![agent, record("s2", 1, "b", "needle")];
+        let filter = Filter {
+            exclude_session: Some("session-x".into()),
+            ..Filter::none()
+        };
+        let hits = Searcher::new(&records)
+            .search(&filter, &anchors(&records), Path::new("."))
+            .expect("search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].anchor.to_string(), "terminal/s2/1");
     }
 }
