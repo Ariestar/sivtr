@@ -240,7 +240,7 @@ fn load_corpus(
     let n: f64 = conn
         .query_row(
             &format!(
-                "SELECT COUNT(*) FROM records r JOIN sessions s ON s.id = r.session_row
+                "SELECT COALESCE(SUM(s.record_count), 0) FROM sessions s
                  WHERE 1 = 1 {filter}"
             ),
             rusqlite::params_from_iter(values.iter()),
@@ -254,9 +254,8 @@ fn load_corpus(
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT k.kind, SUM(k.tokens), SUM(k.passages)
-                 FROM record_kind_stats k
-                 JOIN records r ON r.id = k.record_id
-                 JOIN sessions s ON s.id = r.session_row
+                 FROM session_kind_stats k
+                 JOIN sessions s ON s.id = k.session_row
                  WHERE 1 = 1 {filter}
                  GROUP BY k.kind"
             ))
