@@ -399,6 +399,7 @@ pub fn load_workspace_source_window(
         WorkRefSelector::Terminal { session, .. } | WorkRefSelector::Agent { session, .. } => {
             session.as_deref()
         }
+        WorkRefSelector::Memory => None,
     };
     let mut loaded = result.records;
     if let Some(exact_session) = exact.take() {
