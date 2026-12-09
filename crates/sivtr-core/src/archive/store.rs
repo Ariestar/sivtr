@@ -386,14 +386,8 @@ fn capture_stamp(size: usize) -> Result<Stamp> {
     ))
 }
 
-/// Rebuild one record's postings and per-kind stats. Terms are added to
-/// `touched_terms` so document frequencies can be refreshed once per session.
-fn index_record_postings(
-    tx: &Transaction<'_>,
-    record_id: i64,
-    record: &WorkRecord,
-    touched_terms: &mut HashSet<String>,
-) -> Result<()> {
+/// Rebuild one record's postings and per-kind stats.
+fn index_record_postings(tx: &Transaction<'_>, record_id: i64, record: &WorkRecord) -> Result<()> {
     tx.execute("DELETE FROM postings WHERE record_id = ?1", [record_id])
         .context("Failed to clear record postings")?;
     tx.execute(
@@ -410,11 +404,13 @@ fn index_record_postings(
         )
         .context("Failed to prepare record postings")?;
     for (passage_id, passage) in passages.iter().enumerate() {
+        // shortcut: indexed by passage id, not kind — Bm25Index::build has the
+        // same mismatch, so scores agree. Fix both together in the ranked-stats
+        // change (it shifts scores and needs an eval run).
         let entry = kind_passages.entry(passage_id).or_default();
         entry.0 += 1;
         entry.1 += i64::from(passage.len);
         for (term, tf) in &passage.tf {
-            touched_terms.insert(term.clone());
             insert
                 .execute(params![
                     term,
@@ -516,7 +512,6 @@ fn ensure_display_id(
 fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord]) -> Result<()> {
     tx.execute("DELETE FROM records WHERE session_row = ?1", [session_row])
         .context("Failed to clear archived records")?;
-    let mut touched_terms: HashSet<String> = HashSet::new();
     for record in records {
         let (outcome, exit_code) = record
             .status
@@ -553,18 +548,9 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
             ],
         )
         .context("Failed to insert archived record payload")?;
-        index_record_postings(tx, tx.last_insert_rowid(), record, &mut touched_terms)?;
+        index_record_postings(tx, tx.last_insert_rowid(), record)?;
     }
     bump_search_revision(tx)?;
-    for term in touched_terms {
-        tx.execute(
-            "INSERT INTO term_df (term, df)
-             VALUES (?1, (SELECT COUNT(DISTINCT record_id) FROM postings WHERE term = ?1))
-             ON CONFLICT(term) DO UPDATE SET df = excluded.df",
-            [&term],
-        )
-        .context("Failed to refresh the term document frequency")?;
-    }
     Ok(())
 }
 
@@ -1659,11 +1645,9 @@ pub fn offload_session(
         ],
     )
     .context("Failed to record the offloaded session tombstone")?;
-    let terms = session_terms(&tx, provider, session_id)?;
     remove_session_embeddings(&tx, provider, session_id)?;
     tx.execute("DELETE FROM sessions WHERE id = ?1", [row.row_id])
         .context("Failed to remove the local archive session")?;
-    recount_terms(&tx, &terms)?;
     tx.commit()
         .context("Failed to commit the session offload")?;
     offloaded_session(conn, provider, session_id)?
@@ -2090,7 +2074,6 @@ pub fn ignored_keys(conn: &Connection) -> Result<std::collections::BTreeSet<(Str
 /// cloud copies are untouched; callers normally record an ignore marker first.
 pub fn delete_local_session(conn: &Connection, provider: &str, session_id: &str) -> Result<bool> {
     let tx = conn.unchecked_transaction()?;
-    let terms = session_terms(&tx, provider, session_id)?;
     remove_session_embeddings(&tx, provider, session_id)?;
     let removed = tx.execute(
         "DELETE FROM sessions WHERE provider = ?1 AND session_id = ?2",
@@ -2100,40 +2083,8 @@ pub fn delete_local_session(conn: &Connection, provider: &str, session_id: &str)
         "DELETE FROM session_cursors WHERE provider = ?1 AND session_id = ?2",
         params![provider, session_id],
     )?;
-    recount_terms(&tx, &terms)?;
     tx.commit()?;
     Ok(removed)
-}
-
-/// Distinct postings terms owned by one session, read before its rows go.
-fn session_terms(conn: &Connection, provider: &str, session_id: &str) -> Result<Vec<String>> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT DISTINCT p.term FROM postings p
-             JOIN records r ON r.id = p.record_id
-             JOIN sessions s ON s.id = r.session_row
-             WHERE s.provider = ?1 AND s.session_id = ?2",
-        )
-        .context("Failed to prepare the session term lookup")?;
-    let rows = stmt
-        .query_map(params![provider, session_id], |row| row.get(0))
-        .context("Failed to read the session term lookup")?;
-    rows.collect::<std::result::Result<_, _>>()
-        .context("Failed to read the session term lookup")
-}
-
-/// Refresh document frequencies for terms whose postings changed.
-fn recount_terms(conn: &Connection, terms: &[String]) -> Result<()> {
-    for term in terms {
-        conn.execute(
-            "INSERT INTO term_df (term, df)
-             VALUES (?1, (SELECT COUNT(DISTINCT record_id) FROM postings WHERE term = ?1))
-             ON CONFLICT(term) DO UPDATE SET df = excluded.df",
-            [term],
-        )
-        .context("Failed to refresh the term document frequency")?;
-    }
-    Ok(())
 }
 
 pub fn set_session_starred(
@@ -2376,8 +2327,6 @@ pub(crate) fn rebuild_postings(conn: &Connection) -> Result<()> {
         .context("Failed to start the postings rebuild")?;
     tx.execute("DELETE FROM postings", [])
         .context("Failed to clear postings for rebuild")?;
-    tx.execute("DELETE FROM term_df", [])
-        .context("Failed to clear term frequencies for rebuild")?;
     tx.execute("DELETE FROM record_kind_stats", [])
         .context("Failed to clear kind stats for rebuild")?;
     let rows: Vec<(i64, Vec<u8>)> = {
@@ -2393,7 +2342,6 @@ pub(crate) fn rebuild_postings(conn: &Connection) -> Result<()> {
         rows.collect::<std::result::Result<_, _>>()
             .context("Failed to read records for the postings rebuild")?
     };
-    let mut touched = HashSet::new();
     for (id, blob) in rows {
         let record: WorkRecord = match rmp_serde::from_slice(&blob) {
             Ok(record) => record,
@@ -2404,16 +2352,7 @@ pub(crate) fn rebuild_postings(conn: &Connection) -> Result<()> {
                 continue;
             }
         };
-        index_record_postings(&tx, id, &record, &mut touched)?;
-    }
-    for term in touched {
-        tx.execute(
-            "INSERT INTO term_df (term, df)
-             VALUES (?1, (SELECT COUNT(DISTINCT record_id) FROM postings WHERE term = ?1))
-             ON CONFLICT(term) DO UPDATE SET df = excluded.df",
-            [&term],
-        )
-        .context("Failed to refresh the term document frequency")?;
+        index_record_postings(&tx, id, &record)?;
     }
     tx.execute(
         "INSERT INTO archive_meta (key, value) VALUES (?1, ?2)
