@@ -964,12 +964,13 @@ pub fn list_workspace_sessions(
 
 /// Newest records across namespaces, limited in SQL before bodies are
 /// decoded. Used by browse/`--latest` queries that need only the head of the
-/// recency order.
+/// recency order. Metadata bounds are applied here so they narrow the window
+/// instead of filtering a fully decoded corpus afterwards.
 pub fn list_recent_records(
     conn: &Connection,
     namespaces: &[&str],
     cwd: Option<&Path>,
-    limit: usize,
+    window: &crate::search::RecordWindow,
     mode: BlobMode,
 ) -> Result<(Vec<WorkRecord>, Vec<i64>)> {
     // One snapshot: metadata pages and their blobs cannot come from different
@@ -977,7 +978,7 @@ pub fn list_recent_records(
     let tx = conn
         .unchecked_transaction()
         .context("Failed to start the newest record window")?;
-    let result = list_recent_records_snapshot(&tx, namespaces, cwd, limit, mode)?;
+    let result = list_recent_records_snapshot(&tx, namespaces, cwd, window, mode)?;
     tx.commit()
         .context("Failed to finish the newest record window")?;
     Ok(result)
@@ -987,10 +988,10 @@ fn list_recent_records_snapshot(
     conn: &Connection,
     namespaces: &[&str],
     cwd: Option<&Path>,
-    limit: usize,
+    window: &crate::search::RecordWindow,
     mode: BlobMode,
 ) -> Result<(Vec<WorkRecord>, Vec<i64>)> {
-    if namespaces.is_empty() || limit == 0 {
+    if namespaces.is_empty() || window.limit == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
     let column = match mode {
@@ -1001,8 +1002,12 @@ fn list_recent_records_snapshot(
         .map(|offset| format!("?{}", offset + 4))
         .collect::<Vec<_>>()
         .join(",");
-    let limit_param = namespaces.len() + 4;
-    let offset_param = namespaces.len() + 5;
+    let status_param = namespaces.len() + 4;
+    let exit_param = status_param + 1;
+    let min_param = status_param + 2;
+    let max_param = status_param + 3;
+    let limit_param = status_param + 4;
+    let offset_param = status_param + 5;
     let browsing_key = cwd
         .and_then(crate::workspace::repo_identity)
         .unwrap_or_default();
@@ -1017,6 +1022,10 @@ fn list_recent_records_snapshot(
         "SELECT r.session_row, r.idx FROM records r JOIN sessions s ON s.id = r.session_row
          WHERE s.provider IN ({placeholders})
            AND (?1 = 1 OR s.cwd_norm = ?2 OR (?3 != '' AND s.workspace_key = ?3))
+           AND (?{status_param} IS NULL OR r.outcome = ?{status_param})
+           AND (?{exit_param} IS NULL OR r.exit_code = ?{exit_param})
+           AND (?{min_param} IS NULL OR r.duration_ms >= ?{min_param})
+           AND (?{max_param} IS NULL OR r.duration_ms <= ?{max_param})
          ORDER BY COALESCE(r.ended_at, r.started_at) DESC,
                   s.provider ASC,
                   COALESCE(NULLIF(s.canonical_id, ''), s.session_id) ASC,
@@ -1036,6 +1045,31 @@ fn list_recent_records_snapshot(
         namespaces
             .iter()
             .map(|namespace| rusqlite::types::Value::Text((*namespace).to_string())),
+    );
+    page_values.push(match window.status {
+        Some(status) => rusqlite::types::Value::Text(outcome_label(status).to_string()),
+        None => rusqlite::types::Value::Null,
+    });
+    page_values.push(
+        window
+            .exit_code
+            .map_or(rusqlite::types::Value::Null, |code| {
+                rusqlite::types::Value::Integer(code.into())
+            }),
+    );
+    page_values.push(
+        window
+            .min_duration_ms
+            .map_or(rusqlite::types::Value::Null, |value| {
+                rusqlite::types::Value::Integer(i64::try_from(value).unwrap_or(i64::MAX))
+            }),
+    );
+    page_values.push(
+        window
+            .max_duration_ms
+            .map_or(rusqlite::types::Value::Null, |value| {
+                rusqlite::types::Value::Integer(i64::try_from(value).unwrap_or(i64::MAX))
+            }),
     );
 
     const PAGE: usize = 256;
@@ -1129,7 +1163,7 @@ fn list_recent_records_snapshot(
                 continue;
             }
             records.push((*session_row, identity, record));
-            if records.len() >= limit {
+            if records.len() >= window.limit {
                 return Ok((
                     records.into_iter().map(|(_, _, record)| record).collect(),
                     failed.into_iter().collect(),
@@ -2959,7 +2993,7 @@ pub fn meta_set(conn: &Connection, key: &str, value: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::record::{WorkSessionRef, WorkTime, RECORD_SCHEMA_VERSION};
+    use crate::record::{WorkSessionRef, WorkStatus, WorkTime, RECORD_SCHEMA_VERSION};
     use crate::test_fixtures::shell_part;
 
     fn terminal_record(session: &str, index: usize, content: &str) -> WorkRecord {
@@ -3528,6 +3562,47 @@ mod tests {
     }
 
     #[test]
+    fn window_applies_metadata_bounds_in_sql() {
+        let _guard = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("SIVTR_HOME", dir.path());
+        let conn = crate::archive::open().unwrap();
+        let mut records = (1..=3)
+            .map(|index| terminal_record("session_1", index, &format!("record {index}")))
+            .collect::<Vec<_>>();
+        for (index, failure, duration) in
+            [(0_usize, false, 100_u64), (1, true, 500), (2, true, 5_000)]
+        {
+            let record = &mut records[index];
+            record.status = Some(WorkStatus {
+                outcome: if failure {
+                    WorkOutcome::Failure
+                } else {
+                    WorkOutcome::Success
+                },
+                exit_code: failure.then_some(1).or(Some(0)),
+            });
+            record.time.duration_ms = Some(duration);
+        }
+        upsert_session(&conn, &sample_upsert(&records)).unwrap();
+
+        let window = crate::search::RecordWindow {
+            limit: 5,
+            status: Some(WorkOutcome::Failure),
+            exit_code: Some(1),
+            min_duration_ms: Some(1_000),
+            max_duration_ms: None,
+        };
+        let (records, failed) =
+            list_recent_records(&conn, &["terminal"], None, &window, BlobMode::Full)
+                .expect("filtered window");
+        assert!(failed.is_empty());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].work_ref.index(), 3);
+        std::env::remove_var("SIVTR_HOME");
+    }
+
+    #[test]
     fn newest_record_window_orders_and_limits_in_sql() {
         let conn = Connection::open_in_memory().expect("open in-memory archive");
         crate::archive::schema::init_schema(&conn).expect("init schema");
@@ -3545,8 +3620,14 @@ mod tests {
             ),
         )
         .expect("seed newer session");
-        let (records, failed) =
-            list_recent_records(&conn, &["terminal"], None, 1, BlobMode::Full).expect("window");
+        let (records, failed) = list_recent_records(
+            &conn,
+            &["terminal"],
+            None,
+            &crate::search::RecordWindow::new(1),
+            BlobMode::Full,
+        )
+        .expect("window");
         assert!(failed.is_empty());
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].title, "record 1");
@@ -3586,8 +3667,14 @@ mod tests {
             [],
         )
         .expect("corrupt an older record outside the limit");
-        let (records, failed) =
-            list_recent_records(&conn, &["terminal"], None, 1, BlobMode::Full).expect("window");
+        let (records, failed) = list_recent_records(
+            &conn,
+            &["terminal"],
+            None,
+            &crate::search::RecordWindow::new(1),
+            BlobMode::Full,
+        )
+        .expect("window");
         assert_eq!(records.len(), 1);
         assert!(records[0]
             .time
@@ -3629,8 +3716,14 @@ mod tests {
             };
             upsert_session(&conn, &up).expect("seed window copy");
         }
-        let (records, failed) = list_recent_records(&conn, &["terminal"], None, 2, BlobMode::Full)
-            .expect("window keeps two logical records");
+        let (records, failed) = list_recent_records(
+            &conn,
+            &["terminal"],
+            None,
+            &crate::search::RecordWindow::new(2),
+            BlobMode::Full,
+        )
+        .expect("window keeps two logical records");
         assert!(failed.is_empty());
         assert_eq!(
             records.len(),
@@ -3669,8 +3762,14 @@ mod tests {
             [],
         )
         .expect("corrupt newest blob");
-        let (records, failed) =
-            list_recent_records(&conn, &["terminal"], None, 1, BlobMode::Full).expect("window");
+        let (records, failed) = list_recent_records(
+            &conn,
+            &["terminal"],
+            None,
+            &crate::search::RecordWindow::new(1),
+            BlobMode::Full,
+        )
+        .expect("window");
         assert_eq!(records.len(), 1, "the healthy session refills the window");
         assert!(records[0].title.starts_with("record"));
         assert_eq!(failed.len(), 1);

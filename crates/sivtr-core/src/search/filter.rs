@@ -45,6 +45,30 @@ pub struct LineMatch {
     pub text: String,
 }
 
+/// A newest-first window whose metadata bounds the SQL layer can apply before
+/// choosing the candidate rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordWindow {
+    pub limit: usize,
+    pub status: Option<WorkOutcome>,
+    pub exit_code: Option<i32>,
+    pub min_duration_ms: Option<u64>,
+    pub max_duration_ms: Option<u64>,
+}
+
+impl RecordWindow {
+    /// A plain recency window with no metadata bounds.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            status: None,
+            exit_code: None,
+            min_duration_ms: None,
+            max_duration_ms: None,
+        }
+    }
+}
+
 /// Unified filter for local and remote query. One type for CLI, wire, eval.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Filter {
@@ -136,24 +160,29 @@ impl Filter {
         Some((query, limit.max(1)))
     }
 
-    /// Records a pure newest window needs before any body-dependent filter.
+    /// Records a newest window needs before any body-dependent filter. The
+    /// metadata bounds (status, exit code, duration) belong in the window's SQL
+    /// so they narrow the candidate set instead of riding along after it.
     /// `None` means the caller must load the corpus (patterns, ranking, part
-    /// filters, or a non-recency sort).
-    pub fn newest_window(&self) -> Option<usize> {
+    /// filters, time bounds, or a non-recency sort).
+    pub fn newest_window(&self) -> Option<RecordWindow> {
         if self.needs_parts()
             || self.exclude_current
             || self.mode == FilterMode::Parts
             || self.sort != Sort::Newest
-            || self.status.is_some()
-            || self.exit_code.is_some()
-            || self.min_duration_ms.is_some()
-            || self.max_duration_ms.is_some()
             || self.since.is_some()
             || self.until.is_some()
         {
             return None;
         }
-        self.latest.or(self.limit).map(|limit| limit.max(1))
+        let limit = self.latest.or(self.limit)?.max(1);
+        Some(RecordWindow {
+            limit,
+            status: self.status,
+            exit_code: self.exit_code,
+            min_duration_ms: self.min_duration_ms,
+            max_duration_ms: self.max_duration_ms,
+        })
     }
 
     /// Browse session list: newest-first, bounded by `latest` records.
@@ -943,20 +972,27 @@ mod tests {
     }
 
     #[test]
-    fn newest_window_only_covers_pure_recency_queries() {
+    fn newest_window_only_covers_metadata_only_recency_queries() {
         let mut windowed = Filter {
             sort: Sort::Newest,
             latest: Some(5),
             ..Filter::default()
         };
-        assert_eq!(windowed.newest_window(), Some(5));
+        assert_eq!(windowed.newest_window(), Some(RecordWindow::new(5)));
         windowed.limit = Some(3);
         assert_eq!(
             windowed.newest_window(),
-            Some(5),
+            Some(RecordWindow::new(5)),
             "latest wins before limit"
         );
+        windowed.status = Some(WorkOutcome::Failure);
+        assert_eq!(
+            windowed.newest_window().map(|window| window.status),
+            Some(Some(WorkOutcome::Failure)),
+            "metadata bounds ride in the SQL window"
+        );
         windowed.limit = None;
+        windowed.status = None;
         windowed.pattern = Some("error".into());
         assert_eq!(windowed.newest_window(), None);
         windowed.pattern = None;

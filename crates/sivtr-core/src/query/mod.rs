@@ -121,7 +121,7 @@ pub fn load_workspace_records_window(
     cwd: &Path,
     recent_sessions: Option<usize>,
     mode: LoadMode,
-    window: Option<usize>,
+    window: Option<crate::search::RecordWindow>,
 ) -> Result<QueryResult> {
     load_workspace_records_window_scoped(providers, true, cwd, recent_sessions, mode, window)
 }
@@ -135,7 +135,7 @@ pub fn load_workspace_records_window_scoped(
     cwd: &Path,
     recent_sessions: Option<usize>,
     mode: LoadMode,
-    window: Option<usize>,
+    window: Option<crate::search::RecordWindow>,
 ) -> Result<QueryResult> {
     let mut namespaces = Vec::with_capacity(providers.len() + 1);
     if include_terminal {
@@ -150,13 +150,13 @@ pub fn load_workspace_records_window_scoped(
     let sync_skipped = crate::archive::sync::ensure_fresh_with_conn(&conn)?;
     let blob_mode = crate::archive::store::BlobMode::from(mode);
     let mut result = QueryResult::default();
-    if let Some(limit) = window {
+    if let Some(window) = window {
         let namespace_refs: Vec<&str> = namespaces.iter().map(String::as_str).collect();
         let (records, failed_rows) = crate::archive::store::list_recent_records(
             &conn,
             &namespace_refs,
             Some(cwd),
-            limit,
+            &window,
             blob_mode,
         )?;
         result.records = records;
@@ -346,7 +346,7 @@ pub fn load_workspace_source_window(
     cwd: &Path,
     source: &str,
     mode: LoadMode,
-    window: Option<usize>,
+    window: Option<crate::search::RecordWindow>,
 ) -> Result<SourceQueryResult> {
     if let Ok(reference) = source.parse::<WorkRef>() {
         if !reference.is_local() {
