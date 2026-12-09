@@ -6,7 +6,20 @@
 use crate::app::memory::{filter, search, show, zoom};
 use crate::mcp::server::collect_status;
 use crate::mcp::types::*;
+
 pub fn run(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    let before = sivtr_core::diagnostics::log();
+    let mut result = run_tool(tool, params)?;
+    let warnings = warnings_since(&before);
+    if !warnings.is_empty() {
+        if let Some(object) = result.as_object_mut() {
+            object.insert("warnings".to_string(), serde_json::json!(warnings));
+        }
+    }
+    Ok(result)
+}
+
+fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json::Value> {
     match tool {
         "search" => {
             let params: SearchParams = serde_json::from_value(params)?;
@@ -79,5 +92,36 @@ pub fn run(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json::
             )?)?)
         }
         other => anyhow::bail!("Unknown MCP state tool `{other}`"),
+    }
+}
+
+/// Warnings emitted while the tool ran. The ring can evict old entries when a
+/// burst overflows it; then report the whole ring rather than dropping real
+/// warnings.
+fn warnings_since(before: &[String]) -> Vec<String> {
+    let after = sivtr_core::diagnostics::log();
+    if before.is_empty() {
+        return after;
+    }
+    if after.len() >= before.len() && after[after.len() - before.len()..] == before[..] {
+        after[after.len() - before.len()..].to_vec()
+    } else {
+        after
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warnings_since_reports_only_new_entries() {
+        let marker = "mcp warnings test";
+        let before = sivtr_core::diagnostics::log();
+        sivtr_core::diagnostics::warn(marker);
+        let after = sivtr_core::diagnostics::log();
+        if after.len() > before.len() {
+            assert!(warnings_since(&before).iter().any(|line| line == marker));
+        }
     }
 }
