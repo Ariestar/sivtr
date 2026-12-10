@@ -356,6 +356,152 @@ fn tool_child_body(inner: &str, tool_kind: EmbeddedToolKind) -> Option<String> {
     Some(inner[body_start..close_start].trim().to_string())
 }
 
+/// Write a provider-neutral session as a Claude Code JSONL transcript.
+///
+/// The file is written atomically and never overwrites an existing session.
+/// Only events Claude can represent are accepted; unknown events fail rather
+/// than being silently dropped.
+///
+/// # Errors
+///
+/// Returns an error for unsupported events, a missing cwd, or an existing
+/// target file.
+pub fn write_transcript(
+    session: &crate::session::Session,
+    projects_root: &Path,
+) -> Result<PathBuf> {
+    use crate::session::SessionEvent;
+    use std::io::Write;
+
+    let cwd = session
+        .cwd
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("Claude transcript needs a cwd"))?;
+    let mut lines = Vec::new();
+    for (index, event) in session.events.iter().enumerate() {
+        let uuid = format!("{}-{index}", session.id);
+        let line = match event {
+            SessionEvent::Message { role, text, at } => {
+                let kind = match role {
+                    crate::record::MessageRole::User => "user",
+                    _ => "assistant",
+                };
+                serde_json::json!({
+                    "type": kind,
+                    "sessionId": session.id.as_str(),
+                    "cwd": cwd,
+                    "timestamp": at,
+                    "uuid": uuid,
+                    "message": { "role": kind, "content": [{ "type": "text", "text": text }] },
+                })
+            }
+            SessionEvent::ToolCall {
+                call_id,
+                name,
+                input,
+                ..
+            } => serde_json::json!({
+                "type": "assistant",
+                "sessionId": session.id.as_str(),
+                "cwd": cwd,
+                "uuid": uuid,
+                "message": { "role": "assistant", "content": [{
+                    "type": "tool_use", "id": call_id, "name": name, "input": input
+                }] },
+            }),
+            SessionEvent::ToolUpdate {
+                call_id, output, ..
+            } => serde_json::json!({
+                "type": "user",
+                "sessionId": session.id.as_str(),
+                "cwd": cwd,
+                "uuid": uuid,
+                "message": { "role": "user", "content": [{
+                    "type": "tool_result", "tool_use_id": call_id,
+                    "content": output.clone().unwrap_or_default()
+                }] },
+            }),
+            SessionEvent::Plan { .. }
+            | SessionEvent::Permission { .. }
+            | SessionEvent::Usage { .. }
+            | SessionEvent::Unknown { .. } => {
+                anyhow::bail!("Claude writer cannot represent this event without losing data");
+            }
+        };
+        lines.push(serde_json::to_string(&line)?);
+    }
+    let directory = projects_root.join(encode_project_dir(cwd));
+    std::fs::create_dir_all(&directory)?;
+    let target = directory.join(format!("{}.jsonl", session.id));
+    if target.exists() {
+        anyhow::bail!("refusing to overwrite {}", target.display());
+    }
+    let temporary = target.with_extension("jsonl.tmp");
+    let mut file = std::fs::File::create(&temporary)?;
+    for line in lines {
+        writeln!(file, "{line}")?;
+    }
+    file.sync_all()?;
+    std::fs::rename(&temporary, &target)?;
+    Ok(target)
+}
+
+fn encode_project_dir(cwd: &str) -> String {
+    cwd.replace(['/', '\\', ':'], "-")
+}
+
+#[cfg(test)]
+mod writer_tests {
+    use super::*;
+    use crate::agents::AgentProvider;
+    use crate::record::MessageRole;
+    use crate::session::{Session, SessionEvent, SessionId};
+
+    #[test]
+    fn written_transcript_reads_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new(
+            SessionId::new("writer-test").unwrap(),
+            "claude",
+            vec![
+                SessionEvent::Message {
+                    role: MessageRole::User,
+                    text: "fix it".into(),
+                    at: None,
+                },
+                SessionEvent::Message {
+                    role: MessageRole::Assistant,
+                    text: "done".into(),
+                    at: None,
+                },
+            ],
+        );
+        session.cwd = Some("/repo".into());
+        let path = write_transcript(&session, dir.path()).unwrap();
+        let read =
+            crate::agents::session_reader::read_session(AgentProvider::Claude, &path).unwrap();
+        assert!(read.events.iter().any(|event| matches!(
+            event,
+            SessionEvent::Message { text, .. } if text == "done"
+        )));
+    }
+
+    #[test]
+    fn unknown_events_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new(
+            SessionId::new("writer-unknown").unwrap(),
+            "claude",
+            vec![SessionEvent::Unknown {
+                event_kind: "future".into(),
+                payload: serde_json::json!({}),
+            }],
+        );
+        session.cwd = Some("/repo".into());
+        assert!(write_transcript(&session, dir.path()).is_err());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::list;
