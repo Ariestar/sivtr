@@ -752,7 +752,12 @@ fn sync_engine_session(
         session.session.clone(),
     )?;
     let document_id = crate::session::SessionId::new(session.key.clone())?;
-    crate::session::replace_events(conn, &document_id, &document.events)?;
+    crate::session::replace_events(
+        conn,
+        provider.command_name(),
+        &document_id,
+        &document.events,
+    )?;
     let records = crate::session::project(&document);
     let usage_events = crate::usage::extract::extract(provider.command_name(), &session.path)?;
     let workspace_key = session
@@ -968,13 +973,14 @@ pub fn sync_session(
         let document_id = crate::session::SessionId::new(&session_id)?;
         let exists: bool = conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM session_events WHERE session_id = ?1)",
-                [document_id.as_str()],
+                "SELECT EXISTS(SELECT 1 FROM session_events
+                 WHERE provider = ?1 AND session_id = ?2)",
+                rusqlite::params![provider, document_id.as_str()],
                 |row| row.get(0),
             )
             .context("Failed to check the session event log")?;
         if !exists {
-            crate::session::append(conn, &document_id, &events)?;
+            crate::session::append(conn, provider, &document_id, &events)?;
         }
     }
     let usage_events = crate::usage::extract::extract(provider, path)?;

@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 22;
+pub const SCHEMA_VERSION: i64 = 23;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -196,18 +196,25 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v19_to_v20(conn)?;
             migrate_v20_to_v21(conn)?;
             migrate_v21_to_v22(conn)?;
+            migrate_v22_to_v23(conn)?;
         }
         Some(19) => {
             migrate_v19_to_v20(conn)?;
             migrate_v20_to_v21(conn)?;
             migrate_v21_to_v22(conn)?;
+            migrate_v22_to_v23(conn)?;
         }
         Some(20) => {
             migrate_v20_to_v21(conn)?;
             migrate_v21_to_v22(conn)?;
+            migrate_v22_to_v23(conn)?;
         }
         Some(21) => {
             migrate_v21_to_v22(conn)?;
+            migrate_v22_to_v23(conn)?;
+        }
+        Some(22) => {
+            migrate_v22_to_v23(conn)?;
         }
         Some(_) => {}
     }
@@ -325,6 +332,33 @@ fn migrate_v21_to_v22(conn: &Connection) -> Result<()> {
         [],
     )
     .context("Failed to stamp the v22 schema version")?;
+    Ok(())
+}
+
+/// Provider is part of the event-log key: native session ids are only unique
+/// within one provider, so `(session_id, seq)` alone can merge two timelines.
+fn migrate_v22_to_v23(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS session_events_v23 (
+             provider   TEXT NOT NULL,
+             session_id TEXT NOT NULL,
+             seq        INTEGER NOT NULL,
+             payload    BLOB NOT NULL,
+             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+             PRIMARY KEY (provider, session_id, seq)
+         ) WITHOUT ROWID;
+         INSERT INTO session_events_v23 (provider, session_id, seq, payload, created_at)
+         SELECT s.provider, e.session_id, e.seq, e.payload, e.created_at
+         FROM session_events e JOIN sessions s ON s.session_id = e.session_id;
+         DROP TABLE session_events;
+         ALTER TABLE session_events_v23 RENAME TO session_events;",
+    )
+    .context("Failed to key session events by provider")?;
+    conn.execute(
+        "UPDATE archive_meta SET value = '23' WHERE key = 'schema_version'",
+        [],
+    )
+    .context("Failed to stamp the v23 schema version")?;
     Ok(())
 }
 
@@ -606,11 +640,12 @@ CREATE INDEX IF NOT EXISTS idx_sessions_provider_display
 -- Append-only conversation facts. `payload` is the serialized SessionEvent;
 -- `seq` is the position inside one session timeline.
 CREATE TABLE IF NOT EXISTS session_events (
+    provider   TEXT NOT NULL,
     session_id TEXT NOT NULL,
     seq        INTEGER NOT NULL,
     payload    BLOB NOT NULL,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-    PRIMARY KEY (session_id, seq)
+    PRIMARY KEY (provider, session_id, seq)
 ) WITHOUT ROWID;
 
 -- Sessions whose archive rows were removed to reclaim local space while the

@@ -305,8 +305,9 @@ fn upsert_session_versioned_impl(
     }
     let first_event: Option<Vec<u8>> = tx
         .query_row(
-            "SELECT payload FROM session_events WHERE session_id = ?1 ORDER BY seq LIMIT 1",
-            [up.session_id],
+            "SELECT payload FROM session_events
+             WHERE provider = ?1 AND session_id = ?2 ORDER BY seq LIMIT 1",
+            params![up.provider, up.session_id],
             |row| row.get(0),
         )
         .optional()
@@ -323,6 +324,7 @@ fn upsert_session_versioned_impl(
         let session_id = crate::session::SessionId::new(up.session_id)?;
         crate::session::replace_events(
             &tx,
+            up.provider,
             &session_id,
             &crate::session::events_from_records(up.records),
         )?;
@@ -921,19 +923,19 @@ pub fn load_records_batch(
 }
 
 fn projected_session_records(conn: &Connection, session_row: i64) -> Result<Vec<WorkRecord>> {
-    let meta: Option<String> = conn
+    let meta: Option<(String, String)> = conn
         .query_row(
-            "SELECT session_id FROM sessions WHERE id = ?1",
+            "SELECT provider, session_id FROM sessions WHERE id = ?1",
             [session_row],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .context("Failed to read session identity for the event load")?;
-    let Some(session_id) = meta else {
+    let Some((provider, session_id)) = meta else {
         anyhow::bail!("archived session row {session_row} has no identity");
     };
     let id = crate::session::SessionId::new(session_id)?;
-    let Some(document) = crate::session::load(conn, &id)? else {
+    let Some(document) = crate::session::load_for(conn, &provider, &id)? else {
         return Ok(Vec::new());
     };
     Ok(crate::session::project(&document))

@@ -150,6 +150,7 @@ mod tests {
         let id = SessionId::new("0190f000-0000-7000-8000-000000000010").unwrap();
         crate::session::append(
             &conn,
+            "claude",
             &id,
             &[SessionEvent::Message {
                 role: MessageRole::User,
