@@ -381,6 +381,9 @@ pub fn write_transcript(
     for (index, event) in session.events.iter().enumerate() {
         let uuid = format!("{}-{index}", session.id);
         let line = match event {
+            SessionEvent::Record(_) => {
+                anyhow::bail!("captured records do not have a Claude transcript form")
+            }
             SessionEvent::Message { role, text, at } => {
                 let kind = match role {
                     crate::record::MessageRole::User => "user",

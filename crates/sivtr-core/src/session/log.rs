@@ -60,6 +60,33 @@ pub fn replay(conn: &Connection, session_id: &SessionId) -> Result<Vec<SessionEv
     .collect()
 }
 
+/// Replace a session's event log inside an existing transaction.
+///
+/// # Errors
+///
+/// Returns an error when the delete or insert fails.
+pub fn replace_events(
+    conn: &Connection,
+    session_id: &SessionId,
+    events: &[SessionEvent],
+) -> Result<()> {
+    conn.execute(
+        "DELETE FROM session_events WHERE session_id = ?1",
+        [session_id.as_str()],
+    )
+    .context("failed to clear the session events")?;
+    let mut insert = conn
+        .prepare("INSERT INTO session_events (session_id, seq, payload) VALUES (?1, ?2, ?3)")
+        .context("failed to prepare the session event insert")?;
+    for (index, event) in events.iter().enumerate() {
+        let payload = serde_json::to_vec(event).context("failed to encode a session event")?;
+        insert
+            .execute(params![session_id.as_str(), index as i64 + 1, payload])
+            .context("failed to replace a session event")?;
+    }
+    Ok(())
+}
+
 /// Load one archived session by id, including its event log.
 ///
 /// # Errors

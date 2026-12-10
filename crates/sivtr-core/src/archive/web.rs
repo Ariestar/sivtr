@@ -58,7 +58,7 @@ pub struct WebLibraryStats {
     pub usage: WebUsage,
 }
 
-/// One page of archived record blobs.
+/// One page of archived records.
 pub struct SessionRecordPage {
     pub total: u64,
     pub records: Vec<SessionRecordRow>,
@@ -213,20 +213,25 @@ pub fn session_records(
         [session_row],
         |row| row.get::<_, i64>(0),
     )?;
-    let records = connection
-        .prepare(
-            "SELECT r.idx, p.full FROM records r
-             JOIN record_payloads p ON p.record_id = r.id
-             WHERE r.session_row = ?1 ORDER BY r.idx LIMIT ?2 OFFSET ?3",
-        )?
-        .query_map(rusqlite::params![session_row, limit, offset], |row| {
-            Ok(SessionRecordRow {
-                idx: row.get(0)?,
-                blob: row.get(1)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .context("failed to read archived record blobs")?;
+    let records = crate::archive::store::load_records_by_row(
+        connection,
+        session_row,
+        crate::archive::store::BlobMode::Full,
+    )?
+    .into_iter()
+    .skip(offset as usize)
+    .take(limit as usize)
+    .map(|record| {
+        let mut serializer = rmp_serde::encode::Serializer::new(Vec::new()).with_struct_map();
+        record
+            .serialize(&mut serializer)
+            .context("Failed to encode the session record")?;
+        Ok(SessionRecordRow {
+            idx: record.work_ref.index() as i64,
+            blob: serializer.into_inner(),
+        })
+    })
+    .collect::<Result<Vec<_>>>()?;
     Ok(Some(SessionRecordPage {
         total: total as u64,
         records,

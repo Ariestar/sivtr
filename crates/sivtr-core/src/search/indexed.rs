@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension};
 use super::bm25::{body_text, passage_kind_by_index, SimpleTokenizer, B, DELTA, K1, TITLE_WEIGHT};
 use super::expand::Prf;
 use super::filter::PRF_ENABLED;
-use crate::record::{WorkRecord, WorkRef};
+use crate::record::WorkRef;
 
 #[derive(Debug, Clone)]
 pub struct RankedRecord {
@@ -443,23 +443,18 @@ fn load_refs(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, (String, Str
 }
 
 fn hydrate_bodies(conn: &Connection, ids: Vec<i64>) -> Result<Vec<Vec<String>>> {
+    let loaded = crate::archive::store::load_records_by_ids(
+        conn,
+        &ids,
+        crate::archive::store::BlobMode::Full,
+    )?;
     let mut docs = Vec::new();
     for id in ids {
-        let blob: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT full FROM record_payloads WHERE record_id = ?1",
-                [id],
-                |row| row.get(0),
-            )
-            .optional()
-            .context("Failed to read a pseudo-relevant payload")?;
-        let Some(blob) = blob else {
+        if let Some(record) = loaded.get(&id) {
+            docs.push(SimpleTokenizer.tokenize(&body_text(record)));
+        } else {
             docs.push(Vec::new());
-            continue;
-        };
-        let record: WorkRecord =
-            rmp_serde::from_slice(&blob).context("Failed to decode a pseudo-relevant record")?;
-        docs.push(SimpleTokenizer.tokenize(&body_text(&record)));
+        }
     }
     Ok(docs)
 }
@@ -468,6 +463,7 @@ fn hydrate_bodies(conn: &Connection, ids: Vec<i64>) -> Result<Vec<Vec<String>>> 
 mod tests {
     use super::*;
     use crate::archive::store::{upsert_session, SessionUpsert};
+    use crate::record::WorkRecord;
     use crate::search::bm25::Bm25Index;
     fn record(session: &str, index: usize, text: &str) -> WorkRecord {
         let mut record = crate::test_fixtures::terminal_record(session, index, "title", text);

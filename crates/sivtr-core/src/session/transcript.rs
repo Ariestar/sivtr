@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 
-use crate::record::MessageRole;
+use crate::record::{MessageRole, WorkRecord};
 
 /// Stable identity of one conversation timeline.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -124,6 +124,11 @@ pub enum SessionEvent {
         event_kind: String,
         payload: Value,
     },
+    /// A fully materialized record captured before the event log existed.
+    ///
+    /// Capture paths have no native transcript to re-parse; this variant keeps
+    /// their retrieval projection exact instead of re-deriving turn boundaries.
+    Record(Box<WorkRecord>),
 }
 
 /// Replay result for one timeline.
