@@ -55,5 +55,26 @@ remaining linear costs (corpus decode, SQLite postings, sync).
 | rank (warm index) | 91.0 ms |
 | `Bm25Index::build` | 417.4 ms |
 
+## After the storage and query-path stack (same corpus)
+
+| Scenario | Time |
+|---|---|
+| `from_parts` 1,250 anchors | 1.1 ms |
+| `from_parts` 2,500 anchors | 1.7 ms |
+| `from_parts` 5,000 anchors | 4.3 ms |
+| `from_parts` 10,000 anchors | 8.2 ms |
+| `from_parts` 10,000 anchors + records | 9.5 ms |
+| full-corpus pattern (no hits) | 6.7 ms |
+| full-corpus kind | 45.6 ms |
+| rank (cold, builds BM25 index) | 532.4 ms |
+| rank (warm index) | 96.0 ms |
+| `Bm25Index::build` | 410.6 ms |
+
+The CLI full-corpus path now spends its time in corpus loading and filtering,
+not in anchor bookkeeping. Remaining planned work is the SQL-side text
+projection (the corpus decode is still O(records) for pattern queries) and the
+ranked top-k layout; both are tracked as follow-ups, not regressions.
+
+
 The full CLI query path now spends its time in corpus loading and filtering,
 not in anchor bookkeeping.
