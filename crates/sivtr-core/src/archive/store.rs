@@ -629,6 +629,21 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
                 .context("Failed to delete archived record")?;
         }
     }
+    tx.execute(
+        "DELETE FROM session_kind_stats WHERE session_row = ?1",
+        [session_row],
+    )
+    .context("Failed to clear session kind stats")?;
+    tx.execute(
+        "INSERT INTO session_kind_stats (session_row, kind, passages, tokens)
+         SELECT r.session_row, k.kind, SUM(k.passages), SUM(k.tokens)
+         FROM record_kind_stats k
+         JOIN records r ON r.id = k.record_id
+         WHERE r.session_row = ?1
+         GROUP BY k.kind",
+        [session_row],
+    )
+    .context("Failed to roll up session kind stats")?;
     bump_search_revision(tx, session_row)?;
     Ok(())
 }
@@ -2473,6 +2488,17 @@ pub(crate) fn rebuild_postings(conn: &Connection) -> Result<()> {
         };
         index_record_postings(&tx, id, &record)?;
     }
+    tx.execute("DELETE FROM session_kind_stats", [])
+        .context("Failed to clear session kind stats for rebuild")?;
+    tx.execute(
+        "INSERT INTO session_kind_stats (session_row, kind, passages, tokens)
+         SELECT r.session_row, k.kind, SUM(k.passages), SUM(k.tokens)
+         FROM record_kind_stats k
+         JOIN records r ON r.id = k.record_id
+         GROUP BY r.session_row, k.kind",
+        [],
+    )
+    .context("Failed to rebuild session kind stats")?;
     tx.execute(
         "INSERT INTO archive_meta (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",

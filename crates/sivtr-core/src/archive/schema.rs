@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -192,6 +192,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
                     8 => migrate_v8_to_v9(conn)?,
                     9 => migrate_v9_to_v10(conn)?,
                     10 => migrate_v10_to_v11(conn)?,
+                    11 => migrate_v11_to_v12(conn)?,
                     other => anyhow::bail!(
                         "no migration path from archive schema v{other}; run `sivtr sync` to rebuild"
                     ),
@@ -286,6 +287,33 @@ fn migrate_v10_to_v11(conn: &Connection) -> Result<()> {
         [],
     )
     .context("Failed to stamp the v11 schema version")?;
+    Ok(())
+}
+
+/// v11 aggregated corpus statistics by scanning every record on each ranked
+/// query. Roll the same numbers up per session once; queries then sum sessions.
+fn migrate_v11_to_v12(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS session_kind_stats (
+             session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+             kind        INTEGER NOT NULL,
+             passages    INTEGER NOT NULL,
+             tokens      INTEGER NOT NULL,
+             PRIMARY KEY(session_row, kind)
+         ) WITHOUT ROWID;
+         DELETE FROM session_kind_stats;
+         INSERT INTO session_kind_stats (session_row, kind, passages, tokens)
+             SELECT r.session_row, k.kind, SUM(k.passages), SUM(k.tokens)
+             FROM record_kind_stats k
+             JOIN records r ON r.id = k.record_id
+             GROUP BY r.session_row, k.kind;",
+    )
+    .context("Failed to roll up per-session kind statistics")?;
+    conn.execute(
+        "UPDATE archive_meta SET value = '12' WHERE key = 'schema_version'",
+        [],
+    )
+    .context("Failed to stamp the v12 schema version")?;
     Ok(())
 }
 
@@ -800,6 +828,15 @@ CREATE TABLE IF NOT EXISTS record_kind_stats (
     passages  INTEGER NOT NULL,
     tokens    INTEGER NOT NULL,
     PRIMARY KEY(record_id, kind)
+) WITHOUT ROWID;
+-- Per-session rollup of record_kind_stats: ranked queries read corpus length
+-- statistics in O(sessions) instead of scanning every record.
+CREATE TABLE IF NOT EXISTS session_kind_stats (
+    session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    kind        INTEGER NOT NULL,
+    passages    INTEGER NOT NULL,
+    tokens      INTEGER NOT NULL,
+    PRIMARY KEY(session_row, kind)
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS record_payloads (
