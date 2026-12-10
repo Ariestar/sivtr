@@ -82,6 +82,7 @@ pub mod profile;
 pub mod qoder;
 pub mod qwen;
 pub mod registry;
+pub mod session_reader;
 pub mod sqlite;
 pub mod t3;
 pub mod zcode;
