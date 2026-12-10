@@ -2890,17 +2890,60 @@ pub fn load_records_by_ids(
     ids: &[i64],
     mode: BlobMode,
 ) -> Result<HashMap<i64, WorkRecord>> {
-    // Light mode decodes the full blob and strips parts in memory: the light
-    // copy duplicated metadata the records/sessions columns already hold.
-    let column = "full";
     let mut records = HashMap::new();
+    let mut missing = Vec::new();
     for chunk in ids.chunks(500) {
         let placeholders = (0..chunk.len())
             .map(|offset| format!("?{}", offset + 1))
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT r.id, p.{column} FROM records r
+            "SELECT r.id, r.session_row, r.idx FROM records r WHERE r.id IN ({placeholders})"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .context("Failed to prepare the ranked record load")?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .context("Failed to read ranked records")?;
+        let mut by_session: HashMap<i64, Vec<(i64, usize)>> = HashMap::new();
+        for row in rows {
+            let (id, session_row, idx) = row.context("Failed to read ranked records")?;
+            by_session
+                .entry(session_row)
+                .or_default()
+                .push((id, usize::try_from(idx).unwrap_or(usize::MAX)));
+        }
+        for (session_row, wanted) in by_session {
+            if let Some(projected) = events_records(conn, session_row)? {
+                for (id, idx) in wanted {
+                    if let Some(record) = projected
+                        .iter()
+                        .find(|record| record.work_ref.index() == idx)
+                    {
+                        records.insert(id, strip_record(record.clone(), mode));
+                        continue;
+                    }
+                    missing.push(id);
+                }
+            } else {
+                missing.extend(wanted.into_iter().map(|(id, _)| id));
+            }
+        }
+    }
+    for chunk in missing.chunks(500) {
+        let placeholders = (0..chunk.len())
+            .map(|offset| format!("?{}", offset + 1))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT r.id, p.full FROM records r
              JOIN record_payloads p ON p.record_id = r.id
              WHERE r.id IN ({placeholders})"
         );
@@ -2936,6 +2979,26 @@ pub fn load_record_at(
     index: usize,
     mode: BlobMode,
 ) -> Result<Option<WorkRecord>> {
+    let meta: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT r.session_row, r.id FROM records r
+             JOIN sessions s ON s.id = r.session_row
+             WHERE s.provider = ?1 AND s.session_id = ?2 AND r.idx = ?3",
+            params![provider, session_id, index as i64],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .context("Failed to read the archived record identity")?;
+    if let Some((session_row, _id)) = meta {
+        if let Some(projected) = events_records(conn, session_row)? {
+            if let Some(record) = projected
+                .into_iter()
+                .find(|record| record.work_ref.index() == index)
+            {
+                return Ok(Some(strip_record(record, mode)));
+            }
+        }
+    }
     // Light mode decodes the full blob and strips parts in memory: the light
     // copy duplicated metadata the records/sessions columns already hold.
     let column = "full";
