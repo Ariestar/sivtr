@@ -1,0 +1,41 @@
+# Retrieval path performance
+
+The retrieval pipeline has three cost layers. Measure them separately so a
+regression in one is not hidden by another.
+
+Run the harness:
+
+```bash
+cargo bench -p sivtr --bench search_paths --features perf-benches
+```
+
+It builds an in-memory corpus of generated `WorkRecord`s (default 10,000; set
+`SIVTR_BENCH_N`), then times:
+
+- `WorkSet::from_parts` for growing anchor counts — must stay linear;
+- a full-corpus pattern search and a full-corpus kind search;
+- a relevance search (cold index build + warm scoring) and `Bm25Index::build`.
+
+Set `SIVTR_BENCH_ASSERT=1` to turn the thresholds into a perf gate.
+
+## Baseline — 2026-12-09, Windows 11, release
+
+Corpus: 10,000 records, one 300-word message part each.
+
+| Scenario | Time |
+|---|---|
+| `from_parts` 1,250 anchors | 25.4 ms |
+| `from_parts` 2,500 anchors | 102.7 ms |
+| `from_parts` 5,000 anchors | 414.9 ms |
+| `from_parts` 10,000 anchors | 1,624.9 ms |
+| `from_parts` 10,000 anchors + records | 1,749.5 ms |
+| full-corpus pattern (no hits) | 7.4 ms |
+| full-corpus kind | 66.8 ms |
+| rank (cold, builds BM25 index) | 603.0 ms |
+| rank (warm index) | 108.8 ms |
+| `Bm25Index::build` | 491.4 ms |
+
+`from_parts` grows 4× per doubling of anchors: anchor canonicalization is
+quadratic and dwarfs the actual search in every full-corpus query path.
+Fixing it is the first performance change; everything after that targets the
+remaining linear costs (corpus decode, SQLite postings, sync).
