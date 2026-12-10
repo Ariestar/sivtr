@@ -69,6 +69,26 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
                 save,
             )?)?)
         }
+        "session_delete" => {
+            let params: SessionDeleteParams = serde_json::from_value(params)?;
+            let conn = sivtr_core::archive::open()?;
+            let id = sivtr_core::session::SessionId::new(params.session_id)?;
+            Ok(serde_json::json!({ "deleted": sivtr_core::session::delete(&conn, &id)? }))
+        }
+        "session_export" => {
+            let params: SessionExportParams = serde_json::from_value(params)?;
+            let provider = sivtr_core::agents::AgentProvider::parse(&params.provider)
+                .ok_or_else(|| anyhow::anyhow!("unknown agent provider `{}`", params.provider))?;
+            let conn = sivtr_core::archive::open()?;
+            let id = sivtr_core::session::SessionId::new(params.session_id)?;
+            let path = sivtr_core::session::export_native(
+                &conn,
+                &id,
+                provider,
+                std::path::Path::new(&params.root),
+            )?;
+            Ok(serde_json::json!({ "path": path.display().to_string() }))
+        }
         "session_fork" => {
             let params: SessionForkParams = serde_json::from_value(params)?;
             let conn = sivtr_core::archive::open()?;

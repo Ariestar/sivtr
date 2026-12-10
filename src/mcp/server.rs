@@ -15,8 +15,9 @@ use rmcp::{
 use serde::Serialize;
 
 use super::types::{
-    ProviderStatus, SearchParams, SessionForkParams, SessionImportParams, SessionResumeParams,
-    ShowParams, StatsParams, StatusParams, StatusResult, UsageParams, VarStatus, ZoomParams,
+    ProviderStatus, SearchParams, SessionDeleteParams, SessionExportParams, SessionForkParams,
+    SessionImportParams, SessionResumeParams, ShowParams, StatsParams, StatusParams, StatusResult,
+    UsageParams, VarStatus, ZoomParams,
 };
 
 #[derive(Clone)]
@@ -48,6 +49,26 @@ impl SivtrMcp {
         Parameters(params): Parameters<SearchParams>,
     ) -> Result<CallToolResult, McpError> {
         ok_json(run_tool("search", &params)?)
+    }
+
+    #[tool(
+        description = "Delete a canonical session's event log, native links, and archive row. Native provider files are never touched."
+    )]
+    fn sivtr_session_delete(
+        &self,
+        Parameters(params): Parameters<SessionDeleteParams>,
+    ) -> Result<CallToolResult, McpError> {
+        ok_json(run_tool("session_delete", &params)?)
+    }
+
+    #[tool(
+        description = "Export a canonical session to one provider's native store and record its native link. The caller supplies the native store root explicitly."
+    )]
+    fn sivtr_session_export(
+        &self,
+        Parameters(params): Parameters<SessionExportParams>,
+    ) -> Result<CallToolResult, McpError> {
+        ok_json(run_tool("session_export", &params)?)
     }
 
     #[tool(
