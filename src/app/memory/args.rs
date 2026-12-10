@@ -96,6 +96,10 @@ pub struct SearchArgs {
     #[arg(long = "exclude-current", alias = "other")]
     pub exclude_current: bool,
 
+    /// Agent session id to exclude from the search (for example the host session)
+    #[arg(long = "exclude-session", value_name = "ID")]
+    pub current_session: Option<String>,
+
     /// WorkSet output format: full, timeline, compact, md, refs, or workset.
     /// Defaults to full when stdout is a terminal and workset when piped.
     #[arg(short = 'f', long, value_name = "FORMAT")]

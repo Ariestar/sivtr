@@ -41,7 +41,7 @@ impl SivtrMcp {
     }
 
     #[tool(
-        description = "Search local or mounted workspace memory (terminal + AI sessions). Defaults to source=memory (terminal + every agent provider in the current workspace) and latest=5 when neither latest nor limit is set. Prefer narrow queries. Returns refs, compact summaries, and any sync warnings."
+        description = "Search local or mounted workspace memory (terminal + AI sessions). Defaults to source=memory (terminal + every agent provider in the current workspace) and latest=5 when neither latest nor limit is set. Excludes the host's current agent session by default; set exclude_current=false or pass current_session to change that. Prefer narrow queries. Returns refs, compact summaries, match evidence, and any sync warnings."
     )]
     fn sivtr_search(
         &self,
