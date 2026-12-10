@@ -1317,6 +1317,24 @@ pub enum SessionAction {
         json: bool,
     },
 
+    /// Export one canonical session to a provider-native store
+    Export {
+        /// Canonical session id
+        session_id: String,
+
+        /// Provider command name (claude, codex, pi)
+        #[arg(long)]
+        provider: String,
+
+        /// Provider-native store root
+        #[arg(long)]
+        root: PathBuf,
+
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Resolve a local/remote session conflict
     Resolve {
         /// Session address in provider/session form
