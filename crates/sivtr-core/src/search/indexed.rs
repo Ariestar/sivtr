@@ -47,10 +47,11 @@ pub fn rank(
         cwd.map(|path| path.display().to_string())
             .unwrap_or_default()
     );
+    let revision_key = crate::archive::store::search_revision_key(cwd);
     let revision: String = conn
         .query_row(
-            "SELECT COALESCE((SELECT value FROM archive_meta WHERE key = 'search_revision'), '0')",
-            [],
+            "SELECT COALESCE((SELECT value FROM archive_meta WHERE key = ?1), '0')",
+            [&revision_key],
             |row| row.get(0),
         )
         .context("Failed to read the search revision")?;
@@ -367,6 +368,13 @@ fn store_hits(
     revision: &str,
     hits: &[RankedRecord],
 ) -> Result<()> {
+    // Drop superseded entries for this scope only; other workspaces keep
+    // their caches across an unrelated ingest.
+    conn.execute(
+        "DELETE FROM search_cache WHERE scope = ?1 AND revision != ?2",
+        rusqlite::params![scope, revision],
+    )
+    .context("Failed to prune the ranked query cache")?;
     let payload = hits
         .iter()
         .map(|hit| format!("{}\t{}", hit.record_id, hit.reference))
