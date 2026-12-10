@@ -63,7 +63,11 @@ pub fn run(args: &SearchArgs) -> Result<WorkSet> {
         }
         None => bail!("embedding index is not built; run `sivtr embed` first"),
     }
-    let embeddings = embedding_store::load_embeddings(&conn)?;
+    let refs: Vec<String> = records
+        .iter()
+        .map(|record| record.work_ref.whole().to_string())
+        .collect();
+    let embeddings = embedding_store::load_embeddings_for_refs(&conn, &refs)?;
 
     let missing = records
         .iter()
@@ -158,11 +162,22 @@ pub fn execute_embed(args: &EmbedArgs) -> Result<()> {
         .map(Vec::len)
         .context("embedding service returned no vectors")?;
     embedding_store::ensure_index(&conn, &client.model, dimensions)?;
+    let refs: Vec<String> = missing
+        .iter()
+        .map(|(reference, _, _)| reference.clone())
+        .collect();
+    let ids = sivtr_core::archive::store::record_ids_for_refs(&conn, &refs)?;
     let rows: Vec<_> = missing
         .into_iter()
         .zip(vectors)
-        .map(|((reference, hash, _), vector)| (reference, hash, vector))
-        .collect();
+        .map(|((reference, hash, _), vector)| {
+            let record_id = ids
+                .get(&reference)
+                .copied()
+                .with_context(|| format!("no archive record for embedding ref {reference}"))?;
+            Ok((record_id, reference, hash, vector))
+        })
+        .collect::<Result<Vec<_>>>()?;
     embedding_store::upsert_embeddings(&conn, &rows)?;
     crate::output::info(format!(
         "embedded {} records with {}",

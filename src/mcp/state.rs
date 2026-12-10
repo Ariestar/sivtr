@@ -58,7 +58,7 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
             )?)?)
         }
         "filter" => {
-            let params: FilterParams = serde_json::from_value(params)?;
+            let params: SearchParams = serde_json::from_value(params)?;
             let detail = params.detail.clone();
             let save = params.save.clone();
             let args = to_filter_args(&params).map_err(anyhow::Error::msg)?;
