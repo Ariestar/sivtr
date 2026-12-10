@@ -12,8 +12,8 @@ pub(crate) const TIME_FILTER_HELP: &str = "Accepts RFC3339 timestamps, Unix seco
 
 #[derive(Args, Debug, Clone)]
 pub struct SearchArgs {
-    /// Source selector, e.g. terminal, agent, pi, pi/<session>/<turn>, terminal/<session>/<record>, @last, or @ctx[1,3].
-    /// Prefix with `all:` (e.g. all:agent) to search every origin — all local workspaces plus the current workspace's remote mounts — as one corpus
+    /// Source selector: memory (terminal + every agent provider), terminal, agent, pi, pi/<session>/<turn>, terminal/<session>/<record>, @last, or @ctx[1,3].
+    /// Prefix with `all:` (e.g. all:memory) to search every origin — all local workspaces plus the current workspace's remote mounts — as one corpus
     #[arg(value_name = "SOURCE")]
     pub source: String,
 

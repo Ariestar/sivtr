@@ -151,12 +151,14 @@ pub enum WorkRefSelector {
         session: Option<String>,
         records: Option<Vec<usize>>,
     },
+    /// The whole workspace: terminal plus every agent provider.
+    Memory,
 }
 
 impl WorkRefSelector {
     /// Whether the selector can address terminal records.
     pub fn includes_terminal(&self) -> bool {
-        matches!(self, Self::Terminal { .. })
+        matches!(self, Self::Terminal { .. } | Self::Memory)
     }
 
     /// Whether the selector addresses a whole source (no session/record
@@ -167,6 +169,7 @@ impl WorkRefSelector {
             Self::Agent {
                 session, records, ..
             } => session.is_none() && records.is_none(),
+            Self::Memory => true,
         }
     }
 
@@ -177,7 +180,7 @@ impl WorkRefSelector {
                 provider: Some(provider),
                 ..
             } => vec![provider.clone()],
-            Self::Agent { provider: None, .. } => AgentProvider::all()
+            Self::Agent { provider: None, .. } | Self::Memory => AgentProvider::all()
                 .iter()
                 .map(|spec| spec.provider.clone())
                 .collect(),
@@ -185,6 +188,9 @@ impl WorkRefSelector {
     }
 
     pub fn matches_work_ref(&self, reference: &WorkRef) -> bool {
+        if matches!(self, Self::Memory) {
+            return true;
+        }
         let (session, records) = match (self, &reference.path) {
             (
                 Self::Terminal {
@@ -363,7 +369,7 @@ impl FromStr for WorkRefSelector {
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>();
         if parts.is_empty() || parts.len() > 3 {
-            bail!("Invalid work ref selector `{value}`; expected terminal[/<session>[/<record>[/p<part>]]], agent[/<session>[/<turn>[/p<part>]]], or <provider>[/<session>[/<turn>[/p<part>]]]");
+            bail!("Invalid work ref selector `{value}`; expected memory (terminal + every agent provider), terminal[/<session>[/<record>[/p<part>]]], agent[/<session>[/<turn>[/p<part>]]], or <provider>[/<session>[/<turn>[/p<part>]]]");
         }
 
         let session = parts
@@ -375,7 +381,14 @@ impl FromStr for WorkRefSelector {
             .filter(|part| **part != "*")
             .map(|part| parse_index_selector(part, "record", value))
             .transpose()?;
-        let selector = if parts[0].eq_ignore_ascii_case("terminal") {
+        let selector = if parts[0].eq_ignore_ascii_case("memory") {
+            if parts.len() > 1 {
+                bail!(
+                    "Invalid work ref selector `{value}`; memory selects the whole workspace and takes no path"
+                );
+            }
+            WorkRefSelector::Memory
+        } else if parts[0].eq_ignore_ascii_case("terminal") {
             WorkRefSelector::Terminal { session, records }
         } else if parts[0].eq_ignore_ascii_case("agent") {
             WorkRefSelector::Agent {
@@ -583,6 +596,13 @@ mod tests {
         assert!(!session.unconstrained());
         let terminal: WorkRefSelector = "terminal/current/3".parse().unwrap();
         assert!(!terminal.unconstrained());
+        let memory: WorkRefSelector = "memory".parse().unwrap();
+        assert!(memory.unconstrained());
+        assert!(memory.includes_terminal());
+        assert_eq!(memory.providers().len(), AgentProvider::all().len());
+        assert!(memory.matches_work_ref(&"terminal/current/3".parse().unwrap()));
+        assert!(memory.matches_work_ref(&"claude/session-1/2".parse().unwrap()));
+        assert!("memory/extra".parse::<WorkRefSelector>().is_err());
     }
 
     #[test]

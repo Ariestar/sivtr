@@ -41,7 +41,7 @@ impl SivtrMcp {
     }
 
     #[tool(
-        description = "Search local or mounted remote workspace memory (terminal + AI sessions). Uses the same bounds as CLI search: defaults to latest=5 when neither latest nor limit is set. Prefer narrow queries. Returns refs and compact summaries by default."
+        description = "Search local or mounted workspace memory (terminal + AI sessions). Defaults to source=memory (terminal + every agent provider in the current workspace) and latest=5 when neither latest nor limit is set. Prefer narrow queries. Returns refs, compact summaries, and any sync warnings."
     )]
     fn sivtr_search(
         &self,
@@ -121,7 +121,8 @@ impl ServerHandler for SivtrMcp {
         info.instructions = Some(
             "sivtr is local workspace memory for terminal output and AI sessions. \
 Search narrowly, expand with show/zoom, and treat results as evidence—verify current files and tests before claiming present state. \
-Search defaults to latest=5 when neither latest nor limit is set (same as CLI). \
+Search defaults to source=memory (terminal + every agent provider in this workspace) and latest=5 when neither latest nor limit is set. \
+Any warnings in a result mean history may be incomplete; say so instead of claiming absence. \
 Use origin-prefixed sources like desk:terminal only after mounts exist (see sivtr_status)."
                 .into(),
         );

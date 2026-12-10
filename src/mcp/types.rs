@@ -14,10 +14,11 @@ use sivtr_core::workset::WorkSet;
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct SearchParams {
-    /// Source selector: terminal, agent, pi, desk:terminal, @last, or all:<src>
-    /// (e.g. all:agent searches every origin — all local workspaces plus the
-    /// current workspace's remote mounts — as one corpus).
-    pub source: String,
+    /// Source selector: memory (default; terminal + every agent provider in the
+    /// current workspace), terminal, agent, pi, desk:terminal, @last, or
+    /// all:<src> (e.g. all:memory searches every origin as one corpus).
+    #[serde(default)]
+    pub source: Option<String>,
     /// Plain-text query: BM25 ranks the source by these terms (no regex).
     /// With match_regex present, the regex bounds the set and this query ranks it.
     #[serde(default)]
@@ -252,7 +253,10 @@ pub struct VarStatus {
 
 pub fn to_search_args(params: &SearchParams) -> Result<SearchArgs, String> {
     Ok(SearchArgs {
-        source: params.source.clone(),
+        source: params
+            .source
+            .clone()
+            .unwrap_or_else(|| "memory".to_string()),
         query: params.query.clone(),
         semantic: params.semantic.unwrap_or(false),
         hybrid: params.hybrid.unwrap_or(false),
@@ -449,7 +453,7 @@ mod tests {
     #[test]
     fn maps_search_params() {
         let args = to_search_args(&SearchParams {
-            source: "terminal".into(),
+            source: Some("terminal".into()),
             query: Some("panic".into()),
             semantic: None,
             hybrid: None,
@@ -482,7 +486,7 @@ mod tests {
     fn search_passes_unbounded_params_to_cli_defaults() {
         // CLI search applies latest=5 when both are None; MCP just forwards.
         let args = to_search_args(&SearchParams {
-            source: "terminal".into(),
+            source: None,
             query: None,
             semantic: None,
             hybrid: None,
@@ -505,6 +509,7 @@ mod tests {
         .expect("map");
         assert_eq!(args.latest, None);
         assert_eq!(args.limit, None);
+        assert_eq!(args.source, "memory");
     }
 
     #[test]
