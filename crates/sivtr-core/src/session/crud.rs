@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
-use super::{load, upsert_native_link, NativeLink, SessionId};
+use super::{load, session_for_native, upsert_native_link, NativeLink, SessionId};
 use crate::agents::writer::writer_for;
 use crate::agents::AgentProvider;
 
@@ -107,6 +107,33 @@ pub fn resolve_reference(raw: &str) -> Result<Option<String>> {
         .optional()
         .context("failed to resolve the canonical session reference")?;
     Ok(resolved.map(|(provider, session)| format!("{provider}/{session}{suffix}")))
+}
+
+/// Render a provider-qualified ref as `[scope:]session/<canonical>/...`.
+///
+/// Falls back to the original ref when the session has no native link.
+pub fn canonical_reference(reference: &crate::record::WorkRef) -> Result<String> {
+    let Some(provider) = reference.provider() else {
+        return Ok(reference.to_string());
+    };
+    let conn = crate::archive::open()?;
+    let Some(canonical) = session_for_native(&conn, provider.command_name(), reference.session())?
+    else {
+        return Ok(reference.to_string());
+    };
+    let scope = reference
+        .scope
+        .name()
+        .map(|name| format!("{name}:"))
+        .unwrap_or_default();
+    let part = reference
+        .part()
+        .map(|seq| format!("/p{seq}"))
+        .unwrap_or_default();
+    Ok(format!(
+        "{scope}session/{canonical}/{}{part}",
+        reference.index()
+    ))
 }
 
 #[cfg(test)]

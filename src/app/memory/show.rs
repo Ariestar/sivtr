@@ -54,7 +54,7 @@ struct AnchorItem<'a> {
 }
 
 struct ShowItem {
-    ref_: WorkRef,
+    ref_: String,
     content: String,
 }
 
@@ -136,7 +136,10 @@ fn anchor_items(set: &workset::WorkSet) -> Result<Vec<AnchorItem<'_>>> {
 fn print_full(set: &workset::WorkSet) -> Result<()> {
     let items = render_full_items(set)?
         .into_iter()
-        .map(|(ref_, content)| ShowItem { ref_, content })
+        .map(|(ref_, content)| ShowItem {
+            ref_: display_ref(&ref_),
+            content,
+        })
         .collect();
     print_show_items(items);
     Ok(())
@@ -162,7 +165,7 @@ pub fn render_summary_items(set: &workset::WorkSet) -> Result<Vec<SummaryItem>> 
         .into_iter()
         .map(|item| {
             Ok(SummaryItem {
-                reference: item.anchor.to_string(),
+                reference: display_ref(&item.anchor),
                 title: item.record.title.clone(),
                 time: item
                     .record
@@ -239,7 +242,7 @@ fn print_timeline(set: &workset::WorkSet) -> Result<()> {
             "{}  {:<8}  {:<28}  {}",
             short_time(item.record),
             source_label(item.record),
-            item.anchor,
+            display_ref(&item.anchor),
             anchor_summary(item.record, &item.anchor)
         );
     }
@@ -251,7 +254,7 @@ fn print_markdown(set: &workset::WorkSet) -> Result<()> {
         println!(
             "- **{}** `{}` {}",
             short_time(item.record),
-            item.anchor,
+            display_ref(&item.anchor),
             escape_markdown_title(&anchor_summary(item.record, &item.anchor))
         );
     }
@@ -260,8 +263,12 @@ fn print_markdown(set: &workset::WorkSet) -> Result<()> {
 
 fn print_refs(set: &workset::WorkSet) {
     for anchor in set.anchors().iter() {
-        println!("{anchor}");
+        println!("{}", display_ref(anchor));
     }
+}
+
+fn display_ref(anchor: &WorkRef) -> String {
+    sivtr_core::session::canonical_reference(anchor).unwrap_or_else(|_| anchor.to_string())
 }
 
 fn anchor_summary(record: &WorkRecord, anchor: &WorkRef) -> String {
