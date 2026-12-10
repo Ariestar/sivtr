@@ -5,7 +5,7 @@
 //! storage differs: terms load from `postings`, so a query costs postings plus
 //! top-k hydration instead of every record body.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -21,6 +21,8 @@ pub struct RankedRecord {
     pub record_id: i64,
     pub reference: WorkRef,
     pub score: f64,
+    /// Record timestamp used for deterministic tie-breaking.
+    pub time: String,
 }
 
 struct Corpus {
@@ -78,37 +80,45 @@ pub fn rank(
     }
     let ids: Vec<i64> = ranked.iter().map(|(id, _)| *id).collect();
     let refs = load_refs(conn, &ids)?;
-    ranked.sort_by(|a, b| {
-        b.1.total_cmp(&a.1)
-            .then_with(|| {
-                refs.get(&b.0)
-                    .map(|(_, time)| time)
-                    .cmp(&refs.get(&a.0).map(|(_, time)| time))
-            })
-            .then_with(|| {
-                refs.get(&a.0)
-                    .map(|(reference, _)| reference)
-                    .cmp(&refs.get(&b.0).map(|(reference, _)| reference))
-            })
-    });
-    let mut hits: Vec<RankedRecord> = ranked
-        .into_iter()
-        .filter_map(|(record_id, score)| {
-            refs.get(&record_id).and_then(|(reference, _)| {
-                reference
-                    .parse()
-                    .ok()
-                    .map(|reference: WorkRef| RankedRecord {
-                        record_id,
-                        reference,
-                        score,
-                    })
-            })
-        })
-        .collect();
-    let mut seen = HashSet::new();
-    hits.retain(|hit| seen.insert(hit.reference.to_string()));
-    hits.truncate(limit);
+    // Total order used by both dedup and top-k selection: score desc, newest
+    // first, then the reference string for determinism.
+    let compare = |a: &RankedRecord, b: &RankedRecord| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| b.time.cmp(&a.time))
+            .then_with(|| a.reference.to_string().cmp(&b.reference.to_string()))
+    };
+    // Duplicate copies of one logical record share a reference; keep the copy
+    // the old sort-then-dedup pass would have surfaced (best under `compare`).
+    let mut by_ref: HashMap<String, RankedRecord> = HashMap::new();
+    for (record_id, score) in ranked {
+        let Some((reference_text, time)) = refs.get(&record_id) else {
+            continue;
+        };
+        let Ok(reference) = reference_text.parse::<WorkRef>() else {
+            continue;
+        };
+        let key = reference.to_string();
+        let hit = RankedRecord {
+            record_id,
+            reference,
+            score,
+            time: time.clone(),
+        };
+        match by_ref.get(&key) {
+            Some(existing) if !compare(&hit, existing).is_lt() => {}
+            _ => {
+                by_ref.insert(key, hit);
+            }
+        }
+    }
+    let mut hits: Vec<RankedRecord> = by_ref.into_values().collect();
+    // Selection instead of a full sort: the tail never reaches the caller.
+    if hits.len() > limit {
+        hits.select_nth_unstable_by(limit, compare);
+        hits.truncate(limit);
+    }
+    hits.sort_by(compare);
     store_hits(conn, &scope, query, limit, &revision, &hits)?;
     Ok(hits)
 }
@@ -354,6 +364,7 @@ fn cached_hits(
             record_id,
             reference,
             score: 0.0,
+            time: String::new(),
         });
     }
     Ok(Some(records))
@@ -510,6 +521,14 @@ mod tests {
                 got.score,
                 want.1
             );
+        }
+
+        // Top-k selection must equal the head of the full ranking.
+        let top = rank(&conn, &["terminal"], Some(Path::new("/repo")), query, 2).unwrap();
+        assert_eq!(top.len(), 2);
+        for (got, want) in top.iter().zip(actual.iter()) {
+            assert_eq!(got.reference.to_string(), want.reference.to_string());
+            assert!((got.score - want.score).abs() < 1e-9);
         }
     }
 }
