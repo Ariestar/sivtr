@@ -133,6 +133,7 @@ pub struct ForkPoint {
 pub struct Session {
     pub id: SessionId,
     pub provider: String,
+    pub source_path: Option<String>,
     pub cwd: Option<String>,
     pub title: Option<String>,
     pub events: Vec<SessionEvent>,
@@ -145,6 +146,7 @@ impl Session {
         Self {
             id,
             provider: provider.into(),
+            source_path: None,
             cwd: None,
             title: None,
             events,
