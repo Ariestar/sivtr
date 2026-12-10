@@ -386,18 +386,12 @@ fn capture_stamp(size: usize) -> Result<Stamp> {
     ))
 }
 
-/// Rebuild one record's postings and per-kind stats. A new row has none; an
-/// updated row replaces its old postings.
+/// Rebuild one record's postings. A new row has none; an updated row replaces
+/// its old postings.
 fn index_record_postings(tx: &Transaction<'_>, record_id: i64, record: &WorkRecord) -> Result<()> {
     tx.execute("DELETE FROM postings WHERE record_id = ?1", [record_id])
         .context("Failed to clear record postings")?;
-    tx.execute(
-        "DELETE FROM record_kind_stats WHERE record_id = ?1",
-        [record_id],
-    )
-    .context("Failed to clear record kind stats")?;
     let passages = crate::search::bm25::record_passages(record);
-    let mut kind_passages: HashMap<usize, (i64, i64)> = HashMap::new();
     let mut insert = tx
         .prepare_cached(
             "INSERT INTO postings (term, record_id, passage_id, kind, tf, len)
@@ -405,12 +399,6 @@ fn index_record_postings(tx: &Transaction<'_>, record_id: i64, record: &WorkReco
         )
         .context("Failed to prepare record postings")?;
     for (passage_id, passage) in passages.iter().enumerate() {
-        // shortcut: indexed by passage id, not kind — Bm25Index::build has the
-        // same mismatch, so scores agree. Fix both together in the ranked-stats
-        // change (it shifts scores and needs an eval run).
-        let entry = kind_passages.entry(passage_id).or_default();
-        entry.0 += 1;
-        entry.1 += i64::from(passage.len);
         for (term, tf) in &passage.tf {
             insert
                 .execute(params![
@@ -424,16 +412,72 @@ fn index_record_postings(tx: &Transaction<'_>, record_id: i64, record: &WorkReco
                 .context("Failed to insert record postings")?;
         }
     }
-    drop(insert);
-    for (kind, (passages, tokens)) in kind_passages {
-        tx.execute(
-            "INSERT INTO record_kind_stats (record_id, kind, passages, tokens)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![record_id, kind as i64, passages, tokens],
-        )
-        .context("Failed to insert record kind stats")?;
-    }
     Ok(())
+}
+
+/// Passage count and token total per indexed passage slot for one record.
+/// Passages are keyed by their per-record id (the same key the SQLite ranker
+/// aggregates), so the rolled-up averages stay identical.
+fn kind_stats(record: &WorkRecord) -> HashMap<usize, (i64, i64)> {
+    let mut stats: HashMap<usize, (i64, i64)> = HashMap::new();
+    for (passage_id, passage) in crate::search::bm25::record_passages(record)
+        .iter()
+        .enumerate()
+    {
+        let entry = stats.entry(passage_id).or_default();
+        entry.0 += 1;
+        entry.1 += i64::from(passage.len);
+    }
+    stats
+}
+
+/// Add or subtract one record's contribution from the session rollup.
+fn apply_kind_delta(
+    conn: &Connection,
+    session_row: i64,
+    stats: &HashMap<usize, (i64, i64)>,
+    direction: i64,
+) -> Result<()> {
+    for (kind, (passages, tokens)) in stats {
+        conn.execute(
+            "INSERT INTO session_kind_stats (session_row, kind, passages, tokens)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(session_row, kind) DO UPDATE SET
+                 passages = passages + excluded.passages,
+                 tokens = tokens + excluded.tokens",
+            params![
+                session_row,
+                *kind as i64,
+                passages * direction,
+                tokens * direction
+            ],
+        )
+        .context("Failed to update session kind stats")?;
+    }
+    conn.execute(
+        "DELETE FROM session_kind_stats WHERE session_row = ?1 AND passages <= 0 AND tokens <= 0",
+        [session_row],
+    )
+    .context("Failed to clear empty session kind stats")?;
+    Ok(())
+}
+
+/// Decode one stored record by row id (used for delta accounting).
+fn stored_record(conn: &Connection, record_id: i64) -> Result<Option<WorkRecord>> {
+    let blob: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT full FROM record_payloads WHERE record_id = ?1",
+            [record_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("Failed to read a stored record")?;
+    match blob {
+        Some(blob) => Ok(Some(
+            rmp_serde::from_slice(&blob).context("Failed to decode a stored record")?,
+        )),
+        None => Ok(None),
+    }
 }
 
 /// Replace one session's record rows inside a transaction.
@@ -590,17 +634,10 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
         match existing.get(&idx) {
             Some((id, stored_hash)) if stored_hash == &hash => continue,
             Some((id, stored_hash)) => {
+                let old = stored_record(tx, *id)?;
                 // Legacy rows carry no hash; decode once to decide, then stamp.
-                let unchanged = stored_hash.is_empty()
-                    && tx
-                        .query_row(
-                            "SELECT full FROM record_payloads WHERE record_id = ?1",
-                            [id],
-                            |row| row.get::<_, Vec<u8>>(0),
-                        )
-                        .ok()
-                        .and_then(|old| rmp_serde::from_slice::<WorkRecord>(&old).ok())
-                        .is_some_and(|old| old == *record);
+                let unchanged =
+                    stored_hash.is_empty() && old.as_ref().is_some_and(|old| old == record);
                 if unchanged {
                     tx.execute(
                         "UPDATE record_payloads SET content_hash = ?2 WHERE record_id = ?1",
@@ -608,6 +645,9 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
                     )
                     .context("Failed to stamp the record content hash")?;
                     continue;
+                }
+                if let Some(old) = &old {
+                    apply_kind_delta(tx, session_row, &kind_stats(old), -1)?;
                 }
                 let light = encode_record(record, true)?;
                 tx.execute(
@@ -634,6 +674,7 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
                 .context("Failed to update archived record payload")?;
                 index_record_postings(tx, *id, record)?;
                 index_part_text(tx, *id, session_row, record)?;
+                apply_kind_delta(tx, session_row, &kind_stats(record), 1)?;
             }
             None => {
                 tx.execute(
@@ -662,30 +703,19 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
                 .context("Failed to insert archived record payload")?;
                 index_record_postings(tx, id, record)?;
                 index_part_text(tx, id, session_row, record)?;
+                apply_kind_delta(tx, session_row, &kind_stats(record), 1)?;
             }
         }
     }
     for (idx, (id, _)) in existing {
         if !kept.contains(&idx) {
+            if let Some(old) = stored_record(tx, id)? {
+                apply_kind_delta(tx, session_row, &kind_stats(&old), -1)?;
+            }
             tx.execute("DELETE FROM records WHERE id = ?1", [id])
                 .context("Failed to delete archived record")?;
         }
     }
-    tx.execute(
-        "DELETE FROM session_kind_stats WHERE session_row = ?1",
-        [session_row],
-    )
-    .context("Failed to clear session kind stats")?;
-    tx.execute(
-        "INSERT INTO session_kind_stats (session_row, kind, passages, tokens)
-         SELECT r.session_row, k.kind, SUM(k.passages), SUM(k.tokens)
-         FROM record_kind_stats k
-         JOIN records r ON r.id = k.record_id
-         WHERE r.session_row = ?1
-         GROUP BY k.kind",
-        [session_row],
-    )
-    .context("Failed to roll up session kind stats")?;
     bump_search_revision(tx, session_row)?;
     Ok(())
 }
@@ -2614,7 +2644,7 @@ pub(crate) fn rebuild_postings(conn: &Connection) -> Result<()> {
         .context("Failed to start the postings rebuild")?;
     tx.execute("DELETE FROM postings", [])
         .context("Failed to clear postings for rebuild")?;
-    tx.execute("DELETE FROM record_kind_stats", [])
+    tx.execute("DELETE FROM session_kind_stats", [])
         .context("Failed to clear kind stats for rebuild")?;
     tx.execute("DELETE FROM part_text", [])
         .context("Failed to clear part text for rebuild")?;
@@ -2643,18 +2673,8 @@ pub(crate) fn rebuild_postings(conn: &Connection) -> Result<()> {
         };
         index_record_postings(&tx, id, &record)?;
         index_part_text(&tx, id, session_row, &record)?;
+        apply_kind_delta(&tx, session_row, &kind_stats(&record), 1)?;
     }
-    tx.execute("DELETE FROM session_kind_stats", [])
-        .context("Failed to clear session kind stats for rebuild")?;
-    tx.execute(
-        "INSERT INTO session_kind_stats (session_row, kind, passages, tokens)
-         SELECT r.session_row, k.kind, SUM(k.passages), SUM(k.tokens)
-         FROM record_kind_stats k
-         JOIN records r ON r.id = k.record_id
-         GROUP BY r.session_row, k.kind",
-        [],
-    )
-    .context("Failed to rebuild session kind stats")?;
     tx.execute(
         "INSERT INTO archive_meta (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
