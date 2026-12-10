@@ -62,6 +62,15 @@ pub enum WorkSelectionAction {
     Toggle,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HitMeta {
+    pub reference: WorkRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_part: Option<usize>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkSet {
     pub schema_version: u32,
@@ -73,6 +82,12 @@ pub struct WorkSet {
     records: Vec<WorkRecord>,
     /// Active selection positions; Whole covers every Part of its record.
     anchors: Vec<WorkRef>,
+    /// Ranking evidence for anchors produced by a search.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    matches: Vec<HitMeta>,
+    /// Whether the search limit cut the result.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
 }
 
 impl WorkSet {
@@ -96,9 +111,28 @@ impl WorkSet {
             name: None,
             records,
             anchors,
+            matches: Vec::new(),
+            truncated: false,
         };
         set.normalize_anchors();
         set
+    }
+
+    /// Ranking evidence for anchors produced by a search, when present.
+    pub fn matches(&self) -> &[HitMeta] {
+        &self.matches
+    }
+
+    /// Whether the search limit cut the result.
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// Attach ranking evidence produced by a search fast path.
+    pub fn with_evidence(mut self, matches: Vec<HitMeta>, truncated: bool) -> Self {
+        self.matches = matches;
+        self.truncated = truncated;
+        self
     }
 
     fn normalize_anchors(&mut self) {
@@ -501,14 +535,21 @@ pub fn apply_filter(
     filter: crate::search::Filter,
 ) -> Result<WorkSet> {
     let searcher = crate::search::Searcher::new(&records);
-    let hits = searcher.search(&filter, &anchors, &cwd)?;
+    let (hits, truncated) = searcher.search_page(&filter, &anchors, &cwd)?;
+    let matches: Vec<HitMeta> = hits
+        .iter()
+        .map(|hit| HitMeta {
+            reference: hit.anchor.clone(),
+            score: hit.score,
+            matched_part: hit.matched_part,
+        })
+        .collect();
     let anchors: Vec<WorkRef> = hits.into_iter().map(|hit| hit.anchor).collect();
     let selected_records = records_for_anchors(&records, &anchors);
-    Ok(WorkSet::from_parts(
-        cwd.display().to_string(),
-        selected_records,
-        anchors,
-    ))
+    let mut set = WorkSet::from_parts(cwd.display().to_string(), selected_records, anchors);
+    set.matches = matches;
+    set.truncated = truncated;
+    Ok(set)
 }
 
 pub fn records_for_anchors(records: &[WorkRecord], anchors: &[WorkRef]) -> Vec<WorkRecord> {
@@ -630,6 +671,8 @@ mod tests {
                 name: None,
                 records: records.clone(),
                 anchors: anchors.clone(),
+                matches: Vec::new(),
+                truncated: false,
             };
             legacy_normalize(&mut expected);
             let mut actual = WorkSet {
@@ -639,9 +682,36 @@ mod tests {
                 name: None,
                 records: records.clone(),
                 anchors,
+                matches: Vec::new(),
+                truncated: false,
             };
             actual.normalize_anchors();
             assert_eq!(actual.anchors, expected.anchors);
         }
+    }
+
+    #[test]
+    fn apply_filter_records_hit_evidence() {
+        let records = records();
+        let anchors = records
+            .iter()
+            .map(|record| record.work_ref.whole())
+            .collect();
+        let set = apply_filter(
+            std::path::PathBuf::from("."),
+            records,
+            anchors,
+            crate::search::Filter {
+                rank: Some("body".into()),
+                sort: crate::search::Sort::Relevance,
+                limit: Some(2),
+                ..crate::search::Filter::default()
+            },
+        )
+        .expect("filter");
+        assert_eq!(set.matches().len(), 2);
+        assert!(set.matches()[0].score.is_some());
+        assert_eq!(set.matches()[0].matched_part, Some(1));
+        assert!(set.truncated());
     }
 }

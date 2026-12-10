@@ -415,11 +415,10 @@ fn run_local(source: &str, root: &Path, filter: Filter, mode: LoadMode) -> Resul
                 sivtr_core::query::load_ranked_workspace(root, source, query, limit, mode)?
             {
                 warn_skipped(&result.skipped);
-                return Ok(WorkSet::from_parts(
-                    root.display().to_string(),
-                    result.records,
-                    result.anchors,
-                ));
+                let set =
+                    WorkSet::from_parts(root.display().to_string(), result.records, result.anchors)
+                        .with_evidence(result.matches, result.truncated);
+                return Ok(set);
             }
         }
     }

@@ -182,6 +182,12 @@ pub struct StatsParams {
 pub struct MemoryHit {
     #[serde(rename = "ref")]
     pub reference: String,
+    /// Part sequence that explains the match; address it as `<ref>/p<seq>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_part: Option<usize>,
+    /// BM25 relevance when the search ranked by relevance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<f32>,
     pub title: String,
     pub time: String,
     pub source: String,
@@ -193,6 +199,9 @@ pub struct MemoryHit {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct MemoryResult {
     pub count: usize,
+    /// Whether the limit cut the result.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub has_more: bool,
     pub anchors: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub items: Option<Vec<MemoryHit>>,
@@ -369,15 +378,37 @@ pub fn memory_result(
             Some(serde_json::to_value(set).map_err(|error| anyhow::anyhow!(error))?),
         ),
         _ => {
+            let metas: std::collections::HashMap<String, &sivtr_core::workset::HitMeta> = set
+                .matches()
+                .iter()
+                .map(|meta| (meta.reference.to_string(), meta))
+                .collect();
             let items = show::render_summary_items(set)?
                 .into_iter()
-                .map(|item| MemoryHit {
-                    reference: item.reference,
-                    title: item.title,
-                    time: item.time,
-                    source: item.source,
-                    status: item.status,
-                    snippet: item.snippet,
+                .map(|item| {
+                    let meta = metas.get(&item.reference);
+                    let matched_part = meta.and_then(|meta| meta.matched_part);
+                    let snippet = matched_part
+                        .and_then(|seq| {
+                            set.records()
+                                .iter()
+                                .find(|record| {
+                                    record.work_ref.whole().to_string() == item.reference
+                                })
+                                .and_then(|record| record.parts.iter().find(|part| part.seq == seq))
+                        })
+                        .map(|part| show::summary_text(&part.text()))
+                        .unwrap_or(item.snippet);
+                    MemoryHit {
+                        reference: item.reference,
+                        matched_part,
+                        score: meta.and_then(|meta| meta.score),
+                        title: item.title,
+                        time: item.time,
+                        source: item.source,
+                        status: item.status,
+                        snippet,
+                    }
                 })
                 .collect();
             (Some(items), None)
@@ -386,6 +417,7 @@ pub fn memory_result(
 
     Ok(MemoryResult {
         count,
+        has_more: set.truncated(),
         anchors,
         items,
         workset,
@@ -414,6 +446,8 @@ pub fn show_result(set: &WorkSet, mode: Option<&str>) -> anyhow::Result<ShowResu
                 .into_iter()
                 .map(|item| MemoryHit {
                     reference: item.reference,
+                    matched_part: None,
+                    score: None,
                     title: item.title,
                     time: item.time,
                     source: item.source,
@@ -535,5 +569,38 @@ mod tests {
         })
         .expect("map");
         assert_eq!(args.source, "@last");
+    }
+
+    #[test]
+    fn memory_hits_carry_match_evidence() {
+        use sivtr_core::record::MessageRole;
+        use sivtr_core::search::Sort;
+
+        let record = crate::test_fixtures::chat_record(
+            1,
+            vec![crate::test_fixtures::message_part(
+                1,
+                MessageRole::Assistant,
+                "needle evidence lives in this part",
+            )],
+        );
+        let anchors = vec![record.work_ref.whole()];
+        let set = sivtr_core::workset::apply_filter(
+            PathBuf::from("."),
+            vec![record],
+            anchors,
+            sivtr_core::search::Filter {
+                rank: Some("needle".into()),
+                sort: Sort::Relevance,
+                limit: Some(1),
+                ..sivtr_core::search::Filter::default()
+            },
+        )
+        .expect("filter");
+        let result = memory_result(&set, None, None).expect("memory result");
+        let items = result.items.expect("timeline items");
+        assert_eq!(items[0].matched_part, Some(1));
+        assert!(items[0].score.is_some_and(|score| score > 0.0));
+        assert!(items[0].snippet.contains("needle"));
     }
 }

@@ -61,6 +61,10 @@ pub struct SourceQueryResult {
     pub records: Vec<WorkRecord>,
     pub anchors: Vec<WorkRef>,
     pub skipped: Vec<SkippedSession>,
+    /// Ranking evidence for ranked fast-path results.
+    pub matches: Vec<crate::workset::HitMeta>,
+    /// Whether the result limit cut the ranked fast path.
+    pub truncated: bool,
 }
 
 impl QueryResult {
@@ -258,9 +262,17 @@ pub fn load_ranked_workspace(
     let tx = conn
         .unchecked_transaction()
         .context("Failed to start the ranked query")?;
-    let mut ranked = crate::search::indexed::rank(&tx, &namespace_refs, Some(cwd), query, limit)?;
+    let mut ranked = crate::search::indexed::rank(
+        &tx,
+        &namespace_refs,
+        Some(cwd),
+        query,
+        limit.saturating_add(1),
+    )?;
     let mut seen = HashSet::new();
     ranked.retain(|hit| seen.insert(hit.reference.to_string()));
+    let truncated = ranked.len() > limit;
+    ranked.truncate(limit);
     if ranked.is_empty() {
         let built: bool = conn
             .query_row("SELECT EXISTS(SELECT 1 FROM postings)", [], |row| {
@@ -275,9 +287,11 @@ pub fn load_ranked_workspace(
     let ranked_ids: std::collections::HashSet<i64> = ids.iter().copied().collect();
     let loaded = crate::archive::store::load_records_by_ids(&tx, &ids, mode.into())?;
     let mut records = Vec::with_capacity(loaded.len());
+    let mut scores: Vec<Option<f32>> = Vec::with_capacity(loaded.len());
     for hit in ranked {
         if let Some(record) = loaded.get(&hit.record_id) {
             records.push(record.clone());
+            scores.push(Some(hit.score as f32));
         }
     }
     normalize_session_display_ids_from_archive(&tx, &mut records, &namespaces, Some(cwd))?;
@@ -296,8 +310,20 @@ pub fn load_ranked_workspace(
             .filter_map(|id| filler_records.get(id).cloned())
             .collect();
         normalize_session_display_ids_from_archive(&tx, &mut fillers, &namespaces, Some(cwd))?;
+        scores.extend(std::iter::repeat_n(None, fillers.len()));
         records.extend(fillers);
     }
+    let matches = records
+        .iter()
+        .zip(scores)
+        .map(|(record, score)| crate::workset::HitMeta {
+            reference: record.work_ref.whole(),
+            score,
+            matched_part: score.and_then(|_| {
+                crate::search::best_matching_part(record, query, crate::search::Field::Content)
+            }),
+        })
+        .collect();
     let anchors = records
         .iter()
         .map(|record| record.work_ref.whole())
@@ -308,6 +334,8 @@ pub fn load_ranked_workspace(
         records,
         anchors,
         skipped,
+        matches,
+        truncated,
     }))
 }
 
@@ -333,6 +361,8 @@ pub fn load_workspace_source_window(
                         records: vec![record],
                         anchors: vec![anchor],
                         skipped: Vec::new(),
+                        matches: Vec::new(),
+                        truncated: false,
                     });
                 }
                 ExactRecord::OutsideWorkspace => {
@@ -355,6 +385,8 @@ pub fn load_workspace_source_window(
             records: vec![record],
             anchors: vec![reference],
             skipped: result.skipped,
+            matches: Vec::new(),
+            truncated: false,
         });
     }
 
@@ -378,6 +410,8 @@ pub fn load_workspace_source_window(
                 records,
                 anchors,
                 skipped: Vec::new(),
+                matches: Vec::new(),
+                truncated: false,
             });
         }
     }
@@ -446,6 +480,8 @@ pub fn load_workspace_source_window(
         records,
         anchors,
         skipped: result.skipped,
+        matches: Vec::new(),
+        truncated: false,
     })
 }
 

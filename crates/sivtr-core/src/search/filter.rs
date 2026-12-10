@@ -29,11 +29,12 @@ use super::types::{Field, FilterMode, PartKind, Sort};
 pub(crate) const PRF_ENABLED: bool = true;
 
 /// One search hit: the anchor plus its BM25 relevance score when ranking by
-/// relevance (None otherwise).
+/// relevance (None otherwise) and the part that best explains the match.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScoredHit {
     pub anchor: WorkRef,
     pub score: Option<f32>,
+    pub matched_part: Option<usize>,
 }
 
 /// A single per-line regex match inside one record (TUI search results).
@@ -271,6 +272,17 @@ impl<'a> Searcher<'a> {
         anchors: &[WorkRef],
         cwd: &Path,
     ) -> Result<Vec<ScoredHit>> {
+        Ok(self.search_page(filter, anchors, cwd)?.0)
+    }
+
+    /// [`Searcher::search`] plus whether the limit cut the result, so callers
+    /// can expose pagination without guessing.
+    pub fn search_page(
+        &self,
+        filter: &Filter,
+        anchors: &[WorkRef],
+        cwd: &Path,
+    ) -> Result<(Vec<ScoredHit>, bool)> {
         let pattern = compile_regex(filter.pattern.as_deref())?;
         let exclude = compile_regex(filter.exclude_regex.as_deref())?;
         let time_range = filter.time_range()?;
@@ -317,10 +329,12 @@ impl<'a> Searcher<'a> {
         }
         sort_hits(&mut hits, &index, filter.sort, scores.as_ref());
 
+        let truncated = filter.limit.is_some_and(|limit| hits.len() > limit);
         if let Some(limit) = filter.limit {
             hits.truncate(limit);
         }
-        Ok(hits)
+        annotate_matched_parts(&mut hits, &index, filter, pattern.as_ref());
+        Ok((hits, truncated))
     }
 
     /// Per-line regex matches across every part of `record` (TUI search view).
@@ -402,6 +416,24 @@ pub fn content_line_matches(record: &WorkRecord, regex: &Regex) -> Vec<LineMatch
                 .collect::<Vec<_>>()
         })
         .collect()
+}
+
+/// The part that best explains a relevance match: the part sharing the most
+/// query tokens in `field`. `None` when only metadata matched.
+pub fn best_matching_part(record: &WorkRecord, query: &str, field: Field) -> Option<usize> {
+    let tokens = SimpleTokenizer.tokenize(query);
+    if tokens.is_empty() {
+        return None;
+    }
+    best_part(
+        record,
+        &Filter {
+            in_field: field,
+            ..Filter::none()
+        },
+        None,
+        Some(&tokens),
+    )
 }
 
 fn compile_regex(value: Option<&str>) -> Result<Option<Regex>> {
@@ -580,7 +612,64 @@ fn hit(anchor: WorkRef) -> ScoredHit {
     ScoredHit {
         anchor,
         score: None,
+        matched_part: None,
     }
+}
+
+/// Fill in which part explains each returned hit: the first pattern match, or
+/// the part sharing the most query tokens. Only the limited page is annotated
+/// (k small), so the scan stays cheap.
+fn annotate_matched_parts(
+    hits: &mut [ScoredHit],
+    index: &RecordIndex,
+    filter: &Filter,
+    pattern: Option<&Regex>,
+) {
+    let query_tokens = filter
+        .rank
+        .as_deref()
+        .map(|query| SimpleTokenizer.tokenize(query))
+        .filter(|tokens| !tokens.is_empty());
+    for hit in hits {
+        if hit.anchor.at != WorkAt::Whole {
+            hit.matched_part = Some(hit.anchor.part().unwrap_or(0));
+            continue;
+        }
+        let Some(record) = index.resolve(&hit.anchor) else {
+            continue;
+        };
+        hit.matched_part = best_part(record, filter, pattern, query_tokens.as_deref());
+    }
+}
+
+fn best_part(
+    record: &WorkRecord,
+    filter: &Filter,
+    pattern: Option<&Regex>,
+    query_tokens: Option<&[String]>,
+) -> Option<usize> {
+    if let Some(pattern) = pattern {
+        if let Some(part) = record
+            .parts
+            .iter()
+            .find(|part| text_has_matching_line(&part_field_text(part, filter.in_field), pattern))
+        {
+            return Some(part.seq);
+        }
+    }
+    let query_tokens = query_tokens?;
+    let mut best: Option<(usize, usize)> = None;
+    for part in &record.parts {
+        let part_tokens = SimpleTokenizer.tokenize(&part_field_text(part, filter.in_field));
+        let count = part_tokens
+            .iter()
+            .filter(|token| query_tokens.contains(token))
+            .count();
+        if count > 0 && best.is_none_or(|(_, best_count)| count > best_count) {
+            best = Some((part.seq, count));
+        }
+    }
+    best.map(|(seq, _)| seq)
 }
 
 fn part_matches_filters(part: &WorkPart, filter: &Filter, pattern: Option<&Regex>) -> bool {
@@ -940,7 +1029,7 @@ mod tests {
         ];
         let filter = Filter {
             sort: Sort::Relevance,
-            rank: Some("rollback".into()),
+            rank: Some("kubectl".into()),
             limit: Some(2),
             ..Filter::none()
         };
@@ -949,6 +1038,7 @@ mod tests {
             .expect("search");
         assert_eq!(hits[0].anchor.to_string(), "terminal/s1/2");
         assert!(hits[0].score.is_some());
+        assert_eq!(hits[0].matched_part, Some(1));
     }
 
     #[test]
