@@ -81,13 +81,6 @@ impl WorkPath {
     pub fn same_stream(&self, other: &Self) -> bool {
         self.session == other.session
     }
-
-    pub fn with_session(&self, session: impl Into<String>) -> Self {
-        Self {
-            session: session.into(),
-            index: self.index,
-        }
-    }
 }
 
 impl fmt::Display for WorkPath {
@@ -261,18 +254,6 @@ impl WorkRef {
 
     pub fn with_named_scope(&self, name: impl Into<String>) -> Self {
         self.with_scope(WorkScope::Named(name.into()))
-    }
-
-    pub fn with_path(&self, path: WorkPath) -> Self {
-        Self {
-            scope: self.scope.clone(),
-            path,
-            at: self.at,
-        }
-    }
-
-    pub fn with_session(&self, session: impl Into<String>) -> Self {
-        self.with_path(self.path.with_session(session))
     }
 
     pub fn with_part(&self, seq: usize) -> Self {

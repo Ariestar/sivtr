@@ -127,16 +127,6 @@ pub fn resolve_reference(raw: &str) -> Result<Option<String>> {
     Ok(resolved)
 }
 
-/// Render a provider-qualified ref as `[scope:]session/<canonical>/...`.
-///
-/// Falls back to the original ref when the session has no native link.
-pub fn canonical_reference_with(
-    _conn: &Connection,
-    reference: &crate::record::WorkRef,
-) -> Result<String> {
-    Ok(reference.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
