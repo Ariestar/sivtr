@@ -23,7 +23,7 @@ pub use log::{append, load, replay};
 pub use native_link::{
     for_session as native_link, session_for_native, upsert as upsert_native_link, NativeLink,
 };
-pub use project::project;
+pub use project::{events_from_records, project};
 pub use transcript::{EventSeq, PermissionDecision, Session, SessionEvent, SessionId, ToolStatus};
 
 /// Session log for the terminal running this process, when it is inside a repo.

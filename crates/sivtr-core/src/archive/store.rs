@@ -372,6 +372,9 @@ pub fn insert_terminal_capture(
             usage_events: &usage_events,
         },
     )?;
+    let capture_id = crate::session::SessionId::new(session_id.clone())?;
+    let events = crate::session::events_from_records(std::slice::from_ref(&record));
+    crate::session::append(&conn, &capture_id, &events)?;
     Ok(session_id)
 }
 
