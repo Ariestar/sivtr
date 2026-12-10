@@ -28,24 +28,36 @@ impl AgentWriter for ClaudeWriter {
 impl AgentWriter for CodexWriter {
     fn write(&self, session: &Session, root: &Path) -> Result<PathBuf> {
         let mut lines = Vec::new();
+        let timestamp = chrono::Utc::now().to_rfc3339();
         lines.push(json!({
-            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "timestamp": timestamp,
+            "ordinal": 0,
             "type": "session_meta",
-            "payload": { "id": session.id.as_str(), "cwd": session.cwd },
+            "payload": {
+                "session_id": session.id.as_str(),
+                "id": session.id.as_str(),
+                "timestamp": timestamp,
+                "cwd": session.cwd,
+            },
         }));
-        for event in &session.events {
+        for (ordinal, event) in session.events.iter().enumerate() {
+            let ordinal = ordinal + 1;
             lines.push(match event {
                 SessionEvent::Message { role, text, at } => json!({
                     "timestamp": at,
+                    "ordinal": ordinal,
                     "type": "response_item",
                     "payload": {
                         "type": "message",
+                        "id": format!("msg-{ordinal}"),
                         "role": match role {
                             MessageRole::User => "user",
-                            MessageRole::Reasoning => "assistant",
                             _ => "assistant",
                         },
-                        "content": [{ "type": "text", "text": text }],
+                        "content": [{
+                            "type": if *role == MessageRole::User { "input_text" } else { "output_text" },
+                            "text": text,
+                        }],
                     },
                 }),
                 SessionEvent::ToolCall {
@@ -54,9 +66,11 @@ impl AgentWriter for CodexWriter {
                     input,
                     ..
                 } => json!({
+                    "ordinal": ordinal,
                     "type": "response_item",
                     "payload": {
                         "type": "function_call",
+                        "id": format!("call-{ordinal}"),
                         "call_id": call_id,
                         "name": name,
                         "arguments": input.to_string(),
@@ -65,6 +79,7 @@ impl AgentWriter for CodexWriter {
                 SessionEvent::ToolUpdate {
                     call_id, output, ..
                 } => json!({
+                    "ordinal": ordinal,
                     "type": "response_item",
                     "payload": {
                         "type": "function_call_output",
@@ -77,7 +92,11 @@ impl AgentWriter for CodexWriter {
         }
         let day = chrono::Utc::now().format("%Y/%m/%d").to_string();
         let directory = root.join(day);
-        let filename = format!("rollout-{}.jsonl", session.id);
+        let filename = format!(
+            "rollout-{}-{}.jsonl",
+            chrono::Utc::now().format("%Y-%m-%dT%H-%M-%S"),
+            session.id
+        );
         write_atomic(&directory, &filename, &lines)
     }
 }
@@ -139,11 +158,13 @@ impl AgentWriter for PiWriter {
 }
 
 /// Resolve a native writer. `None` means the provider is read-only.
+///
+/// Codex is deliberately not registered yet: a real `codex exec resume` test
+/// reports the transcript as empty because Codex also requires turn/thread
+/// metadata this writer does not emit yet.
 pub fn writer_for(provider: AgentProvider) -> Option<Box<dyn AgentWriter>> {
     if provider == AgentProvider::Claude {
         Some(Box::new(ClaudeWriter))
-    } else if provider == AgentProvider::Codex {
-        Some(Box::new(CodexWriter))
     } else if provider == AgentProvider::Pi {
         Some(Box::new(PiWriter))
     } else {
@@ -217,8 +238,8 @@ mod tests {
     #[test]
     fn capability_matrix() {
         assert!(writer_for(AgentProvider::Claude).is_some());
-        assert!(writer_for(AgentProvider::Codex).is_some());
         assert!(writer_for(AgentProvider::Pi).is_some());
+        assert!(writer_for(AgentProvider::Codex).is_none());
         assert!(writer_for(AgentProvider::Cursor).is_none());
     }
 }
