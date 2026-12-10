@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -150,6 +150,9 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         Some(8) => {
             migrate_v8_to_v9(conn)?;
         }
+        Some(9) => {
+            migrate_v9_to_v10(conn)?;
+        }
         Some(version) if version < SCHEMA_VERSION => {
             // The archive is a derived store of the source session files, so
             // a breaking schema change rebuilds it from scratch: the previous
@@ -239,6 +242,20 @@ fn migrate_v8_to_v9(conn: &Connection) -> Result<()> {
         [SCHEMA_VERSION],
     )
     .context("Failed to stamp the v9 schema version")?;
+    Ok(())
+}
+
+/// v9 maintained a `term_df` table on every ingest but no query ever read it.
+/// Drop the derived table; postings stay the single source of document
+/// frequencies.
+fn migrate_v9_to_v10(conn: &Connection) -> Result<()> {
+    conn.execute_batch("DROP TABLE IF EXISTS term_df;")
+        .context("Failed to drop the unused term frequency table")?;
+    conn.execute(
+        "UPDATE archive_meta SET value = ?1 WHERE key = 'schema_version'",
+        [SCHEMA_VERSION],
+    )
+    .context("Failed to stamp the v10 schema version")?;
     Ok(())
 }
 
@@ -706,10 +723,6 @@ CREATE TABLE IF NOT EXISTS search_cache (
 
 -- Random-access search projection: one row per query term occurrence, kept
 -- transactionally with the records it indexes.
-CREATE TABLE IF NOT EXISTS term_df (
-    term TEXT PRIMARY KEY,
-    df   INTEGER NOT NULL
-) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS postings (
     term       TEXT NOT NULL,
     record_id  INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
@@ -839,6 +852,43 @@ CREATE TABLE IF NOT EXISTS session_tags (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v9_to_v10_drops_term_df_and_keeps_archive_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE term_df (term TEXT PRIMARY KEY, df INTEGER NOT NULL) WITHOUT ROWID;
+             INSERT INTO term_df VALUES ('error', 1);
+             INSERT INTO sessions (provider, session_id, source_path)
+                 VALUES ('claude', 's', 'p');
+             UPDATE archive_meta SET value = '9' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+
+        let sessions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sessions, 1, "a v9 archive keeps its rows");
+        let term_df: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'term_df'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(term_df, 0, "the unused term frequency table is dropped");
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM archive_meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION.to_string());
+    }
 
     #[test]
     fn open_creates_schema_and_is_reopenable() {

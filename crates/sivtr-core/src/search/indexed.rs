@@ -497,7 +497,12 @@ mod tests {
         assert_eq!(actual.len(), expected.len());
         for (got, want) in actual.iter().zip(expected.iter()) {
             assert_eq!(got.reference.to_string(), want.0.to_string());
-            assert!((got.score as f32 - want.1).abs() < 1e-6);
+            assert!(
+                (got.score as f32 - want.1).abs() < 1e-6,
+                "postings score {} != in-memory {}",
+                got.score,
+                want.1
+            );
         }
     }
 }
