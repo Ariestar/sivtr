@@ -1,7 +1,7 @@
 //! Session create/update/delete/export operations.
 
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
 use super::{load, upsert_native_link, NativeLink, SessionId};
@@ -76,6 +76,37 @@ pub fn export_native(
         },
     )?;
     Ok(path)
+}
+
+/// Resolve a user-facing `session/<id>[...]` reference to the legacy
+/// provider-qualified address used by the loaders.
+///
+/// # Errors
+///
+/// Returns an error when the archive cannot be read.
+pub fn resolve_reference(raw: &str) -> Result<Option<String>> {
+    let Some(rest) = raw.strip_prefix("session/") else {
+        return Ok(None);
+    };
+    let mut parts = rest.splitn(2, '/');
+    let Some(session_id) = parts.next() else {
+        return Ok(None);
+    };
+    let suffix = parts
+        .next()
+        .map(|tail| format!("/{tail}"))
+        .unwrap_or_default();
+    let conn = crate::archive::open()?;
+    let resolved: Option<(String, String)> = conn
+        .query_row(
+            "SELECT provider, session_id FROM sessions
+             WHERE session_id = ?1 OR canonical_id = ?1 LIMIT 1",
+            [session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .context("failed to resolve the canonical session reference")?;
+    Ok(resolved.map(|(provider, session)| format!("{provider}/{session}{suffix}")))
 }
 
 #[cfg(test)]
