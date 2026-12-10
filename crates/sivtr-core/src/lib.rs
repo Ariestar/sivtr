@@ -1,3 +1,4 @@
+pub mod acp;
 pub mod agents;
 pub mod archive;
 pub mod cache;
