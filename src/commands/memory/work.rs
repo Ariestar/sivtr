@@ -275,10 +275,6 @@ mod tests {
         let items = build_session_items(&[record]);
 
         assert_eq!(
-            items[0].session_meta.display_id,
-            WorkRef::agent(AgentProvider::parse("codex").unwrap(), "alpha", 2).session()
-        );
-        assert_eq!(
             items[0].session_meta.canonical_id.as_deref(),
             Some(
                 format!(

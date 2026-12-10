@@ -275,14 +275,6 @@ fn upsert_session_versioned_impl(
     let cloud_backed = cloud_backed || persisted_cloud_backed;
     let inserted = existing_row.is_none();
 
-    ensure_display_id(
-        &tx,
-        session_row,
-        up.provider,
-        up.workspace_key,
-        &canonical_id,
-        up.session_id,
-    )?;
     replace_records(&tx, session_row, up.records)?;
     replace_secret_findings(&tx, session_row, up.records)?;
     replace_usage_events(&tx, session_row, up.usage_events)?;
@@ -485,75 +477,6 @@ fn apply_kind_delta(
         [session_row],
     )
     .context("Failed to clear empty session kind stats")?;
-    Ok(())
-}
-
-/// Replace one session's record rows inside a transaction.
-fn ensure_display_id(
-    conn: &Connection,
-    row: i64,
-    provider: &str,
-    _workspace_key: &str,
-    canonical_id: &str,
-    session_key: &str,
-) -> Result<()> {
-    let existing: Option<String> = conn
-        .query_row(
-            "SELECT display_id FROM sessions WHERE id = ?1 AND display_id != ''",
-            [row],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("Failed to read the frozen display id")?;
-    if let Some(existing) = existing {
-        // A workspace move keeps the id only while no other canonical session
-        // in this provider already reserves it.
-        let conflict: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions
-                 WHERE provider = ?1 AND display_id = ?2 AND id != ?3
-                   AND (canonical_id != ?4 OR canonical_id = ''))",
-                params![provider, existing, row, canonical_id],
-                |row| row.get(0),
-            )
-            .context("Failed to check the frozen display id")?;
-        if !conflict {
-            return Ok(());
-        }
-    }
-    // Duplicate copies of one canonical session share its display id.
-    let shared: Option<String> = conn
-        .query_row(
-            "SELECT display_id FROM sessions
-             WHERE provider = ?1 AND id != ?2
-               AND canonical_id = ?3 AND canonical_id != '' AND display_id != ''
-             LIMIT 1",
-            params![provider, row, canonical_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("Failed to read the shared display id")?;
-    let display = match shared {
-        Some(display) => display,
-        None => {
-            let base = crate::workspace::display_id_base(canonical_id, session_key);
-            crate::workspace::unique_session_prefix(base, |candidate| {
-                conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sessions
-                     WHERE provider = ?1 AND display_id = ?2 AND id != ?3
-                       AND (canonical_id != ?4 OR canonical_id = ''))",
-                    params![provider, candidate, row, canonical_id],
-                    |row| row.get(0),
-                )
-                .context("Failed to check the display id")
-            })?
-        }
-    };
-    conn.execute(
-        "UPDATE sessions SET display_id = ?2 WHERE id = ?1",
-        params![row, display],
-    )
-    .context("Failed to store the frozen display id")?;
     Ok(())
 }
 
@@ -1267,7 +1190,7 @@ pub fn session_ids_matching_in_workspace(
         .prepare(
             "SELECT session_id FROM sessions
              WHERE provider = ?1
-               AND (session_id = ?2 OR canonical_id = ?2 OR display_id = ?2)
+               AND (session_id = ?2 OR canonical_id = ?2)
                AND (?3 = 1 OR cwd_norm = ?4 OR (?5 != '' AND workspace_key = ?5))
              ORDER BY session_id LIMIT 64",
         )
@@ -1293,8 +1216,7 @@ pub fn session_ids_matching_in_workspace(
         .prepare(
             "SELECT session_id FROM sessions
              WHERE provider = ?1
-               AND (session_id LIKE ?2 || '%' OR canonical_id LIKE ?2 || '%'
-                    OR display_id LIKE ?2 || '%')
+               AND (session_id LIKE ?2 || '%' OR canonical_id LIKE ?2 || '%')
                AND (?3 = 1 OR cwd_norm = ?4 OR (?5 != '' AND workspace_key = ?5))
              ORDER BY session_id LIMIT 64",
         )
@@ -1366,127 +1288,13 @@ pub fn canonical_ids_for_workspace(
     Ok(rows)
 }
 
-/// Frozen display ids for one workspace/namespace set.
-pub fn display_ids_for_workspace(
-    conn: &Connection,
-    namespaces: &[&str],
-    cwd: Option<&Path>,
-) -> Result<Vec<(String, String, String)>> {
-    if namespaces.is_empty() {
-        return Ok(Vec::new());
-    }
-    let placeholders = (0..namespaces.len())
-        .map(|offset| format!("?{}", offset + 4))
-        .collect::<Vec<_>>()
-        .join(",");
-    let browsing_key = cwd
-        .and_then(crate::workspace::repo_identity)
-        .unwrap_or_default();
-    let cwd_norm = cwd
-        .map(crate::agents::normalize_path_for_match)
-        .unwrap_or_default();
-    let statement = format!(
-        "SELECT provider, canonical_id, display_id FROM sessions
-         WHERE provider IN ({placeholders}) AND canonical_id != '' AND display_id != ''
-           AND (?1 = 1 OR cwd_norm = ?2 OR (?3 != '' AND workspace_key = ?3))
-         ORDER BY provider, canonical_id"
-    );
-    let mut stmt = conn
-        .prepare(&statement)
-        .context("Failed to prepare the display id lookup")?;
-    let mut values: Vec<rusqlite::types::Value> = vec![
-        rusqlite::types::Value::Integer(cwd.is_none() as i64),
-        rusqlite::types::Value::Text(cwd_norm),
-        rusqlite::types::Value::Text(browsing_key),
-    ];
-    values.extend(
-        namespaces
-            .iter()
-            .map(|namespace| rusqlite::types::Value::Text((*namespace).to_string())),
-    );
-    let rows = stmt
-        .query_map(rusqlite::params_from_iter(values.iter()), |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
-        .context("Failed to read the display id lookup")?
-        .collect::<std::result::Result<_, _>>()
-        .context("Failed to read the display id lookup")?;
-    Ok(rows)
-}
-
-/// Frozen display ids for the given canonical ids only: a query that touches a
-/// few records must not load every session in the workspace.
-pub fn display_ids_for_canonical_ids(
-    conn: &Connection,
-    namespaces: &[&str],
-    cwd: Option<&Path>,
-    canonical_ids: &[String],
-) -> Result<Vec<(String, String, String)>> {
-    if namespaces.is_empty() || canonical_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let namespace_placeholders = (0..namespaces.len())
-        .map(|offset| format!("?{}", offset + 4))
-        .collect::<Vec<_>>()
-        .join(",");
-    let browsing_key = cwd
-        .and_then(crate::workspace::repo_identity)
-        .unwrap_or_default();
-    let cwd_norm = cwd
-        .map(crate::agents::normalize_path_for_match)
-        .unwrap_or_default();
-    let mut rows = Vec::new();
-    for chunk in canonical_ids.chunks(500) {
-        let id_placeholders = (0..chunk.len())
-            .map(|offset| format!("?{}", offset + namespaces.len() + 4))
-            .collect::<Vec<_>>()
-            .join(",");
-        let statement = format!(
-            "SELECT provider, canonical_id, display_id FROM sessions
-             WHERE provider IN ({namespace_placeholders}) AND canonical_id != '' AND display_id != ''
-               AND (?1 = 1 OR cwd_norm = ?2 OR (?3 != '' AND workspace_key = ?3))
-               AND canonical_id IN ({id_placeholders})"
-        );
-        let mut stmt = conn
-            .prepare(&statement)
-            .context("Failed to prepare the display id lookup")?;
-        let mut values: Vec<rusqlite::types::Value> = vec![
-            rusqlite::types::Value::Integer(cwd.is_none() as i64),
-            rusqlite::types::Value::Text(cwd_norm.clone()),
-            rusqlite::types::Value::Text(browsing_key.clone()),
-        ];
-        values.extend(
-            namespaces
-                .iter()
-                .map(|namespace| rusqlite::types::Value::Text((*namespace).to_string())),
-        );
-        values.extend(
-            chunk
-                .iter()
-                .map(|canonical_id| rusqlite::types::Value::Text(canonical_id.clone())),
-        );
-        rows.extend(
-            stmt.query_map(rusqlite::params_from_iter(values.iter()), |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .context("Failed to read the display id lookup")?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .context("Failed to read the display id lookup")?,
-        );
-    }
-    Ok(rows)
-}
-
 /// Resolve display refs to archive record ids in one pass (sessions + records
 /// maps), so embedding writes can carry the foreign key.
 pub fn record_ids_for_refs(conn: &Connection, refs: &[String]) -> Result<HashMap<String, i64>> {
-    let mut by_session = HashMap::new();
-    let mut by_canonical = HashMap::new();
-    let mut by_display = HashMap::new();
     let mut by_global = HashMap::new();
     {
         let mut stmt = conn
-            .prepare("SELECT id, provider, session_id, canonical_id, display_id FROM sessions")
+            .prepare("SELECT id, provider, session_id FROM sessions")
             .context("Failed to read sessions for ref resolution")?;
         let rows = stmt
             .query_map([], |row| {
@@ -1494,13 +1302,11 @@ pub fn record_ids_for_refs(conn: &Connection, refs: &[String]) -> Result<HashMap
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
                 ))
             })
             .context("Failed to read sessions for ref resolution")?;
         for row in rows {
-            let (id, provider, session_id, canonical_id, display_id) =
+            let (id, provider, session_id) =
                 row.context("Failed to read sessions for ref resolution")?;
             by_global.insert(
                 crate::record::global_session_id(
@@ -1509,13 +1315,6 @@ pub fn record_ids_for_refs(conn: &Connection, refs: &[String]) -> Result<HashMap
                 ),
                 id,
             );
-            by_session.insert((provider.clone(), session_id), id);
-            if !canonical_id.is_empty() {
-                by_canonical.insert((provider.clone(), canonical_id), id);
-            }
-            if !display_id.is_empty() {
-                by_display.insert((provider, display_id), id);
-            }
         }
     }
     let records: HashMap<(i64, i64), i64> = {
@@ -2713,7 +2512,7 @@ pub fn list_scope_record_ids(
          WHERE s.provider IN ({placeholders})
            AND (?1 = 1 OR s.cwd_norm = ?2 OR (?3 != '' AND s.workspace_key = ?3))
          ORDER BY s.provider ASC,
-                  COALESCE(NULLIF(s.display_id, ''), NULLIF(s.canonical_id, ''), s.session_id) ASC,
+                  COALESCE(NULLIF(s.canonical_id, ''), s.session_id) ASC,
                   CAST(r.idx AS TEXT) ASC
          LIMIT ?{}",
         namespaces.len() + 4

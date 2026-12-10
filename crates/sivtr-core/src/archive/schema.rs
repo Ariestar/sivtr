@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 23;
+pub const SCHEMA_VERSION: i64 = 24;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -134,7 +134,6 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     )?;
     migrate_cloud_backed_markers(conn)?;
     ensure_column(conn, "canonical_id", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(conn, "display_id", "TEXT NOT NULL DEFAULT ''")?;
     let stored = stored_schema_version(conn)?;
     match stored {
         None => {
@@ -197,24 +196,32 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v20_to_v21(conn)?;
             migrate_v21_to_v22(conn)?;
             migrate_v22_to_v23(conn)?;
+            migrate_v23_to_v24(conn)?;
         }
         Some(19) => {
             migrate_v19_to_v20(conn)?;
             migrate_v20_to_v21(conn)?;
             migrate_v21_to_v22(conn)?;
             migrate_v22_to_v23(conn)?;
+            migrate_v23_to_v24(conn)?;
         }
         Some(20) => {
             migrate_v20_to_v21(conn)?;
             migrate_v21_to_v22(conn)?;
             migrate_v22_to_v23(conn)?;
+            migrate_v23_to_v24(conn)?;
         }
         Some(21) => {
             migrate_v21_to_v22(conn)?;
             migrate_v22_to_v23(conn)?;
+            migrate_v23_to_v24(conn)?;
         }
         Some(22) => {
             migrate_v22_to_v23(conn)?;
+            migrate_v23_to_v24(conn)?;
+        }
+        Some(23) => {
+            migrate_v23_to_v24(conn)?;
         }
         Some(_) => {}
     }
@@ -225,7 +232,6 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
              ON sessions(provider, canonical_id);",
     )
     .context("Failed to index canonical session ids")?;
-    backfill_display_ids(conn)?;
     // Every record in a v13 archive has been projected (fresh archives and
     // migrations included); the marker lets pattern queries trust the table.
     conn.execute(
@@ -255,6 +261,22 @@ fn ensure_part_text_session_index(conn: &Connection) -> Result<()> {
         )
         .context("Failed to index part text by session")?;
     }
+    Ok(())
+}
+
+fn migrate_v23_to_v24(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_sessions_display;
+         DROP INDEX IF EXISTS idx_sessions_provider_display;
+         ALTER TABLE sessions DROP COLUMN display_id;",
+    )
+    .context("Failed to remove the display id column")?;
+    conn.execute(
+        "INSERT INTO archive_meta (key, value) VALUES ('schema_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [SCHEMA_VERSION],
+    )
+    .context("Failed to stamp archive schema version")?;
     Ok(())
 }
 
@@ -425,111 +447,6 @@ fn stored_schema_version(conn: &Connection) -> Result<Option<i64>> {
     .context("Failed to read archive schema version")
 }
 
-/// Freeze one display id per session: the shortest canonical prefix that is
-/// unique inside its provider/workspace scope. Existing rows are assigned
-/// once; new sessions extend on collision and never rename old ones.
-fn backfill_display_ids(conn: &Connection) -> Result<()> {
-    const KEY: &str = "display_id_backfill";
-    let done: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM archive_meta WHERE key = ?1)",
-            params![KEY],
-            |row| row.get(0),
-        )
-        .context("Failed to read the display id backfill marker")?;
-    if done {
-        return Ok(());
-    }
-    // One transaction: allocation, index creation and the marker commit
-    // together, so an interrupted backfill never leaves duplicate ids behind.
-    let tx = conn
-        .unchecked_transaction()
-        .context("Failed to start the display id backfill")?;
-    let raced: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM archive_meta WHERE key = ?1)",
-            params![KEY],
-            |row| row.get(0),
-        )
-        .context("Failed to re-check the display id backfill marker")?;
-    if raced {
-        return Ok(());
-    }
-    let rows: Vec<(i64, String, String, String, String, String)> = {
-        let mut stmt = tx
-            .prepare(
-                "SELECT id, provider, workspace_key, canonical_id, session_id, display_id
-                 FROM sessions ORDER BY id",
-            )
-            .context("Failed to prepare the display id backfill")?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
-            })
-            .context("Failed to read sessions for the display id backfill")?;
-        rows.collect::<std::result::Result<_, _>>()
-            .context("Failed to read sessions for the display id backfill")?
-    };
-    let mut used: std::collections::HashMap<String, std::collections::HashSet<String>> =
-        std::collections::HashMap::new();
-    let mut canonical_display: std::collections::HashMap<(String, String), String> =
-        std::collections::HashMap::new();
-    for (id, provider, _workspace_key, canonical_id, session_id, display_id) in rows {
-        let scope = provider.clone();
-        if !display_id.is_empty() {
-            used.entry(scope.clone())
-                .or_default()
-                .insert(display_id.clone());
-            if !canonical_id.is_empty() {
-                canonical_display.insert((provider, canonical_id.clone()), display_id);
-            }
-            continue;
-        }
-        let key = (provider.clone(), canonical_id.clone());
-        let display = if let Some(existing) = canonical_display.get(&key) {
-            existing.clone()
-        } else {
-            let displays = used.entry(scope).or_default();
-            let base = crate::workspace::display_id_base(&canonical_id, &session_id);
-            let display = crate::workspace::unique_session_prefix(base, |candidate| {
-                Ok(displays.contains(candidate))
-            })?;
-            displays.insert(display.clone());
-            if !canonical_id.is_empty() {
-                canonical_display.insert(key, display.clone());
-            }
-            display
-        };
-        tx.execute(
-            "UPDATE sessions SET display_id = ?2 WHERE id = ?1",
-            params![id, display],
-        )
-        .context("Failed to store a backfilled display id")?;
-    }
-    tx.execute_batch(
-        "DROP INDEX IF EXISTS idx_sessions_display;
-         CREATE INDEX IF NOT EXISTS idx_sessions_display
-             ON sessions(provider, workspace_key, display_id);",
-    )
-    .context("Failed to index display ids")?;
-    tx.execute(
-        "INSERT INTO archive_meta (key, value) VALUES (?1, '1')
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![KEY],
-    )
-    .context("Failed to mark the display id backfill")?;
-    tx.commit()
-        .context("Failed to commit the display id backfill")?;
-    Ok(())
-}
-
 fn migrate_cloud_backed_markers(conn: &Connection) -> Result<()> {
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cloud_restored_sessions')",
@@ -602,7 +519,6 @@ CREATE TABLE IF NOT EXISTS sessions (
     provider      TEXT NOT NULL,
     session_id    TEXT NOT NULL,
     canonical_id  TEXT NOT NULL DEFAULT '',
-    display_id    TEXT NOT NULL DEFAULT '',
     source_path   TEXT NOT NULL,
     cwd           TEXT,
     cwd_norm      TEXT NOT NULL DEFAULT '',
@@ -633,10 +549,6 @@ CREATE INDEX IF NOT EXISTS idx_sessions_mtime
 -- instead of scanning one provider's sessions per embedding.
 CREATE INDEX IF NOT EXISTS idx_sessions_display_ref
     ON sessions(provider, (substr(session_id, 1, 8)));
--- Display-id conflict probes are per (provider, display_id); the composite
--- index with workspace_key cannot serve them without a workspace bound.
-CREATE INDEX IF NOT EXISTS idx_sessions_provider_display
-    ON sessions(provider, display_id);
 -- Append-only conversation facts. `payload` is the serialized SessionEvent;
 -- `seq` is the position inside one session timeline.
 CREATE TABLE IF NOT EXISTS session_events (
