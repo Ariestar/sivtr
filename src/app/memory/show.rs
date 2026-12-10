@@ -114,7 +114,7 @@ pub fn print_workset(set: &mut workset::WorkSet, format: WorkSetOutputFormat) ->
         WorkSetOutputFormat::Compact => print_compact(set)?,
         WorkSetOutputFormat::Timeline => print_timeline(set)?,
         WorkSetOutputFormat::Md => print_markdown(set)?,
-        WorkSetOutputFormat::Refs => print_refs(set),
+        WorkSetOutputFormat::Refs => print_refs(set)?,
     }
     Ok(())
 }
@@ -134,13 +134,16 @@ fn anchor_items(set: &workset::WorkSet) -> Result<Vec<AnchorItem<'_>>> {
 }
 
 fn print_full(set: &workset::WorkSet) -> Result<()> {
+    let refs = RefFormatter::new()?;
     let items = render_full_items(set)?
         .into_iter()
-        .map(|(ref_, content)| ShowItem {
-            ref_: display_ref(&ref_),
-            content,
+        .map(|(ref_, content)| {
+            Ok(ShowItem {
+                ref_: refs.format(&ref_)?,
+                content,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     print_show_items(items);
     Ok(())
 }
@@ -161,11 +164,12 @@ pub fn render_full_items(set: &workset::WorkSet) -> Result<Vec<(WorkRef, String)
 
 /// Compact summary rows for agent-facing responses.
 pub fn render_summary_items(set: &workset::WorkSet) -> Result<Vec<SummaryItem>> {
+    let refs = RefFormatter::new()?;
     anchor_items(set)?
         .into_iter()
         .map(|item| {
             Ok(SummaryItem {
-                reference: display_ref(&item.anchor),
+                reference: refs.format(&item.anchor)?,
                 title: item.record.title.clone(),
                 time: item
                     .record
@@ -224,6 +228,7 @@ fn print_compact(set: &workset::WorkSet) -> Result<()> {
 }
 
 fn print_timeline(set: &workset::WorkSet) -> Result<()> {
+    let refs = RefFormatter::new()?;
     let mut previous_timestamp: Option<chrono::DateTime<chrono::Utc>> = None;
     for item in anchor_items(set)? {
         let timestamp =
@@ -242,7 +247,7 @@ fn print_timeline(set: &workset::WorkSet) -> Result<()> {
             "{}  {:<8}  {:<28}  {}",
             short_time(item.record),
             source_label(item.record),
-            display_ref(&item.anchor),
+            refs.format(&item.anchor)?,
             anchor_summary(item.record, &item.anchor)
         );
     }
@@ -250,25 +255,48 @@ fn print_timeline(set: &workset::WorkSet) -> Result<()> {
 }
 
 fn print_markdown(set: &workset::WorkSet) -> Result<()> {
+    let refs = RefFormatter::new()?;
     for item in anchor_items(set)? {
         println!(
             "- **{}** `{}` {}",
             short_time(item.record),
-            display_ref(&item.anchor),
+            refs.format(&item.anchor)?,
             escape_markdown_title(&anchor_summary(item.record, &item.anchor))
         );
     }
     Ok(())
 }
 
-fn print_refs(set: &workset::WorkSet) {
+fn print_refs(set: &workset::WorkSet) -> Result<()> {
+    let refs = RefFormatter::new()?;
     for anchor in set.anchors().iter() {
-        println!("{}", display_ref(anchor));
+        println!("{}", refs.format(anchor)?);
     }
+    Ok(())
 }
 
-fn display_ref(anchor: &WorkRef) -> String {
-    sivtr_core::session::canonical_reference(anchor).unwrap_or_else(|_| anchor.to_string())
+/// Formats refs against one archive connection instead of opening one per
+/// anchor.
+struct RefFormatter {
+    conn: Option<rusqlite::Connection>,
+}
+
+impl RefFormatter {
+    fn new() -> Result<Self> {
+        if !sivtr_core::archive::schema::db_path().exists() {
+            return Ok(Self { conn: None });
+        }
+        Ok(Self {
+            conn: Some(sivtr_core::archive::open()?),
+        })
+    }
+
+    fn format(&self, anchor: &WorkRef) -> Result<String> {
+        match &self.conn {
+            Some(conn) => sivtr_core::session::canonical_reference_with(conn, anchor),
+            None => Ok(anchor.to_string()),
+        }
+    }
 }
 
 fn anchor_summary(record: &WorkRecord, anchor: &WorkRef) -> String {

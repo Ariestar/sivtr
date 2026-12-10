@@ -112,15 +112,14 @@ pub fn resolve_reference(raw: &str) -> Result<Option<String>> {
 /// Render a provider-qualified ref as `[scope:]session/<canonical>/...`.
 ///
 /// Falls back to the original ref when the session has no native link.
-pub fn canonical_reference(reference: &crate::record::WorkRef) -> Result<String> {
+pub fn canonical_reference_with(
+    conn: &Connection,
+    reference: &crate::record::WorkRef,
+) -> Result<String> {
     let Some(provider) = reference.provider() else {
         return Ok(reference.to_string());
     };
-    if !crate::archive::schema::db_path().exists() {
-        return Ok(reference.to_string());
-    }
-    let conn = crate::archive::open()?;
-    let Some(canonical) = session_for_native(&conn, provider.command_name(), reference.session())?
+    let Some(canonical) = session_for_native(conn, provider.command_name(), reference.session())?
     else {
         return Ok(reference.to_string());
     };
