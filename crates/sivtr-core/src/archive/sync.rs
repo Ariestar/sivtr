@@ -108,7 +108,9 @@ pub fn sync_all_with_conn(conn: &Connection, full: bool) -> Result<SyncReport> {
         anyhow::bail!("archive sync lock was not acquired");
     };
     let max_age_secs = sync_max_age_secs()?;
-    sync_sources_gated(conn, full, max_age_secs)
+    let report = sync_sources_gated(conn, full, max_age_secs)?;
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)");
+    Ok(report)
 }
 
 /// Cross-process single-flight for archive writes. [`SYNC_GATE`] only covers
@@ -1040,6 +1042,9 @@ pub fn ensure_fresh_with_conn(conn: &Connection) -> Result<Vec<SkippedSession>> 
     }
 
     let report = sync_sources(conn, false, &providers, terminals_due, max_age_secs)?;
+    // Bound the WAL after a write batch; a busy reader makes this a no-op and
+    // the next pass retries, so a failure here must not fail the query.
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)");
     let mut skipped = Vec::new();
     for source in &report.sources {
         if let Some(error) = &source.error {
