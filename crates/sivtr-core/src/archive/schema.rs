@@ -544,10 +544,10 @@ CREATE INDEX IF NOT EXISTS idx_sessions_workspace
     ON sessions(workspace_key);
 CREATE INDEX IF NOT EXISTS idx_sessions_mtime
     ON sessions(provider, mtime_secs DESC, mtime_nanos DESC);
--- Embedding refs carry the display id: at least the first 8 characters of the
--- canonical id. This lets orphan probes resolve ownership through an index
--- instead of scanning one provider's sessions per embedding.
-CREATE INDEX IF NOT EXISTS idx_sessions_display_ref
+-- Embedding refs carry a session id; at least the first 8 characters let
+-- orphan probes resolve ownership through an index instead of scanning one
+-- provider's sessions per embedding.
+CREATE INDEX IF NOT EXISTS idx_sessions_id_prefix
     ON sessions(provider, (substr(session_id, 1, 8)));
 -- Append-only conversation facts. `payload` is the serialized SessionEvent;
 -- `seq` is the position inside one session timeline.

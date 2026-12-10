@@ -1,7 +1,7 @@
 //! Workspace query orchestration.
 //!
 //! Aggregates terminal and agent records for a workspace, deduplicates them,
-//! and normalizes session display ids. This is the shared read surface used by
+//! and resolves global session ids. This is the shared read surface used by
 //! both the CLI (`show`/`search`/`copy`/`work`/`nav`/`zoom`) and the server
 //! transport (`sivtr serve`). Callers decide how to surface
 //! [`QueryResult::skipped`] parse failures — the core does no printing.
@@ -567,7 +567,7 @@ pub fn load_workspace_source_window(
     let mut loaded = result.records;
     if let Some(exact_session) = exact.take() {
         // Exact precedence applies per provider: a canonical match beats a
-        // display-id match, and providers without an exact match keep their
+        // canonical match, and providers without an exact match keep their
         // prefix expansion.
         let mut canonical_exact = HashSet::new();
         let mut display_exact = HashSet::new();

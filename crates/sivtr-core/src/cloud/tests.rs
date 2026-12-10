@@ -1565,7 +1565,7 @@ fn hosted_selection_keeps_only_selected_parts() {
 }
 
 #[test]
-fn hosted_bundle_resolves_display_id_against_source_path() {
+fn hosted_bundle_resolves_session_prefix_against_source_path() {
     let conn = Connection::open_in_memory().expect("in-memory archive");
     init_schema(&conn).expect("archive schema");
     let session_path = "C:/grok/sessions/01a24017-a063-7bd1-8222-b6ced89e8137";

@@ -1003,7 +1003,7 @@ fn list_recent_records_snapshot(
         .map(crate::agents::normalize_path_for_match)
         .unwrap_or_default();
     // Order by the record's own timestamp, exactly like WorkTime::primary_at.
-    // Ties use the display id (canonical id, or archive key when none) and the
+    // Ties use the canonical id (or archive key when none) and the
     // textual index, matching ref-string order; the row id keeps paging
     // deterministic.
     let metadata_statement = format!(
@@ -1238,9 +1238,8 @@ pub fn session_ids_matching_in_workspace(
     Ok(rows)
 }
 
-/// Distinct canonical ids for one workspace/namespace set. Display ids are
-/// shortest unique prefixes over this set, independent of which records a
-/// bounded window decoded.
+/// Distinct canonical ids for one workspace/namespace set, independent of
+/// which records a bounded window decoded.
 pub fn canonical_ids_for_workspace(
     conn: &Connection,
     namespaces: &[&str],
@@ -1748,7 +1747,7 @@ pub fn offload_session(
 }
 
 /// Remove vectors whose record ref belongs to one session. Refs carry the
-/// display id (a short prefix of the canonical id), so ownership matches both
+/// session id (a short prefix of the canonical id), so ownership matches both
 /// the exact id and a prefix of at least 8 characters. Record deletion already
 /// cascades; this also covers rows added before the foreign key existed.
 pub fn remove_session_embeddings(
@@ -1822,7 +1821,7 @@ pub fn archive_health(conn: &Connection) -> Result<ArchiveHealth> {
                                     WHERE s.provider = r.provider
                                       AND s.session_id = r.session_ref))
                 OR (length(r.session_ref) >= 8
-                    AND NOT EXISTS (SELECT 1 FROM sessions s INDEXED BY idx_sessions_display_ref
+                    AND NOT EXISTS (SELECT 1 FROM sessions s INDEXED BY idx_sessions_id_prefix
                                     WHERE s.provider = r.provider
                                       AND substr(s.session_id, 1, 8) = substr(r.session_ref, 1, 8)
                                       AND substr(s.session_id, 1, length(r.session_ref)) = r.session_ref))",
@@ -1858,7 +1857,7 @@ pub fn repair_archive(conn: &Connection) -> Result<ArchiveRepair> {
                                         WHERE s.provider = r.provider
                                           AND s.session_id = r.session_ref))
                     OR (length(r.session_ref) >= 8
-                        AND NOT EXISTS (SELECT 1 FROM sessions s INDEXED BY idx_sessions_display_ref
+                        AND NOT EXISTS (SELECT 1 FROM sessions s INDEXED BY idx_sessions_id_prefix
                                         WHERE s.provider = r.provider
                                           AND substr(s.session_id, 1, 8) = substr(r.session_ref, 1, 8)
                                           AND substr(s.session_id, 1, length(r.session_ref)) = r.session_ref)))",
@@ -2270,7 +2269,7 @@ pub fn replace_session_tags(
 }
 
 /// Resolve a user-typed session address to its archived key. A full id wins;
-/// a unique prefix is accepted so the compact display ids from listings work.
+/// a unique prefix is accepted so compact ids from listings work.
 pub fn resolve_session_id(
     conn: &Connection,
     provider: &str,
@@ -3831,7 +3830,7 @@ mod tests {
              VALUES (-1, 'codex/019df7fb/1', 'hash', ?1)",
             params![vec![0_u8]],
         )
-        .expect("seed display-id embedding");
+        .expect("seed session-id embedding");
         conn.execute_batch("PRAGMA foreign_keys = ON;")
             .expect("restore fk after the legacy orphan seed");
         conn.execute(
@@ -3875,7 +3874,7 @@ mod tests {
         assert_eq!(health.stale_cursors, 0);
         assert_eq!(health.orphan_embeddings, 0);
 
-        // Cleanup resolves the same display-id prefix as the health probe.
+        // Cleanup resolves the same session-id prefix as the health probe.
         let removed =
             remove_session_embeddings(&conn, "codex", "019df7fb-1234-5678-9012-123456789abc")
                 .expect("remove session embeddings");
