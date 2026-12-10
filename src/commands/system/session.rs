@@ -93,7 +93,7 @@ pub fn execute(command: &SessionCommand) -> Result<()> {
             provider,
             root,
             json,
-        } => export_native(session_id, provider, root, *json),
+        } => run_export(session_id, provider, root, *json),
         SessionAction::Resolve {
             source,
             policy,
@@ -110,7 +110,7 @@ pub fn execute(command: &SessionCommand) -> Result<()> {
     }
 }
 
-fn export_native(session_id: &str, provider: &str, root: &Path, json: bool) -> Result<()> {
+fn run_export(session_id: &str, provider: &str, root: &Path, json: bool) -> Result<()> {
     let provider = sivtr_core::agents::AgentProvider::parse(provider)
         .with_context(|| format!("unknown agent provider `{provider}`"))?;
     let conn = sivtr_core::archive::open()?;
