@@ -1406,9 +1406,9 @@ pub fn format_shell_action(part: &WorkPart, slice: ProjectionSlice) -> String {
     rendered
 }
 
-/// Logical identity used to deduplicate copies of one record across sources:
-/// namespace, canonical session id, record index. Falls back to the whole ref
-/// when a record carries no canonical id.
+/// Logical identity used to deduplicate copies of one record across sources.
+/// The global ref is not enough: two native session ids can describe the same
+/// canonical conversation, so canonical id plus record index is the key.
 pub fn record_identity(record: &WorkRecord) -> String {
     match record.session.canonical_id.as_deref() {
         Some(canonical_id) => format!(
