@@ -36,9 +36,14 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
         "show" => {
             let params: ShowParams = serde_json::from_value(params)?;
             let mode = params.mode.clone();
+            let max_chars = params.max_chars;
             let args = to_show_args(&params).map_err(anyhow::Error::msg)?;
             let set = show::run(&args)?;
-            Ok(serde_json::to_value(show_result(&set, mode.as_deref())?)?)
+            Ok(serde_json::to_value(show_result(
+                &set,
+                mode.as_deref(),
+                max_chars,
+            )?)?)
         }
         "zoom" => {
             let params: ZoomParams = serde_json::from_value(params)?;
@@ -48,7 +53,7 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
             let set = zoom::run(&args)?;
             Ok(serde_json::to_value(memory_result(
                 &set,
-                detail.as_deref(),
+                Some(detail.as_deref().unwrap_or("workset")),
                 save,
             )?)?)
         }

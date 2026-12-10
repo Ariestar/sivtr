@@ -51,7 +51,7 @@ impl SivtrMcp {
     }
 
     #[tool(
-        description = "Show exact content for a WorkRef or WorkSet handle (@last, @name, desk:terminal/...). Use after search to expand evidence."
+        description = "Show exact content for a WorkRef or WorkSet handle (@last, @name, desk:terminal/...). Use after search to expand evidence. Full content is capped per item by max_chars (default 16384; 0 disables); truncated items carry total_chars."
     )]
     fn sivtr_show(
         &self,
