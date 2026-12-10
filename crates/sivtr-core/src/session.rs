@@ -1,4 +1,5 @@
 mod entry;
+mod log;
 mod transcript;
 
 use anyhow::Result;
@@ -10,6 +11,7 @@ pub use entry::{
     append_entry, load_entries, load_state, render_entries, render_entries_ansi, render_entry,
     render_entry_ansi, render_input, save_state, LoadedEntry, SessionEntry, SessionState,
 };
+pub use log::{append, replay};
 pub use transcript::{
     replay_fork, EventSeq, ForkPoint, PermissionDecision, Session, SessionEvent, SessionId,
     ToolStatus,
