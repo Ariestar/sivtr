@@ -15,8 +15,8 @@ use rmcp::{
 use serde::Serialize;
 
 use super::types::{
-    ProviderStatus, SearchParams, SessionImportParams, ShowParams, StatsParams, StatusParams,
-    StatusResult, UsageParams, VarStatus, ZoomParams,
+    ProviderStatus, SearchParams, SessionImportParams, SessionResumeParams, ShowParams,
+    StatsParams, StatusParams, StatusResult, UsageParams, VarStatus, ZoomParams,
 };
 
 #[derive(Clone)]
@@ -48,6 +48,16 @@ impl SivtrMcp {
         Parameters(params): Parameters<SearchParams>,
     ) -> Result<CallToolResult, McpError> {
         ok_json(run_tool("search", &params)?)
+    }
+
+    #[tool(
+        description = "Resume an ACP agent session and send one prompt. The caller supplies the agent command explicitly; sivtr does not guess or launch agents on its own."
+    )]
+    fn sivtr_session_resume(
+        &self,
+        Parameters(params): Parameters<SessionResumeParams>,
+    ) -> Result<CallToolResult, McpError> {
+        ok_json(run_tool("session_resume", &params)?)
     }
 
     #[tool(
