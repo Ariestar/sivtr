@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -202,6 +202,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
                     12 => migrate_v12_to_v13(conn)?,
                     13 => migrate_v13_to_v14(conn)?,
                     14 => migrate_v14_to_v15(conn)?,
+                    15 => migrate_v15_to_v16(conn)?,
                     other => anyhow::bail!(
                         "no migration path from archive schema v{other}; run `sivtr sync` to rebuild"
                     ),
@@ -463,6 +464,28 @@ fn migrate_v14_to_v15(conn: &Connection) -> Result<()> {
         [],
     )
     .context("Failed to stamp the v15 schema version")?;
+    Ok(())
+}
+
+/// v15 stored a second, stripped copy of every record for light loads. The
+/// loader now strips parts in memory, so the duplicated column is dead.
+fn migrate_v15_to_v16(conn: &Connection) -> Result<()> {
+    let has_light: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('record_payloads') WHERE name = 'light')",
+            [],
+            |row| row.get(0),
+        )
+        .context("Failed to inspect the record payloads schema")?;
+    if has_light {
+        conn.execute_batch("ALTER TABLE record_payloads DROP COLUMN light;")
+            .context("Failed to drop the duplicated light payload column")?;
+    }
+    conn.execute(
+        "UPDATE archive_meta SET value = '16' WHERE key = 'schema_version'",
+        [],
+    )
+    .context("Failed to stamp the v16 schema version")?;
     Ok(())
 }
 
@@ -878,10 +901,10 @@ CREATE TABLE IF NOT EXISTS cloud_session_cache (
 );
 
 -- One row per WorkRecord, in ref-index order. `blob` is the full
--- MessagePack record; `blob_light` is the metadata view with part text
--- stripped (the light-load view). Part text lives inside the blob, so a
--- re-sync that produces identical refs simply replaces rows in place.
--- The terminal/agent kind is not stored: it derives from the record ref.
+-- MessagePack record; light loads decode this blob and strip parts in memory.
+-- Part text lives inside the blob, so a re-sync that produces identical refs
+-- simply replaces rows in place. The terminal/agent kind is not stored: it
+-- derives from the record ref.
 CREATE TABLE IF NOT EXISTS records (
     id          INTEGER PRIMARY KEY,
     session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -935,7 +958,6 @@ CREATE TABLE IF NOT EXISTS record_payloads (
     record_id    INTEGER PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
     codec        TEXT NOT NULL,
     full         BLOB NOT NULL,
-    light        BLOB NOT NULL,
     content_hash TEXT NOT NULL DEFAULT ''
 );
 
@@ -1071,6 +1093,7 @@ mod tests {
                  PRIMARY KEY(record_id, kind)
              ) WITHOUT ROWID;
              CREATE INDEX idx_records_session ON records(session_row);
+             ALTER TABLE record_payloads ADD COLUMN light BLOB NOT NULL DEFAULT X'00';
              INSERT INTO sessions (provider, session_id, source_path)
                  VALUES ('claude', 's', 'p');
              UPDATE archive_meta SET value = '9' WHERE key = 'schema_version';",
@@ -1121,6 +1144,7 @@ mod tests {
             "INSERT INTO sessions (provider, session_id, source_path)
                  VALUES ('terminal', 's1', 'p');
              INSERT INTO records (session_row, idx, title) VALUES (1, 1, 't');
+             ALTER TABLE record_payloads ADD COLUMN light BLOB NOT NULL DEFAULT X'00';
              INSERT INTO record_payloads (record_id, codec, full, light, content_hash)
                  VALUES (1, 'msgpack', X'00', X'00', '');
              UPDATE archive_meta SET value = '13' WHERE key = 'schema_version';

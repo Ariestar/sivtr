@@ -629,7 +629,7 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
         let idx = record.work_ref.index() as i64;
         kept.insert(idx);
         let (outcome, exit_code, duration) = record_columns(record);
-        let full = encode_record(record, false)?;
+        let full = encode_record(record)?;
         let hash = payload_hash(&full);
         match existing.get(&idx) {
             Some((id, stored_hash)) if stored_hash == &hash => continue,
@@ -649,7 +649,6 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
                 if let Some(old) = &old {
                     apply_kind_delta(tx, session_row, &kind_stats(old), -1)?;
                 }
-                let light = encode_record(record, true)?;
                 tx.execute(
                     "UPDATE records SET title = ?2, started_at = ?3, ended_at = ?4,
                      outcome = ?5, exit_code = ?6, duration_ms = ?7
@@ -667,9 +666,9 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
                 .context("Failed to update archived record")?;
                 tx.execute(
                     "UPDATE record_payloads
-                     SET codec = 'msgpack', full = ?2, light = ?3, content_hash = ?4
+                     SET codec = 'msgpack', full = ?2, content_hash = ?3
                      WHERE record_id = ?1",
-                    params![id, full, light, hash],
+                    params![id, full, hash],
                 )
                 .context("Failed to update archived record payload")?;
                 index_record_postings(tx, *id, record)?;
@@ -694,11 +693,10 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
                 )
                 .context("Failed to insert archived record")?;
                 let id = tx.last_insert_rowid();
-                let light = encode_record(record, true)?;
                 tx.execute(
-                    "INSERT INTO record_payloads (record_id, codec, full, light, content_hash)
-                     VALUES (?1, 'msgpack', ?2, ?3, ?4)",
-                    params![id, full, light, hash],
+                    "INSERT INTO record_payloads (record_id, codec, full, content_hash)
+                     VALUES (?1, 'msgpack', ?2, ?3)",
+                    params![id, full, hash],
                 )
                 .context("Failed to insert archived record payload")?;
                 index_record_postings(tx, id, record)?;
@@ -796,14 +794,9 @@ pub(crate) fn payload_hash(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn encode_record(record: &WorkRecord, light: bool) -> Result<Vec<u8>> {
-    let payload = if light {
-        without_parts(record)
-    } else {
-        record.clone()
-    };
+fn encode_record(record: &WorkRecord) -> Result<Vec<u8>> {
     let mut serializer = rmp_serde::encode::Serializer::new(Vec::new()).with_struct_map();
-    payload
+    record
         .serialize(&mut serializer)
         .context("Failed to encode record blob")?;
     Ok(serializer.into_inner())
@@ -814,6 +807,16 @@ pub fn without_parts(record: &WorkRecord) -> WorkRecord {
     let mut meta = record.clone();
     meta.parts.clear();
     meta
+}
+
+/// Apply the load mode to a decoded record. Light loads decode the full blob
+/// and strip parts in memory.
+fn strip_record(record: WorkRecord, mode: BlobMode) -> WorkRecord {
+    if mode == BlobMode::Light {
+        without_parts(&record)
+    } else {
+        record
+    }
 }
 
 /// Earliest start and latest end across a session's records.
@@ -928,10 +931,9 @@ pub fn load_records_batch(
     session_rows: &[i64],
     mode: BlobMode,
 ) -> Result<BatchedRecords> {
-    let column = match mode {
-        BlobMode::Full => "full",
-        BlobMode::Light => "light",
-    };
+    // Light mode decodes the full blob and strips parts in memory: the light
+    // copy duplicated metadata the records/sessions columns already hold.
+    let column = "full";
     let mut per_row: HashMap<i64, Vec<WorkRecord>> = HashMap::new();
     let mut failed = HashSet::new();
     for chunk in session_rows.chunks(500) {
@@ -957,7 +959,10 @@ pub fn load_records_batch(
                 continue;
             }
             match rmp_serde::from_slice::<WorkRecord>(&blob) {
-                Ok(record) => per_row.entry(session_row).or_default().push(record),
+                Ok(record) => per_row
+                    .entry(session_row)
+                    .or_default()
+                    .push(strip_record(record, mode)),
                 Err(_) => {
                     // A session with one unreadable blob is skipped whole.
                     failed.insert(session_row);
@@ -975,10 +980,9 @@ pub fn load_records_by_row(
     session_row: i64,
     mode: BlobMode,
 ) -> Result<Vec<WorkRecord>> {
-    let column = match mode {
-        BlobMode::Full => "full",
-        BlobMode::Light => "light",
-    };
+    // Light mode decodes the full blob and strips parts in memory: the light
+    // copy duplicated metadata the records/sessions columns already hold.
+    let column = "full";
     let statement = format!(
         "SELECT p.{column} FROM records r
          JOIN record_payloads p ON p.record_id = r.id
@@ -997,7 +1001,7 @@ pub fn load_records_by_row(
     for blob in blobs {
         let record: WorkRecord =
             rmp_serde::from_slice(&blob).context("Failed to decode archived record blob")?;
-        records.push(record);
+        records.push(strip_record(record, mode));
     }
     Ok(records)
 }
@@ -1094,10 +1098,9 @@ fn list_recent_records_snapshot(
     if namespaces.is_empty() || window.limit == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
-    let column = match mode {
-        BlobMode::Full => "full",
-        BlobMode::Light => "light",
-    };
+    // Light mode decodes the full blob and strips parts in memory: the light
+    // copy duplicated metadata the records/sessions columns already hold.
+    let column = "full";
     let placeholders = (0..namespaces.len())
         .map(|offset| format!("?{}", offset + 4))
         .collect::<Vec<_>>()
@@ -1250,6 +1253,7 @@ fn list_recent_records_snapshot(
                 records.retain(|(row, _, _)| row != session_row);
                 continue;
             };
+            let record = strip_record(record, mode);
             let identity = record_identity(&record);
             if let Some(position) = records
                 .iter()
@@ -1283,10 +1287,9 @@ fn list_recent_records_snapshot(
 /// Whether every stored blob of one session decodes. The window validates a
 /// session once, before counting any of its records.
 fn session_records_are_intact(conn: &Connection, session_row: i64, mode: BlobMode) -> Result<bool> {
-    let column = match mode {
-        BlobMode::Full => "full",
-        BlobMode::Light => "light",
-    };
+    // Light mode decodes the full blob and strips parts in memory: the light
+    // copy duplicated metadata the records/sessions columns already hold.
+    let column = "full";
     let mut stmt = conn
         .prepare(&format!(
             "SELECT p.{column} FROM records r
@@ -2760,10 +2763,9 @@ pub fn load_records_by_ids(
     ids: &[i64],
     mode: BlobMode,
 ) -> Result<HashMap<i64, WorkRecord>> {
-    let column = match mode {
-        BlobMode::Full => "full",
-        BlobMode::Light => "light",
-    };
+    // Light mode decodes the full blob and strips parts in memory: the light
+    // copy duplicated metadata the records/sessions columns already hold.
+    let column = "full";
     let mut records = HashMap::new();
     for chunk in ids.chunks(500) {
         let placeholders = (0..chunk.len())
@@ -2787,7 +2789,7 @@ pub fn load_records_by_ids(
             let (id, blob) = row.context("Failed to read ranked records")?;
             match rmp_serde::from_slice(&blob) {
                 Ok(record) => {
-                    records.insert(id, record);
+                    records.insert(id, strip_record(record, mode));
                 }
                 Err(error) => {
                     crate::diagnostics::warn(format!("skipped corrupt ranked record {id}: {error}"))
@@ -2807,10 +2809,9 @@ pub fn load_record_at(
     index: usize,
     mode: BlobMode,
 ) -> Result<Option<WorkRecord>> {
-    let column = match mode {
-        BlobMode::Full => "full",
-        BlobMode::Light => "light",
-    };
+    // Light mode decodes the full blob and strips parts in memory: the light
+    // copy duplicated metadata the records/sessions columns already hold.
+    let column = "full";
     let statement = format!(
         "SELECT p.{column} FROM records r
          JOIN sessions s ON s.id = r.session_row
@@ -2826,9 +2827,11 @@ pub fn load_record_at(
         .optional()
         .context("Failed to read the archived record")?;
     match blob {
-        Some(blob) => Ok(Some(
-            rmp_serde::from_slice(&blob).context("Failed to decode the archived record")?,
-        )),
+        Some(blob) => {
+            let record =
+                rmp_serde::from_slice(&blob).context("Failed to decode the archived record")?;
+            Ok(Some(strip_record(record, mode)))
+        }
         None => Ok(None),
     }
 }
