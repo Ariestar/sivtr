@@ -303,8 +303,7 @@ pub fn load_ranked_workspace(
             limit - records.len(),
             &ranked_ids,
         )?;
-        let filler_records =
-            crate::archive::store::load_records_by_ids(&conn, &filler, mode.into())?;
+        let filler_records = crate::archive::store::load_records_by_ids(&tx, &filler, mode.into())?;
         let mut fillers: Vec<WorkRecord> = filler
             .iter()
             .filter_map(|id| filler_records.get(id).cloned())
@@ -388,8 +387,7 @@ pub fn load_workspace_source_projected(
     let sql = format!(
         "SELECT pt.record_id, pt.role, pt.target, pt.text
          FROM part_text pt
-         JOIN records r ON r.id = pt.record_id
-         JOIN sessions s ON s.id = r.session_row
+         JOIN sessions s ON s.id = pt.session_row
          WHERE s.provider IN ({placeholders})
            AND (?1 = 1 OR s.cwd_norm = ?2 OR (?3 != '' AND s.workspace_key = ?3))"
     );
@@ -429,7 +427,7 @@ pub fn load_workspace_source_projected(
             }
             let kind_matches = filter
                 .kind
-                .is_none_or(|kind| projected_kind_matches(kind, &role, &target));
+                .is_none_or(|kind| kind.matches_parts(&role, &target));
             match &pattern {
                 Some(pattern) => {
                     if kind_matches && line_matches(&text, pattern) {
@@ -480,20 +478,6 @@ fn compile_ci_line(value: Option<&str>) -> Result<Option<regex::Regex>> {
 
 fn line_matches(text: &str, pattern: &regex::Regex) -> bool {
     text.lines().any(|line| pattern.is_match(line))
-}
-
-fn projected_kind_matches(kind: crate::search::PartKind, role: &str, target: &str) -> bool {
-    use crate::search::PartKind;
-    match kind {
-        PartKind::Message => !role.is_empty(),
-        PartKind::Action => !target.is_empty(),
-        PartKind::User => role == "user",
-        PartKind::Assistant => role == "assistant",
-        PartKind::Reasoning => role == "reasoning",
-        PartKind::System => role == "system",
-        PartKind::Shell => target == "shell",
-        PartKind::Tool => matches!(target, "tool" | "mcp" | "agent"),
-    }
 }
 
 /// [`load_workspace_source`] with an optional newest-record window. Only an
@@ -810,7 +794,7 @@ fn dedup_records(records: &mut Vec<WorkRecord>) {
     let mut deduped = Vec::with_capacity(records.len());
 
     for record in records.drain(..) {
-        let key = record_identity_key(&record);
+        let key = crate::record::record_identity(&record);
         if let Some(position) = positions.get(&key).copied() {
             if record_is_better(&record, &deduped[position]) {
                 deduped[position] = record;
@@ -823,17 +807,6 @@ fn dedup_records(records: &mut Vec<WorkRecord>) {
     }
 
     *records = deduped;
-}
-
-fn record_identity_key(record: &WorkRecord) -> String {
-    match &record.session.canonical_id {
-        Some(canonical_id) => format!(
-            "{}:{canonical_id}:{}",
-            record.work_ref.path.namespace(),
-            record.work_ref.path.index()
-        ),
-        None => record.work_ref.to_string(),
-    }
 }
 
 fn record_is_better(candidate: &WorkRecord, existing: &WorkRecord) -> bool {
@@ -876,6 +849,37 @@ fn normalize_session_display_ids_from_archive(
     cwd: Option<&Path>,
 ) -> Result<()> {
     let namespace_refs: Vec<&str> = namespaces.iter().map(String::as_str).collect();
+    // Fast path: fetch display ids only for the canonical sessions this result
+    // touches. Falls back to the full workspace map when an unsynced record has
+    // no frozen id yet (its prefix must not collide with every workspace id).
+    let mut needed_pairs: HashSet<(String, String)> = HashSet::new();
+    for record in records.iter() {
+        if let Some(canonical_id) = record.session.canonical_id.as_deref() {
+            needed_pairs.insert((
+                session_source_key(&record.work_ref),
+                canonical_id.to_string(),
+            ));
+        }
+    }
+    let canonical_ids: Vec<String> = needed_pairs
+        .iter()
+        .map(|(_, canonical_id)| canonical_id.clone())
+        .collect();
+    let relevant: HashMap<(String, String), String> =
+        crate::archive::store::display_ids_for_canonical_ids(
+            conn,
+            &namespace_refs,
+            cwd,
+            &canonical_ids,
+        )?
+        .into_iter()
+        .map(|(provider, canonical_id, display_id)| ((provider, canonical_id), display_id))
+        .collect();
+    if needed_pairs.iter().all(|pair| relevant.contains_key(pair)) {
+        apply_display_ids(records, &relevant);
+        return Ok(());
+    }
+
     let mut display_ids: HashMap<(String, String), String> = HashMap::new();
     let mut used: HashMap<String, Vec<String>> = HashMap::new();
     for (provider, canonical_id, display_id) in
@@ -907,11 +911,16 @@ fn normalize_session_display_ids_from_archive(
         canonicals.dedup();
         let mut taken = used.remove(&namespace).unwrap_or_default();
         for canonical_id in canonicals {
-            let display = unique_prefix_against(&canonical_id, &taken);
+            let display = unique_prefix_against(&canonical_id, &taken)?;
             taken.push(display.clone());
             display_ids.insert((namespace.clone(), canonical_id), display);
         }
     }
+    apply_display_ids(records, &display_ids);
+    Ok(())
+}
+
+fn apply_display_ids(records: &mut [WorkRecord], display_ids: &HashMap<(String, String), String>) {
     for record in records.iter_mut() {
         let Some(canonical_id) = record.session.canonical_id.as_deref() else {
             continue;
@@ -924,28 +933,13 @@ fn normalize_session_display_ids_from_archive(
             rewrite_record_session_display_id(record, display_id);
         }
     }
-    Ok(())
 }
 
 /// Shortest prefix not already used by a frozen display id.
-fn unique_prefix_against(canonical_id: &str, taken: &[String]) -> String {
-    let chars: Vec<char> = canonical_id.chars().collect();
-    let mut length = chars.len().min(8);
-    while length <= chars.len() {
-        let candidate: String = chars.iter().take(length).collect();
-        if !taken.iter().any(|existing| existing == &candidate) {
-            return candidate;
-        }
-        length += 1;
-    }
-    let mut suffix = taken.len();
-    loop {
-        let candidate = format!("{canonical_id}-{suffix}");
-        if !taken.iter().any(|existing| existing == &candidate) {
-            return candidate;
-        }
-        suffix += 1;
-    }
+fn unique_prefix_against(canonical_id: &str, taken: &[String]) -> Result<String> {
+    crate::workspace::unique_session_prefix(canonical_id, |candidate| {
+        Ok(taken.iter().any(|existing| existing == candidate))
+    })
 }
 
 #[cfg(test)]

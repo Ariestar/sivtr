@@ -390,11 +390,6 @@ impl<'a> Searcher<'a> {
         Ok((hits, truncated))
     }
 
-    /// Per-line regex matches across every part of `record` (TUI search view).
-    pub fn content_line_matches(&self, record: &WorkRecord, regex: &Regex) -> Vec<LineMatch> {
-        content_line_matches(record, regex)
-    }
-
     fn relevance_scores(&self, query: &str) -> HashMap<WorkRef, f32> {
         let mut lazy_slot;
         let index: &Bm25Index = match &self.bm25 {

@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 14;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -172,6 +172,12 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
                  DROP TABLE IF EXISTS cloud_session_cache;
                  DROP TABLE IF EXISTS usage_events;
                  DROP TABLE IF EXISTS secret_findings;
+                 DROP TABLE IF EXISTS part_text;
+                 DROP TABLE IF EXISTS session_kind_stats;
+                 DROP TABLE IF EXISTS record_kind_stats;
+                 DROP TABLE IF EXISTS postings;
+                 DROP TABLE IF EXISTS record_payloads;
+                 DROP TABLE IF EXISTS session_tags;
                  DROP TABLE IF EXISTS records;
                  DROP TABLE IF EXISTS sessions;
                  DROP TABLE IF EXISTS archive_meta;",
@@ -194,6 +200,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
                     10 => migrate_v10_to_v11(conn)?,
                     11 => migrate_v11_to_v12(conn)?,
                     12 => migrate_v12_to_v13(conn)?,
+                    13 => migrate_v13_to_v14(conn)?,
                     other => anyhow::bail!(
                         "no migration path from archive schema v{other}; run `sivtr sync` to rebuild"
                     ),
@@ -331,37 +338,19 @@ fn migrate_v11_to_v12(conn: &Connection) -> Result<()> {
 fn migrate_v12_to_v13(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS part_text (
-             record_id INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
-             part_seq  INTEGER NOT NULL,
-             role      TEXT NOT NULL DEFAULT '',
-             target    TEXT NOT NULL DEFAULT '',
-             text      TEXT NOT NULL,
+             record_id   INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+             part_seq    INTEGER NOT NULL,
+             session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+             role        TEXT NOT NULL DEFAULT '',
+             target      TEXT NOT NULL DEFAULT '',
+             text        TEXT NOT NULL,
              PRIMARY KEY(record_id, part_seq)
          ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS idx_part_text_session ON part_text(session_row);
          DELETE FROM part_text;",
     )
     .context("Failed to create the part text projection")?;
-    let rows: Vec<(i64, Vec<u8>)> = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT r.id, p.full FROM records r
-                 JOIN record_payloads p ON p.record_id = r.id",
-            )
-            .context("Failed to prepare the part text backfill")?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .context("Failed to read records for the part text backfill")?;
-        rows.collect::<std::result::Result<_, _>>()
-            .context("Failed to read records for the part text backfill")?
-    };
-    for (id, blob) in rows {
-        match rmp_serde::from_slice::<crate::record::WorkRecord>(&blob) {
-            Ok(record) => crate::archive::store::index_part_text(conn, id, &record)?,
-            Err(error) => crate::diagnostics::warn(format!(
-                "skipped corrupt record {id} during the part text backfill: {error}"
-            )),
-        }
-    }
+    backfill_part_text(conn)?;
     conn.execute(
         "INSERT INTO archive_meta (key, value) VALUES ('part_text_backfill', '1')
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -373,6 +362,93 @@ fn migrate_v12_to_v13(conn: &Connection) -> Result<()> {
         [],
     )
     .context("Failed to stamp the v13 schema version")?;
+    Ok(())
+}
+
+/// Rebuild the part-text projection from every stored payload.
+fn backfill_part_text(conn: &Connection) -> Result<()> {
+    let rows: Vec<(i64, i64, Vec<u8>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT r.id, r.session_row, p.full FROM records r
+                 JOIN record_payloads p ON p.record_id = r.id",
+            )
+            .context("Failed to prepare the part text backfill")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .context("Failed to read records for the part text backfill")?;
+        rows.collect::<std::result::Result<_, _>>()
+            .context("Failed to read records for the part text backfill")?
+    };
+    for (id, session_row, blob) in rows {
+        match rmp_serde::from_slice::<crate::record::WorkRecord>(&blob) {
+            Ok(record) => crate::archive::store::index_part_text(conn, id, session_row, &record)?,
+            Err(error) => crate::diagnostics::warn(format!(
+                "skipped corrupt record {id} during the part text backfill: {error}"
+            )),
+        }
+    }
+    Ok(())
+}
+
+/// v13 ranked-cache rows stored only ids and references; v14 also stores the
+/// score, so clear the derived cache and index the display-id probe.
+fn migrate_v13_to_v14(conn: &Connection) -> Result<()> {
+    let has_session_row: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('part_text') WHERE name = 'session_row')",
+            [],
+            |row| row.get(0),
+        )
+        .context("Failed to inspect the part text projection")?;
+    if !has_session_row {
+        // v13 shipped without the scope column; rebuild the derived table.
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS part_text;
+             CREATE TABLE part_text (
+                 record_id   INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+                 part_seq    INTEGER NOT NULL,
+                 session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                 role        TEXT NOT NULL DEFAULT '',
+                 target      TEXT NOT NULL DEFAULT '',
+                 text        TEXT NOT NULL,
+                 PRIMARY KEY(record_id, part_seq)
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS idx_part_text_session ON part_text(session_row);",
+        )
+        .context("Failed to rebuild the part text projection")?;
+        backfill_part_text(conn)?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_provider_display
+             ON sessions(provider, display_id);
+         DELETE FROM search_cache;",
+    )
+    .context("Failed to prepare the v14 cache and display index")?;
+    let blobs: Vec<(i64, Vec<u8>)> = {
+        let mut stmt = conn
+            .prepare("SELECT record_id, full FROM record_payloads WHERE content_hash = ''")
+            .context("Failed to prepare the content hash backfill")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .context("Failed to read payloads for the content hash backfill")?;
+        rows.collect::<std::result::Result<_, _>>()
+            .context("Failed to read payloads for the content hash backfill")?
+    };
+    let mut update = conn
+        .prepare("UPDATE record_payloads SET content_hash = ?2 WHERE record_id = ?1")
+        .context("Failed to prepare the content hash update")?;
+    for (id, blob) in blobs {
+        update
+            .execute(params![id, crate::archive::store::payload_hash(&blob)])
+            .context("Failed to backfill a record content hash")?;
+    }
+    drop(update);
+    conn.execute(
+        "UPDATE archive_meta SET value = '14' WHERE key = 'schema_version'",
+        [],
+    )
+    .context("Failed to stamp the v14 schema version")?;
     Ok(())
 }
 
@@ -628,7 +704,10 @@ fn backfill_display_ids(conn: &Connection) -> Result<()> {
             existing.clone()
         } else {
             let displays = used.entry(scope).or_default();
-            let display = assign_display_id_set(displays, &canonical_id, &session_id);
+            let base = crate::workspace::display_id_base(&canonical_id, &session_id);
+            let display = crate::workspace::unique_session_prefix(base, |candidate| {
+                Ok(displays.contains(candidate))
+            })?;
             displays.insert(display.clone());
             if !canonical_id.is_empty() {
                 canonical_display.insert(key, display.clone());
@@ -656,63 +735,6 @@ fn backfill_display_ids(conn: &Connection) -> Result<()> {
     tx.commit()
         .context("Failed to commit the display id backfill")?;
     Ok(())
-}
-
-/// HashSet-backed allocation for bulk backfills.
-fn assign_display_id_set(
-    used: &std::collections::HashSet<String>,
-    canonical_id: &str,
-    session_key: &str,
-) -> String {
-    let base = if canonical_id.trim().is_empty() {
-        session_key
-    } else {
-        canonical_id
-    };
-    let chars: Vec<char> = base.chars().collect();
-    let mut length = chars.len().min(8);
-    while length <= chars.len() {
-        let candidate: String = chars.iter().take(length).collect();
-        if !used.contains(&candidate) {
-            return candidate;
-        }
-        length += 1;
-    }
-    let mut suffix = used.len();
-    loop {
-        let candidate = format!("{base}-{suffix}");
-        if !used.contains(&candidate) {
-            return candidate;
-        }
-        suffix += 1;
-    }
-}
-
-/// Allocate a display id that no other canonical session in the scope uses.
-/// The suffix fallback must itself be free.
-pub(crate) fn assign_display_id(used: &[String], canonical_id: &str, session_key: &str) -> String {
-    let base = if canonical_id.trim().is_empty() {
-        session_key
-    } else {
-        canonical_id
-    };
-    let chars: Vec<char> = base.chars().collect();
-    let mut length = chars.len().min(8);
-    while length <= chars.len() {
-        let candidate: String = chars.iter().take(length).collect();
-        if !used.iter().any(|existing| existing == &candidate) {
-            return candidate;
-        }
-        length += 1;
-    }
-    let mut suffix = used.len();
-    loop {
-        let candidate = format!("{base}-{suffix}");
-        if !used.iter().any(|existing| existing == &candidate) {
-            return candidate;
-        }
-        suffix += 1;
-    }
 }
 
 fn migrate_cloud_backed_markers(conn: &Connection) -> Result<()> {
@@ -808,6 +830,10 @@ CREATE INDEX IF NOT EXISTS idx_sessions_mtime
 -- instead of scanning one provider's sessions per embedding.
 CREATE INDEX IF NOT EXISTS idx_sessions_display_ref
     ON sessions(provider, (substr(session_id, 1, 8)));
+-- Display-id conflict probes are per (provider, display_id); the composite
+-- index with workspace_key cannot serve them without a workspace bound.
+CREATE INDEX IF NOT EXISTS idx_sessions_provider_display
+    ON sessions(provider, display_id);
 
 -- Sessions whose archive rows were removed to reclaim local space while the
 -- cloud catalog keeps the encrypted copy. The tombstone survives source
@@ -909,13 +935,15 @@ CREATE TABLE IF NOT EXISTS record_payloads (
 -- Part text projection for regex filters: queries scan text without decoding
 -- every record payload. `role`/`target` carry the part kind discriminators.
 CREATE TABLE IF NOT EXISTS part_text (
-    record_id INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
-    part_seq  INTEGER NOT NULL,
-    role      TEXT NOT NULL DEFAULT '',
-    target    TEXT NOT NULL DEFAULT '',
-    text      TEXT NOT NULL,
+    record_id   INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+    part_seq    INTEGER NOT NULL,
+    session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    role        TEXT NOT NULL DEFAULT '',
+    target      TEXT NOT NULL DEFAULT '',
+    text        TEXT NOT NULL,
     PRIMARY KEY(record_id, part_seq)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_part_text_session ON part_text(session_row);
 
 CREATE TABLE IF NOT EXISTS secret_findings (
     session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -1069,6 +1097,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION.to_string());
+    }
+
+    #[test]
+    fn v13_to_v14_backfills_content_hashes_and_the_display_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO sessions (provider, session_id, source_path)
+                 VALUES ('terminal', 's1', 'p');
+             INSERT INTO records (session_row, idx, title) VALUES (1, 1, 't');
+             INSERT INTO record_payloads (record_id, codec, full, light, content_hash)
+                 VALUES (1, 'msgpack', X'00', X'00', '');
+             UPDATE archive_meta SET value = '13' WHERE key = 'schema_version';
+             DROP INDEX idx_sessions_provider_display;",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+
+        let hash: String = conn
+            .query_row(
+                "SELECT content_hash FROM record_payloads WHERE record_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!hash.is_empty(), "existing payloads get a content hash");
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_sessions_provider_display'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1);
     }
 
     #[test]

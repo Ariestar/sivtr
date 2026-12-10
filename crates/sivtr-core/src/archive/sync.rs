@@ -110,6 +110,7 @@ pub fn sync_all_with_conn(conn: &Connection, full: bool) -> Result<SyncReport> {
     let max_age_secs = sync_max_age_secs()?;
     let report = sync_sources_gated(conn, full, max_age_secs)?;
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)");
+    let _ = crate::archive::store::prune_search_cache(conn);
     Ok(report)
 }
 
@@ -1045,6 +1046,7 @@ pub fn ensure_fresh_with_conn(conn: &Connection) -> Result<Vec<SkippedSession>> 
     // Bound the WAL after a write batch; a busy reader makes this a no-op and
     // the next pass retries, so a failure here must not fail the query.
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)");
+    let _ = crate::archive::store::prune_search_cache(conn);
     let mut skipped = Vec::new();
     for source in &report.sources {
         if let Some(error) = &source.error {
