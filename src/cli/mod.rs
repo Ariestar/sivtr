@@ -406,18 +406,6 @@ pub enum Commands {
     #[command(visible_alias = "c")]
     Copy(Box<CopyCommand>),
 
-    /// Alias for `copy in`
-    #[command(name = "ci", hide = true)]
-    Ci(CopyInvocation),
-
-    /// Alias for `copy out`
-    #[command(name = "co", hide = true)]
-    Co(CopyInvocation),
-
-    /// Alias for `copy cmd`
-    #[command(name = "cc", hide = true)]
-    Cc(CopyInvocation),
-
     /// Compare two recent command blocks in the current session
     #[command(after_help = DIFF_AFTER_HELP)]
     Diff(DiffArgs),
@@ -1496,39 +1484,6 @@ mod tests {
         let cli = Cli::try_parse_from(["sivtr", "--color", "never", "version"]).unwrap();
 
         assert_eq!(cli.color, ColorArg::Never);
-    }
-
-    #[test]
-    fn copy_input_accepts_prompt_override() {
-        let cli = Cli::try_parse_from(["sivtr", "ci", "--prompt", ":"]).unwrap();
-
-        match cli.command {
-            Some(Commands::Ci(inv)) => assert_eq!(inv.flags.prompt.as_deref(), Some(":")),
-            _ => panic!("expected ci command"),
-        }
-    }
-
-    #[test]
-    fn copy_out_accepts_shared_flags() {
-        // Projection sugar shares CopyFlagArgs; --prompt is ignored for output projection.
-        let cli = Cli::try_parse_from(["sivtr", "co", "--print", "--ansi"]).unwrap();
-        match cli.command {
-            Some(Commands::Co(inv)) => {
-                assert!(inv.flags.print);
-                assert!(inv.flags.ansi);
-            }
-            _ => panic!("expected co command"),
-        }
-    }
-
-    #[test]
-    fn copy_aliases_accept_ansi_flag() {
-        let cli = Cli::try_parse_from(["sivtr", "co", "--ansi"]).unwrap();
-
-        match cli.command {
-            Some(Commands::Co(inv)) => assert!(inv.flags.ansi),
-            _ => panic!("expected co command"),
-        }
     }
 
     #[test]
