@@ -154,8 +154,16 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             // The archive is a derived store of the source session files, so
             // a breaking schema change rebuilds it from scratch: the previous
             // record blobs decode under the old model only. Sessions are
-            // re-archived on the next sync; capture rows from before the
-            // upgrade do not survive (their blobs are model-shaped).
+            // re-archived on the next sync — except terminal captures, which
+            // have no native source to re-import. Refuse to destroy them
+            // silently.
+            let captures = capture_session_count(conn)?;
+            if captures > 0 && std::env::var_os("SIVTR_ALLOW_CAPTURE_REBUILD").is_none() {
+                anyhow::bail!(
+                    "archive schema v{version} needs a rebuild, but it holds {captures} terminal capture session(s) that exist only in {}; back that file up, then set SIVTR_ALLOW_CAPTURE_REBUILD=1 to proceed",
+                    db_path().display()
+                );
+            }
             conn.execute_batch(
                 "DROP TABLE IF EXISTS record_embeddings;
                  DROP TABLE IF EXISTS embedding_generations;
@@ -279,6 +287,38 @@ fn migrate_v10_to_v11(conn: &Connection) -> Result<()> {
     )
     .context("Failed to stamp the v11 schema version")?;
     Ok(())
+}
+
+/// Terminal captures live only in the archive: they have no native source file
+/// to re-import, so a destructive rebuild must not drop them silently.
+fn capture_session_count(conn: &Connection) -> Result<i64> {
+    let has_sessions: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions')",
+            [],
+            |row| row.get(0),
+        )
+        .context("Failed to inspect archive sessions")?;
+    if !has_sessions {
+        return Ok(0);
+    }
+    let has_source_path: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'source_path')",
+            [],
+            |row| row.get(0),
+        )
+        .context("Failed to inspect the archive session schema")?;
+    if !has_source_path {
+        return Ok(0);
+    }
+    conn.query_row(
+        "SELECT COUNT(*) FROM sessions
+         WHERE provider = 'terminal' AND source_path LIKE 'capture://%'",
+        [],
+        |row| row.get(0),
+    )
+    .context("Failed to count terminal capture sessions")
 }
 
 fn stored_schema_version(conn: &Connection) -> Result<Option<i64>> {
@@ -922,6 +962,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION.to_string());
+    }
+
+    #[test]
+    fn capture_rebuild_requires_explicit_opt_in() {
+        let _guard = crate::test_env_lock();
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (provider, session_id, source_path)
+             VALUES ('terminal', 'capture-1', 'capture://capture-1.jsonl')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE archive_meta SET value = '7' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        std::env::remove_var("SIVTR_ALLOW_CAPTURE_REBUILD");
+
+        let error = init_schema(&conn).expect_err("captures must block the rebuild");
+        assert!(
+            format!("{error:#}").contains("capture"),
+            "unexpected: {error:#}"
+        );
+
+        std::env::set_var("SIVTR_ALLOW_CAPTURE_REBUILD", "1");
+        init_schema(&conn).expect("explicit opt-in rebuild");
+        std::env::remove_var("SIVTR_ALLOW_CAPTURE_REBUILD");
+        let sessions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            sessions, 0,
+            "the opted-in rebuild starts from an empty archive"
+        );
     }
 
     #[test]
