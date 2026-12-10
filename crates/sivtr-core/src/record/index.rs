@@ -70,7 +70,6 @@ mod tests {
             schema_version: 1,
             work_ref,
             session: WorkSessionRef {
-                id: session_id.to_string(),
                 canonical_id: Some(session_id.to_string()),
                 path: None,
             },
@@ -93,7 +92,6 @@ mod tests {
             schema_version: 1,
             work_ref,
             session: WorkSessionRef {
-                id: session_id.to_string(),
                 canonical_id: Some(session_id.to_string()),
                 path: None,
             },

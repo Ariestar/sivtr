@@ -136,7 +136,6 @@ mod tests {
             schema_version: 1,
             work_ref: WorkRef::terminal("session_1", index),
             session: WorkSessionRef {
-                id: "session_1".to_string(),
                 canonical_id: Some("session_1".to_string()),
                 path: None,
             },

@@ -165,7 +165,6 @@ mod tests {
                 .parse()
                 .expect("valid work ref"),
             session: WorkSessionRef {
-                id: "session_1".to_string(),
                 canonical_id: Some("session_1".to_string()),
                 path: None,
             },

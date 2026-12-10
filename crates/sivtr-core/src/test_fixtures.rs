@@ -110,7 +110,6 @@ pub(crate) fn terminal_record(session: &str, index: usize, title: &str, text: &s
         schema_version: RECORD_SCHEMA_VERSION,
         work_ref: WorkRef::terminal(session, index),
         session: WorkSessionRef {
-            id: session.to_string(),
             canonical_id: None,
             path: None,
         },

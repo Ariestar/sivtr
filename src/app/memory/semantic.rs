@@ -247,13 +247,13 @@ fn embedding_text(record: &WorkRecord, field: Field) -> String {
     match field {
         Field::Content => record.combined_text(),
         Field::Title => record.title.clone(),
-        Field::Session => record.session.id.clone(),
+        Field::Session => record.work_ref.path.session().to_string(),
         Field::Input | Field::Command => record.input_text().unwrap_or_default(),
         Field::Output => record.output_text().unwrap_or_default(),
         Field::All => format!(
             "{}\n{}\n{}\n{}",
             record.title,
-            record.session.id,
+            record.work_ref.path.session(),
             record.input_text().unwrap_or_default(),
             record.output_text().unwrap_or_default()
         ),

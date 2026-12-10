@@ -69,7 +69,7 @@ pub(crate) fn load_dialogues(
 
     let mut records = set.into_records();
     // Oldest → newest so relative select (from end) matches historical terminal semantics.
-    records.sort_by_key(|r| (r.session.id.clone(), r.work_ref.index()));
+    records.sort_by_key(|r| (r.work_ref.path.session().to_string(), r.work_ref.index()));
     // Bare sources (e.g. `codex`, multi-session terminal) → newest session only.
     Ok(newest_session_only(records))
 }
@@ -146,10 +146,16 @@ fn newest_session_only(records: Vec<WorkRecord>) -> Vec<WorkRecord> {
     if records.is_empty() {
         return records;
     }
-    let last_session = records.last().expect("non-empty").session.id.clone();
+    let last_session = records
+        .last()
+        .expect("non-empty")
+        .work_ref
+        .path
+        .session()
+        .to_string();
     records
         .into_iter()
-        .filter(|r| r.session.id == last_session)
+        .filter(|r| r.work_ref.path.session() == last_session.as_str())
         .collect()
 }
 

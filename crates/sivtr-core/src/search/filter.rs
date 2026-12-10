@@ -935,7 +935,7 @@ fn excluded_session_matches(
         return false;
     }
     if !excluded_ids.is_empty()
-        && (excluded_ids.contains(&record.session.id)
+        && (excluded_ids.contains(record.work_ref.path.session())
             || record
                 .session
                 .canonical_id

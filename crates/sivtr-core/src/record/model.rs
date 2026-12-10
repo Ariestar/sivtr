@@ -48,7 +48,7 @@ impl RecordText {
     }
 }
 
-pub const RECORD_SCHEMA_VERSION: u32 = 6;
+pub const RECORD_SCHEMA_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,7 +96,6 @@ impl std::fmt::Display for WorkOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkSessionRef {
-    pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub canonical_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -469,7 +468,6 @@ impl WorkRecord {
             schema_version: RECORD_SCHEMA_VERSION,
             work_ref,
             session: WorkSessionRef {
-                id: session_id.clone(),
                 canonical_id: Some(session_id.clone()),
                 path: Some(session_path.display().to_string()),
             },
@@ -545,7 +543,6 @@ impl WorkRecord {
             schema_version: RECORD_SCHEMA_VERSION,
             work_ref,
             session: WorkSessionRef {
-                id: session_ref_id,
                 canonical_id,
                 path: Some(session.path.display().to_string()),
             },

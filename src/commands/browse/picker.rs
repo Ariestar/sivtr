@@ -2568,7 +2568,6 @@ mod tests {
             schema_version: RECORD_SCHEMA_VERSION,
             work_ref: work_ref.clone(),
             session: WorkSessionRef {
-                id: "test".to_string(),
                 canonical_id: Some("test-session-0123456789abcdef".to_string()),
                 path: None,
             },

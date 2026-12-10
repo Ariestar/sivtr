@@ -126,7 +126,6 @@ mod tests {
             schema_version: 2,
             work_ref: WorkRef::agent(AgentProvider::Codex, "session", 1),
             session: WorkSessionRef {
-                id: "session".to_string(),
                 canonical_id: None,
                 path: None,
             },

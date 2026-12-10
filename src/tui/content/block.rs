@@ -460,7 +460,6 @@ mod tests {
             schema_version: RECORD_SCHEMA_VERSION,
             work_ref: WorkRef::agent(AgentProvider::Codex, "session", 1),
             session: WorkSessionRef {
-                id: "session".to_string(),
                 canonical_id: None,
                 path: None,
             },

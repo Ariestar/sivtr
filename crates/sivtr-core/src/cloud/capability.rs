@@ -614,7 +614,6 @@ fn selection_payload(
                 .parse()
                 .context("Failed to rewrite selected WorkRef")?;
             record.session = crate::record::WorkSessionRef {
-                id: session_id.clone(),
                 canonical_id: Some(session_id.clone()),
                 path: None,
             };

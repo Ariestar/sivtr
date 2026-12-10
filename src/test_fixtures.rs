@@ -98,7 +98,6 @@ pub fn chat_record(index: usize, parts: Vec<WorkPart>) -> WorkRecord {
         schema_version: RECORD_SCHEMA_VERSION,
         work_ref: WorkRef::agent(sivtr_core::agents::AgentProvider::Codex, "test", index),
         session: WorkSessionRef {
-            id: "test".to_string(),
             canonical_id: None,
             path: None,
         },

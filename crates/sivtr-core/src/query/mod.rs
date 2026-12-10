@@ -589,7 +589,7 @@ pub fn load_workspace_source_window(
             let namespace = record.work_ref.path.namespace().to_string();
             if record.session.canonical_id.as_deref() == Some(exact_session) {
                 canonical_exact.insert(namespace);
-            } else if record.session.id == exact_session {
+            } else if record.work_ref.path.session() == exact_session {
                 display_exact.insert(namespace);
             }
         }
@@ -598,7 +598,7 @@ pub fn load_workspace_source_window(
             if canonical_exact.contains(namespace) {
                 record.session.canonical_id.as_deref() == Some(exact_session)
             } else if display_exact.contains(namespace) {
-                record.session.id == exact_session
+                record.work_ref.path.session() == exact_session
             } else {
                 true
             }
@@ -931,7 +931,7 @@ fn apply_display_ids(records: &mut [WorkRecord], display_ids: &HashMap<(String, 
         let Some(display_id) = display_ids.get(&(source_key, canonical_id.to_string())) else {
             continue;
         };
-        if record.session.id != *display_id {
+        if record.work_ref.path.session() != display_id.as_str() {
             rewrite_record_session_display_id(record, display_id);
         }
     }
@@ -971,7 +971,7 @@ fn apply_session_display_ids(
         let Some(display_id) = display_ids.get(&(source_key, canonical_id.to_string())) else {
             continue;
         };
-        if record.session.id != *display_id {
+        if record.work_ref.path.session() != display_id.as_str() {
             rewrite_record_session_display_id(record, display_id);
         }
     }
@@ -1015,7 +1015,6 @@ fn prefix_chars(value: &str, len: usize) -> String {
 }
 
 fn rewrite_record_session_display_id(record: &mut WorkRecord, display_id: &str) {
-    record.session.id = display_id.to_string();
     // Preserve scope; only the session id in the path changes.
     record.work_ref = record.work_ref.with_session(display_id);
 }
@@ -1170,8 +1169,8 @@ mod tests {
             Some(Path::new("/repo")),
         )
         .unwrap();
-        assert_eq!(records[0].session.id, "abcdef12");
-        assert_eq!(records[1].session.id, "abcdef129");
+        assert_eq!(records[0].work_ref.path.session(), "abcdef12");
+        assert_eq!(records[1].work_ref.path.session(), "abcdef129");
     }
 
     #[test]
@@ -1414,13 +1413,12 @@ mod tests {
     fn keeps_short_session_ids_when_already_unique() {
         let mut records = vec![test_record(
             WorkRef::agent(AgentProvider::Codex, "abcdef12", 1),
-            "abcdef12",
             Some("abcdef1234567890"),
         )];
 
         normalize_session_display_ids(&mut records);
 
-        assert_eq!(records[0].session.id, "abcdef12");
+        assert_eq!(records[0].work_ref.path.session(), "abcdef12");
         assert_eq!(records[0].work_ref.to_string(), "codex/abcdef12/1");
     }
 
@@ -1429,21 +1427,19 @@ mod tests {
         let mut records = vec![
             test_record(
                 WorkRef::agent(AgentProvider::Codex, "abcdef12", 1),
-                "abcdef12",
                 Some("abcdef1234567890"),
             ),
             test_record(
                 WorkRef::agent(AgentProvider::Codex, "abcdef12", 2),
-                "abcdef12",
                 Some("abcdef1299999999"),
             ),
         ];
 
         normalize_session_display_ids(&mut records);
 
-        assert_eq!(records[0].session.id, "abcdef123");
+        assert_eq!(records[0].work_ref.path.session(), "abcdef123");
         assert_eq!(records[0].work_ref.to_string(), "codex/abcdef123/1");
-        assert_eq!(records[1].session.id, "abcdef129");
+        assert_eq!(records[1].work_ref.path.session(), "abcdef129");
         assert_eq!(records[1].work_ref.to_string(), "codex/abcdef129/2");
     }
 
@@ -1452,20 +1448,18 @@ mod tests {
         let mut records = vec![
             test_record(
                 WorkRef::agent(AgentProvider::Codex, "abcdef12", 1),
-                "abcdef12",
                 Some("abcdef1234567890"),
             ),
             test_record(
                 WorkRef::agent(AgentProvider::Claude, "abcdef12", 1),
-                "abcdef12",
                 Some("abcdef1299999999"),
             ),
         ];
 
         normalize_session_display_ids(&mut records);
 
-        assert_eq!(records[0].session.id, "abcdef12");
-        assert_eq!(records[1].session.id, "abcdef12");
+        assert_eq!(records[0].work_ref.path.session(), "abcdef12");
+        assert_eq!(records[1].work_ref.path.session(), "abcdef12");
     }
 
     #[test]
@@ -1473,12 +1467,10 @@ mod tests {
         let mut records = vec![
             test_record(
                 WorkRef::agent(AgentProvider::Codex, "abcdef12", 1),
-                "abcdef12",
                 Some("session-0123456789abcdef"),
             ),
             test_record(
                 WorkRef::agent(AgentProvider::Codex, "session-01234567", 1),
-                "session-01234567",
                 Some("session-0123456789abcdef"),
             ),
         ];
@@ -1495,7 +1487,7 @@ mod tests {
             .parts
             .iter()
             .any(|part| part.text() == "assistant with more detail"));
-        assert_eq!(records[0].session.id, "session-01234567");
+        assert_eq!(records[0].work_ref.path.session(), "session-01234567");
     }
 
     #[test]
@@ -1526,7 +1518,7 @@ mod tests {
             records_from_source(&source, &cwd, Some(10), &mut skipped).expect("load records");
 
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].session.id, "good");
+        assert_eq!(records[0].work_ref.path.session(), "good");
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0].path, PathBuf::from("broken.jsonl"));
         assert_eq!(skipped[0].namespace, "claude");
@@ -1578,12 +1570,11 @@ mod tests {
         }
     }
 
-    fn test_record(work_ref: WorkRef, display_id: &str, canonical_id: Option<&str>) -> WorkRecord {
+    fn test_record(work_ref: WorkRef, canonical_id: Option<&str>) -> WorkRecord {
         WorkRecord {
             schema_version: 1,
             work_ref: work_ref.clone(),
             session: WorkSessionRef {
-                id: display_id.to_string(),
                 canonical_id: canonical_id.map(str::to_string),
                 path: None,
             },
@@ -1602,7 +1593,6 @@ mod tests {
     fn cache_record_round_trips_through_bincode() {
         let mut record = test_record(
             WorkRef::agent(AgentProvider::Codex, "abcdef12", 1),
-            "abcdef12",
             Some("abcdef1234567890"),
         );
         record.parts.extend([

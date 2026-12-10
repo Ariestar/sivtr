@@ -3140,7 +3140,6 @@ mod tests {
                 .parse()
                 .expect("parse terminal work ref"),
             session: WorkSessionRef {
-                id: session.to_string(),
                 canonical_id: Some(session.to_string()),
                 path: None,
             },
@@ -3482,7 +3481,7 @@ mod tests {
         let records = load_records_by_key(&conn, "terminal", &session_id, BlobMode::Full)
             .unwrap()
             .expect("capture is archived");
-        assert_eq!(records[0].session.id, session_id);
+        assert_eq!(records[0].work_ref.path.session(), session_id);
         // The whole capture is one shell action; its output block holds the
         // captured text.
         assert_eq!(records[0].parts[0].text(), "captured");

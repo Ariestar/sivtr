@@ -354,7 +354,6 @@ mod tests {
             schema_version: sivtr_core::record::RECORD_SCHEMA_VERSION,
             work_ref: WorkRef::terminal(session, index),
             session: WorkSessionRef {
-                id: session.to_string(),
                 canonical_id: None,
                 path: None,
             },

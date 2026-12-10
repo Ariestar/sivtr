@@ -20,7 +20,6 @@ fn fat_record(session: &str, index: usize, title: &str) -> WorkRecord {
         schema_version: RECORD_SCHEMA_VERSION,
         work_ref: WorkRef::agent(AgentProvider::Codex, session, index),
         session: WorkSessionRef {
-            id: session.to_string(),
             canonical_id: Some(session.to_string()),
             path: None,
         },

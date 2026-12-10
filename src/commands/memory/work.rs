@@ -263,7 +263,6 @@ mod tests {
             schema_version: sivtr_core::record::RECORD_SCHEMA_VERSION,
             work_ref: work_ref.clone(),
             session: WorkSessionRef {
-                id: work_ref.session().to_string(),
                 canonical_id: Some(format!("{}-session-0123456789abcdef", work_ref.session())),
                 path: None,
             },

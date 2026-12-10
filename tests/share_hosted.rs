@@ -44,7 +44,6 @@ fn seed_session_keyed(
         schema_version: 1,
         work_ref: WorkRef::terminal(record_session_id, 1),
         session: WorkSessionRef {
-            id: record_session_id.to_string(),
             canonical_id: None,
             path: None,
         },

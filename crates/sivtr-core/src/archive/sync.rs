@@ -1280,7 +1280,6 @@ mod tests {
                 .parse()
                 .expect("parse canonical work ref"),
             session: WorkSessionRef {
-                id: "canonical-id".into(),
                 canonical_id: Some("canonical-id".into()),
                 path: Some(file.path().display().to_string()),
             },
