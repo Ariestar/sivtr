@@ -1282,12 +1282,18 @@ mod tests {
         let file = tempfile::NamedTempFile::new().expect("create temporary session file");
         let record = WorkRecord {
             schema_version: crate::record::RECORD_SCHEMA_VERSION,
-            work_ref: "codex/canonical-id/1"
-                .parse()
-                .expect("parse canonical work ref"),
+            work_ref: crate::record::WorkRef::agent(
+                crate::agents::AgentProvider::parse("codex").unwrap(),
+                "canonical-id",
+                1,
+            )
+            .to_string()
+            .parse()
+            .expect("parse canonical work ref"),
             session: WorkSessionRef {
                 canonical_id: Some("canonical-id".into()),
                 path: Some(file.path().display().to_string()),
+                provider: Some(crate::agents::AgentProvider::Codex),
             },
             cwd: None,
             time: Default::default(),

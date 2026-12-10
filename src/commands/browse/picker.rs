@@ -1439,7 +1439,12 @@ mod tests {
         .contains("old:o1"));
         assert_eq!(
             dialogues[0].work_ref.as_ref().unwrap().to_string(),
-            "claude/test/1"
+            sivtr_core::record::WorkRef::agent(
+                sivtr_core::agents::AgentProvider::parse("claude").unwrap(),
+                "test",
+                1
+            )
+            .to_string()
         );
     }
 
@@ -1485,7 +1490,26 @@ mod tests {
                 .iter()
                 .map(|dialogue| dialogue.work_ref.as_ref().unwrap().to_string())
                 .collect::<Vec<_>>(),
-            vec!["codex/test/1", "codex/test/2", "claude/test/1"]
+            vec![
+                sivtr_core::record::WorkRef::agent(
+                    sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+                    "test",
+                    1
+                )
+                .to_string(),
+                sivtr_core::record::WorkRef::agent(
+                    sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+                    "test",
+                    2
+                )
+                .to_string(),
+                sivtr_core::record::WorkRef::agent(
+                    sivtr_core::agents::AgentProvider::parse("claude").unwrap(),
+                    "test",
+                    1
+                )
+                .to_string()
+            ]
         );
     }
 
@@ -2208,7 +2232,16 @@ mod tests {
         })
         .expect("work ref");
 
-        assert_eq!(work_ref.to_string(), "codex/test/1/p1");
+        assert_eq!(
+            work_ref.to_string(),
+            sivtr_core::record::WorkRef::agent(
+                sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+                "test",
+                1
+            )
+            .with_part(1)
+            .to_string()
+        );
     }
 
     #[test]
@@ -2560,9 +2593,9 @@ mod tests {
         plain: &str,
         index: usize,
     ) -> WorkRecord {
-        let work_ref = match source.kind {
+        let work_ref = match source.kind.as_ref() {
             None => WorkRef::terminal("test", index + 1),
-            Some(provider) => WorkRef::agent(provider, "test", index + 1),
+            Some(provider) => WorkRef::agent(provider.clone(), "test", index + 1),
         };
         WorkRecord {
             schema_version: RECORD_SCHEMA_VERSION,
@@ -2570,6 +2603,7 @@ mod tests {
             session: WorkSessionRef {
                 canonical_id: Some("test-session-0123456789abcdef".to_string()),
                 path: None,
+                provider: source.kind.clone(),
             },
             cwd: None,
             time: WorkTime::default(),

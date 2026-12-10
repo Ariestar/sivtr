@@ -616,6 +616,7 @@ fn selection_payload(
             record.session = crate::record::WorkSessionRef {
                 canonical_id: Some(session_id.clone()),
                 path: None,
+                provider: crate::agents::AgentProvider::parse(&row.provider),
             };
         }
         let materialized = materialize_records(

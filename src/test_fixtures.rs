@@ -100,6 +100,7 @@ pub fn chat_record(index: usize, parts: Vec<WorkPart>) -> WorkRecord {
         session: WorkSessionRef {
             canonical_id: None,
             path: None,
+            provider: None,
         },
         cwd: None,
         time: WorkTime::default(),

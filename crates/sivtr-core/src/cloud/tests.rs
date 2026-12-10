@@ -1809,7 +1809,11 @@ fn selection_capability_attaches_only_selected_parts() {
         "second",
     ));
     seed_session_records(&conn, "terminal", "part-sel", &[record]);
-    let anchors = vec!["terminal/part-sel/1/p2".parse().expect("part ref")];
+    let anchors = vec![crate::record::WorkRef::terminal("part-sel", 1)
+        .with_part(2)
+        .to_string()
+        .parse()
+        .expect("part ref")];
     let selection = ShareSelection::from_anchors(&conn, &anchors).expect("selection");
     let backend = MemoryBackend::new();
     let library_key = [72_u8; 32];

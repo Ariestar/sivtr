@@ -180,7 +180,7 @@ impl WorkSessionMarker {
     fn from_record(record: &WorkRecord) -> Self {
         Self {
             scope: record.work_ref.scope_name().map(str::to_string),
-            provider: record.work_ref.provider(),
+            provider: record.provider(),
             session: record.work_ref.session().to_string(),
         }
     }
@@ -191,12 +191,7 @@ impl fmt::Display for WorkSessionMarker {
         if let Some(scope) = self.scope.as_deref() {
             write!(formatter, "{scope}:")?;
         }
-        write!(
-            formatter,
-            "{}/{}",
-            WorkPath::namespace_for(self.provider.as_ref()),
-            self.session
-        )
+        write!(formatter, "session/{}", self.session)
     }
 }
 
@@ -213,47 +208,85 @@ mod tests {
             Some("2026-05-24T12:00:00Z"),
         );
 
-        assert_eq!(
-            build_session_items(&[record])[0].ref_,
-            "desk:terminal/session_123"
-        );
+        let expected = format!("desk:{}", record.work_ref.path.stream_path());
+        assert_eq!(build_session_items(&[record])[0].ref_, expected);
     }
 
     #[test]
     fn groups_sessions_in_latest_record_order() {
         let records = vec![
             test_record(
-                "codex/alpha/2",
+                &sivtr_core::record::WorkRef::agent(
+                    sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+                    "alpha",
+                    2,
+                )
+                .to_string(),
                 "latest title",
                 Some("2026-05-24T12:00:00Z"),
             ),
             test_record(
-                "terminal/shell/1",
+                &sivtr_core::record::WorkRef::terminal("shell", 1).to_string(),
                 "shell title",
                 Some("2026-05-24T11:00:00Z"),
             ),
-            test_record("codex/alpha/1", "older title", Some("2026-05-24T10:00:00Z")),
+            test_record(
+                &sivtr_core::record::WorkRef::agent(
+                    sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+                    "alpha",
+                    1,
+                )
+                .to_string(),
+                "older title",
+                Some("2026-05-24T10:00:00Z"),
+            ),
         ];
 
         let items = build_session_items(&records);
 
         assert_eq!(items.len(), 2);
-        assert_eq!(items[0].ref_, "codex/alpha");
+        assert_eq!(
+            items[0].ref_,
+            WorkRef::agent(AgentProvider::parse("codex").unwrap(), "alpha", 1)
+                .path
+                .stream_path()
+        );
         assert_eq!(items[0].record_count, 2);
         assert_eq!(items[0].title, "latest title");
-        assert_eq!(items[1].ref_, "terminal/shell");
+        assert_eq!(
+            items[1].ref_,
+            WorkRef::terminal("shell", 1).path.stream_path()
+        );
     }
 
     #[test]
     fn groups_sessions_with_canonical_session_metadata() {
-        let record = test_record("codex/alpha/2", "title", Some("2026-05-24T12:00:00Z"));
+        let record = test_record(
+            &sivtr_core::record::WorkRef::agent(
+                sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+                "alpha",
+                2,
+            )
+            .to_string(),
+            "title",
+            Some("2026-05-24T12:00:00Z"),
+        );
 
         let items = build_session_items(&[record]);
 
-        assert_eq!(items[0].session_meta.display_id, "alpha");
+        assert_eq!(
+            items[0].session_meta.display_id,
+            WorkRef::agent(AgentProvider::parse("codex").unwrap(), "alpha", 2).session()
+        );
         assert_eq!(
             items[0].session_meta.canonical_id.as_deref(),
-            Some("alpha-session-0123456789abcdef")
+            Some(
+                format!(
+                    "{}-session-0123456789abcdef",
+                    WorkRef::agent(AgentProvider::parse("codex").unwrap(), "alpha", 2).session()
+                )
+                .as_str()
+            )
         );
     }
 
@@ -265,6 +298,7 @@ mod tests {
             session: WorkSessionRef {
                 canonical_id: Some(format!("{}-session-0123456789abcdef", work_ref.session())),
                 path: None,
+                provider: None,
             },
             cwd: None,
             time: WorkTime::from_components(timestamp.map(str::to_string), None, None),

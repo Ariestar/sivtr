@@ -128,6 +128,7 @@ mod tests {
             session: WorkSessionRef {
                 canonical_id: None,
                 path: None,
+                provider: None,
             },
             cwd: None,
             time: WorkTime::default(),

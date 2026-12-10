@@ -90,6 +90,7 @@ fn record(session: &str, index: usize) -> WorkRecord {
         session: WorkSessionRef {
             canonical_id: Some(session.to_string()),
             path: None,
+            provider: None,
         },
         cwd: None,
         time: WorkTime::default(),

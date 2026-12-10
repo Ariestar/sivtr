@@ -116,28 +116,40 @@ pub fn replace_events(
 /// when metadata or events cannot be read.
 pub fn load(conn: &Connection, session_id: &SessionId) -> Result<Option<super::Session>> {
     let mut stmt = conn
-        .prepare(
-            "SELECT provider FROM sessions
-             WHERE session_id = ?1 OR canonical_id = ?1 LIMIT 2",
-        )
+        .prepare("SELECT provider, session_id, canonical_id FROM sessions")
         .context("failed to prepare session metadata")?;
-    let providers = stmt
-        .query_map([session_id.as_str()], |row| row.get::<_, String>(0))
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
         .context("failed to read session metadata")?
         .collect::<rusqlite::Result<Vec<_>>>()
         .context("failed to read session metadata")?;
-    let Some(provider) = providers.first() else {
+    let mut matches = Vec::new();
+    for (provider, native, canonical) in rows {
+        if native == session_id.as_str()
+            || canonical == session_id.as_str()
+            || crate::record::global_session_id(
+                crate::agents::AgentProvider::parse(&provider).as_ref(),
+                &native,
+            ) == session_id.as_str()
+        {
+            matches.push((provider, native));
+        }
+    }
+    let Some((provider, native)) = matches.first() else {
         return Ok(None);
     };
-    if providers
-        .get(1)
-        .is_some_and(|other| other.as_str() != provider.as_str())
-    {
+    if matches.get(1).is_some_and(|(other, _)| other != provider) {
         anyhow::bail!(
             "session id `{session_id}` is ambiguous across providers; load it through its provider"
         );
     }
-    load_for(conn, provider, session_id)
+    load_for(conn, provider, &SessionId::new(native)?)
 }
 
 /// Load one archived session inside a known provider namespace.

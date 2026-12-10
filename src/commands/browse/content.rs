@@ -344,6 +344,7 @@ mod tests {
             session: WorkSessionRef {
                 canonical_id: Some("test-session-0123456789abcdef".to_string()),
                 path: None,
+                provider: None,
             },
             cwd: None,
             time: WorkTime::default(),

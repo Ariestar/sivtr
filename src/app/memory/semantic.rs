@@ -479,8 +479,22 @@ mod tests {
 
     #[test]
     fn rrf_keeps_deterministic_union() {
-        let a: WorkRef = "codex/a/1".parse().unwrap();
-        let b: WorkRef = "codex/b/1".parse().unwrap();
+        let a: WorkRef = sivtr_core::record::WorkRef::agent(
+            sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+            "a",
+            1,
+        )
+        .to_string()
+        .parse()
+        .unwrap();
+        let b: WorkRef = sivtr_core::record::WorkRef::agent(
+            sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+            "b",
+            1,
+        )
+        .to_string()
+        .parse()
+        .unwrap();
         let ranked = fuse_rrf(&[b.clone(), a.clone()], &[(a.clone(), 0.9)]);
         assert_eq!(ranked, vec![a, b]);
     }

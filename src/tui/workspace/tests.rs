@@ -357,7 +357,10 @@ fn content_title_includes_current_dialogue_ref() {
 
     assert_eq!(
         content_title(ContentViewMode::Reading, 0, Some(&work_ref)),
-        "Content (read) [codex/session/2]"
+        format!(
+            "Content (read) [{}]",
+            WorkRef::agent(AgentProvider::Codex, "session", 2)
+        )
     );
 }
 
@@ -495,7 +498,12 @@ fn current_content_dialogue_uses_single_selected_dialogue() {
 
     assert_eq!(
         current.work_ref.as_ref().unwrap().to_string(),
-        "codex/session/2"
+        sivtr_core::record::WorkRef::agent(
+            sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+            "session",
+            2
+        )
+        .to_string()
     );
 }
 
@@ -509,7 +517,16 @@ fn current_content_ref_round_trips_active_part_target() {
 
     let current = current_content_ref(&dialogues, &[false], 0, Some(WorkAt::Part(1))).unwrap();
 
-    assert_eq!(current.to_string(), "codex/session/2/p1");
+    assert_eq!(
+        current.to_string(),
+        sivtr_core::record::WorkRef::agent(
+            sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+            "session",
+            2
+        )
+        .with_part(1)
+        .to_string()
+    );
 }
 
 #[test]

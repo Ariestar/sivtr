@@ -167,6 +167,7 @@ mod tests {
             session: WorkSessionRef {
                 canonical_id: Some("session_1".to_string()),
                 path: None,
+                provider: None,
             },
             cwd: None,
             time: WorkTime::default(),
@@ -203,9 +204,9 @@ mod tests {
         assert_eq!(
             refs,
             vec![
-                "terminal/session_1/3",
-                "terminal/session_1/1",
-                "terminal/session_1/5"
+                sivtr_core::record::WorkRef::terminal("session_1", 3).to_string(),
+                sivtr_core::record::WorkRef::terminal("session_1", 1).to_string(),
+                sivtr_core::record::WorkRef::terminal("session_1", 5).to_string()
             ]
         );
     }
@@ -227,7 +228,14 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             refs,
-            vec!["terminal/session_1/1/p1", "terminal/session_1/2/p1"]
+            vec![
+                sivtr_core::record::WorkRef::terminal("session_1", 1)
+                    .with_part(1)
+                    .to_string(),
+                sivtr_core::record::WorkRef::terminal("session_1", 2)
+                    .with_part(1)
+                    .to_string()
+            ]
         );
     }
 
@@ -458,7 +466,13 @@ mod tests {
             .map(|anchor| anchor.to_string())
             .collect::<Vec<_>>();
 
-        assert_eq!(unique, vec!["terminal/session_1/1", "terminal/session_1/2"]);
+        assert_eq!(
+            unique,
+            vec![
+                sivtr_core::record::WorkRef::terminal("session_1", 1).to_string(),
+                sivtr_core::record::WorkRef::terminal("session_1", 2).to_string()
+            ]
+        );
     }
 
     #[test]

@@ -108,7 +108,9 @@ mod tests {
         assert!(is_dialogues_token("2..5"));
         assert!(!is_dialogues_token("codex"));
         assert!(!is_dialogues_token("codex/abc"));
-        assert!(!is_dialogues_token("terminal/s/12"));
+        assert!(!is_dialogues_token(
+            &sivtr_core::record::WorkRef::terminal("s", 12).to_string()
+        ));
         assert!(!is_dialogues_token("2.."));
         assert!(!is_dialogues_token(""));
     }

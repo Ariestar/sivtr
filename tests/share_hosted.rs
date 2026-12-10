@@ -46,6 +46,7 @@ fn seed_session_keyed(
         session: WorkSessionRef {
             canonical_id: None,
             path: None,
+            provider: None,
         },
         cwd: None,
         time: WorkTime::from_components(Some("2026-01-01T00:00:00Z".into()), None, None),

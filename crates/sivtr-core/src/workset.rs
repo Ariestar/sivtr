@@ -43,10 +43,15 @@ impl WorkSelectionTarget {
                 if &record.work_ref.scope != scope {
                     return false;
                 }
-                record.work_ref.path.provider() == *kind
-                    && session
-                        .as_deref()
-                        .is_none_or(|expected| record.work_ref.session() == expected)
+                record.provider() == *kind
+                    && session.as_deref().is_none_or(|expected| {
+                        record.session.canonical_id.as_deref() == Some(expected)
+                            || record.work_ref.session() == expected
+                            || crate::record::global_session_id(
+                                record.provider().as_ref(),
+                                expected,
+                            ) == record.work_ref.session()
+                    })
             }
             Self::Whole(selected) => selected.work_ref.whole() == record.work_ref.whole(),
             Self::Parts {
@@ -508,7 +513,8 @@ impl WorkSet {
 
         for (path, indices) in &needed {
             // Any record in the group gives us the namespace; pick the first.
-            let namespace = self.records()[indices[0]].work_ref.path.namespace();
+            let provider = self.records()[indices[0]].provider();
+            let namespace = crate::record::WorkPath::namespace_for(provider.as_ref());
             let full = load_session_records(namespace, Path::new(path), LoadMode::Full)
                 .with_context(|| format!("Failed to load full session {path} for {namespace}"))?;
             for index in indices {

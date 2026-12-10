@@ -78,10 +78,11 @@ impl ShareSelection {
     /// record-level selection the TUI produces.
     pub fn from_scope(conn: &Connection, scope: &CapabilityScope) -> Result<Self> {
         let mut rows = rows_for_scope(conn, scope)?;
-        rows.sort_by(|left, right| {
-            left.provider
-                .cmp(&right.provider)
-                .then_with(|| left.session_id.cmp(&right.session_id))
+        rows.sort_by_cached_key(|row| {
+            crate::record::global_session_id(
+                crate::agents::AgentProvider::parse(&row.provider).as_ref(),
+                &row.session_id,
+            )
         });
         if let CapabilityScope::Session(session_id) = scope {
             ensure!(
@@ -116,10 +117,7 @@ impl ShareSelection {
             BTreeMap::new();
         for anchor in anchors {
             let selection = groups
-                .entry((
-                    anchor.path.namespace().to_string(),
-                    anchor.session().to_string(),
-                ))
+                .entry(("session".to_string(), anchor.session().to_string()))
                 .or_default()
                 .entry(anchor.index())
                 .or_default();
@@ -183,7 +181,12 @@ pub(crate) struct RecordSelection {
 /// archive the source path as the row key while listings show the record's
 /// short session id, so accept the id as a path segment or segment prefix.
 pub(crate) fn session_row_matches(row: &store::SessionRow, session_id: &str) -> bool {
-    if row.session_id == session_id {
+    if row.session_id == session_id
+        || crate::record::global_session_id(
+            crate::agents::AgentProvider::parse(&row.provider).as_ref(),
+            &row.session_id,
+        ) == session_id
+    {
         return true;
     }
     row.source_path.split(['\\', '/']).any(|segment| {
@@ -218,7 +221,8 @@ pub(crate) fn one_selected_row(
     provider: &str,
     session_id: &str,
 ) -> Result<store::SessionRow> {
-    let rows: Vec<store::SessionRow> = store::list_session_rows(conn, Some(provider), None, None)?
+    let provider_filter = (provider != "session").then_some(provider);
+    let rows: Vec<store::SessionRow> = store::list_session_rows(conn, provider_filter, None, None)?
         .into_iter()
         .filter(|row| session_row_matches(row, session_id))
         .collect();

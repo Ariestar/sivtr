@@ -18,12 +18,11 @@ use sivtr_core::record::RECORD_SCHEMA_VERSION;
 fn record(session_id: &str, text: &str) -> WorkRecord {
     WorkRecord {
         schema_version: RECORD_SCHEMA_VERSION,
-        work_ref: format!("terminal/{session_id}/1")
-            .parse()
-            .expect("work ref"),
+        work_ref: sivtr_core::record::WorkRef::terminal(session_id, 1),
         session: WorkSessionRef {
             canonical_id: Some(session_id.to_string()),
             path: None,
+            provider: None,
         },
         cwd: None,
         time: WorkTime::default(),

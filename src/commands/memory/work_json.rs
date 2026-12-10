@@ -37,9 +37,17 @@ mod tests {
         let record = test_record();
         let metadata = session_meta(&record);
 
-        assert_eq!(metadata.ref_, "codex/shortid");
+        assert_eq!(
+            metadata.ref_,
+            WorkRef::agent(AgentProvider::Codex, "shortid", 1)
+                .path
+                .stream_path()
+        );
         assert_eq!(metadata.provider.as_deref(), Some("codex"));
-        assert_eq!(metadata.display_id, "shortid");
+        assert_eq!(
+            metadata.display_id,
+            WorkRef::agent(AgentProvider::Codex, "shortid", 1).session()
+        );
         assert_eq!(
             metadata.canonical_id.as_deref(),
             Some("session-0123456789abcdef")
@@ -54,6 +62,7 @@ mod tests {
             session: WorkSessionRef {
                 canonical_id: Some("session-0123456789abcdef".to_string()),
                 path: Some("/tmp/session.jsonl".to_string()),
+                provider: Some(AgentProvider::Codex),
             },
             cwd: None,
             time: WorkTime::default(),

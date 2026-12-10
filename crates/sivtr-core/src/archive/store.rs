@@ -1483,6 +1483,7 @@ pub fn record_ids_for_refs(conn: &Connection, refs: &[String]) -> Result<HashMap
     let mut by_session = HashMap::new();
     let mut by_canonical = HashMap::new();
     let mut by_display = HashMap::new();
+    let mut by_global = HashMap::new();
     {
         let mut stmt = conn
             .prepare("SELECT id, provider, session_id, canonical_id, display_id FROM sessions")
@@ -1501,6 +1502,13 @@ pub fn record_ids_for_refs(conn: &Connection, refs: &[String]) -> Result<HashMap
         for row in rows {
             let (id, provider, session_id, canonical_id, display_id) =
                 row.context("Failed to read sessions for ref resolution")?;
+            by_global.insert(
+                crate::record::global_session_id(
+                    crate::agents::AgentProvider::parse(&provider).as_ref(),
+                    &session_id,
+                ),
+                id,
+            );
             by_session.insert((provider.clone(), session_id), id);
             if !canonical_id.is_empty() {
                 by_canonical.insert((provider.clone(), canonical_id), id);
@@ -1528,13 +1536,9 @@ pub fn record_ids_for_refs(conn: &Connection, refs: &[String]) -> Result<HashMap
         let Ok(parsed) = reference.parse::<crate::record::WorkRef>() else {
             continue;
         };
-        let provider = parsed.path.namespace().to_string();
         let session = parsed.path.session().to_string();
         let idx = parsed.path.index() as i64;
-        let session_row = by_display
-            .get(&(provider.clone(), session.clone()))
-            .or_else(|| by_canonical.get(&(provider.clone(), session.clone())))
-            .or_else(|| by_session.get(&(provider, session)));
+        let session_row = by_global.get(&session);
         let Some(session_row) = session_row else {
             continue;
         };
@@ -3144,6 +3148,7 @@ mod tests {
             session: WorkSessionRef {
                 canonical_id: Some(session.to_string()),
                 path: None,
+                provider: None,
             },
             cwd: Some("/repo".to_string()),
             time: WorkTime {
@@ -3483,7 +3488,10 @@ mod tests {
         let records = load_records_by_key(&conn, "terminal", &session_id, BlobMode::Full)
             .unwrap()
             .expect("capture is archived");
-        assert_eq!(records[0].work_ref.path.session(), session_id);
+        assert_eq!(
+            records[0].work_ref.path.session(),
+            crate::record::global_session_id(None, &session_id)
+        );
         // The whole capture is one shell action; its output block holds the
         // captured text.
         assert_eq!(records[0].parts[0].text(), "captured");

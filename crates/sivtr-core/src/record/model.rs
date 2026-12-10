@@ -1,4 +1,4 @@
-use super::refs::{WorkAt, WorkRef};
+use super::refs::{WorkAt, WorkPath, WorkRef};
 use crate::agents::{
     format_structured_block, AgentBlock, AgentBlockKind, AgentProvider, AgentSession,
 };
@@ -100,6 +100,8 @@ pub struct WorkSessionRef {
     pub canonical_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<AgentProvider>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -420,7 +422,7 @@ impl WorkRecord {
     /// the agent provider. The single source of truth — everything else
     /// (namespace, labels, cache keys) renders off this.
     pub fn provider(&self) -> Option<AgentProvider> {
-        self.work_ref.provider()
+        self.session.provider.clone()
     }
 
     pub fn is_terminal(&self) -> bool {
@@ -470,6 +472,7 @@ impl WorkRecord {
             session: WorkSessionRef {
                 canonical_id: Some(session_id.clone()),
                 path: Some(session_path.display().to_string()),
+                provider: None,
             },
             cwd: non_empty(entry.cwd.clone().unwrap_or_default()),
             time: WorkTime::from_components(None, entry.ended_at.clone(), entry.duration_ms),
@@ -545,6 +548,7 @@ impl WorkRecord {
             session: WorkSessionRef {
                 canonical_id,
                 path: Some(session.path.display().to_string()),
+                provider: Some(provider.clone()),
             },
             cwd: non_empty(session.cwd.clone().unwrap_or_default()),
             time: WorkTime::from_components(started_at, ended_at, None),
@@ -1409,7 +1413,7 @@ pub fn record_identity(record: &WorkRecord) -> String {
     match record.session.canonical_id.as_deref() {
         Some(canonical_id) => format!(
             "{}:{canonical_id}:{}",
-            record.work_ref.path.namespace(),
+            WorkPath::namespace_for(record.provider().as_ref()),
             record.work_ref.path.index()
         ),
         None => record.work_ref.whole().to_string(),
@@ -1781,7 +1785,7 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert!(records[0].is_agent());
         assert_eq!(records[0].kind_label(), "ai");
-        assert_eq!(records[0].work_ref.provider(), Some(AgentProvider::Pi));
+        assert_eq!(records[0].provider(), Some(AgentProvider::Pi));
         assert_eq!(records[0].input_text().as_deref(), Some("implement this"));
         assert_eq!(records[0].output_text().as_deref(), Some("done"));
         assert_eq!(
@@ -1845,7 +1849,7 @@ mod tests {
             assert_eq!(records.len(), 2, "{provider:?}");
             assert_eq!(records[0].work_ref.index(), 1, "{provider:?}");
             assert_eq!(records[1].work_ref.index(), 2, "{provider:?}");
-            assert_eq!(records[0].work_ref.provider(), Some(provider.clone()));
+            assert_eq!(records[0].provider(), Some(provider.clone()));
             assert_eq!(
                 records[0].input_text().as_deref(),
                 Some("first request\n\nadditional detail"),
@@ -1922,7 +1926,7 @@ mod tests {
                 "{provider:?}"
             );
             assert_eq!(records[1].work_ref.index(), 2, "{provider:?}");
-            assert_eq!(records[1].work_ref.provider(), Some(provider));
+            assert_eq!(records[1].provider(), Some(provider));
         }
     }
 

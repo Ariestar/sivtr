@@ -1,10 +1,10 @@
 //! Session create/update/delete/export operations.
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 
-use super::{load, session_for_native, upsert_native_link, NativeLink, SessionId};
+use super::{load, upsert_native_link, NativeLink, SessionId};
 use crate::agents::writer::writer_for;
 use crate::agents::AgentProvider;
 
@@ -97,45 +97,44 @@ pub fn resolve_reference(raw: &str) -> Result<Option<String>> {
         .map(|tail| format!("/{tail}"))
         .unwrap_or_default();
     let conn = crate::archive::open()?;
-    let resolved: Option<(String, String)> = conn
-        .query_row(
-            "SELECT provider, session_id FROM sessions
-             WHERE session_id = ?1 OR canonical_id = ?1 LIMIT 1",
-            [session_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .context("failed to resolve the canonical session reference")?;
-    Ok(resolved.map(|(provider, session)| format!("{provider}/{session}{suffix}")))
+    let mut stmt = conn
+        .prepare("SELECT provider, session_id, canonical_id FROM sessions")
+        .context("failed to prepare the session reference lookup")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .context("failed to read sessions for reference resolution")?;
+    let mut resolved = None;
+    for row in rows {
+        let (provider, session, canonical) =
+            row.context("failed to read a session for reference resolution")?;
+        let matches = session == session_id
+            || canonical == session_id
+            || crate::record::global_session_id(
+                crate::agents::AgentProvider::parse(&provider).as_ref(),
+                &session,
+            ) == session_id;
+        if matches {
+            resolved = Some(format!("{provider}/{session}{suffix}"));
+            break;
+        }
+    }
+    Ok(resolved)
 }
 
 /// Render a provider-qualified ref as `[scope:]session/<canonical>/...`.
 ///
 /// Falls back to the original ref when the session has no native link.
 pub fn canonical_reference_with(
-    conn: &Connection,
+    _conn: &Connection,
     reference: &crate::record::WorkRef,
 ) -> Result<String> {
-    let Some(provider) = reference.provider() else {
-        return Ok(reference.to_string());
-    };
-    let Some(canonical) = session_for_native(conn, provider.command_name(), reference.session())?
-    else {
-        return Ok(reference.to_string());
-    };
-    let scope = reference
-        .scope
-        .name()
-        .map(|name| format!("{name}:"))
-        .unwrap_or_default();
-    let part = reference
-        .part()
-        .map(|seq| format!("/p{seq}"))
-        .unwrap_or_default();
-    Ok(format!(
-        "{scope}session/{canonical}/{}{part}",
-        reference.index()
-    ))
+    Ok(reference.to_string())
 }
 
 #[cfg(test)]

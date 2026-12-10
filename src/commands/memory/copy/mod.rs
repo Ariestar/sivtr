@@ -95,7 +95,7 @@ fn execute_pick(plan: &CopyPlan) -> Result<()> {
 
 fn session_source_from_records(records: &[WorkRecord]) -> Option<WorkspaceSource> {
     let record = records.first()?;
-    let kind = record.work_ref.provider();
+    let kind = record.provider();
     let Some(scope) = record.work_ref.scope_name() else {
         return Some(WorkspaceSource::local(kind));
     };
