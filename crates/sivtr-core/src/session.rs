@@ -1,4 +1,5 @@
 mod entry;
+mod ingest;
 mod log;
 mod transcript;
 
@@ -11,6 +12,7 @@ pub use entry::{
     append_entry, load_entries, load_state, render_entries, render_entries_ansi, render_entry,
     render_entry_ansi, render_input, save_state, LoadedEntry, SessionEntry, SessionState,
 };
+pub use ingest::ingest;
 pub use log::{append, replay};
 pub use transcript::{
     replay_fork, EventSeq, ForkPoint, PermissionDecision, Session, SessionEvent, SessionId,

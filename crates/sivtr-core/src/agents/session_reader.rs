@@ -66,6 +66,7 @@ fn from_agent_session(provider: AgentProvider, native: AgentSession) -> Result<S
     );
     session.cwd = native.cwd;
     session.title = native.title;
+    session.source_path = Some(native.path.display().to_string());
     Ok(session)
 }
 
