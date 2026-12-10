@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use super::WorkSet;
 
@@ -10,8 +11,25 @@ pub fn save_named(name: &str, set: &WorkSet) -> Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create WorkSet directory {}", parent.display()))?;
     }
-    fs::write(&path, serde_json::to_string_pretty(set)?)
+    let contents = serde_json::to_string_pretty(set)?;
+    write_atomic(&path, contents.as_bytes())
         .with_context(|| format!("Failed to write WorkSet @{} to {}", name, path.display()))
+}
+
+/// Write through a sibling temp file and rename, so readers and a crash see
+/// either the previous file or the complete new one — never a torn write.
+fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("WorkSet path has no parent directory")?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .context("Failed to create a temporary WorkSet file")?;
+    temp.write_all(contents)
+        .context("Failed to write the temporary WorkSet file")?;
+    temp.persist(path)
+        .map_err(|error| error.error)
+        .context("Failed to replace the WorkSet file")?;
+    Ok(())
 }
 
 pub fn load_saved(name: &str) -> Result<WorkSet> {
@@ -113,4 +131,24 @@ pub fn validate_name(name: &str) -> Result<()> {
         bail!("Invalid WorkSet name `{name}`; use letters, numbers, '-' or '_'");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_replaces_the_previous_file_cleanly() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("last.json");
+        write_atomic(&path, b"old").unwrap();
+        write_atomic(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        let files = fs::read_dir(directory.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(files, vec![path.file_name().unwrap().to_os_string()]);
+    }
 }
