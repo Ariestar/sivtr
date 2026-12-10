@@ -15,6 +15,7 @@ use sivtr_core::workset::WorkSet;
 use crate::app::memory::args::SearchArgs;
 use crate::app::memory::filter;
 use crate::app::workset;
+use crate::cli::EmbedArgs;
 
 const DEFAULT_RRF_K: f64 = 60.0;
 const EMBEDDING_RESPONSE_LIMIT: u64 = 64 * 1024 * 1024;
@@ -33,6 +34,9 @@ pub fn run(args: &SearchArgs) -> Result<WorkSet> {
     let mut corpus_filter = filter::from_search_args(args)?;
     let result_limit = corpus_filter.limit.or(corpus_filter.latest).unwrap_or(5);
     let field = corpus_filter.in_field;
+    if field != Field::Content {
+        bail!("semantic search indexes the content field; pass `-i content`");
+    }
     corpus_filter.rank = None;
     corpus_filter.sort = Sort::Newest;
     corpus_filter.latest = None;
@@ -53,42 +57,23 @@ pub fn run(args: &SearchArgs) -> Result<WorkSet> {
         .context("embedding service returned no query vector")?;
     let conn = sivtr_core::archive::open()?;
     embedding_store::ensure_index(&conn, &client.model, query_vector.len())?;
-    let mut embeddings = embedding_store::load_embeddings(&conn)?;
+    let embeddings = embedding_store::load_embeddings(&conn)?;
 
-    let mut missing = Vec::new();
-    for record in &records {
-        let reference = record.work_ref.whole().to_string();
-        let text = embedding_text(record, field);
-        if text.trim().is_empty() {
-            continue;
-        }
-        let hash = embedding_store::text_hash(&text);
-        if embeddings
-            .get(&reference)
-            .is_some_and(|(stored_hash, _)| stored_hash == &hash)
-        {
-            continue;
-        }
-        missing.push((reference, hash, text));
-    }
-
-    if !missing.is_empty() {
-        let texts: Vec<String> = missing.iter().map(|(_, _, text)| text.clone()).collect();
-        let vectors = client.embed(&texts)?;
-        if vectors.len() != missing.len() {
-            bail!(
-                "embedding service returned {} vectors for {} records",
-                vectors.len(),
-                missing.len()
-            );
-        }
-        let rows: Vec<_> = missing
-            .into_iter()
-            .zip(vectors)
-            .map(|((reference, hash, _), vector)| (reference, hash, vector))
-            .collect();
-        embedding_store::upsert_embeddings(&conn, &rows)?;
-        embeddings = embedding_store::load_embeddings(&conn)?;
+    let missing = records
+        .iter()
+        .filter(|record| {
+            let text = embedding_text(record, field);
+            if text.trim().is_empty() {
+                return false;
+            }
+            let reference = record.work_ref.whole().to_string();
+            !embeddings
+                .get(&reference)
+                .is_some_and(|(stored_hash, _)| stored_hash == &embedding_store::text_hash(&text))
+        })
+        .count();
+    if missing > 0 {
+        bail!("semantic index is incomplete for {missing} record(s); run `sivtr embed` first");
     }
 
     let semantic_rank = rank_semantic(&records, &anchors, &embeddings, &query_vector)?;
@@ -110,6 +95,75 @@ pub fn run(args: &SearchArgs) -> Result<WorkSet> {
 
     let ranked = ranked.into_iter().take(result_limit).collect();
     Ok(WorkSet::from_parts(cwd_string, records, ranked))
+}
+
+/// Build the embedding index for the current workspace. Embedding is a
+/// batch operation, not a query-time side effect: a search never calls the
+/// embedding service for records.
+pub fn execute_embed(args: &EmbedArgs) -> Result<()> {
+    let cwd = args
+        .cwd
+        .clone()
+        .unwrap_or(std::env::current_dir().context("Failed to resolve the current directory")?);
+    let mut set = workset::query("memory", Filter::none(), Some(&cwd))?;
+    set.materialize_parts()?;
+    let records = set.into_records();
+    let client = EmbeddingClient::from_config()?;
+    let conn = sivtr_core::archive::open()?;
+    let stored_model = embedding_store::index_state(&conn)?.map(|(model, _)| model);
+    let embeddings = embedding_store::load_embeddings(&conn)?;
+    let mut missing = Vec::new();
+    for record in &records {
+        let text = embedding_text(record, Field::Content);
+        if text.trim().is_empty() {
+            continue;
+        }
+        let reference = record.work_ref.whole().to_string();
+        let hash = embedding_store::text_hash(&text);
+        let stale = stored_model.as_deref() != Some(client.model.as_str())
+            || !embeddings
+                .get(&reference)
+                .is_some_and(|(stored, _)| stored == &hash);
+        if stale {
+            missing.push((reference, hash, text));
+        }
+    }
+    if missing.is_empty() {
+        crate::output::info(format!(
+            "embedding index is current ({} records)",
+            records.len()
+        ));
+        return Ok(());
+    }
+    let texts = missing
+        .iter()
+        .map(|(_, _, text)| text.clone())
+        .collect::<Vec<_>>();
+    let vectors = client.embed(&texts)?;
+    if vectors.len() != missing.len() {
+        bail!(
+            "embedding service returned {} vectors for {} records",
+            vectors.len(),
+            missing.len()
+        );
+    }
+    let dimensions = vectors
+        .first()
+        .map(Vec::len)
+        .context("embedding service returned no vectors")?;
+    embedding_store::ensure_index(&conn, &client.model, dimensions)?;
+    let rows: Vec<_> = missing
+        .into_iter()
+        .zip(vectors)
+        .map(|((reference, hash, _), vector)| (reference, hash, vector))
+        .collect();
+    embedding_store::upsert_embeddings(&conn, &rows)?;
+    crate::output::info(format!(
+        "embedded {} records with {}",
+        rows.len(),
+        client.model
+    ));
+    Ok(())
 }
 
 pub fn rank_records_for_eval(

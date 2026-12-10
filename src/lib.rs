@@ -67,6 +67,9 @@ fn run() -> Result<()> {
         Some(Commands::Eval(args)) => {
             commands::memory::eval::execute(&args)?;
         }
+        Some(Commands::Embed(args)) => {
+            app::memory::semantic::execute_embed(&args)?;
+        }
         Some(Commands::Filter(args)) => {
             app::memory::filter::execute(&args)?;
         }

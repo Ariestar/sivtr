@@ -102,7 +102,26 @@ pub fn load_embeddings(conn: &Connection) -> Result<HashMap<String, (String, Vec
     Ok(embeddings)
 }
 
-fn index_dimensions(conn: &Connection) -> Result<usize> {
+/// Current (model, dimensions) of the embedding index, when initialized.
+pub fn index_state(conn: &Connection) -> Result<Option<(String, usize)>> {
+    let row: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT model, dimensions FROM embedding_state WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .context("failed to read embedding index state")?;
+    row.map(|(model, dimensions)| {
+        let dimensions =
+            usize::try_from(dimensions).context("stored embedding dimensions are invalid")?;
+        Ok((model, dimensions))
+    })
+    .transpose()
+}
+
+/// Current dimensions of the embedding index.
+pub fn index_dimensions(conn: &Connection) -> Result<usize> {
     let dimensions: i64 = conn
         .query_row(
             "SELECT dimensions FROM embedding_state WHERE id = 1",
