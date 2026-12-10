@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 19;
+pub const SCHEMA_VERSION: i64 = 20;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -193,6 +193,10 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         }
         Some(18) => {
             migrate_v18_to_v19(conn)?;
+            migrate_v19_to_v20(conn)?;
+        }
+        Some(19) => {
+            migrate_v19_to_v20(conn)?;
         }
         Some(_) => {}
     }
@@ -254,6 +258,29 @@ fn migrate_v18_to_v19(conn: &Connection) -> Result<()> {
         [],
     )
     .context("Failed to stamp the v19 schema version")?;
+    Ok(())
+}
+
+/// v20 adds the canonical session → native provider link table.
+fn migrate_v19_to_v20(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS native_links (
+             session_id   TEXT NOT NULL,
+             provider     TEXT NOT NULL,
+             native_id    TEXT NOT NULL,
+             path         TEXT,
+             content_hash TEXT NOT NULL DEFAULT '',
+             created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+             PRIMARY KEY(session_id, provider),
+             UNIQUE(provider, native_id)
+         ) WITHOUT ROWID;",
+    )
+    .context("Failed to create native session links")?;
+    conn.execute(
+        "UPDATE archive_meta SET value = '20' WHERE key = 'schema_version'",
+        [],
+    )
+    .context("Failed to stamp the v20 schema version")?;
     Ok(())
 }
 
@@ -584,6 +611,16 @@ CREATE TABLE IF NOT EXISTS archive_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS native_links (
+    session_id   TEXT NOT NULL,
+    provider     TEXT NOT NULL,
+    native_id    TEXT NOT NULL,
+    path         TEXT,
+    content_hash TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    PRIMARY KEY(session_id, provider),
+    UNIQUE(provider, native_id)
+) WITHOUT ROWID;
 
 -- Append-only decoders persist how far they have consumed a source. The
 -- decoder version invalidates the offset when a format parser changes.
