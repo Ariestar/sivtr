@@ -27,21 +27,101 @@ impl AgentWriter for ClaudeWriter {
 
 impl AgentWriter for CodexWriter {
     fn write(&self, session: &Session, root: &Path) -> Result<PathBuf> {
+        let native_id: uuid::Uuid = session
+            .id
+            .as_str()
+            .parse()
+            .context("Codex writer needs a UUID session id")?;
+        if native_id.get_version_num() != 7 {
+            bail!("Codex writer needs a UUIDv7 session id");
+        }
         let mut lines = Vec::new();
-        let timestamp = chrono::Utc::now().to_rfc3339();
+        let now = chrono::Utc::now();
+        let timestamp = now.to_rfc3339();
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let cwd = session.cwd.clone().unwrap_or_default();
         lines.push(json!({
             "timestamp": timestamp,
             "ordinal": 0,
             "type": "session_meta",
             "payload": {
+                "account_scoped": true,
                 "session_id": session.id.as_str(),
                 "id": session.id.as_str(),
                 "timestamp": timestamp,
-                "cwd": session.cwd,
+                "cwd": cwd,
+                "runtime_workspace_roots": [cwd],
+                "originator": "sivtr",
+                "cli_version": "0.0.0",
+                "source": "cli",
+                "thread_source": "user",
+                "model_provider": "openai",
+                "base_instructions": { "text": "" },
+                "history_mode": "legacy",
+                "context_window": 200000,
+            },
+        }));
+        lines.push(json!({
+            "timestamp": timestamp,
+            "ordinal": 1,
+            "type": "event_msg",
+            "payload": {
+                "type": "thread_settings_applied",
+                "thread_id": session.id.as_str(),
+                "thread_settings": {
+                    "model": "gpt-5",
+                    "model_provider_id": "openai",
+                    "approval_policy": { "granular": {} },
+                    "approvals_reviewer": "user",
+                    "permission_profile": { "type": "disabled" },
+                    "cwd": cwd,
+                    "runtime_workspace_roots": [cwd],
+                    "reasoning_summary": "auto",
+                    "collaboration_mode": { "mode": "default", "settings": { "model": "gpt-5" } },
+                },
+            },
+        }));
+        lines.push(json!({
+            "timestamp": timestamp,
+            "ordinal": 2,
+            "type": "event_msg",
+            "payload": {
+                "type": "task_started",
+                "turn_attribution": {
+                    "turn_id": turn_id,
+                    "turn_trigger": null,
+                    "parent_turn_id": null,
+                    "initiating_agent_path": null,
+                    "root_turn_id": turn_id,
+                },
+                "turn_id": turn_id,
+                "root_turn_id": turn_id,
+                "started_at": now.timestamp(),
+                "model_context_window": 200000,
+                "collaboration_mode_kind": "default",
+            },
+        }));
+        lines.push(json!({
+            "timestamp": timestamp,
+            "ordinal": 3,
+            "type": "turn_context",
+            "payload": {
+                "turn_id": turn_id,
+                "root_turn_id": turn_id,
+                "disabled_plugin_ids": [],
+                "cwd": cwd,
+                "approval_policy": { "granular": {} },
+                "approvals_reviewer": "user",
+                "permission_profile": { "type": "disabled" },
+                "model": "gpt-5",
+                "multi_agent_version": "v2",
+                "realtime_active": false,
+                "summary": "none",
+                "sandbox_policy": { "type": "danger-full-access" },
             },
         }));
         for (ordinal, event) in session.events.iter().enumerate() {
-            let ordinal = ordinal + 1;
+            let ordinal = ordinal + 4;
             lines.push(match event {
                 SessionEvent::Message { role, text, at } => json!({
                     "timestamp": at,
@@ -90,6 +170,33 @@ impl AgentWriter for CodexWriter {
                 _ => bail!("Codex writer cannot represent this event without losing data"),
             });
         }
+        let last_agent_message = session
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                SessionEvent::Message {
+                    role: MessageRole::Assistant,
+                    text,
+                    ..
+                } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        lines.push(json!({
+            "timestamp": timestamp,
+            "ordinal": session.events.len() + 4,
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "root_turn_id": turn_id,
+                "turn_id": turn_id,
+                "last_agent_message": last_agent_message,
+                "started_at": now.timestamp(),
+                "completed_at": now.timestamp(),
+                "duration_ms": 0,
+            },
+        }));
         let day = chrono::Utc::now().format("%Y/%m/%d").to_string();
         let directory = root.join(day);
         let filename = format!(
@@ -158,13 +265,11 @@ impl AgentWriter for PiWriter {
 }
 
 /// Resolve a native writer. `None` means the provider is read-only.
-///
-/// Codex is deliberately not registered yet: a real `codex exec resume` test
-/// reports the transcript as empty because Codex also requires turn/thread
-/// metadata this writer does not emit yet.
 pub fn writer_for(provider: AgentProvider) -> Option<Box<dyn AgentWriter>> {
     if provider == AgentProvider::Claude {
         Some(Box::new(ClaudeWriter))
+    } else if provider == AgentProvider::Codex {
+        Some(Box::new(CodexWriter))
     } else if provider == AgentProvider::Pi {
         Some(Box::new(PiWriter))
     } else {
@@ -196,7 +301,7 @@ mod tests {
 
     fn sample() -> Session {
         let mut session = Session::new(
-            SessionId::new("writer-sample").unwrap(),
+            SessionId::new("01a256af-d5c0-7262-a5b5-65b2313e77aa").unwrap(),
             "codex",
             vec![
                 SessionEvent::Message {
@@ -239,7 +344,7 @@ mod tests {
     fn capability_matrix() {
         assert!(writer_for(AgentProvider::Claude).is_some());
         assert!(writer_for(AgentProvider::Pi).is_some());
-        assert!(writer_for(AgentProvider::Codex).is_none());
+        assert!(writer_for(AgentProvider::Codex).is_some());
         assert!(writer_for(AgentProvider::Cursor).is_none());
     }
 }
