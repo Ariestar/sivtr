@@ -15,7 +15,7 @@ use chrono::{SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::Serialize;
 
-use crate::record::{WorkOutcome, WorkRecord};
+use crate::record::{MessageRole, WorkOutcome, WorkPartBody, WorkRecord, WorkTarget};
 
 /// Virtual source-path prefix for one-shot terminal captures. These rows live
 /// in the terminal namespace but are not owned by the terminal log sync.
@@ -510,6 +510,51 @@ fn ensure_display_id(
     Ok(())
 }
 
+/// Project one record's part text for regex filters. `role`/`target` carry
+/// the part-kind discriminators so kind bounds stay exact.
+pub(crate) fn index_part_text(
+    conn: &Connection,
+    record_id: i64,
+    record: &WorkRecord,
+) -> Result<()> {
+    conn.execute("DELETE FROM part_text WHERE record_id = ?1", [record_id])
+        .context("Failed to clear record part text")?;
+    let mut insert = conn
+        .prepare_cached(
+            "INSERT INTO part_text (record_id, part_seq, role, target, text)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .context("Failed to prepare record part text")?;
+    for part in &record.parts {
+        let role = match part.message_role() {
+            Some(MessageRole::User) => "user",
+            Some(MessageRole::Assistant) => "assistant",
+            Some(MessageRole::Reasoning) => "reasoning",
+            Some(MessageRole::System) => "system",
+            None => "",
+        };
+        let target = match &part.body {
+            WorkPartBody::Action { target, .. } => match target {
+                WorkTarget::Shell => "shell",
+                WorkTarget::Tool { .. } => "tool",
+                WorkTarget::Mcp { .. } => "mcp",
+                WorkTarget::Agent { .. } => "agent",
+            },
+            WorkPartBody::Message { .. } => "",
+        };
+        insert
+            .execute(params![
+                record_id,
+                part.seq as i64,
+                role,
+                target,
+                part.text().as_ref()
+            ])
+            .context("Failed to insert record part text")?;
+    }
+    Ok(())
+}
+
 /// Index columns derived from a record, shared by insert and update paths.
 fn record_columns(record: &WorkRecord) -> (Option<&'static str>, Option<i32>, i64) {
     let (outcome, exit_code) = record
@@ -590,6 +635,7 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
                 )
                 .context("Failed to update archived record payload")?;
                 index_record_postings(tx, *id, record)?;
+                index_part_text(tx, *id, record)?;
             }
             None => {
                 tx.execute(
@@ -620,6 +666,7 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
                 )
                 .context("Failed to insert archived record payload")?;
                 index_record_postings(tx, id, record)?;
+                index_part_text(tx, id, record)?;
             }
         }
     }
@@ -2497,6 +2544,8 @@ pub(crate) fn rebuild_postings(conn: &Connection) -> Result<()> {
         .context("Failed to clear postings for rebuild")?;
     tx.execute("DELETE FROM record_kind_stats", [])
         .context("Failed to clear kind stats for rebuild")?;
+    tx.execute("DELETE FROM part_text", [])
+        .context("Failed to clear part text for rebuild")?;
     let rows: Vec<(i64, Vec<u8>)> = {
         let mut stmt = tx
             .prepare(
@@ -2521,6 +2570,7 @@ pub(crate) fn rebuild_postings(conn: &Connection) -> Result<()> {
             }
         };
         index_record_postings(&tx, id, &record)?;
+        index_part_text(&tx, id, &record)?;
     }
     tx.execute("DELETE FROM session_kind_stats", [])
         .context("Failed to clear session kind stats for rebuild")?;

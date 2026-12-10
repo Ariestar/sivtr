@@ -185,6 +185,19 @@ impl Filter {
         })
     }
 
+    /// Whether this filter can be answered by scanning the persisted part-text
+    /// projection instead of decoding every record. Relevance ranking needs the
+    /// whole-corpus statistics, and title/session fields need metadata matching,
+    /// so those stay on the corpus path.
+    pub fn projected_text_scan(&self) -> bool {
+        self.mode == FilterMode::Anchors
+            && self.rank.is_none()
+            && !self.exclude_current
+            && self.exclude_session.is_none()
+            && self.in_field == Field::Content
+            && (self.pattern.is_some() || self.exclude_regex.is_some())
+    }
+
     /// Browse session list: newest-first, bounded by `latest` records.
     pub fn browse_session_page(latest: usize) -> Self {
         Self {

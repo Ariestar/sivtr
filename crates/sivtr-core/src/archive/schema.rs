@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -193,6 +193,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
                     9 => migrate_v9_to_v10(conn)?,
                     10 => migrate_v10_to_v11(conn)?,
                     11 => migrate_v11_to_v12(conn)?,
+                    12 => migrate_v12_to_v13(conn)?,
                     other => anyhow::bail!(
                         "no migration path from archive schema v{other}; run `sivtr sync` to rebuild"
                     ),
@@ -212,6 +213,14 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     backfill_record_durations(conn)?;
     backfill_canonical_session_ids(conn)?;
     backfill_display_ids(conn)?;
+    // Every record in a v13 archive has been projected (fresh archives and
+    // migrations included); the marker lets pattern queries trust the table.
+    conn.execute(
+        "INSERT INTO archive_meta (key, value) VALUES ('part_text_backfill', '1')
+         ON CONFLICT(key) DO NOTHING",
+        [],
+    )
+    .context("Failed to stamp the part text projection")?;
     crate::archive::store::rebuild_postings(conn)?;
     Ok(())
 }
@@ -314,6 +323,56 @@ fn migrate_v11_to_v12(conn: &Connection) -> Result<()> {
         [],
     )
     .context("Failed to stamp the v12 schema version")?;
+    Ok(())
+}
+
+/// v12 decoded every record payload for pattern queries. Project each part's
+/// text once so those queries scan text without touching the blobs.
+fn migrate_v12_to_v13(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS part_text (
+             record_id INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+             part_seq  INTEGER NOT NULL,
+             role      TEXT NOT NULL DEFAULT '',
+             target    TEXT NOT NULL DEFAULT '',
+             text      TEXT NOT NULL,
+             PRIMARY KEY(record_id, part_seq)
+         ) WITHOUT ROWID;
+         DELETE FROM part_text;",
+    )
+    .context("Failed to create the part text projection")?;
+    let rows: Vec<(i64, Vec<u8>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT r.id, p.full FROM records r
+                 JOIN record_payloads p ON p.record_id = r.id",
+            )
+            .context("Failed to prepare the part text backfill")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .context("Failed to read records for the part text backfill")?;
+        rows.collect::<std::result::Result<_, _>>()
+            .context("Failed to read records for the part text backfill")?
+    };
+    for (id, blob) in rows {
+        match rmp_serde::from_slice::<crate::record::WorkRecord>(&blob) {
+            Ok(record) => crate::archive::store::index_part_text(conn, id, &record)?,
+            Err(error) => crate::diagnostics::warn(format!(
+                "skipped corrupt record {id} during the part text backfill: {error}"
+            )),
+        }
+    }
+    conn.execute(
+        "INSERT INTO archive_meta (key, value) VALUES ('part_text_backfill', '1')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [],
+    )
+    .context("Failed to stamp the part text projection")?;
+    conn.execute(
+        "UPDATE archive_meta SET value = '13' WHERE key = 'schema_version'",
+        [],
+    )
+    .context("Failed to stamp the v13 schema version")?;
     Ok(())
 }
 
@@ -846,6 +905,17 @@ CREATE TABLE IF NOT EXISTS record_payloads (
     light        BLOB NOT NULL,
     content_hash TEXT NOT NULL DEFAULT ''
 );
+
+-- Part text projection for regex filters: queries scan text without decoding
+-- every record payload. `role`/`target` carry the part kind discriminators.
+CREATE TABLE IF NOT EXISTS part_text (
+    record_id INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+    part_seq  INTEGER NOT NULL,
+    role      TEXT NOT NULL DEFAULT '',
+    target    TEXT NOT NULL DEFAULT '',
+    text      TEXT NOT NULL,
+    PRIMARY KEY(record_id, part_seq)
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS secret_findings (
     session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
