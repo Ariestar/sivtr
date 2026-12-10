@@ -11,10 +11,11 @@ use crate::agents::{
 /// harness's model-history, lifecycle, or plugin state reconstruction.
 pub(super) fn validate_v4_event(value: &Value) -> Result<()> {
     let event_type = value.get("type").and_then(Value::as_str);
-    if !event_type.is_some_and(is_known_v4_event) {
-        if value.get("ignorable").and_then(Value::as_bool) == Some(true) {
-            return Ok(());
-        }
+    let known = event_type.is_some_and(is_known_v4_event);
+    if !known
+        && !(value.get("ignorable").and_then(Value::as_bool) == Some(true)
+            || !carries_transcript_payload(value))
+    {
         bail!("unsupported Dsh v4 event type {event_type:?}");
     }
     let role = match event_type {
@@ -86,9 +87,24 @@ pub(super) fn validate_v4_event(value: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Unknown events with no message/error/content payload are lifecycle or trace
+/// records the transcript reader does not use (for example `job/registered`).
+/// Unknown message-shaped events still fail, so a future transcript rule is
+/// never dropped silently.
+fn carries_transcript_payload(value: &Value) -> bool {
+    value.pointer("/data/message").is_some()
+        || value.pointer("/data/error").is_some()
+        || value.pointer("/data/content").is_some()
+        || value
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.ends_with("/message") || kind == "tool/result")
+}
+
 /// V4 vocabulary from dsh's core/session/src/known-event-types.ts. Known
-/// context/trace records do not enter the human transcript. Unknown required
-/// events must fail rather than silently dropping a future reconstruction rule.
+/// context/trace records do not enter the human transcript. Unknown
+/// message-shaped events must fail rather than silently dropping a future
+/// reconstruction rule.
 fn is_known_v4_event(event_type: &str) -> bool {
     matches!(
         event_type,
