@@ -69,6 +69,19 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
                 save,
             )?)?)
         }
+        "session_resume" => {
+            let params: SessionResumeParams = serde_json::from_value(params)?;
+            let turn = sivtr_core::acp::resume(
+                &params.command,
+                &params.session_id,
+                std::path::Path::new(&params.cwd),
+                &params.prompt,
+            )?;
+            Ok(serde_json::json!({
+                "session_id": turn.session_id,
+                "updates": turn.updates,
+            }))
+        }
         "session_import" => {
             let params: SessionImportParams = serde_json::from_value(params)?;
             let provider = sivtr_core::agents::AgentProvider::parse(&params.provider)
