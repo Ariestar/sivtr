@@ -156,9 +156,6 @@ fn run() -> Result<()> {
             commands::terminal::init::execute(&target)?;
         }
         Some(Commands::Copy(cmd)) => run_copy_command(*cmd)?,
-        Some(Commands::Ci(inv)) => run_copy_invocation(Projection::Input, &inv)?,
-        Some(Commands::Co(inv)) => run_copy_invocation(Projection::Output, &inv)?,
-        Some(Commands::Cc(inv)) => run_copy_invocation(Projection::Command, &inv)?,
         Some(Commands::Diff(args)) => {
             run_diff(&args)?;
         }
