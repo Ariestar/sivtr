@@ -1,4 +1,5 @@
 mod entry;
+mod transcript;
 
 use anyhow::Result;
 use std::path::PathBuf;
@@ -8,6 +9,10 @@ use crate::workspace;
 pub use entry::{
     append_entry, load_entries, load_state, render_entries, render_entries_ansi, render_entry,
     render_entry_ansi, render_input, save_state, LoadedEntry, SessionEntry, SessionState,
+};
+pub use transcript::{
+    replay_fork, EventSeq, ForkPoint, PermissionDecision, Session, SessionEvent, SessionId,
+    ToolStatus,
 };
 
 /// Session log for the terminal running this process, when it is inside a repo.
