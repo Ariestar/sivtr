@@ -1,3 +1,4 @@
+mod crud;
 mod entry;
 mod import;
 mod ingest;
@@ -11,6 +12,7 @@ use std::path::PathBuf;
 
 use crate::workspace;
 
+pub use crud::{delete, export_native};
 pub use entry::{
     append_entry, load_entries, load_state, render_entries, render_entries_ansi, render_entry,
     render_entry_ansi, render_input, save_state, LoadedEntry, SessionEntry, SessionState,
