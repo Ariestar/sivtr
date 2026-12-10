@@ -15,8 +15,8 @@ use rmcp::{
 use serde::Serialize;
 
 use super::types::{
-    ProviderStatus, SearchParams, ShowParams, StatsParams, StatusParams, StatusResult, UsageParams,
-    VarStatus, ZoomParams,
+    ProviderStatus, SearchParams, SessionImportParams, ShowParams, StatsParams, StatusParams,
+    StatusResult, UsageParams, VarStatus, ZoomParams,
 };
 
 #[derive(Clone)]
@@ -48,6 +48,16 @@ impl SivtrMcp {
         Parameters(params): Parameters<SearchParams>,
     ) -> Result<CallToolResult, McpError> {
         ok_json(run_tool("search", &params)?)
+    }
+
+    #[tool(
+        description = "Import one native agent transcript file into the sivtr session event log. Returns the session id and event count; the source file is never modified."
+    )]
+    fn sivtr_session_import(
+        &self,
+        Parameters(params): Parameters<SessionImportParams>,
+    ) -> Result<CallToolResult, McpError> {
+        ok_json(run_tool("session_import", &params)?)
     }
 
     #[tool(
