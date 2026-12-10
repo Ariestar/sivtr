@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 18;
+pub const SCHEMA_VERSION: i64 = 19;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -135,6 +135,10 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     migrate_cloud_backed_markers(conn)?;
     ensure_column(conn, "canonical_id", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column(conn, "display_id", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "parent_id", "TEXT")?;
+    ensure_column(conn, "fork_seq", "INTEGER")?;
+    ensure_column(conn, "merge_parents", "TEXT")?;
+    ensure_column(conn, "head_seq", "INTEGER NOT NULL DEFAULT 0")?;
     let stored = stored_schema_version(conn)?;
     match stored {
         None => {
@@ -205,6 +209,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
                     15 => migrate_v15_to_v16(conn)?,
                     16 => migrate_v16_to_v17(conn)?,
                     17 => migrate_v17_to_v18(conn)?,
+                    18 => migrate_v18_to_v19(conn)?,
                     other => anyhow::bail!(
                         "no migration path from archive schema v{other}; run `sivtr sync` to rebuild"
                     ),
@@ -702,6 +707,26 @@ fn migrate_v17_to_v18(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v19 adds the append-only session event log and session-level lineage.
+fn migrate_v18_to_v19(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS session_events (
+             session_id TEXT NOT NULL,
+             seq        INTEGER NOT NULL,
+             payload    BLOB NOT NULL,
+             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+             PRIMARY KEY (session_id, seq)
+         ) WITHOUT ROWID;",
+    )
+    .context("Failed to create the session event log")?;
+    conn.execute(
+        "UPDATE archive_meta SET value = '19' WHERE key = 'schema_version'",
+        [],
+    )
+    .context("Failed to stamp the v19 schema version")?;
+    Ok(())
+}
+
 /// Terminal captures live only in the archive: they have no native source file
 /// to re-import, so a destructive rebuild must not drop them silently.
 fn capture_session_count(conn: &Connection) -> Result<i64> {
@@ -1084,6 +1109,15 @@ CREATE INDEX IF NOT EXISTS idx_sessions_display_ref
 -- index with workspace_key cannot serve them without a workspace bound.
 CREATE INDEX IF NOT EXISTS idx_sessions_provider_display
     ON sessions(provider, display_id);
+-- Append-only conversation facts. `payload` is the serialized SessionEvent;
+-- `seq` is the position inside one session timeline.
+CREATE TABLE IF NOT EXISTS session_events (
+    session_id TEXT NOT NULL,
+    seq        INTEGER NOT NULL,
+    payload    BLOB NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    PRIMARY KEY (session_id, seq)
+) WITHOUT ROWID;
 
 -- Sessions whose archive rows were removed to reclaim local space while the
 -- cloud catalog keeps the encrypted copy. The tombstone survives source
