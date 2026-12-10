@@ -81,6 +81,14 @@ pub struct SearchParams {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct SessionImportParams {
+    /// Provider command name, e.g. claude, codex, pi.
+    pub provider: String,
+    /// Absolute path to the native transcript file.
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct ShowParams {
     /// Ref or WorkSet handle, e.g. terminal/session/3, @last, @failures[1]
     pub source: String,

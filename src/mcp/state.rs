@@ -69,6 +69,22 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
                 save,
             )?)?)
         }
+        "session_import" => {
+            let params: SessionImportParams = serde_json::from_value(params)?;
+            let provider = sivtr_core::agents::AgentProvider::parse(&params.provider)
+                .ok_or_else(|| anyhow::anyhow!("unknown agent provider `{}`", params.provider))?;
+            let session = sivtr_core::agents::session_reader::read_session(
+                provider,
+                std::path::Path::new(&params.path),
+            )?;
+            let conn = sivtr_core::archive::open()?;
+            sivtr_core::session::ingest(&conn, &session)?;
+            Ok(serde_json::json!({
+                "session_id": session.id.as_str(),
+                "provider": session.provider,
+                "events": session.events.len(),
+            }))
+        }
         "status" => {
             let params: StatusParams = serde_json::from_value(params)?;
             Ok(serde_json::to_value(collect_status(
