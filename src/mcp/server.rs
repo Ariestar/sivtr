@@ -15,8 +15,8 @@ use rmcp::{
 use serde::Serialize;
 
 use super::types::{
-    ProviderStatus, SearchParams, SessionImportParams, SessionResumeParams, ShowParams,
-    StatsParams, StatusParams, StatusResult, UsageParams, VarStatus, ZoomParams,
+    ProviderStatus, SearchParams, SessionForkParams, SessionImportParams, SessionResumeParams,
+    ShowParams, StatsParams, StatusParams, StatusResult, UsageParams, VarStatus, ZoomParams,
 };
 
 #[derive(Clone)]
@@ -48,6 +48,16 @@ impl SivtrMcp {
         Parameters(params): Parameters<SearchParams>,
     ) -> Result<CallToolResult, McpError> {
         ok_json(run_tool("search", &params)?)
+    }
+
+    #[tool(
+        description = "Fork an archived session into a new ACP agent session by replaying its event log. The source session is never modified; the caller supplies the agent command explicitly."
+    )]
+    fn sivtr_session_fork(
+        &self,
+        Parameters(params): Parameters<SessionForkParams>,
+    ) -> Result<CallToolResult, McpError> {
+        ok_json(run_tool("session_fork", &params)?)
     }
 
     #[tool(

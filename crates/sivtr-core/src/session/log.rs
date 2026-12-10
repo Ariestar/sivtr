@@ -1,7 +1,7 @@
 //! Append-only persistence for [`SessionEvent`]s.
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{EventSeq, SessionEvent, SessionId};
 
@@ -58,6 +58,32 @@ pub fn replay(conn: &Connection, session_id: &SessionId) -> Result<Vec<SessionEv
         serde_json::from_slice(&payload).context("failed to decode a session event")
     })
     .collect()
+}
+
+/// Load one archived session by id, including its event log.
+///
+/// # Errors
+///
+/// Returns an error when metadata or events cannot be read.
+pub fn load(conn: &Connection, session_id: &SessionId) -> Result<Option<super::Session>> {
+    let meta: Option<(String, Option<String>, Option<String>, String)> = conn
+        .query_row(
+            "SELECT provider, cwd, title, source_path FROM sessions
+             WHERE session_id = ?1 OR canonical_id = ?1 LIMIT 1",
+            [session_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .context("failed to read session metadata")?;
+    let Some((provider, cwd, title, source_path)) = meta else {
+        return Ok(None);
+    };
+    let events = replay(conn, session_id)?;
+    let mut session = super::Session::new(session_id.clone(), provider, events);
+    session.cwd = cwd;
+    session.title = title;
+    session.source_path = Some(source_path);
+    Ok(Some(session))
 }
 
 #[cfg(test)]
