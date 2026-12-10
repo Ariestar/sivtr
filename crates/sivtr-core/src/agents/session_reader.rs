@@ -11,28 +11,6 @@ use crate::session::{Session, SessionEvent, SessionId, ToolStatus};
 
 use super::{registry, AgentBlock, AgentBlockKind, AgentProvider, AgentSession};
 
-/// Reads one native transcript into the provider-neutral session model.
-pub trait AgentReader {
-    fn read(&self, path: &Path) -> Result<Session>;
-}
-
-/// Reader backed by the existing provider catalog decoders.
-pub struct CatalogReader {
-    provider: AgentProvider,
-}
-
-impl CatalogReader {
-    pub fn new(provider: AgentProvider) -> Self {
-        Self { provider }
-    }
-}
-
-impl AgentReader for CatalogReader {
-    fn read(&self, path: &Path) -> Result<Session> {
-        read_session(self.provider.clone(), path)
-    }
-}
-
 /// Resolve one provider transcript to a [`Session`].
 ///
 /// # Errors
