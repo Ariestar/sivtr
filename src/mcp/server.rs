@@ -232,7 +232,21 @@ fn run_tool<T: Serialize>(tool: &str, params: &T) -> Result<serde_json::Value, M
 }
 
 fn tool_error(error: impl std::fmt::Display) -> McpError {
-    McpError::internal_error(error.to_string(), None)
+    let message = error.to_string();
+    // Parse/selection failures are the caller's to fix; everything else is a
+    // server-side failure and stays an internal error.
+    let user_error = message.starts_with("No record found")
+        || message.starts_with("Invalid work ref")
+        || message.starts_with("Invalid filter")
+        || message.starts_with("unknown scope")
+        || message.starts_with("unknown show mode")
+        || message.starts_with("Unknown MCP state tool")
+        || message.starts_with("semantic and hybrid");
+    if user_error {
+        McpError::invalid_params(message, None)
+    } else {
+        McpError::internal_error(message, None)
+    }
 }
 
 pub(crate) fn collect_status(cwd: Option<&str>) -> anyhow::Result<StatusResult> {
