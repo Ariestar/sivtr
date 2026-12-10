@@ -85,6 +85,7 @@ pub mod registry;
 pub mod session_reader;
 pub mod sqlite;
 pub mod t3;
+pub mod writer;
 pub mod zcode;
 
 pub use jsonl::{
