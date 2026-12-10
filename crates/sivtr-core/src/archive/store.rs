@@ -986,11 +986,60 @@ pub fn load_records_batch(
 }
 
 /// Load one session's records by archive row.
+/// Read a session's records from its event log, when it has one.
+fn events_records(conn: &Connection, session_row: i64) -> Result<Option<Vec<WorkRecord>>> {
+    let meta: Option<(String, String)> = conn
+        .query_row(
+            "SELECT provider, session_id FROM sessions WHERE id = ?1",
+            [session_row],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .context("Failed to read session identity for the event load")?;
+    let Some((_provider, session_id)) = meta else {
+        return Ok(None);
+    };
+    let id = crate::session::SessionId::new(session_id)?;
+    let has_events: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_events WHERE session_id = ?1)",
+            [id.as_str()],
+            |row| row.get(0),
+        )
+        .context("Failed to check the session event log")?;
+    if !has_events {
+        return Ok(None);
+    }
+    let Some(document) = crate::session::load(conn, &id)? else {
+        return Ok(None);
+    };
+    let projected = crate::session::project(&document);
+    let expected: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM records WHERE session_row = ?1",
+            [session_row],
+            |row| row.get(0),
+        )
+        .context("Failed to count the session records")?;
+    if i64::try_from(projected.len()).unwrap_or(i64::MAX) != expected {
+        // The event projection would change record boundaries; keep the
+        // materialized payload until the projection is loss-free.
+        return Ok(None);
+    }
+    Ok(Some(projected))
+}
+
 pub fn load_records_by_row(
     conn: &Connection,
     session_row: i64,
     mode: BlobMode,
 ) -> Result<Vec<WorkRecord>> {
+    if let Some(records) = events_records(conn, session_row)? {
+        return Ok(records
+            .into_iter()
+            .map(|record| strip_record(record, mode))
+            .collect());
+    }
     // Light mode decodes the full blob and strips parts in memory: the light
     // copy duplicated metadata the records/sessions columns already hold.
     let column = "full";
