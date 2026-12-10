@@ -2,6 +2,7 @@ mod entry;
 mod import;
 mod ingest;
 mod log;
+mod project;
 mod transcript;
 
 use anyhow::Result;
@@ -16,6 +17,7 @@ pub use entry::{
 pub use import::replay_into_agent;
 pub use ingest::ingest;
 pub use log::{append, replay};
+pub use project::project;
 pub use transcript::{
     replay_fork, EventSeq, ForkPoint, PermissionDecision, Session, SessionEvent, SessionId,
     ToolStatus,
