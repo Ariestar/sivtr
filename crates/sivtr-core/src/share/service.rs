@@ -159,8 +159,9 @@ pub fn create_device_share(
         "the `cap-web-` prefix is reserved for hosted links"
     );
     let local_selection = crate::archive::open()
-        .and_then(|conn| ShareSelection::from_scope(&conn, &scope))
-        .ok();
+        .context("failed to open the archive for the share selection")
+        .and_then(|conn| ShareSelection::try_from_scope(&conn, &scope))
+        .context("failed to build the share selection")?;
     let (capability, content_hash) = match &local_selection {
         Some(selection) => (
             cloud::create_scope_capability_from_selection(

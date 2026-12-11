@@ -171,10 +171,7 @@ pub fn write_session(
         .map(|cwd| crate::agents::normalize_path_for_match(Path::new(cwd)))
         .unwrap_or_default();
     let project = project_from_cwd(up.cwd);
-    let global_id = crate::record::global_session_id(
-        crate::agents::AgentProvider::parse(up.provider).as_ref(),
-        up.session_id,
-    );
+    let global_id = crate::record::global_session_id_for(up.provider, up.session_id);
 
     let tx = conn
         .unchecked_transaction()
@@ -983,6 +980,11 @@ fn projected_session_records(conn: &Connection, session_row: i64) -> Result<Vec<
         anyhow::bail!("archived session row {session_row} has no identity");
     };
     let body = super::session_log::replay(conn, session_row)?;
+    if let crate::session::SessionBody::Captured { records } = body {
+        // Capture truth is already the projection; hand it over instead of
+        // cloning every record.
+        return Ok(records);
+    }
     let mut document =
         crate::session::Session::new(crate::session::SessionId::new(session_id)?, &provider, body);
     document.cwd = cwd;
@@ -2142,11 +2144,13 @@ pub fn remove_missing_sessions(
     source_paths: &[String],
 ) -> Result<usize> {
     if source_paths.is_empty() {
-        return Ok(conn.execute(
-            "DELETE FROM sessions
-             WHERE provider = ?1 AND origin = 'native' AND cloud_backed = 0",
-            [provider],
-        )?);
+        // An empty scan is ambiguous: the source root may be unmounted or
+        // temporarily unreadable. Keep the rows; `sivtr session prune`
+        // removes them when the removal is intentional.
+        crate::diagnostics::warn(format!(
+            "source scan for `{provider}` returned no files; keeping archived sessions"
+        ));
+        return Ok(0);
     }
     let placeholders = std::iter::repeat_n("?", source_paths.len())
         .collect::<Vec<_>>()
@@ -4080,9 +4084,15 @@ mod tests {
             .unwrap(),
             0
         );
-        // No sources left: only the native row is removed; capture, fork, and
-        // import rows have no re-importable file and survive.
-        assert_eq!(remove_missing_sessions(&conn, "terminal", &[]).unwrap(), 1);
+        // An empty scan is ambiguous and keeps everything.
+        assert_eq!(remove_missing_sessions(&conn, "terminal", &[]).unwrap(), 0);
+        assert!(session_exists(&conn, "session_1"));
+        // A scan that lists other files (but not this one) removes only the
+        // native row; capture, fork, and import rows survive.
+        assert_eq!(
+            remove_missing_sessions(&conn, "terminal", &["/repo/other.jsonl".to_string()]).unwrap(),
+            1
+        );
         assert!(!session_exists(&conn, "session_1"));
         for id in ["capture_1", "fork_1", "import_1"] {
             assert!(session_exists(&conn, id), "{id} must survive cleanup");

@@ -55,6 +55,23 @@ pub fn global_session_id(provider: Option<&AgentProvider>, session: &str) -> Str
     .to_string()
 }
 
+/// Stable session key for a raw provider namespace string.
+///
+/// Unlike [`global_session_id`], an unknown provider keeps its own name as the
+/// namespace instead of falling back to `terminal`, so two distinct providers
+/// can never collide on one canonical id.
+pub fn global_session_id_for(provider: &str, session: &str) -> String {
+    let namespace = match AgentProvider::parse(provider) {
+        Some(provider) => provider.command_name().to_string(),
+        None => provider.to_string(),
+    };
+    uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_URL,
+        format!("sivtr:{namespace}:{session}").as_bytes(),
+    )
+    .to_string()
+}
+
 impl WorkPath {
     pub fn session(&self) -> &str {
         &self.session
@@ -803,5 +820,21 @@ mod tests {
     #[test]
     fn rejects_descending_ranges() {
         assert!("pi/session/5-3".parse::<WorkRefSelector>().is_err());
+    }
+
+    #[test]
+    fn unknown_provider_namespaces_never_collide() {
+        // No provider falls back to `terminal`; two unknown providers must not
+        // share a canonical id with each other or with terminal.
+        let terminal = global_session_id(None, "x");
+        assert_ne!(global_session_id_for("mystery", "x"), terminal);
+        assert_ne!(
+            global_session_id_for("mystery", "x"),
+            global_session_id_for("other", "x")
+        );
+        assert_eq!(
+            global_session_id_for("codex", "x"),
+            global_session_id(Some(&AgentProvider::Codex), "x")
+        );
     }
 }

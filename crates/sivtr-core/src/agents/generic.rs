@@ -486,9 +486,11 @@ fn collect_candidates(
 
 pub(crate) fn parse_aider(path: &Path) -> Result<AgentDraft> {
     let (physical, selected) = split_aider_virtual_path(path);
-    let text = fs::read_to_string(&physical)
-        .with_context(|| format!("failed to read Aider history {}", physical.display()))?;
-    let runs = split_aider_runs(&text);
+    let mut runs = Vec::new();
+    for_each_aider_run(&physical, |run| {
+        runs.push(run);
+        Ok(())
+    })?;
     let selected_runs = match selected {
         Some(index) => vec![runs
             .get(index)
@@ -511,40 +513,44 @@ struct AiderRun {
     body: String,
 }
 
-fn split_aider_runs(text: &str) -> Vec<AiderRun> {
-    let mut runs = Vec::new();
+/// Stream Aider history one run at a time: memory is bounded by the largest
+/// single run, not by the whole (unbounded) history file.
+fn for_each_aider_run(path: &Path, mut visit: impl FnMut(AiderRun) -> Result<()>) -> Result<()> {
+    let file = fs::File::open(path)
+        .with_context(|| format!("failed to read Aider history {}", path.display()))?;
     let mut current: Option<AiderRun> = None;
-    for raw in text.lines() {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
+    for raw in BufReader::new(file).lines() {
+        let line =
+            raw.with_context(|| format!("failed to read Aider history {}", path.display()))?;
         if let Some(header) = line.strip_prefix("# aider chat started at ") {
             if let Some(run) = current.take() {
-                runs.push(run);
+                visit(run)?;
             }
             current = Some(AiderRun {
                 header: header.trim().to_string(),
                 body: String::new(),
             });
         } else if let Some(run) = current.as_mut() {
-            run.body.push_str(line);
+            run.body.push_str(&line);
             run.body.push('\n');
         }
     }
     if let Some(run) = current {
-        runs.push(run);
+        visit(run)?;
     }
-    runs
+    Ok(())
 }
 
 fn list_aider_sessions(path: &Path) -> Result<Vec<SessionInfo>> {
-    let text = fs::read_to_string(path)
-        .with_context(|| format!("failed to read Aider history {}", path.display()))?;
     let modified = fs::metadata(path)
         .with_context(|| format!("failed to stat Aider history {}", path.display()))?
         .modified()
         .with_context(|| format!("failed to read mtime {}", path.display()))?;
     let mut sessions = Vec::new();
-    for (index, run) in split_aider_runs(&text).into_iter().enumerate() {
+    let mut index = 0usize;
+    for_each_aider_run(path, |run| {
         let virtual_path = aider_virtual_path(path, index);
+        index += 1;
         let mut parsed = empty_session(&virtual_path);
         parsed.id = Some(path_id(&virtual_path));
         parsed.cwd = path.parent().map(|parent| parent.display().to_string());
@@ -558,7 +564,8 @@ fn list_aider_sessions(path: &Path) -> Result<Vec<SessionInfo>> {
             cwd: parsed.cwd,
             title: parsed.title,
         });
-    }
+        Ok(())
+    })?;
     Ok(sessions)
 }
 
