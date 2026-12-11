@@ -156,6 +156,15 @@ fn find_entry(logs: &[PathBuf], command: &str) -> Option<SessionEntry> {
 
 /// Run a shell to completion inside an outer pty and return what it printed.
 fn drive(command: CommandBuilder, input: &str) -> String {
+    drive_with(command, input, || {})
+}
+
+/// Like [`drive`], but runs `after_first_line` between the first and second
+/// input line. Interactive tests use it to wait for the first command's capture
+/// report before sending the next line: the terminal echoes typed-ahead input
+/// immediately, and an echo that lands before the report marker would be
+/// recorded as part of the previous command's output.
+fn drive_with(command: CommandBuilder, input: &str, mut after_first_line: impl FnMut()) -> String {
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 24,
@@ -183,10 +192,13 @@ fn drive(command: CommandBuilder, input: &str) -> String {
         out
     });
 
-    for line in input.split_inclusive('\n') {
+    for (index, line) in input.split_inclusive('\n').enumerate() {
         writer.write_all(line.as_bytes()).expect("send input");
         writer.flush().expect("flush");
         std::thread::sleep(Duration::from_millis(50));
+        if index == 0 {
+            after_first_line();
+        }
     }
     drop(writer);
 
@@ -323,7 +335,11 @@ fn keeps_an_existing_debug_trap_running() {
     .expect("prepend the user's trap");
 
     let command = sandbox.builder("bash");
-    drive(command, "echo chained\nexit\n");
+    drive_with(command, "echo chained\nexit\n", || {
+        sandbox
+            .recorded("echo chained", DEADLINE)
+            .expect("capture must work with a user DEBUG trap installed");
+    });
 
     let entry = sandbox
         .recorded("echo chained", DEADLINE)
