@@ -1,0 +1,59 @@
+name: Cache warm
+
+# Prime a main-scoped cargo cache so every PR's first run can reuse it.
+# GitHub scopes action caches to the ref that wrote them, and a pull request
+# can only fall back to its base/default branch; without this, each new PR
+# compiles the whole dependency graph from scratch.
+#
+# The rust-cache key is derived from Cargo.lock, the toolchain and the
+# environment, so a re-warm is only needed when one of those changes (or when
+# this workflow itself changes). Source-only pushes to main do not need it.
+#
+# `shared-key: ci` must match the key used by rust.yml's ci job; the default
+# key includes the job id, which would never match across jobs.
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "Cargo.lock"
+      - "rust-toolchain"
+      - "rust-toolchain.toml"
+      - ".github/workflows/rust.yml"
+      - ".github/workflows/cache-warm.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cache-warm-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  warm-cache:
+    name: Warm cargo cache (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ["ubuntu-latest", "windows-latest", "macos-latest"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ci
+
+      - name: Build test and binary artifacts
+        run: cargo build --workspace --locked --tests --bins
