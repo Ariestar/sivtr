@@ -10,9 +10,18 @@ use super::{claude, AgentProvider};
 use crate::record::MessageRole;
 use crate::session::{Session, SessionEvent};
 
+/// Replacement policy for a native file write.
+#[derive(Debug, Clone, Copy)]
+pub enum ExportMode<'a> {
+    /// The target must not exist.
+    Create,
+    /// Only the previously linked file may be replaced.
+    Replace { allowed: Option<&'a Path> },
+}
+
 /// Writes one provider-neutral session into a provider's native store.
 pub trait AgentWriter {
-    fn write(&self, session: &Session, root: &Path) -> Result<PathBuf>;
+    fn write(&self, session: &Session, root: &Path, mode: ExportMode<'_>) -> Result<PathBuf>;
 }
 
 pub struct ClaudeWriter;
@@ -20,13 +29,13 @@ pub struct CodexWriter;
 pub struct PiWriter;
 
 impl AgentWriter for ClaudeWriter {
-    fn write(&self, session: &Session, root: &Path) -> Result<PathBuf> {
-        claude::write_transcript(session, root)
+    fn write(&self, session: &Session, root: &Path, mode: ExportMode<'_>) -> Result<PathBuf> {
+        claude::write_transcript(session, root, mode)
     }
 }
 
 impl AgentWriter for CodexWriter {
-    fn write(&self, session: &Session, root: &Path) -> Result<PathBuf> {
+    fn write(&self, session: &Session, root: &Path, mode: ExportMode<'_>) -> Result<PathBuf> {
         let native_id: uuid::Uuid = session
             .id
             .as_str()
@@ -204,12 +213,12 @@ impl AgentWriter for CodexWriter {
             chrono::Utc::now().format("%Y-%m-%dT%H-%M-%S"),
             session.id
         );
-        write_atomic(&directory, &filename, &lines)
+        write_atomic(&directory, &filename, &lines, mode)
     }
 }
 
 impl AgentWriter for PiWriter {
-    fn write(&self, session: &Session, root: &Path) -> Result<PathBuf> {
+    fn write(&self, session: &Session, root: &Path, mode: ExportMode<'_>) -> Result<PathBuf> {
         let mut lines = vec![json!({
             "type": "session",
             "id": session.id.as_str(),
@@ -260,7 +269,7 @@ impl AgentWriter for PiWriter {
                 _ => bail!("Pi writer cannot represent this event without losing data"),
             });
         }
-        write_atomic(root, &format!("{}.jsonl", session.id), &lines)
+        write_atomic(root, &format!("{}.jsonl", session.id), &lines, mode)
     }
 }
 
@@ -277,22 +286,68 @@ pub fn writer_for(provider: AgentProvider) -> Option<Box<dyn AgentWriter>> {
     }
 }
 
-fn write_atomic(directory: &Path, filename: &str, lines: &[Value]) -> Result<PathBuf> {
+fn write_atomic(
+    directory: &Path,
+    filename: &str,
+    lines: &[Value],
+    mode: ExportMode<'_>,
+) -> Result<PathBuf> {
+    let encoded = lines
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    write_text_atomic(directory, filename, &encoded, mode)
+}
+
+pub(crate) fn write_text_atomic(
+    directory: &Path,
+    filename: &str,
+    lines: &[String],
+    mode: ExportMode<'_>,
+) -> Result<PathBuf> {
     fs::create_dir_all(directory)
         .with_context(|| format!("failed to create {}", directory.display()))?;
     let target = directory.join(filename);
-    let temporary = target.with_extension("jsonl.tmp");
-    let mut file = fs::File::create(&temporary)?;
-    for line in lines {
-        writeln!(file, "{}", serde_json::to_string(line)?)?;
+    let allowed = match mode {
+        ExportMode::Create => false,
+        ExportMode::Replace { allowed } => allowed == Some(target.as_path()),
+    };
+    if target.exists() && !allowed {
+        bail!("refusing to overwrite {}", target.display());
     }
-    file.sync_all()?;
-    if target.exists() {
-        fs::remove_file(&target)
-            .with_context(|| format!("failed to replace {}", target.display()))?;
+    let temporary = target.with_extension(format!("jsonl.tmp-{}", uuid::Uuid::new_v4()));
+    {
+        let mut file = fs::File::create(&temporary)?;
+        for line in lines {
+            writeln!(file, "{line}")?;
+        }
+        file.sync_all()?;
     }
-    fs::rename(&temporary, &target)?;
+    replace_file(&temporary, &target)?;
     Ok(target)
+}
+
+#[cfg(not(windows))]
+fn replace_file(from: &Path, to: &Path) -> Result<()> {
+    fs::rename(from, to).with_context(|| format!("failed to replace {}", to.display()))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_file(from: &Path, to: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use winapi::um::winbase::MoveFileExW;
+    use winapi::um::winbase::MOVEFILE_REPLACE_EXISTING;
+
+    let target = to.to_path_buf();
+    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: both paths are NUL-terminated UTF-16 buffers that outlive the call.
+    let result = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+    if result == 0 {
+        bail!("failed to replace {}", target.display());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -324,7 +379,9 @@ mod tests {
     #[test]
     fn codex_and_pi_round_trip() {
         let dir = tempfile::tempdir().unwrap();
-        let path = CodexWriter.write(&sample(), dir.path()).unwrap();
+        let path = CodexWriter
+            .write(&sample(), dir.path(), ExportMode::Create)
+            .unwrap();
         let read =
             crate::agents::session_reader::read_session(AgentProvider::Codex, &path).unwrap();
         assert!(read.events.iter().any(|event| matches!(
@@ -333,12 +390,39 @@ mod tests {
         )));
 
         let pi = tempfile::tempdir().unwrap();
-        let path = PiWriter.write(&sample(), pi.path()).unwrap();
+        let path = PiWriter
+            .write(&sample(), pi.path(), ExportMode::Create)
+            .unwrap();
         let read = crate::agents::session_reader::read_session(AgentProvider::Pi, &path).unwrap();
         assert!(read.events.iter().any(|event| matches!(
             event,
             SessionEvent::Message { text, .. } if text.contains("done")
         )));
+    }
+
+    #[test]
+    fn replacement_only_touches_the_linked_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = sample();
+        let target = dir.path().join(format!("{}.jsonl", session.id));
+        std::fs::write(&target, "unrelated").unwrap();
+        assert!(PiWriter
+            .write(&session, dir.path(), ExportMode::Replace { allowed: None })
+            .is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "unrelated");
+        assert!(PiWriter
+            .write(&session, dir.path(), ExportMode::Create)
+            .is_err());
+        PiWriter
+            .write(
+                &session,
+                dir.path(),
+                ExportMode::Replace {
+                    allowed: Some(&target),
+                },
+            )
+            .unwrap();
+        assert_ne!(std::fs::read_to_string(&target).unwrap(), "unrelated");
     }
 
     #[test]

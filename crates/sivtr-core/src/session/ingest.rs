@@ -5,15 +5,32 @@ use rusqlite::Connection;
 
 use std::path::PathBuf;
 
-use super::{project, Session};
+use super::{project, NativeLink, Session};
 use crate::archive::store::{self, SessionUpsert};
 
-/// Persist a session's metadata and append its events.
+/// Persist one complete snapshot of a session.
+///
+/// This replaces the existing event log; callers must pass the full snapshot,
+/// not a delta. Projection can fail before anything is written.
 ///
 /// # Errors
 ///
-/// Returns an error when the session row or event append fails.
+/// Returns an error when projection, the session row, events, or records fail.
 pub fn ingest(conn: &Connection, session: &Session) -> Result<()> {
+    ingest_snapshot(conn, session, None)
+}
+
+/// Persist one complete snapshot and its native link atomically.
+///
+/// # Errors
+///
+/// Returns an error when projection, the session row, events, records, or the
+/// link fail.
+pub fn ingest_with_link(conn: &Connection, session: &Session, link: &NativeLink) -> Result<()> {
+    ingest_snapshot(conn, session, Some(link))
+}
+
+fn ingest_snapshot(conn: &Connection, session: &Session, link: Option<&NativeLink>) -> Result<()> {
     let source_path = PathBuf::from(
         session
             .source_path
@@ -21,22 +38,24 @@ pub fn ingest(conn: &Connection, session: &Session) -> Result<()> {
             .unwrap_or_else(|| format!("<{}>", session.id)),
     );
     let records = project(session)?;
-    store::upsert_session_with_events(
-        conn,
-        &SessionUpsert {
-            provider: &session.provider,
-            session_id: session.id.as_str(),
-            source_path: &source_path,
-            cwd: session.cwd.as_deref(),
-            workspace_key: "",
-            title: session.title.as_deref(),
-            stamp: (0, 0, 0),
-            fingerprint: 0,
-            records: &records,
-            usage_events: &[],
-        },
-        &session.events,
-    )?;
+    let upsert = SessionUpsert {
+        provider: &session.provider,
+        session_id: session.id.as_str(),
+        source_path: &source_path,
+        cwd: session.cwd.as_deref(),
+        workspace_key: "",
+        title: session.title.as_deref(),
+        stamp: (0, 0, 0),
+        fingerprint: 0,
+        records: &records,
+        usage_events: &[],
+    };
+    match link {
+        Some(link) => {
+            store::upsert_session_with_events_and_link(conn, &upsert, &session.events, link)?
+        }
+        None => store::upsert_session_with_events(conn, &upsert, &session.events)?,
+    };
     Ok(())
 }
 

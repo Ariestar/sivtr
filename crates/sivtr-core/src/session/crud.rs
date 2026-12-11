@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use super::{load, upsert_native_link, EventSeq, NativeLink, Session, SessionEvent, SessionId};
 use crate::agents::writer::writer_for;
 use crate::agents::AgentProvider;
+use crate::record::WorkRef;
 
 /// Which side of a session deletion to remove.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,7 +115,13 @@ pub fn export_native(
         .with_context(|| format!("{} has no native writer", provider.command_name()))?;
     let previous = super::native_link(conn, session_id, provider.command_name())?
         .and_then(|link| link.path.map(PathBuf::from));
-    let path = writer.write(&session, root)?;
+    let path = writer.write(
+        &session,
+        root,
+        crate::agents::writer::ExportMode::Replace {
+            allowed: previous.as_deref(),
+        },
+    )?;
     if previous.as_deref().is_some_and(|old| old != path) {
         if let Some(old) = previous {
             std::fs::remove_file(&old).with_context(|| {
@@ -172,16 +179,21 @@ pub fn fork_at(conn: &Connection, session_id: &SessionId, at: EventSeq) -> Resul
         );
     }
     let id = SessionId::now_v7();
-    let mut forked = Session::new(
-        id.clone(),
-        source.provider,
-        source
-            .events
-            .iter()
-            .take(count)
-            .cloned()
-            .collect::<Vec<SessionEvent>>(),
-    );
+    let provider = AgentProvider::parse(&source.provider);
+    let mut events: Vec<SessionEvent> = source.events.iter().take(count).cloned().collect();
+    for event in &mut events {
+        if let SessionEvent::Record(record) = event {
+            let index = record.work_ref.index();
+            let reference = match &provider {
+                Some(provider) => WorkRef::agent(provider.clone(), id.as_str(), index),
+                None => WorkRef::terminal(id.as_str(), index),
+            };
+            record.work_ref = reference.with_at(record.work_ref.at);
+            record.session.canonical_id = Some(id.as_str().to_string());
+            record.session.provider = provider.clone();
+        }
+    }
+    let mut forked = Session::new(id.clone(), source.provider, events);
     forked.cwd = source.cwd;
     forked.title = source.title;
     super::ingest(conn, &forked)?;
@@ -280,6 +292,35 @@ mod tests {
                 .unwrap();
             assert_eq!(count, 0, "{table} must cascade with the session row");
         }
+    }
+
+    #[test]
+    fn fork_at_rebases_captured_record_identity() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::archive::schema::init_schema(&conn).unwrap();
+        let id = SessionId::new("0190f000-0000-7000-8000-000000000012").unwrap();
+        let session = crate::session::Session::new(
+            id.clone(),
+            "terminal",
+            vec![SessionEvent::Record(Box::new(
+                crate::test_fixtures::terminal_record("capture", 1, "capture", "body"),
+            ))],
+        );
+        crate::session::ingest(&conn, &session).unwrap();
+        let forked = fork_at(&conn, &id, crate::session::EventSeq::new(1)).unwrap();
+        let copy = load(&conn, &forked).unwrap().expect("fork");
+        let record = match &copy.events[0] {
+            SessionEvent::Record(record) => record,
+            other => panic!("expected captured record, got {other:?}"),
+        };
+        assert_eq!(
+            record.session.canonical_id.as_deref(),
+            Some(forked.as_str())
+        );
+        assert_eq!(
+            record.work_ref.path.session(),
+            crate::record::global_session_id(None, forked.as_str())
+        );
     }
 
     #[test]

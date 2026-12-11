@@ -1,7 +1,7 @@
 //! Append-only persistence for [`SessionEvent`]s.
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, Transaction};
 
 use super::{SessionEvent, SessionId};
 
@@ -65,43 +65,91 @@ pub fn replace_events(
 ///
 /// Returns an error when the id names sessions in more than one provider, or
 /// when metadata or events cannot be read.
-pub fn load(conn: &Connection, session_id: &SessionId) -> Result<Option<super::Session>> {
-    let rows: Vec<SessionMetaRow> = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, provider, session_id, cwd, title, source_path FROM sessions
-                 WHERE global_id = ?1 OR session_id = ?1 OR canonical_id = ?1 LIMIT 2",
-            )
-            .context("failed to prepare session metadata")?;
-        let rows = stmt
-            .query_map([session_id.as_str()], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
-            })
-            .context("failed to read session metadata")?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .context("failed to read session metadata")?
-    };
-    if rows.len() > 1 {
-        anyhow::bail!(
-            "session id `{session_id}` is ambiguous across providers; load it through its provider"
-        );
-    }
-    let Some((row, provider, native, cwd, title, source_path)) = rows.into_iter().next() else {
-        return Ok(None);
-    };
+fn read_meta_rows(conn: &Connection, sql: &str, value: &str) -> Result<Vec<SessionMetaRow>> {
+    let mut stmt = conn
+        .prepare(sql)
+        .context("failed to prepare session metadata")?;
+    let rows = stmt
+        .query_map([value], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
+        .context("failed to read session metadata")?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("failed to read session metadata")
+}
+
+fn read_provider_rows(
+    conn: &Connection,
+    sql: &str,
+    session_id: &str,
+    provider: &str,
+) -> Result<Vec<SessionMetaRow>> {
+    let mut stmt = conn
+        .prepare(sql)
+        .context("failed to prepare session metadata")?;
+    let rows = stmt
+        .query_map(params![session_id, provider], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
+        .context("failed to read session metadata")?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("failed to read session metadata")
+}
+
+fn session_from_row(conn: &Connection, row: SessionMetaRow) -> Result<super::Session> {
+    let (row, provider, native, cwd, title, source_path) = row;
     let events = replay(conn, row)?;
     let mut session = super::Session::new(SessionId::new(native)?, provider, events);
     session.cwd = cwd;
     session.title = title;
     session.source_path = Some(source_path);
-    Ok(Some(session))
+    Ok(session)
+}
+
+pub fn load(conn: &Connection, session_id: &SessionId) -> Result<Option<super::Session>> {
+    let columns = "id, provider, session_id, cwd, title, source_path FROM sessions";
+    let mut rows = read_meta_rows(
+        conn,
+        &format!("SELECT {columns} WHERE session_id = ?1 LIMIT 2"),
+        session_id.as_str(),
+    )?;
+    if rows.is_empty() {
+        rows = read_meta_rows(
+            conn,
+            &format!("SELECT {columns} WHERE global_id = ?1 LIMIT 2"),
+            session_id.as_str(),
+        )?;
+    }
+    if rows.is_empty() {
+        rows = read_meta_rows(
+            conn,
+            &format!("SELECT {columns} WHERE canonical_id = ?1 LIMIT 2"),
+            session_id.as_str(),
+        )?;
+    }
+    if rows.len() > 1 {
+        anyhow::bail!(
+            "session id `{session_id}` is ambiguous across providers; load it through its provider"
+        );
+    }
+    let Some(row) = rows.into_iter().next() else {
+        return Ok(None);
+    };
+    session_from_row(conn, row).map(Some)
 }
 
 /// Load one archived session inside a known provider namespace.
@@ -114,24 +162,28 @@ pub fn load_for(
     provider: &str,
     session_id: &SessionId,
 ) -> Result<Option<super::Session>> {
-    let meta: Option<(i64, Option<String>, Option<String>, String)> = conn
-        .query_row(
-            "SELECT id, cwd, title, source_path FROM sessions
-             WHERE provider = ?1 AND (session_id = ?2 OR canonical_id = ?2) LIMIT 1",
-            params![provider, session_id.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()
-        .context("failed to read session metadata")?;
-    let Some((row, cwd, title, source_path)) = meta else {
+    let columns = "id, provider, session_id, cwd, title, source_path FROM sessions";
+    let mut rows = read_provider_rows(
+        conn,
+        &format!("SELECT {columns} WHERE provider = ?2 AND session_id = ?1 LIMIT 2"),
+        session_id.as_str(),
+        provider,
+    )?;
+    if rows.is_empty() {
+        rows = read_provider_rows(
+            conn,
+            &format!("SELECT {columns} WHERE provider = ?2 AND canonical_id = ?1 LIMIT 2"),
+            session_id.as_str(),
+            provider,
+        )?;
+    }
+    if rows.len() > 1 {
+        anyhow::bail!("session id `{session_id}` is ambiguous inside provider `{provider}`");
+    }
+    let Some(row) = rows.into_iter().next() else {
         return Ok(None);
     };
-    let events = replay(conn, row)?;
-    let mut session = super::Session::new(session_id.clone(), provider, events);
-    session.cwd = cwd;
-    session.title = title;
-    session.source_path = Some(source_path);
-    Ok(Some(session))
+    session_from_row(conn, row).map(Some)
 }
 
 #[cfg(test)]
@@ -201,5 +253,53 @@ mod tests {
         )
         .unwrap();
         conn.last_insert_rowid()
+    }
+    #[test]
+    fn exact_session_key_wins_over_a_canonical_alias() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::archive::schema::init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (provider, session_id, canonical_id, source_path)
+             VALUES ('claude', 'a', 'b', 'memory://a'),
+                    ('claude', 'b', 'b', 'memory://b')",
+            [],
+        )
+        .unwrap();
+        let rows: Vec<i64> = {
+            let mut stmt = conn
+                .prepare("SELECT id FROM sessions WHERE provider = 'claude' ORDER BY session_id")
+                .unwrap();
+            let mapped = stmt.query_map([], |row| row.get(0)).unwrap();
+            mapped.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let tx = conn.unchecked_transaction().unwrap();
+        replace_events(
+            &tx,
+            rows[0],
+            &[SessionEvent::Message {
+                role: MessageRole::User,
+                text: "row a".into(),
+                at: None,
+            }],
+        )
+        .unwrap();
+        replace_events(
+            &tx,
+            rows[1],
+            &[SessionEvent::Message {
+                role: MessageRole::User,
+                text: "row b".into(),
+                at: None,
+            }],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let loaded = load_for(&conn, "claude", &SessionId::new("b").unwrap())
+            .unwrap()
+            .expect("session");
+        assert!(matches!(
+            &loaded.events[0],
+            SessionEvent::Message { text, .. } if text == "row b"
+        ));
     }
 }

@@ -162,20 +162,22 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
                 None => (sivtr_core::session::SessionId::now_v7(), true),
             };
             session.id = canonical.clone();
-            sivtr_core::session::ingest(&conn, &session)?;
-            if needs_link {
-                sivtr_core::session::upsert_native_link(
-                    &conn,
-                    &sivtr_core::session::NativeLink {
+            let link = needs_link
+                .then(|| {
+                    let content_hash =
+                        sivtr_core::session::content_hash(std::path::Path::new(&params.path))?;
+                    Ok::<_, anyhow::Error>(sivtr_core::session::NativeLink {
                         session_id: canonical.clone(),
                         provider: session.provider.clone(),
                         native_id: native_id.clone(),
                         path: Some(params.path.clone()),
-                        content_hash: sivtr_core::session::content_hash(std::path::Path::new(
-                            &params.path,
-                        ))?,
-                    },
-                )?;
+                        content_hash,
+                    })
+                })
+                .transpose()?;
+            match link.as_ref() {
+                Some(link) => sivtr_core::session::ingest_with_link(&conn, &session, link)?,
+                None => sivtr_core::session::ingest(&conn, &session)?,
             }
             Ok(serde_json::json!({
                 "session_id": canonical.as_str(),

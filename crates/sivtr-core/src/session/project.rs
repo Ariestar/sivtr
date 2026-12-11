@@ -23,6 +23,9 @@ pub fn events_from_records(records: &[WorkRecord]) -> Vec<SessionEvent> {
 /// usage, unknown) are folded into assistant text so their content stays
 /// searchable without inventing new record kinds.
 pub fn project(session: &Session) -> Result<Vec<WorkRecord>> {
+    if session.events.is_empty() && session.provider == "terminal" {
+        return Ok(Vec::new());
+    }
     let captured: Vec<WorkRecord> = session
         .events
         .iter()

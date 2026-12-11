@@ -20,8 +20,9 @@ pub use entry::{
     render_entry_ansi, render_input, save_state, LoadedEntry, SessionEntry, SessionState,
 };
 pub use import::replay_into_agent;
-pub use ingest::ingest;
+pub use ingest::{ingest, ingest_with_link};
 pub use log::{load, load_for, replace_events, replay};
+pub(crate) use native_link::upsert_in_tx as upsert_native_link_in_tx;
 pub use native_link::{
     for_session as native_link, session_for_native, upsert as upsert_native_link, NativeLink,
 };

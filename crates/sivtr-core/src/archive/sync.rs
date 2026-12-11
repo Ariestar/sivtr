@@ -779,15 +779,16 @@ fn sync_engine_session(
     provider: &AgentProvider,
     session: &crate::agents::engine::EngineSession,
 ) -> Result<bool> {
-    let document = crate::agents::session_reader::session_from_agent(
+    let mut document = crate::agents::session_reader::session_from_agent(
         provider.clone(),
         session.session.clone(),
     )?;
-    let records = crate::session::project(&document)?;
     let session_id =
         crate::session::session_for_native(conn, provider.command_name(), &session.key)?
             .map(|id| id.as_str().to_string())
             .unwrap_or_else(|| session.key.clone());
+    document.id = crate::session::SessionId::new(session_id.clone())?;
+    let records = crate::session::project(&document)?;
     let usage_events = crate::usage::extract::extract(provider.command_name(), &session.path)?;
     let workspace_key = session
         .cwd
@@ -796,6 +797,7 @@ fn sync_engine_session(
         .and_then(workspace::repo_identity)
         .unwrap_or_default();
     let fingerprint = crate::agents::engine::files_fingerprint(&session.files);
+    refresh_native_link(conn, provider.command_name(), &session_id, &session.path)?;
     let inserted = store::upsert_session_with_events(
         conn,
         &SessionUpsert {
@@ -812,7 +814,6 @@ fn sync_engine_session(
         },
         &document.events,
     )?;
-    refresh_native_link(conn, provider.command_name(), &session_id, &session.path)?;
     let cursor = if session.path.extension().and_then(|value| value.to_str()) == Some("jsonl")
         && session.path.file_name().and_then(|value| value.to_str()) == Some("updates.jsonl")
     {
@@ -1017,6 +1018,7 @@ pub fn sync_session(
         .and_then(workspace::repo_identity)
         .unwrap_or_default();
 
+    refresh_native_link(conn, provider, &session_id, path)?;
     let inserted = store::upsert_session_with_events(
         conn,
         &SessionUpsert {
@@ -1033,7 +1035,6 @@ pub fn sync_session(
         },
         &events,
     )?;
-    refresh_native_link(conn, provider, &session_id, path)?;
     Ok(inserted)
 }
 

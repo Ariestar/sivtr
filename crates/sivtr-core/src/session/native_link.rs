@@ -1,7 +1,7 @@
 //! Canonical session ↔ provider-native identity links.
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use super::SessionId;
 
@@ -30,6 +30,18 @@ pub fn upsert(conn: &Connection, link: &NativeLink) -> Result<()> {
         .optional()
         .context("failed to resolve the native session link owner")?
         .with_context(|| format!("session `{}` is not archived", link.session_id.as_str()))?;
+    write_link(conn, session_row, link)
+}
+
+pub(crate) fn upsert_in_tx(
+    tx: &Transaction<'_>,
+    session_row: i64,
+    link: &NativeLink,
+) -> Result<()> {
+    write_link(tx, session_row, link)
+}
+
+fn write_link(conn: &Connection, session_row: i64, link: &NativeLink) -> Result<()> {
     conn.execute(
         "INSERT INTO native_links (session_row, provider, native_id, path, content_hash, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, strftime('%Y-%m-%dT%H:%M:%fZ','now'))

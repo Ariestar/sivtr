@@ -291,50 +291,80 @@ fn migrate_v23_to_v24(conn: &Connection) -> Result<()> {
     conn.execute(
         "INSERT INTO archive_meta (key, value) VALUES ('schema_version', ?1)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        [SCHEMA_VERSION],
+        [24],
     )
     .context("Failed to stamp archive schema version")?;
     Ok(())
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )
+    .context("Failed to inspect a schema table")
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        params![table, column],
+        |row| row.get(0),
+    )
+    .context("Failed to inspect a schema column")
 }
 
 fn migrate_v24_to_v25(conn: &Connection) -> Result<()> {
     let tx = conn
         .unchecked_transaction()
         .context("Failed to start the session identity migration")?;
-    tx.execute_batch(
-        "CREATE TABLE session_events_v25 (
-             session_row   INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-             seq           INTEGER NOT NULL,
-             event_version INTEGER NOT NULL,
-             payload       BLOB NOT NULL,
-             created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-             PRIMARY KEY (session_row, seq)
-         ) WITHOUT ROWID;
-         INSERT INTO session_events_v25 (session_row, seq, event_version, payload, created_at)
-         SELECT s.id, e.seq, 1, e.payload, e.created_at
-         FROM session_events e
-         JOIN sessions s ON s.provider = e.provider AND s.session_id = e.session_id;
-         DROP TABLE session_events;
-         ALTER TABLE session_events_v25 RENAME TO session_events;
-
-         CREATE TABLE native_links_v25 (
-             session_row  INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-             provider     TEXT NOT NULL,
-             native_id    TEXT NOT NULL,
-             path         TEXT,
-             content_hash TEXT NOT NULL,
-             updated_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-             PRIMARY KEY(session_row, provider),
-             UNIQUE(provider, native_id)
-         ) WITHOUT ROWID;
-         INSERT INTO native_links_v25 (session_row, provider, native_id, path, content_hash, updated_at)
-         SELECT s.id, n.provider, n.native_id, n.path, n.content_hash, n.created_at
-         FROM native_links n
-         JOIN sessions s ON s.session_id = n.session_id;
-         DROP TABLE native_links;
-         ALTER TABLE native_links_v25 RENAME TO native_links;",
-    )
-    .context("Failed to rebuild the session lifecycle tables")?;
+    let events_target = table_exists(&tx, "session_events")?
+        && table_has_column(&tx, "session_events", "session_row")?;
+    let links_target =
+        table_exists(&tx, "native_links")? && table_has_column(&tx, "native_links", "session_row")?;
+    if !events_target {
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS session_events_v25;
+             CREATE TABLE session_events_v25 (
+                 session_row   INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                 seq           INTEGER NOT NULL,
+                 event_version INTEGER NOT NULL,
+                 payload       BLOB NOT NULL,
+                 created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                 PRIMARY KEY (session_row, seq)
+             ) WITHOUT ROWID;
+             INSERT INTO session_events_v25 (session_row, seq, event_version, payload, created_at)
+             SELECT s.id, e.seq, 1, e.payload, e.created_at
+             FROM session_events e
+             JOIN sessions s ON s.provider = e.provider AND s.session_id = e.session_id;
+             DROP TABLE session_events;
+             ALTER TABLE session_events_v25 RENAME TO session_events;",
+        )
+        .context("Failed to rebuild the session event table")?;
+    }
+    if !links_target {
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS native_links_v25;
+             CREATE TABLE native_links_v25 (
+                 session_row  INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                 provider     TEXT NOT NULL,
+                 native_id    TEXT NOT NULL,
+                 path         TEXT,
+                 content_hash TEXT NOT NULL,
+                 updated_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                 PRIMARY KEY(session_row, provider),
+                 UNIQUE(provider, native_id)
+             ) WITHOUT ROWID;
+             INSERT INTO native_links_v25 (session_row, provider, native_id, path, content_hash, updated_at)
+             SELECT s.id, n.provider, n.native_id, n.path, n.content_hash, n.created_at
+             FROM native_links n
+             JOIN sessions s ON s.provider = n.provider AND s.session_id = n.session_id;
+             DROP TABLE native_links;
+             ALTER TABLE native_links_v25 RENAME TO native_links;",
+        )
+        .context("Failed to rebuild the native link table")?;
+    }
     let rows: Vec<(i64, String, String)> = {
         let mut stmt = tx
             .prepare("SELECT id, provider, session_id FROM sessions")
@@ -371,6 +401,12 @@ fn migrate_v24_to_v25(conn: &Connection) -> Result<()> {
 }
 
 fn migrate_v18_to_v19(conn: &Connection) -> Result<()> {
+    if table_exists(conn, "session_events")?
+        && table_has_column(conn, "session_events", "session_row")?
+    {
+        conn.execute("DROP TABLE session_events", [])
+            .context("Failed to clear a target-shaped event table")?;
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS session_events (
              session_id TEXT NOT NULL,
@@ -391,6 +427,11 @@ fn migrate_v18_to_v19(conn: &Connection) -> Result<()> {
 
 /// v20 adds the canonical session → native provider link table.
 fn migrate_v19_to_v20(conn: &Connection) -> Result<()> {
+    if table_exists(conn, "native_links")? && table_has_column(conn, "native_links", "session_row")?
+    {
+        conn.execute("DROP TABLE native_links", [])
+            .context("Failed to clear a target-shaped native link table")?;
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS native_links (
              session_id   TEXT NOT NULL,
@@ -450,6 +491,16 @@ fn migrate_v21_to_v22(conn: &Connection) -> Result<()> {
 /// Provider is part of the event-log key: native session ids are only unique
 /// within one provider, so `(session_id, seq)` alone can merge two timelines.
 fn migrate_v22_to_v23(conn: &Connection) -> Result<()> {
+    if table_exists(conn, "session_events")?
+        && table_has_column(conn, "session_events", "session_row")?
+    {
+        conn.execute(
+            "UPDATE archive_meta SET value = '23' WHERE key = 'schema_version'",
+            [],
+        )
+        .context("Failed to stamp the v23 schema version")?;
+        return Ok(());
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS session_events_v23 (
              provider   TEXT NOT NULL,
@@ -1064,5 +1115,89 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM pragma_table_info('session_events') WHERE name = 'session_row'", [], |row| row.get(0))
             .unwrap();
         assert_eq!(event_columns, 1);
+    }
+    #[test]
+    fn v19_without_native_links_migrates_to_v25() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_sessions_global;
+             DROP TABLE native_links;
+             DROP TABLE session_events;
+             CREATE TABLE session_events (
+                 session_id TEXT NOT NULL,
+                 seq INTEGER NOT NULL,
+                 payload BLOB NOT NULL,
+                 created_at TEXT NOT NULL DEFAULT '',
+                 PRIMARY KEY (session_id, seq)
+             ) WITHOUT ROWID;
+             ALTER TABLE sessions DROP COLUMN global_id;
+             ALTER TABLE sessions ADD COLUMN display_id TEXT NOT NULL DEFAULT '';
+             INSERT INTO sessions (provider, session_id, source_path)
+                 VALUES ('claude', 's1', 'memory://s1');
+             UPDATE archive_meta SET value = '19' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+        let payload = br#"{"kind":"message","role":"user","text":"hi"}"#.to_vec();
+        conn.execute(
+            "INSERT INTO session_events (session_id, seq, payload) VALUES ('s1', 1, ?1)",
+            [payload],
+        )
+        .unwrap();
+        init_schema(&conn).unwrap();
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM archive_meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, "25");
+        let events: i64 = conn
+            .query_row("SELECT COUNT(*) FROM session_events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(events, 1);
+        let links: i64 = conn
+            .query_row("SELECT COUNT(*) FROM native_links", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(links, 0);
+    }
+
+    #[test]
+    fn v24_legacy_native_links_resolve_one_owner() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute_batch(
+            "DROP TABLE native_links;
+             CREATE TABLE native_links (
+                 session_id TEXT NOT NULL,
+                 provider TEXT NOT NULL,
+                 native_id TEXT NOT NULL,
+                 path TEXT,
+                 content_hash TEXT NOT NULL DEFAULT '',
+                 created_at TEXT NOT NULL DEFAULT '',
+                 PRIMARY KEY(session_id, provider),
+                 UNIQUE(provider, native_id)
+             ) WITHOUT ROWID;
+             INSERT INTO sessions (provider, session_id, source_path)
+                 VALUES ('claude', 's1', 'memory://claude-s1');
+             INSERT INTO sessions (provider, session_id, source_path)
+                 VALUES ('codex', 's1', 'memory://codex-s1');
+             INSERT INTO native_links (session_id, provider, native_id, path, content_hash)
+                 VALUES ('s1', 'claude', 'native-1', '/tmp/native-1', 'hash');
+             UPDATE archive_meta SET value = '24' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+        init_schema(&conn).unwrap();
+        let rows: Vec<(String, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT s.provider, n.native_id FROM native_links n JOIN sessions s ON s.id = n.session_row")
+                .unwrap();
+            let mapped = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap();
+            mapped.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert_eq!(rows, vec![("claude".to_string(), "native-1".to_string())]);
     }
 }
