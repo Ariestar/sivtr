@@ -13,5 +13,6 @@ pub use model::{
     RECORD_SCHEMA_VERSION,
 };
 pub use refs::{
-    global_session_id, normalize_scope_name, WorkAt, WorkPath, WorkRef, WorkRefSelector, WorkScope,
+    global_session_id, global_session_id_for, normalize_scope_name, WorkAt, WorkPath, WorkRef,
+    WorkRefSelector, WorkScope,
 };

@@ -76,13 +76,18 @@ pub fn selection_digest(selection: &ShareSelection) -> Result<String> {
 impl ShareSelection {
     /// Normalize `all` / `session:<id>` / `provider:<name>` into the same
     /// record-level selection the TUI produces.
-    pub fn from_scope(conn: &Connection, scope: &CapabilityScope) -> Result<Self> {
+    ///
+    /// Returns `None` when the scope legitimately matches no archived
+    /// sessions; archive and read failures are propagated.
+    pub fn try_from_scope(conn: &Connection, scope: &CapabilityScope) -> Result<Option<Self>> {
         let mut rows = rows_for_scope(conn, scope)?;
+        if rows.is_empty() {
+            // A locally absent session can still exist remotely; the caller
+            // decides whether that is acceptable.
+            return Ok(None);
+        }
         rows.sort_by_cached_key(|row| {
-            crate::record::global_session_id(
-                crate::agents::AgentProvider::parse(&row.provider).as_ref(),
-                &row.session_id,
-            )
+            crate::record::global_session_id_for(&row.provider, &row.session_id)
         });
         if let CapabilityScope::Session(session_id) = scope {
             ensure!(
@@ -91,17 +96,22 @@ impl ShareSelection {
                 rows.len()
             );
         }
-        ensure!(!rows.is_empty(), "share scope matched no archived sessions");
         let mut sessions = Vec::with_capacity(rows.len());
         for row in rows {
             let records = load_row_records(conn, &row)?;
             sessions.push(ShareSessionSelection { row, records });
         }
-        Ok(Self {
+        Ok(Some(Self {
             scope: scope.clone(),
             source: ShareSource::Scope(scope.clone()),
             sessions,
-        })
+        }))
+    }
+
+    /// Like [`Self::try_from_scope`], but requires a non-empty selection.
+    pub fn from_scope(conn: &Connection, scope: &CapabilityScope) -> Result<Self> {
+        Self::try_from_scope(conn, scope)?
+            .ok_or_else(|| anyhow::anyhow!("share scope matched no archived sessions"))
     }
 
     /// Normalize a TUI WorkSet anchor list (whole records or part subsets)

@@ -41,14 +41,16 @@ pub fn ingest(
     {
         Some(key) => key,
         None => {
-            let global = crate::record::global_session_id(
-                crate::agents::AgentProvider::parse(&session.provider).as_ref(),
-                session.id.as_str(),
-            );
+            let global =
+                crate::record::global_session_id_for(&session.provider, session.id.as_str());
             conn.query_row(
                 "SELECT workspace_key FROM sessions
-                 WHERE provider = ?1 AND global_id = ?2 LIMIT 1",
-                [session.provider.to_string(), global],
+                 WHERE provider = ?1
+                   AND (global_id = ?2
+                        OR id IN (SELECT session_row FROM native_links
+                                  WHERE provider = ?1 AND native_id = ?3))
+                 LIMIT 1",
+                rusqlite::params![session.provider.clone(), global, session.id.as_str()],
                 |row| row.get(0),
             )
             .optional()

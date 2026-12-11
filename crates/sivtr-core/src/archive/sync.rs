@@ -1838,7 +1838,7 @@ mod tests {
     }
 
     #[test]
-    fn acp_existing_empty_store_root_reconciles_the_last_session_removal() {
+    fn acp_existing_empty_store_root_keeps_sessions_until_manual_prune() {
         let _guard = crate::test_env_lock();
         let home = tempfile::tempdir().expect("create temp home");
         let previous = std::env::var_os("SIVTR_HOME");
@@ -1858,7 +1858,10 @@ mod tests {
         assert!(home.path().join("acp").is_dir(), "store root still exists");
         let report = sync_sources(&conn, false, &[AgentProvider::Acp], false, 15)
             .expect("sync with an empty store root");
-        assert_eq!(report.sources[0].counts.removed, 1);
+        assert_eq!(
+            report.sources[0].counts.removed, 0,
+            "an empty scan must not delete archived sessions"
+        );
         let remaining: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sessions_native WHERE provider='acp'",
@@ -1866,7 +1869,7 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("count archived sessions");
-        assert_eq!(remaining, 0);
+        assert_eq!(remaining, 1);
 
         match previous {
             Some(value) => std::env::set_var("SIVTR_HOME", value),

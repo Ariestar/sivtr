@@ -18,7 +18,12 @@ pub fn replay(conn: &Connection, session_row: i64) -> Result<SessionBody> {
     // The body kind and the rows must come from one snapshot: a writer
     // replacing the body between the two reads would mix a kind with the
     // other table's rows.
-    conn.execute_batch("SAVEPOINT sivtr_session_body")
+    static SAVEPOINT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let savepoint = format!(
+        "sivtr_session_body_{}",
+        SAVEPOINT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    conn.execute_batch(&format!("SAVEPOINT {savepoint}"))
         .context("failed to open the session body snapshot")?;
     let body = (|| {
         let kind: Option<String> = conn
@@ -54,7 +59,7 @@ pub fn replay(conn: &Connection, session_row: i64) -> Result<SessionBody> {
             .collect::<Result<Vec<_>>>()?;
         Ok(SessionBody::events(events))
     })();
-    conn.execute_batch("RELEASE sivtr_session_body")
+    conn.execute_batch(&format!("RELEASE {savepoint}"))
         .context("failed to close the session body snapshot")?;
     body
 }
