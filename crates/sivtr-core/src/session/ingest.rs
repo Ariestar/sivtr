@@ -16,21 +16,7 @@ use crate::archive::store::{self, SessionUpsert};
 /// # Errors
 ///
 /// Returns an error when projection, the session row, events, or records fail.
-pub fn ingest(conn: &Connection, session: &Session) -> Result<()> {
-    ingest_snapshot(conn, session, None)
-}
-
-/// Persist one complete snapshot and its native link atomically.
-///
-/// # Errors
-///
-/// Returns an error when projection, the session row, events, records, or the
-/// link fail.
-pub fn ingest_with_link(conn: &Connection, session: &Session, link: &NativeLink) -> Result<()> {
-    ingest_snapshot(conn, session, Some(link))
-}
-
-fn ingest_snapshot(conn: &Connection, session: &Session, link: Option<&NativeLink>) -> Result<()> {
+pub fn ingest(conn: &Connection, session: &Session, link: Option<&NativeLink>) -> Result<()> {
     let source_path = PathBuf::from(
         session
             .source_path
@@ -103,7 +89,7 @@ mod tests {
         );
         session.cwd = Some("/repo".into());
         session.title = Some("title".into());
-        ingest(&conn, &session).unwrap();
+        ingest(&conn, &session, None).unwrap();
 
         let title: String = conn
             .query_row(
@@ -120,7 +106,7 @@ mod tests {
                 .events,
             session.events
         );
-        ingest(&conn, &session).unwrap();
+        ingest(&conn, &session, None).unwrap();
         assert_eq!(
             crate::session::load(&conn, &session.id)
                 .unwrap()

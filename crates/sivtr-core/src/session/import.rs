@@ -36,7 +36,7 @@ pub fn replay_into_agent(
         turn.updates.iter().map(event_from_update).collect(),
     );
     target.cwd = Some(cwd.display().to_string());
-    ingest(conn, &target)?;
+    ingest(conn, &target, None)?;
     Ok(target_id)
 }
 

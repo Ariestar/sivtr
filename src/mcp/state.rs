@@ -171,7 +171,7 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
                     &params.path,
                 ))?,
             };
-            sivtr_core::session::ingest_with_link(&conn, &session, &link)?;
+            sivtr_core::session::ingest(&conn, &session, Some(&link))?;
             Ok(serde_json::json!({
                 "session_id": canonical.as_str(),
                 "native_id": native_id,
