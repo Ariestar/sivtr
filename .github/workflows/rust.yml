@@ -38,23 +38,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 1
+          # Full history (commit/tree graph only) so the detector can compute a
+          # merge base. A depth-1 checkout has none, and the old three-dot diff
+          # failed silently - skipping the required matrix on every PR.
+          fetch-depth: 0
+          filter: blob:none
 
       - name: Filter Rust changes
         id: filter
-        run: |
-          set -euo pipefail
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          git fetch origin "${{ github.base_ref }}" --depth=1
-          if git diff --name-only "origin/${{ github.base_ref }}...HEAD" |
-            grep -Eq '^(src/|crates/|tests/|build\.rs|.*/build\.rs|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.github/workflows/rust\.yml|\.github/workflows/ai-review\.yml)'; then
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "rust=false" >> "$GITHUB_OUTPUT"
-          fi
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: bash scripts/ci/detect-rust-changes.sh >> "$GITHUB_OUTPUT"
+
+      - name: Test Rust change detector
+        run: bash scripts/ci/test-detect-rust-changes.sh
 
   title:
     name: PR title
