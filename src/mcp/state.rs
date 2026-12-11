@@ -73,7 +73,13 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
             let params: SessionDeleteParams = serde_json::from_value(params)?;
             let conn = sivtr_core::archive::open()?;
             let id = sivtr_core::session::SessionId::new(params.session_id)?;
-            Ok(serde_json::json!({ "deleted": sivtr_core::session::delete(&conn, &id)? }))
+            let report =
+                sivtr_core::session::delete(&conn, &id, sivtr_core::session::DeleteScope::Archive)?;
+            Ok(serde_json::json!({
+                "deleted": report.sessions > 0,
+                "sessions": report.sessions,
+                "native_files": report.native_files,
+            }))
         }
         "session_export" => {
             let params: SessionExportParams = serde_json::from_value(params)?;
@@ -130,29 +136,30 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
             )?;
             let conn = sivtr_core::archive::open()?;
             let native_id = session.id.as_str().to_string();
-            let canonical = match sivtr_core::session::session_for_native(
+            let (canonical, needs_link) = match sivtr_core::session::session_for_native(
                 &conn,
                 &session.provider,
                 &native_id,
             )? {
-                Some(id) => id,
-                None => {
-                    let id = sivtr_core::session::SessionId::now_v7();
-                    sivtr_core::session::upsert_native_link(
-                        &conn,
-                        &sivtr_core::session::NativeLink {
-                            session_id: id.clone(),
-                            provider: session.provider.clone(),
-                            native_id: native_id.clone(),
-                            path: Some(params.path.clone()),
-                            content_hash: String::new(),
-                        },
-                    )?;
-                    id
-                }
+                Some(id) => (id, false),
+                None => (sivtr_core::session::SessionId::now_v7(), true),
             };
             session.id = canonical.clone();
             sivtr_core::session::ingest(&conn, &session)?;
+            if needs_link {
+                sivtr_core::session::upsert_native_link(
+                    &conn,
+                    &sivtr_core::session::NativeLink {
+                        session_id: canonical.clone(),
+                        provider: session.provider.clone(),
+                        native_id: native_id.clone(),
+                        path: Some(params.path.clone()),
+                        content_hash: sivtr_core::session::content_hash(std::path::Path::new(
+                            &params.path,
+                        ))?,
+                    },
+                )?;
+            }
             Ok(serde_json::json!({
                 "session_id": canonical.as_str(),
                 "native_id": native_id,

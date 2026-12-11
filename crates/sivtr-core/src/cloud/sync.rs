@@ -995,7 +995,6 @@ pub fn reclaim_cache(
                 ],
             )
             .context("Failed to record the reclaimed session tombstone")?;
-        store::remove_session_embeddings(&transaction, &row.provider, &row.session_id)?;
         transaction
             .execute("DELETE FROM records WHERE session_row = ?1", [row.row_id])
             .context("Failed to remove cached records")?;

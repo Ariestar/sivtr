@@ -281,15 +281,16 @@ fn write_atomic(directory: &Path, filename: &str, lines: &[Value]) -> Result<Pat
     fs::create_dir_all(directory)
         .with_context(|| format!("failed to create {}", directory.display()))?;
     let target = directory.join(filename);
-    if target.exists() {
-        bail!("refusing to overwrite {}", target.display());
-    }
     let temporary = target.with_extension("jsonl.tmp");
     let mut file = fs::File::create(&temporary)?;
     for line in lines {
         writeln!(file, "{}", serde_json::to_string(line)?)?;
     }
     file.sync_all()?;
+    if target.exists() {
+        fs::remove_file(&target)
+            .with_context(|| format!("failed to replace {}", target.display()))?;
+    }
     fs::rename(&temporary, &target)?;
     Ok(target)
 }

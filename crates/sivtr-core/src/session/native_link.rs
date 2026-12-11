@@ -21,15 +21,25 @@ pub struct NativeLink {
 ///
 /// Returns an error when the native id is already linked to another session.
 pub fn upsert(conn: &Connection, link: &NativeLink) -> Result<()> {
+    let session_row: i64 = conn
+        .query_row(
+            "SELECT id FROM sessions WHERE provider = ?2 AND (session_id = ?1 OR canonical_id = ?1) LIMIT 1",
+            params![link.session_id.as_str(), link.provider],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("failed to resolve the native session link owner")?
+        .with_context(|| format!("session `{}` is not archived", link.session_id.as_str()))?;
     conn.execute(
-        "INSERT INTO native_links (session_id, provider, native_id, path, content_hash)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(session_id, provider) DO UPDATE SET
+        "INSERT INTO native_links (session_row, provider, native_id, path, content_hash, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+         ON CONFLICT(session_row, provider) DO UPDATE SET
              native_id = excluded.native_id,
              path = excluded.path,
-             content_hash = excluded.content_hash",
+             content_hash = excluded.content_hash,
+             updated_at = excluded.updated_at",
         params![
-            link.session_id.as_str(),
+            session_row,
             link.provider,
             link.native_id,
             link.path,
@@ -51,8 +61,9 @@ pub fn for_session(
     provider: &str,
 ) -> Result<Option<NativeLink>> {
     conn.query_row(
-        "SELECT session_id, provider, native_id, path, content_hash
-         FROM native_links WHERE session_id = ?1 AND provider = ?2",
+        "SELECT s.session_id, n.provider, n.native_id, n.path, n.content_hash
+         FROM native_links n JOIN sessions s ON s.id = n.session_row
+         WHERE s.session_id = ?1 AND n.provider = ?2",
         params![session_id.as_str(), provider],
         row,
     )
@@ -72,7 +83,8 @@ pub fn session_for_native(
 ) -> Result<Option<SessionId>> {
     let row: Option<String> = conn
         .query_row(
-            "SELECT session_id FROM native_links WHERE provider = ?1 AND native_id = ?2",
+            "SELECT s.session_id FROM native_links n JOIN sessions s ON s.id = n.session_row
+             WHERE n.provider = ?1 AND n.native_id = ?2",
             params![provider, native_id],
             |row| row.get(0),
         )
@@ -102,6 +114,22 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         crate::archive::schema::init_schema(&conn).unwrap();
         let session = SessionId::new("0190f000-0000-7000-8000-000000000001").unwrap();
+        let other = SessionId::new("0190f000-0000-7000-8000-000000000002").unwrap();
+        for id in [&session, &other] {
+            conn.execute(
+                "INSERT INTO sessions (provider, session_id, source_path, global_id)
+                 VALUES ('claude', ?1, ?3, ?2)",
+                params![
+                    id.as_str(),
+                    crate::record::global_session_id(
+                        Some(&crate::agents::AgentProvider::Claude),
+                        id.as_str()
+                    ),
+                    format!("<{}>", id.as_str()),
+                ],
+            )
+            .unwrap();
+        }
         let link = NativeLink {
             session_id: session.clone(),
             provider: "claude".into(),
@@ -116,7 +144,6 @@ mod tests {
             Some(session.clone())
         );
 
-        let other = SessionId::new("0190f000-0000-7000-8000-000000000002").unwrap();
         let error = upsert(
             &conn,
             &NativeLink {

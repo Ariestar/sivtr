@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 24;
+pub const SCHEMA_VERSION: i64 = 25;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -99,6 +99,8 @@ fn connect(path: &std::path::Path) -> Result<Connection> {
 /// newer than this build means the archive was written by a newer sivtr —
 /// fail with an explicit message instead of misreading unknown columns.
 pub fn init_schema(conn: &Connection) -> Result<()> {
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .context("Failed to enable foreign keys on the archive")?;
     // SQLite's built-in lower() is ASCII-only; route metadata search through
     // Rust's Unicode lowercase so `--query École` matches a stored `École`.
     conn.create_scalar_function(
@@ -134,6 +136,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     )?;
     migrate_cloud_backed_markers(conn)?;
     ensure_column(conn, "canonical_id", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "global_id", "TEXT")?;
     let stored = stored_schema_version(conn)?;
     match stored {
         None => {
@@ -197,6 +200,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v21_to_v22(conn)?;
             migrate_v22_to_v23(conn)?;
             migrate_v23_to_v24(conn)?;
+            migrate_v24_to_v25(conn)?;
         }
         Some(19) => {
             migrate_v19_to_v20(conn)?;
@@ -204,24 +208,32 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v21_to_v22(conn)?;
             migrate_v22_to_v23(conn)?;
             migrate_v23_to_v24(conn)?;
+            migrate_v24_to_v25(conn)?;
         }
         Some(20) => {
             migrate_v20_to_v21(conn)?;
             migrate_v21_to_v22(conn)?;
             migrate_v22_to_v23(conn)?;
             migrate_v23_to_v24(conn)?;
+            migrate_v24_to_v25(conn)?;
         }
         Some(21) => {
             migrate_v21_to_v22(conn)?;
             migrate_v22_to_v23(conn)?;
             migrate_v23_to_v24(conn)?;
+            migrate_v24_to_v25(conn)?;
         }
         Some(22) => {
             migrate_v22_to_v23(conn)?;
             migrate_v23_to_v24(conn)?;
+            migrate_v24_to_v25(conn)?;
         }
         Some(23) => {
             migrate_v23_to_v24(conn)?;
+            migrate_v24_to_v25(conn)?;
+        }
+        Some(24) => {
+            migrate_v24_to_v25(conn)?;
         }
         Some(_) => {}
     }
@@ -232,6 +244,11 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
              ON sessions(provider, canonical_id);",
     )
     .context("Failed to index canonical session ids")?;
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_global ON sessions(global_id);
+         CREATE INDEX IF NOT EXISTS idx_native_links_provider ON native_links(provider, native_id);",
+    )
+    .context("Failed to index session identity")?;
     // Every record in a v13 archive has been projected (fresh archives and
     // migrations included); the marker lets pattern queries trust the table.
     conn.execute(
@@ -277,6 +294,79 @@ fn migrate_v23_to_v24(conn: &Connection) -> Result<()> {
         [SCHEMA_VERSION],
     )
     .context("Failed to stamp archive schema version")?;
+    Ok(())
+}
+
+fn migrate_v24_to_v25(conn: &Connection) -> Result<()> {
+    let tx = conn
+        .unchecked_transaction()
+        .context("Failed to start the session identity migration")?;
+    tx.execute_batch(
+        "CREATE TABLE session_events_v25 (
+             session_row   INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+             seq           INTEGER NOT NULL,
+             event_version INTEGER NOT NULL,
+             payload       BLOB NOT NULL,
+             created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+             PRIMARY KEY (session_row, seq)
+         ) WITHOUT ROWID;
+         INSERT INTO session_events_v25 (session_row, seq, event_version, payload, created_at)
+         SELECT s.id, e.seq, 1, e.payload, e.created_at
+         FROM session_events e
+         JOIN sessions s ON s.provider = e.provider AND s.session_id = e.session_id;
+         DROP TABLE session_events;
+         ALTER TABLE session_events_v25 RENAME TO session_events;
+
+         CREATE TABLE native_links_v25 (
+             session_row  INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+             provider     TEXT NOT NULL,
+             native_id    TEXT NOT NULL,
+             path         TEXT,
+             content_hash TEXT NOT NULL,
+             updated_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+             PRIMARY KEY(session_row, provider),
+             UNIQUE(provider, native_id)
+         ) WITHOUT ROWID;
+         INSERT INTO native_links_v25 (session_row, provider, native_id, path, content_hash, updated_at)
+         SELECT s.id, n.provider, n.native_id, n.path, n.content_hash, n.created_at
+         FROM native_links n
+         JOIN sessions s ON s.session_id = n.session_id;
+         DROP TABLE native_links;
+         ALTER TABLE native_links_v25 RENAME TO native_links;",
+    )
+    .context("Failed to rebuild the session lifecycle tables")?;
+    let rows: Vec<(i64, String, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT id, provider, session_id FROM sessions")
+            .context("Failed to read sessions for global ids")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .context("Failed to read sessions for global ids")?;
+        rows.collect::<std::result::Result<_, _>>()
+            .context("Failed to read sessions for global ids")?
+    };
+    for (row, provider, session_id) in rows {
+        let global_id = crate::record::global_session_id(
+            crate::agents::AgentProvider::parse(&provider).as_ref(),
+            &session_id,
+        );
+        tx.execute(
+            "UPDATE sessions SET global_id = ?2 WHERE id = ?1",
+            params![row, global_id],
+        )
+        .context("Failed to backfill a global session id")?;
+    }
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_global ON sessions(global_id);",
+    )
+    .context("Failed to index global session ids")?;
+    tx.execute(
+        "UPDATE archive_meta SET value = '25' WHERE key = 'schema_version'",
+        [],
+    )
+    .context("Failed to stamp the v25 schema version")?;
+    tx.commit()
+        .context("Failed to commit the session identity migration")?;
     Ok(())
 }
 
@@ -490,13 +580,13 @@ CREATE TABLE IF NOT EXISTS archive_meta (
     value TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS native_links (
-    session_id   TEXT NOT NULL,
+    session_row  INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     provider     TEXT NOT NULL,
     native_id    TEXT NOT NULL,
     path         TEXT,
-    content_hash TEXT NOT NULL DEFAULT '',
-    created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-    PRIMARY KEY(session_id, provider),
+    content_hash TEXT NOT NULL,
+    updated_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    PRIMARY KEY(session_row, provider),
     UNIQUE(provider, native_id)
 ) WITHOUT ROWID;
 
@@ -519,6 +609,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     provider      TEXT NOT NULL,
     session_id    TEXT NOT NULL,
     canonical_id  TEXT NOT NULL DEFAULT '',
+    global_id     TEXT,
     source_path   TEXT NOT NULL,
     cwd           TEXT,
     cwd_norm      TEXT NOT NULL DEFAULT '',
@@ -552,12 +643,12 @@ CREATE INDEX IF NOT EXISTS idx_sessions_id_prefix
 -- Append-only conversation facts. `payload` is the serialized SessionEvent;
 -- `seq` is the position inside one session timeline.
 CREATE TABLE IF NOT EXISTS session_events (
-    provider   TEXT NOT NULL,
-    session_id TEXT NOT NULL,
-    seq        INTEGER NOT NULL,
-    payload    BLOB NOT NULL,
-    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-    PRIMARY KEY (provider, session_id, seq)
+    session_row   INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    seq           INTEGER NOT NULL,
+    event_version INTEGER NOT NULL,
+    payload       BLOB NOT NULL,
+    created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    PRIMARY KEY (session_row, seq)
 ) WITHOUT ROWID;
 
 -- Sessions whose archive rows were removed to reclaim local space while the
@@ -907,5 +998,71 @@ mod tests {
         assert_eq!(has_generation_id, 0);
         assert_eq!(has_embedding_state, 1);
         std::env::remove_var("SIVTR_HOME");
+    }
+    #[test]
+    fn v24_schema_migrates_session_lifecycle_tables() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_sessions_global;
+             DROP TABLE session_events;
+             DROP TABLE native_links;
+             ALTER TABLE sessions DROP COLUMN global_id;
+             CREATE TABLE session_events (
+                 provider TEXT NOT NULL,
+                 session_id TEXT NOT NULL,
+                 seq INTEGER NOT NULL,
+                 payload BLOB NOT NULL,
+                 created_at TEXT NOT NULL DEFAULT '',
+                 PRIMARY KEY (provider, session_id, seq)
+             ) WITHOUT ROWID;
+             CREATE TABLE native_links (
+                 session_id TEXT NOT NULL,
+                 provider TEXT NOT NULL,
+                 native_id TEXT NOT NULL,
+                 path TEXT,
+                 content_hash TEXT NOT NULL DEFAULT '',
+                 created_at TEXT NOT NULL DEFAULT '',
+                 PRIMARY KEY(session_id, provider),
+                 UNIQUE(provider, native_id)
+             ) WITHOUT ROWID;
+             INSERT INTO sessions (provider, session_id, source_path)
+                 VALUES ('claude', 's1', 'memory://s1');
+             INSERT INTO session_events (provider, session_id, seq, payload)
+                 VALUES ('claude', 's1', 1, X'7B7D');
+             INSERT INTO native_links (session_id, provider, native_id, path, content_hash)
+                 VALUES ('s1', 'claude', 'native-1', '/tmp/native-1', 'hash');
+             UPDATE archive_meta SET value = '24' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+        init_schema(&conn).unwrap();
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM archive_meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, "25");
+        let global: String = conn
+            .query_row(
+                "SELECT global_id FROM sessions WHERE session_id = 's1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!global.is_empty());
+        let events: i64 = conn
+            .query_row("SELECT COUNT(*) FROM session_events", [], |row| row.get(0))
+            .unwrap();
+        let links: i64 = conn
+            .query_row("SELECT COUNT(*) FROM native_links", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(events, 1);
+        assert_eq!(links, 1);
+        let event_columns: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_table_info('session_events') WHERE name = 'session_row'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(event_columns, 1);
     }
 }

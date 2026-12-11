@@ -109,21 +109,31 @@ pub fn upsert_session_versioned(
     conn: &Connection,
     up: &SessionUpsert,
 ) -> Result<(bool, SessionRow)> {
-    upsert_session_versioned_impl(conn, up, false, false)
+    upsert_session_versioned_impl(conn, up, false, false, None)
 }
 
 /// Import commits the replacement records and drops the source cursor in one
 /// transaction: an imported prefix must not be combined with the native
 /// source offset that produced the previous, longer record set.
 pub fn upsert_imported(conn: &Connection, up: &SessionUpsert) -> Result<bool> {
-    Ok(upsert_session_versioned_impl(conn, up, false, true)?.0)
+    Ok(upsert_session_versioned_impl(conn, up, false, true, None)?.0)
 }
 
 /// Cloud materialization commits the session and its cloud-backed marker in
 /// one transaction so a failed marker write cannot expose a row to source
 /// reconciliation.
 pub fn upsert_cloud_backed(conn: &Connection, up: &SessionUpsert) -> Result<(bool, SessionRow)> {
-    upsert_session_versioned_impl(conn, up, true, false)
+    upsert_session_versioned_impl(conn, up, true, false, None)
+}
+
+/// Upsert one session with an explicit event snapshot. The metadata, events,
+/// records, findings, and usage events commit in one transaction.
+pub fn upsert_session_with_events(
+    conn: &Connection,
+    up: &SessionUpsert,
+    events: &[crate::session::SessionEvent],
+) -> Result<bool> {
+    Ok(upsert_session_versioned_impl(conn, up, false, false, Some(events))?.0)
 }
 
 fn upsert_session_versioned_impl(
@@ -131,6 +141,7 @@ fn upsert_session_versioned_impl(
     up: &SessionUpsert,
     cloud_backed: bool,
     clear_cursor: bool,
+    events: Option<&[crate::session::SessionEvent]>,
 ) -> Result<(bool, SessionRow)> {
     let (started_at, ended_at) = session_time_bounds(up.records);
     let cwd_norm = up
@@ -143,6 +154,10 @@ fn upsert_session_versioned_impl(
         .iter()
         .find_map(|record| record.session.canonical_id.clone())
         .unwrap_or_default();
+    let global_id = crate::record::global_session_id(
+        crate::agents::AgentProvider::parse(up.provider).as_ref(),
+        up.session_id,
+    );
 
     let tx = conn
         .unchecked_transaction()
@@ -215,7 +230,7 @@ fn upsert_session_versioned_impl(
                  cwd = ?5, cwd_norm = ?6, workspace_key = ?7, title = ?8, started_at = ?9,
                  ended_at = ?10, record_count = ?11, project = ?12, mtime_secs = ?13,
                  mtime_nanos = ?14, size = ?15, files_fingerprint = ?16,
-                 content_revision = ?17,
+                 content_revision = ?17, global_id = ?18,
                  synced_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
                  WHERE id = ?1",
                 params![
@@ -236,6 +251,7 @@ fn upsert_session_versioned_impl(
                     up.stamp.2 as i64,
                     up.fingerprint as i64,
                     next_revision,
+                    global_id,
                 ],
             )
             .with_context(|| format!("Failed to update archived session {}", up.session_id))?;
@@ -243,16 +259,17 @@ fn upsert_session_versioned_impl(
         }
         None => {
             tx.execute(
-                "INSERT INTO sessions (provider, session_id, canonical_id, source_path, cwd, cwd_norm,
-                 workspace_key, title, started_at, ended_at, record_count, project,
+                "INSERT INTO sessions (provider, session_id, canonical_id, global_id, source_path, cwd,
+                 cwd_norm, workspace_key, title, started_at, ended_at, record_count, project,
                  mtime_secs, mtime_nanos, size, files_fingerprint, content_revision,
                  synced_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1,
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1,
                  strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
                 params![
                     up.provider,
                     up.session_id,
                     canonical_id,
+                    global_id,
                     up.source_path.to_string_lossy(),
                     up.cwd,
                     cwd_norm,
@@ -295,31 +312,34 @@ fn upsert_session_versioned_impl(
         )
         .context("Failed to invalidate the imported session cursor")?;
     }
-    let first_event: Option<Vec<u8>> = tx
-        .query_row(
-            "SELECT payload FROM session_events
-             WHERE provider = ?1 AND session_id = ?2 ORDER BY seq LIMIT 1",
-            params![up.provider, up.session_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("Failed to check the archived session events")?;
-    let captured_records = first_event
-        .as_deref()
-        .map(|payload| {
-            serde_json::from_slice::<crate::session::SessionEvent>(payload)
-                .map(|event| matches!(event, crate::session::SessionEvent::Record(_)))
-                .unwrap_or(false)
-        })
-        .unwrap_or(true);
-    if captured_records {
-        let session_id = crate::session::SessionId::new(up.session_id)?;
-        crate::session::replace_events(
-            &tx,
-            up.provider,
-            &session_id,
-            &crate::session::events_from_records(up.records),
-        )?;
+    match events {
+        Some(events) => crate::session::replace_events(&tx, session_row, events)?,
+        None => {
+            let first_event: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT payload FROM session_events
+                     WHERE session_row = ?1 ORDER BY seq LIMIT 1",
+                    [session_row],
+                    |row| row.get(0),
+                )
+                .optional()
+                .context("Failed to check the archived session events")?;
+            let captured_records = first_event
+                .as_deref()
+                .map(|payload| {
+                    serde_json::from_slice::<crate::session::SessionEvent>(payload)
+                        .map(|event| matches!(event, crate::session::SessionEvent::Record(_)))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(true);
+            if captured_records {
+                crate::session::replace_events(
+                    &tx,
+                    session_row,
+                    &crate::session::events_from_records(up.records),
+                )?;
+            }
+        }
     }
     tx.commit().context("Failed to commit archived session")?;
 
@@ -861,7 +881,7 @@ fn projected_session_records(conn: &Connection, session_row: i64) -> Result<Vec<
     let Some(document) = crate::session::load_for(conn, &provider, &id)? else {
         return Ok(Vec::new());
     };
-    Ok(crate::session::project(&document))
+    crate::session::project(&document)
 }
 
 /// Load one session's records by archive row.
@@ -1736,7 +1756,7 @@ pub fn offload_session(
         ],
     )
     .context("Failed to record the offloaded session tombstone")?;
-    remove_session_embeddings(&tx, provider, session_id)?;
+    remove_session_embeddings(&tx, row.row_id)?;
     bump_search_revision(&tx, row.row_id)?;
     tx.execute("DELETE FROM sessions WHERE id = ?1", [row.row_id])
         .context("Failed to remove the local archive session")?;
@@ -1744,28 +1764,6 @@ pub fn offload_session(
         .context("Failed to commit the session offload")?;
     offloaded_session(conn, provider, session_id)?
         .context("Failed to read the offloaded session tombstone")
-}
-
-/// Remove vectors whose record ref belongs to one session. Refs carry the
-/// session id (a short prefix of the canonical id), so ownership matches both
-/// the exact id and a prefix of at least 8 characters. Record deletion already
-/// cascades; this also covers rows added before the foreign key existed.
-pub fn remove_session_embeddings(
-    conn: &Connection,
-    provider: &str,
-    session_id: &str,
-) -> Result<usize> {
-    conn.execute(
-        "DELETE FROM record_embeddings WHERE record_ref IN (
-             SELECT r.record_ref FROM embedding_refs r
-             WHERE r.provider = ?1
-               AND ((length(r.session_ref) < 8 AND r.session_ref = ?2)
-                    OR (length(r.session_ref) >= 8
-                        AND substr(r.session_ref, 1, 8) = substr(?2, 1, 8)
-                        AND substr(?2, 1, length(r.session_ref)) = r.session_ref)))",
-        params![provider, session_id],
-    )
-    .context("Failed to remove session embeddings")
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -2161,11 +2159,20 @@ pub fn ignored_keys(conn: &Connection) -> Result<std::collections::BTreeSet<(Str
     Ok(keys)
 }
 
+fn remove_session_embeddings(conn: &Connection, session_row: i64) -> Result<()> {
+    conn.execute(
+        "DELETE FROM record_embeddings
+         WHERE record_id IN (SELECT id FROM records WHERE session_row = ?1)",
+        [session_row],
+    )
+    .context("Failed to remove session embeddings")?;
+    Ok(())
+}
+
 /// Delete one session from the local archive only. Native source files and
 /// cloud copies are untouched; callers normally record an ignore marker first.
 pub fn delete_local_session(conn: &Connection, provider: &str, session_id: &str) -> Result<bool> {
     let tx = conn.unchecked_transaction()?;
-    remove_session_embeddings(&tx, provider, session_id)?;
     // Cached ranked results must not keep returning a deleted session.
     if let Some(row) = tx
         .query_row(
@@ -3506,8 +3513,7 @@ mod tests {
         assert!(groups.iter().all(|(_, records)| records.len() == 1));
 
         conn.execute(
-            "UPDATE session_events SET payload = X'00'
-             WHERE session_id = (SELECT session_id FROM sessions WHERE id = ?1)",
+            "UPDATE session_events SET payload = X'00' WHERE session_row = ?1",
             [rows[0]],
         )
         .expect("corrupt one session blob");
@@ -3614,7 +3620,7 @@ mod tests {
         )
         .expect("seed other session");
         conn.execute(
-            "UPDATE session_events SET payload = X'00' WHERE session_id = 'session_1'",
+            "UPDATE session_events SET payload = X'00' WHERE session_row = (SELECT id FROM sessions WHERE session_id = 'session_1')",
             [],
         )
         .expect("corrupt an older record outside the limit");
@@ -3705,7 +3711,7 @@ mod tests {
         )
         .expect("seed newer session");
         conn.execute(
-            "UPDATE session_events SET payload = X'00' WHERE session_id = 'session_2'",
+            "UPDATE session_events SET payload = X'00' WHERE session_row = (SELECT id FROM sessions WHERE session_id = 'session_2')",
             [],
         )
         .expect("corrupt newest blob");
@@ -3873,11 +3879,5 @@ mod tests {
         assert_eq!(health.record_count_mismatches, 0);
         assert_eq!(health.stale_cursors, 0);
         assert_eq!(health.orphan_embeddings, 0);
-
-        // Cleanup resolves the same session-id prefix as the health probe.
-        let removed =
-            remove_session_embeddings(&conn, "codex", "019df7fb-1234-5678-9012-123456789abc")
-                .expect("remove session embeddings");
-        assert_eq!(removed, 1);
     }
 }

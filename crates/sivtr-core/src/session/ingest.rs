@@ -1,9 +1,12 @@
 //! One write path from a decoded session into the archive.
 
-use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use anyhow::Result;
+use rusqlite::Connection;
 
-use super::{append, Session};
+use std::path::PathBuf;
+
+use super::{project, Session};
+use crate::archive::store::{self, SessionUpsert};
 
 /// Persist a session's metadata and append its events.
 ///
@@ -11,26 +14,29 @@ use super::{append, Session};
 ///
 /// Returns an error when the session row or event append fails.
 pub fn ingest(conn: &Connection, session: &Session) -> Result<()> {
-    let source_path = session
-        .source_path
-        .clone()
-        .unwrap_or_else(|| format!("<{}>", session.id));
-    conn.execute(
-        "INSERT INTO sessions (provider, session_id, source_path, cwd, title)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(provider, session_id) DO UPDATE SET
-             cwd = excluded.cwd,
-             title = excluded.title",
-        params![
-            session.provider,
-            session.id.as_str(),
-            source_path,
-            session.cwd,
-            session.title,
-        ],
-    )
-    .context("failed to upsert the session metadata")?;
-    append(conn, &session.provider, &session.id, &session.events)?;
+    let source_path = PathBuf::from(
+        session
+            .source_path
+            .clone()
+            .unwrap_or_else(|| format!("<{}>", session.id)),
+    );
+    let records = project(session)?;
+    store::upsert_session_with_events(
+        conn,
+        &SessionUpsert {
+            provider: &session.provider,
+            session_id: session.id.as_str(),
+            source_path: &source_path,
+            cwd: session.cwd.as_deref(),
+            workspace_key: "",
+            title: session.title.as_deref(),
+            stamp: (0, 0, 0),
+            fingerprint: 0,
+            records: &records,
+            usage_events: &[],
+        },
+        &session.events,
+    )?;
     Ok(())
 }
 
@@ -38,7 +44,7 @@ pub fn ingest(conn: &Connection, session: &Session) -> Result<()> {
 mod tests {
     use super::*;
     use crate::record::MessageRole;
-    use crate::session::{replay, SessionEvent, SessionId};
+    use crate::session::{SessionEvent, SessionId};
 
     #[test]
     fn ingest_writes_metadata_and_events() {
@@ -66,8 +72,20 @@ mod tests {
             .unwrap();
         assert_eq!(title, "title");
         assert_eq!(
-            replay(&conn, "claude", &session.id).unwrap(),
+            crate::session::load(&conn, &session.id)
+                .unwrap()
+                .expect("session")
+                .events,
             session.events
+        );
+        ingest(&conn, &session).unwrap();
+        assert_eq!(
+            crate::session::load(&conn, &session.id)
+                .unwrap()
+                .expect("session")
+                .events,
+            session.events,
+            "re-import must be idempotent"
         );
     }
 }

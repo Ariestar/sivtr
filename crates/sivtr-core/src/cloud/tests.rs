@@ -1200,7 +1200,8 @@ fn offload_keeps_cloud_copy_and_restore_rehydrates_one_session() {
     }
     conn.execute(
         "INSERT INTO record_embeddings (record_id, record_ref, content_hash, vector)
-             VALUES ((SELECT MIN(id) FROM records), 'terminal/offload/1', 'hash', X'00')",
+             VALUES ((SELECT r.id FROM records r JOIN sessions s ON s.id = r.session_row
+                      WHERE s.session_id = 'offload'), 'terminal/offload/1', 'hash', X'00')",
         [],
     )
     .expect("seed embedding");

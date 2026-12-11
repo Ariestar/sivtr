@@ -436,9 +436,6 @@ pub fn write_transcript(
     let directory = projects_root.join(encode_project_dir(cwd));
     std::fs::create_dir_all(&directory)?;
     let target = directory.join(format!("{}.jsonl", session.id));
-    if target.exists() {
-        anyhow::bail!("refusing to overwrite {}", target.display());
-    }
     let temporary = target.with_extension("jsonl.tmp");
     let mut file = std::fs::File::create(&temporary)?;
     for line in lines {

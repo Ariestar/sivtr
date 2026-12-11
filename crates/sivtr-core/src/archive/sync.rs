@@ -751,14 +751,11 @@ fn sync_engine_session(
         provider.clone(),
         session.session.clone(),
     )?;
-    let document_id = crate::session::SessionId::new(session.key.clone())?;
-    crate::session::replace_events(
-        conn,
-        provider.command_name(),
-        &document_id,
-        &document.events,
-    )?;
-    let records = crate::session::project(&document);
+    let records = crate::session::project(&document)?;
+    let session_id =
+        crate::session::session_for_native(conn, provider.command_name(), &session.key)?
+            .map(|id| id.as_str().to_string())
+            .unwrap_or_else(|| session.key.clone());
     let usage_events = crate::usage::extract::extract(provider.command_name(), &session.path)?;
     let workspace_key = session
         .cwd
@@ -767,11 +764,11 @@ fn sync_engine_session(
         .and_then(workspace::repo_identity)
         .unwrap_or_default();
     let fingerprint = crate::agents::engine::files_fingerprint(&session.files);
-    let inserted = store::upsert_session(
+    let inserted = store::upsert_session_with_events(
         conn,
         &SessionUpsert {
             provider: provider.command_name(),
-            session_id: &session.key,
+            session_id: &session_id,
             source_path: &session.path,
             cwd: session.cwd.as_deref(),
             workspace_key: &workspace_key,
@@ -781,6 +778,7 @@ fn sync_engine_session(
             records: &records,
             usage_events: &usage_events,
         },
+        &document.events,
     )?;
     let cursor = if session.path.extension().and_then(|value| value.to_str()) == Some("jsonl")
         && session.path.file_name().and_then(|value| value.to_str()) == Some("updates.jsonl")
@@ -794,7 +792,7 @@ fn sync_engine_session(
     store::set_session_cursor(
         conn,
         provider.command_name(),
-        &session.key,
+        &session_id,
         cursor,
         crate::agents::registry::DECODER_VERSION,
     )?;
@@ -958,7 +956,7 @@ pub fn sync_session(
         .map(|provider| crate::agents::session_reader::read_session(provider.clone(), path))
         .transpose()?;
     let records = match &document {
-        Some(document) => crate::session::project(document),
+        Some(document) => crate::session::project(document)?,
         None => SessionSource::parse_file(source, path)?,
     };
     let session_id = match &document {
@@ -969,20 +967,10 @@ pub fn sync_session(
         Some(document) => document.events.clone(),
         None => crate::session::events_from_records(&records),
     };
-    if !events.is_empty() {
-        let document_id = crate::session::SessionId::new(&session_id)?;
-        let exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM session_events
-                 WHERE provider = ?1 AND session_id = ?2)",
-                rusqlite::params![provider, document_id.as_str()],
-                |row| row.get(0),
-            )
-            .context("Failed to check the session event log")?;
-        if !exists {
-            crate::session::append(conn, provider, &document_id, &events)?;
-        }
-    }
+    let native_session_id = session_id.clone();
+    let session_id = crate::session::session_for_native(conn, provider, &native_session_id)?
+        .map(|id| id.as_str().to_string())
+        .unwrap_or(native_session_id);
     let usage_events = crate::usage::extract::extract(provider, path)?;
     let cwd = records
         .iter()
@@ -994,7 +982,7 @@ pub fn sync_session(
         .and_then(workspace::repo_identity)
         .unwrap_or_default();
 
-    let inserted = store::upsert_session(
+    let inserted = store::upsert_session_with_events(
         conn,
         &SessionUpsert {
             provider,
@@ -1008,6 +996,7 @@ pub fn sync_session(
             records: &records,
             usage_events: &usage_events,
         },
+        &events,
     )?;
     Ok(inserted)
 }

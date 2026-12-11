@@ -1,51 +1,102 @@
 //! Session create/update/delete/export operations.
 
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
-use super::{load, upsert_native_link, NativeLink, SessionId};
+use sha2::{Digest, Sha256};
+
+use super::{load, upsert_native_link, EventSeq, NativeLink, Session, SessionEvent, SessionId};
 use crate::agents::writer::writer_for;
 use crate::agents::AgentProvider;
 
-/// Delete a session's events, native links, and archive row.
+/// Which side of a session deletion to remove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteScope {
+    Archive,
+    ArchiveAndNative,
+}
+
+/// Result of one session deletion.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeleteReport {
+    pub sessions: usize,
+    pub native_files: usize,
+}
+
+/// Delete a session and, optionally, its provider-native files.
 ///
-/// Native provider files are never touched. Returns whether a row existed.
+/// The archive row owns its events and native links through foreign keys, so
+/// deleting the row cascades those tables.
 ///
 /// # Errors
 ///
-/// Returns an error when the transaction fails.
-pub fn delete(conn: &Connection, session_id: &SessionId) -> Result<bool> {
+/// Returns an error when the transaction fails or a requested native file
+/// cannot be removed.
+pub fn delete(
+    conn: &Connection,
+    session_id: &SessionId,
+    scope: DeleteScope,
+) -> Result<DeleteReport> {
+    let rows: Vec<i64> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id FROM sessions
+                 WHERE global_id = ?1 OR session_id = ?1 OR canonical_id = ?1
+                 LIMIT 2",
+            )
+            .context("failed to prepare the session delete lookup")?;
+        let rows = stmt
+            .query_map([session_id.as_str()], |row| row.get(0))
+            .context("failed to read the session delete lookup")?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("failed to read the session delete lookup")?
+    };
+    if rows.len() > 1 {
+        anyhow::bail!(
+            "session id `{session_id}` is ambiguous across providers; delete it through its provider"
+        );
+    }
+    let Some(row) = rows.first() else {
+        return Ok(DeleteReport::default());
+    };
+    let native_paths: Vec<PathBuf> = {
+        let mut stmt = conn
+            .prepare("SELECT path FROM native_links WHERE session_row = ?1")
+            .context("failed to prepare native session paths")?;
+        let rows = stmt
+            .query_map([row], |row| row.get::<_, Option<String>>(0))
+            .context("failed to read native session paths")?;
+        rows.filter_map(|row| row.ok().flatten())
+            .map(PathBuf::from)
+            .collect()
+    };
     let tx = conn
         .unchecked_transaction()
         .context("failed to start the session delete")?;
-    let mut removed = 0;
-    removed += tx
-        .execute(
-            "DELETE FROM session_events WHERE session_id = ?1",
-            [session_id.as_str()],
-        )
-        .context("failed to delete session events")?;
-    removed += tx
-        .execute(
-            "DELETE FROM native_links WHERE session_id = ?1",
-            [session_id.as_str()],
-        )
-        .context("failed to delete native links")?;
-    removed += tx
-        .execute(
-            "DELETE FROM sessions WHERE session_id = ?1 OR canonical_id = ?1",
-            [session_id.as_str()],
-        )
+    let removed = tx
+        .execute("DELETE FROM sessions WHERE id = ?1", [row])
         .context("failed to delete the session row")?;
     tx.commit().context("failed to commit the session delete")?;
-    Ok(removed > 0)
+    let mut native_files = 0;
+    if scope == DeleteScope::ArchiveAndNative {
+        for path in native_paths {
+            std::fs::remove_file(&path)
+                .with_context(|| format!("failed to remove native session {}", path.display()))?;
+            native_files += 1;
+        }
+    }
+    Ok(DeleteReport {
+        sessions: removed,
+        native_files,
+    })
 }
 
 /// Export a session to a provider-native file and record the link.
 ///
-/// Re-exporting the same (session, provider) replaces the link but writes a
-/// new file; callers that need overwrite semantics must delete the old file.
+/// Re-exporting the same (session, provider) writes an atomic replacement and
+/// removes the previously linked native file, so an export cannot accumulate
+/// duplicate provider copies.
 ///
 /// # Errors
 ///
@@ -61,7 +112,17 @@ pub fn export_native(
         .with_context(|| format!("session `{}` has no event log", session_id.as_str()))?;
     let writer = writer_for(provider.clone())
         .with_context(|| format!("{} has no native writer", provider.command_name()))?;
+    let previous = super::native_link(conn, session_id, provider.command_name())?
+        .and_then(|link| link.path.map(PathBuf::from));
     let path = writer.write(&session, root)?;
+    if previous.as_deref().is_some_and(|old| old != path) {
+        if let Some(old) = previous {
+            std::fs::remove_file(&old).with_context(|| {
+                format!("failed to remove old native session {}", old.display())
+            })?;
+        }
+    }
+    let content_hash = content_hash(&path)?;
     upsert_native_link(
         conn,
         &NativeLink {
@@ -72,10 +133,59 @@ pub fn export_native(
                 .map(|stem| stem.to_string_lossy().into_owned())
                 .unwrap_or_else(|| session_id.as_str().to_string()),
             path: Some(path.display().to_string()),
-            content_hash: String::new(),
+            content_hash,
         },
     )?;
     Ok(path)
+}
+
+pub fn content_hash(path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("failed to read native session {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+/// Fork a session at an event boundary.
+///
+/// The original timeline is never truncated: the new canonical session owns a
+/// copy of the prefix, which is the append-only form of rewind.
+///
+/// # Errors
+///
+/// Returns an error when the source session or event position is missing.
+pub fn fork_at(conn: &Connection, session_id: &SessionId, at: EventSeq) -> Result<SessionId> {
+    let source = load(conn, session_id)?
+        .with_context(|| format!("session `{}` has no event log", session_id.as_str()))?;
+    let count = at.get() as usize;
+    if count == 0 || count > source.events.len() {
+        anyhow::bail!(
+            "cannot fork `{}` at event {}; the log has {} events",
+            session_id.as_str(),
+            at.get(),
+            source.events.len()
+        );
+    }
+    let id = SessionId::now_v7();
+    let mut forked = Session::new(
+        id.clone(),
+        source.provider,
+        source
+            .events
+            .iter()
+            .take(count)
+            .cloned()
+            .collect::<Vec<SessionEvent>>(),
+    );
+    forked.cwd = source.cwd;
+    forked.title = source.title;
+    super::ingest(conn, &forked)?;
+    Ok(id)
 }
 
 /// Resolve a user-facing `session/<id>[...]` reference to the legacy
@@ -97,33 +207,17 @@ pub fn resolve_reference(raw: &str) -> Result<Option<String>> {
         .map(|tail| format!("/{tail}"))
         .unwrap_or_default();
     let conn = crate::archive::open()?;
-    let mut stmt = conn
-        .prepare("SELECT provider, session_id, canonical_id FROM sessions")
-        .context("failed to prepare the session reference lookup")?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })
-        .context("failed to read sessions for reference resolution")?;
-    let mut resolved = None;
-    for row in rows {
-        let (provider, session, canonical) =
-            row.context("failed to read a session for reference resolution")?;
-        let matches = session == session_id
-            || canonical == session_id
-            || crate::record::global_session_id(
-                crate::agents::AgentProvider::parse(&provider).as_ref(),
-                &session,
-            ) == session_id;
-        if matches {
-            resolved = Some(format!("{provider}/{session}{suffix}"));
-            break;
-        }
-    }
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT provider, session_id, canonical_id FROM sessions
+             WHERE global_id = ?1 OR session_id = ?1 OR canonical_id = ?1
+             LIMIT 1",
+            [session_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .with_context(|| format!("failed to resolve session reference `{session_id}`"))?;
+    let resolved = row.map(|(provider, session, _)| format!("{provider}/{session}{suffix}"));
     Ok(resolved)
 }
 
@@ -137,10 +231,20 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         crate::archive::schema::init_schema(&conn).unwrap();
         let id = SessionId::new("0190f000-0000-7000-8000-000000000010").unwrap();
-        crate::session::append(
-            &conn,
-            "claude",
-            &id,
+        conn.execute(
+            "INSERT INTO sessions (provider, session_id, source_path, global_id)
+             VALUES ('claude', ?1, '<test>', ?2)",
+            rusqlite::params![
+                id.as_str(),
+                crate::record::global_session_id(Some(&AgentProvider::Claude), id.as_str())
+            ],
+        )
+        .unwrap();
+        let row = conn.last_insert_rowid();
+        let tx = conn.unchecked_transaction().unwrap();
+        crate::session::replace_events(
+            &tx,
+            row,
             &[SessionEvent::Message {
                 role: MessageRole::User,
                 text: "hi".into(),
@@ -148,7 +252,62 @@ mod tests {
             }],
         )
         .unwrap();
-        assert!(delete(&conn, &id).unwrap());
+        tx.commit().unwrap();
+        crate::session::upsert_native_link(
+            &conn,
+            &NativeLink {
+                session_id: id.clone(),
+                provider: "claude".into(),
+                native_id: "native-1".into(),
+                path: Some("/tmp/native-1".into()),
+                content_hash: "hash".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            delete(&conn, &id, DeleteScope::Archive).unwrap(),
+            DeleteReport {
+                sessions: 1,
+                native_files: 0
+            }
+        );
         assert!(load(&conn, &id).unwrap().is_none());
+        for table in ["session_events", "native_links"] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "{table} must cascade with the session row");
+        }
+    }
+
+    #[test]
+    fn fork_at_copies_a_prefix_without_truncating_the_source() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::archive::schema::init_schema(&conn).unwrap();
+        let id = SessionId::new("0190f000-0000-7000-8000-000000000011").unwrap();
+        let session = crate::session::Session::new(
+            id.clone(),
+            "claude",
+            vec![
+                SessionEvent::Message {
+                    role: MessageRole::User,
+                    text: "first".into(),
+                    at: None,
+                },
+                SessionEvent::Message {
+                    role: MessageRole::Assistant,
+                    text: "second".into(),
+                    at: None,
+                },
+            ],
+        );
+        crate::session::ingest(&conn, &session).unwrap();
+        let forked = fork_at(&conn, &id, crate::session::EventSeq::new(1)).unwrap();
+        let original = load(&conn, &id).unwrap().expect("source");
+        let copy = load(&conn, &forked).unwrap().expect("fork");
+        assert_eq!(original.events.len(), 2);
+        assert_eq!(copy.events.len(), 1);
     }
 }
