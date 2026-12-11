@@ -144,13 +144,6 @@ fn load_inner(conn: &Connection, session_id: &SessionId) -> Result<Option<super:
             session_id.as_str(),
         )?;
     }
-    if rows.is_empty() {
-        rows = read_meta_rows(
-            conn,
-            &format!("SELECT {columns} WHERE canonical_id = ?1 LIMIT 2"),
-            session_id.as_str(),
-        )?;
-    }
     if rows.len() > 1 {
         anyhow::bail!(
             "session id `{session_id}` is ambiguous across providers; load it through its provider"
@@ -187,20 +180,12 @@ fn load_for_inner(
     session_id: &SessionId,
 ) -> Result<Option<super::Session>> {
     let columns = "id, provider, session_id, cwd, title, source_path FROM sessions";
-    let mut rows = read_provider_rows(
+    let rows = read_provider_rows(
         conn,
         &format!("SELECT {columns} WHERE provider = ?2 AND session_id = ?1 LIMIT 2"),
         session_id.as_str(),
         provider,
     )?;
-    if rows.is_empty() {
-        rows = read_provider_rows(
-            conn,
-            &format!("SELECT {columns} WHERE provider = ?2 AND canonical_id = ?1 LIMIT 2"),
-            session_id.as_str(),
-            provider,
-        )?;
-    }
     if rows.len() > 1 {
         anyhow::bail!("session id `{session_id}` is ambiguous inside provider `{provider}`");
     }
@@ -277,53 +262,5 @@ mod tests {
         )
         .unwrap();
         conn.last_insert_rowid()
-    }
-    #[test]
-    fn exact_session_key_wins_over_a_canonical_alias() {
-        let conn = Connection::open_in_memory().unwrap();
-        crate::archive::schema::init_schema(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO sessions (provider, session_id, canonical_id, source_path)
-             VALUES ('claude', 'a', 'b', 'memory://a'),
-                    ('claude', 'b', 'b', 'memory://b')",
-            [],
-        )
-        .unwrap();
-        let rows: Vec<i64> = {
-            let mut stmt = conn
-                .prepare("SELECT id FROM sessions WHERE provider = 'claude' ORDER BY session_id")
-                .unwrap();
-            let mapped = stmt.query_map([], |row| row.get(0)).unwrap();
-            mapped.collect::<rusqlite::Result<Vec<_>>>().unwrap()
-        };
-        let tx = conn.unchecked_transaction().unwrap();
-        replace_events(
-            &tx,
-            rows[0],
-            &[SessionEvent::Message {
-                role: MessageRole::User,
-                text: "row a".into(),
-                at: None,
-            }],
-        )
-        .unwrap();
-        replace_events(
-            &tx,
-            rows[1],
-            &[SessionEvent::Message {
-                role: MessageRole::User,
-                text: "row b".into(),
-                at: None,
-            }],
-        )
-        .unwrap();
-        tx.commit().unwrap();
-        let loaded = load_for(&conn, "claude", &SessionId::new("b").unwrap())
-            .unwrap()
-            .expect("session");
-        assert!(matches!(
-            &loaded.events[0],
-            SessionEvent::Message { text, .. } if text == "row b"
-        ));
     }
 }

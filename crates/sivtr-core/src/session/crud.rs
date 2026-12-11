@@ -43,7 +43,7 @@ pub fn delete(
         let mut stmt = conn
             .prepare(
                 "SELECT id FROM sessions
-                 WHERE global_id = ?1 OR session_id = ?1 OR canonical_id = ?1
+                 WHERE global_id = ?1 OR session_id = ?1
                  LIMIT 2",
             )
             .context("failed to prepare the session delete lookup")?;
@@ -227,17 +227,17 @@ pub fn resolve_reference(raw: &str) -> Result<Option<String>> {
         .map(|tail| format!("/{tail}"))
         .unwrap_or_default();
     let conn = crate::archive::open()?;
-    let row: Option<(String, String, String)> = conn
+    let row: Option<(String, String)> = conn
         .query_row(
-            "SELECT provider, session_id, canonical_id FROM sessions
-             WHERE global_id = ?1 OR session_id = ?1 OR canonical_id = ?1
+            "SELECT provider, session_id FROM sessions
+             WHERE global_id = ?1 OR session_id = ?1
              LIMIT 1",
             [session_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .with_context(|| format!("failed to resolve session reference `{session_id}`"))?;
-    let resolved = row.map(|(provider, session, _)| format!("{provider}/{session}{suffix}"));
+    let resolved = row.map(|(provider, session)| format!("{provider}/{session}{suffix}"));
     Ok(resolved)
 }
 
