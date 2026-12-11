@@ -136,6 +136,8 @@ pub fn query(source: &str, filter: Filter, cwd: Option<&Path>) -> Result<WorkSet
         .map(Path::to_path_buf)
         .unwrap_or(std::env::current_dir().context("Failed to resolve current directory")?);
 
+    let resolved = sivtr_core::session::resolve_reference(source)?;
+    let source = resolved.as_deref().unwrap_or(source);
     let sources = resolve_source(source, &cwd)?;
     let results = query_sources(&sources, filter.clone(), Some(&cwd))?;
     merge_and_apply(results, &cwd, filter)
