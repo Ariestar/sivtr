@@ -4,12 +4,14 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
-
-use super::{load, upsert_native_link, EventSeq, NativeLink, Session, SessionEvent, SessionId};
 use crate::agents::writer::writer_for;
 use crate::agents::AgentProvider;
+use crate::archive::session_log::load;
+use crate::archive::session_native_link::{
+    for_session as native_link, upsert as upsert_native_link,
+};
 use crate::record::WorkRef;
+use crate::session::{EventSeq, NativeLink, Session, SessionEvent, SessionId};
 
 /// Which side of a session deletion to remove.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,7 +123,7 @@ pub fn export_native(
     let writer = writer_for(provider.clone())
         .with_context(|| format!("{} has no native writer", provider.command_name()))?;
     let resolved_id = session.id.clone();
-    let previous = super::native_link(conn, &resolved_id, provider.command_name())?
+    let previous = native_link(conn, &resolved_id, provider.command_name())?
         .and_then(|link| link.path.map(PathBuf::from));
     let path = writer.write(
         &session,
@@ -137,7 +139,6 @@ pub fn export_native(
             })?;
         }
     }
-    let content_hash = content_hash(&path)?;
     upsert_native_link(
         conn,
         &NativeLink {
@@ -148,22 +149,9 @@ pub fn export_native(
                 .map(|stem| stem.to_string_lossy().into_owned())
                 .unwrap_or_else(|| session_id.as_str().to_string()),
             path: Some(path.display().to_string()),
-            content_hash,
         },
     )?;
     Ok(path)
-}
-
-pub fn content_hash(path: &Path) -> Result<String> {
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("failed to read native session {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
 }
 
 /// Fork a session at an event boundary.
@@ -204,7 +192,7 @@ pub fn fork_at(conn: &Connection, session_id: &SessionId, at: EventSeq) -> Resul
     let mut forked = Session::new(id.clone(), source.provider, events);
     forked.cwd = source.cwd;
     forked.title = source.title;
-    super::ingest(conn, &forked, None)?;
+    crate::archive::session_store::ingest(conn, &forked, None)?;
     Ok(id)
 }
 
@@ -262,7 +250,7 @@ mod tests {
         .unwrap();
         let row = conn.last_insert_rowid();
         let tx = conn.unchecked_transaction().unwrap();
-        crate::session::replace_events(
+        crate::archive::session_log::replace_events(
             &tx,
             row,
             &[SessionEvent::Message {
@@ -273,14 +261,13 @@ mod tests {
         )
         .unwrap();
         tx.commit().unwrap();
-        crate::session::upsert_native_link(
+        crate::archive::session_native_link::upsert(
             &conn,
             &NativeLink {
                 session_id: id.clone(),
                 provider: "claude".into(),
                 native_id: "native-1".into(),
                 path: Some("/tmp/native-1".into()),
-                content_hash: "hash".into(),
             },
         )
         .unwrap();
@@ -314,7 +301,7 @@ mod tests {
                 crate::test_fixtures::terminal_record("capture", 1, "capture", "body"),
             ))],
         );
-        crate::session::ingest(&conn, &session, None).unwrap();
+        crate::archive::session_store::ingest(&conn, &session, None).unwrap();
         let forked = fork_at(&conn, &id, crate::session::EventSeq::new(1)).unwrap();
         let copy = load(&conn, &forked).unwrap().expect("fork");
         let record = match &copy.events[0] {
@@ -352,7 +339,7 @@ mod tests {
                 },
             ],
         );
-        crate::session::ingest(&conn, &session, None).unwrap();
+        crate::archive::session_store::ingest(&conn, &session, None).unwrap();
         let forked = fork_at(&conn, &id, crate::session::EventSeq::new(1)).unwrap();
         let original = load(&conn, &id).unwrap().expect("source");
         let copy = load(&conn, &forked).unwrap().expect("fork");

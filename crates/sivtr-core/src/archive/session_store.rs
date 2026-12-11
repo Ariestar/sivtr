@@ -5,8 +5,17 @@ use rusqlite::{Connection, OptionalExtension};
 
 use std::path::PathBuf;
 
-use super::{project, NativeLink, Session};
-use crate::archive::store::{self, SessionUpsert};
+use super::store::{self, SessionUpsert};
+use crate::session::{project, NativeLink, Session};
+
+pub use super::session_import::replay_into_agent;
+pub use crate::archive::session_crud::{
+    delete, export_native, fork_at, resolve_reference, DeleteReport, DeleteScope,
+};
+pub use crate::archive::session_log::{load, load_for, replay};
+pub use crate::archive::session_native_link::{
+    for_session as native_link, session_for_native, upsert as upsert_native_link,
+};
 
 /// Persist one complete snapshot of a session.
 ///
@@ -59,12 +68,7 @@ pub fn ingest(conn: &Connection, session: &Session, link: Option<&NativeLink>) -
         records: &records,
         usage_events: &usage_events,
     };
-    match link {
-        Some(link) => {
-            store::upsert_session_with_events_and_link(conn, &upsert, &session.events, link)?
-        }
-        None => store::upsert_session_with_events(conn, &upsert, &session.events)?,
-    };
+    store::write_session(conn, &upsert, false, false, Some(&session.events), link)?;
     Ok(())
 }
 
@@ -100,7 +104,7 @@ mod tests {
             .unwrap();
         assert_eq!(title, "title");
         assert_eq!(
-            crate::session::load(&conn, &session.id)
+            crate::archive::session_log::load(&conn, &session.id)
                 .unwrap()
                 .expect("session")
                 .events,
@@ -108,7 +112,7 @@ mod tests {
         );
         ingest(&conn, &session, None).unwrap();
         assert_eq!(
-            crate::session::load(&conn, &session.id)
+            crate::archive::session_log::load(&conn, &session.id)
                 .unwrap()
                 .expect("session")
                 .events,
