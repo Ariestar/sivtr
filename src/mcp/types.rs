@@ -106,6 +106,19 @@ pub struct SessionForkParams {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct SessionDeleteParams {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct SessionExportParams {
+    pub session_id: String,
+    pub provider: String,
+    /// Native provider store root; caller supplies it explicitly.
+    pub root: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct ShowParams {
     /// Ref or WorkSet handle, e.g. terminal/session/3, @last, @failures[1]
     pub source: String,
