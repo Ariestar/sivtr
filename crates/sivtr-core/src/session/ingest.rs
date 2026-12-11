@@ -59,12 +59,7 @@ pub fn ingest(conn: &Connection, session: &Session, link: Option<&NativeLink>) -
         records: &records,
         usage_events: &usage_events,
     };
-    match link {
-        Some(link) => {
-            store::upsert_session_with_events_and_link(conn, &upsert, &session.events, link)?
-        }
-        None => store::upsert_session_with_events(conn, &upsert, &session.events)?,
-    };
+    store::write_session(conn, &upsert, false, false, Some(&session.events), link)?;
     Ok(())
 }
 

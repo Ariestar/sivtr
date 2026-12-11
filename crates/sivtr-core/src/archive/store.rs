@@ -109,44 +109,29 @@ pub fn upsert_session_versioned(
     conn: &Connection,
     up: &SessionUpsert,
 ) -> Result<(bool, SessionRow)> {
-    upsert_session_versioned_impl(conn, up, false, false, None, None)
+    write_session(conn, up, false, false, None, None)
 }
 
 /// Import commits the replacement records and drops the source cursor in one
 /// transaction: an imported prefix must not be combined with the native
 /// source offset that produced the previous, longer record set.
 pub fn upsert_imported(conn: &Connection, up: &SessionUpsert) -> Result<bool> {
-    Ok(upsert_session_versioned_impl(conn, up, false, true, None, None)?.0)
+    Ok(write_session(conn, up, false, true, None, None)?.0)
 }
 
 /// Cloud materialization commits the session and its cloud-backed marker in
 /// one transaction so a failed marker write cannot expose a row to source
 /// reconciliation.
 pub fn upsert_cloud_backed(conn: &Connection, up: &SessionUpsert) -> Result<(bool, SessionRow)> {
-    upsert_session_versioned_impl(conn, up, true, false, None, None)
+    write_session(conn, up, true, false, None, None)
 }
 
-/// Upsert one session with an explicit event snapshot. The metadata, events,
-/// records, findings, and usage events commit in one transaction.
-pub fn upsert_session_with_events(
-    conn: &Connection,
-    up: &SessionUpsert,
-    events: &[crate::session::SessionEvent],
-) -> Result<bool> {
-    Ok(upsert_session_versioned_impl(conn, up, false, false, Some(events), None)?.0)
-}
-
-/// Upsert a session snapshot and its native link in one transaction.
-pub fn upsert_session_with_events_and_link(
-    conn: &Connection,
-    up: &SessionUpsert,
-    events: &[crate::session::SessionEvent],
-    link: &crate::session::NativeLink,
-) -> Result<bool> {
-    Ok(upsert_session_versioned_impl(conn, up, false, false, Some(events), Some(link))?.0)
-}
-
-fn upsert_session_versioned_impl(
+/// The single transactional session write entry.
+///
+/// `events` replaces the event log when present; `link` is written in the same
+/// transaction. `cloud_backed` and `clear_cursor` are write policies, not
+/// separate write paths.
+pub fn write_session(
     conn: &Connection,
     up: &SessionUpsert,
     cloud_backed: bool,
@@ -3600,7 +3585,7 @@ mod tests {
         .unwrap();
         assert!(load_records_by_row(&conn, row, BlobMode::Full).is_err());
         let events = crate::session::events_from_records(&records);
-        upsert_session_with_events(&conn, &up, &events).unwrap();
+        write_session(&conn, &up, false, false, Some(&events), None).unwrap();
         assert_eq!(
             load_records_by_row(&conn, row, BlobMode::Full)
                 .unwrap()

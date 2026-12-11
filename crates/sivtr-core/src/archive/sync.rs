@@ -799,8 +799,10 @@ fn upsert_snapshot(
     link: Option<&crate::session::NativeLink>,
 ) -> Result<bool> {
     match link {
-        Some(link) => store::upsert_session_with_events_and_link(conn, up, events, link),
-        None => store::upsert_session_with_events(conn, up, events),
+        Some(link) => store::write_session(conn, up, false, false, Some(events), Some(link))
+            .map(|(inserted, _)| inserted),
+        None => store::write_session(conn, up, false, false, Some(events), None)
+            .map(|(inserted, _)| inserted),
     }
 }
 
