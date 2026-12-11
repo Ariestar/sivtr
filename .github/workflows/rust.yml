@@ -11,13 +11,15 @@ name: Rust
 # detector skips the expensive steps on docs/config-only PRs.
 # Draft PRs run only fast checks until ready_for_review.
 # Bot and human PRs run the same required ubuntu/windows/macOS matrix.
-# Slow ignored tests run on the nightly schedule.
+# Slow ignored tests run on a weekly schedule.
 
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited, ready_for_review]
   schedule:
-    - cron: "17 3 * * *"
+    # Weekly, not nightly: the slow Windows ConPTY suite costs ~3 runner-minutes
+    # per run and is a regression watch, not a release gate.
+    - cron: "17 3 * * 1"
   workflow_dispatch:
 
 permissions:
