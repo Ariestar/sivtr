@@ -951,26 +951,28 @@ pub fn sync_session(
 ) -> Result<bool> {
     let provider = source.namespace();
     let agent_provider = AgentProvider::parse(provider);
-    let document = agent_provider
+    let mut document = agent_provider
         .as_ref()
         .map(|provider| crate::agents::session_reader::read_session(provider.clone(), path))
         .transpose()?;
-    let records = match &document {
-        Some(document) => crate::session::project(document)?,
-        None => SessionSource::parse_file(source, path)?,
+    let (records, events, session_id) = match document.take() {
+        Some(mut document) => {
+            let native_session_id = document.id.as_str().to_string();
+            let session_id =
+                crate::session::session_for_native(conn, provider, &native_session_id)?
+                    .map(|id| id.as_str().to_string())
+                    .unwrap_or(native_session_id);
+            document.id = crate::session::SessionId::new(session_id.clone())?;
+            let records = crate::session::project(&document)?;
+            (records, document.events, session_id)
+        }
+        None => {
+            let records = SessionSource::parse_file(source, path)?;
+            let session_id = derive_session_id(&records, listing_id)?;
+            let events = crate::session::events_from_records(&records);
+            (records, events, session_id)
+        }
     };
-    let session_id = match &document {
-        Some(document) => document.id.as_str().to_string(),
-        None => derive_session_id(&records, listing_id)?,
-    };
-    let events = match &document {
-        Some(document) => document.events.clone(),
-        None => crate::session::events_from_records(&records),
-    };
-    let native_session_id = session_id.clone();
-    let session_id = crate::session::session_for_native(conn, provider, &native_session_id)?
-        .map(|id| id.as_str().to_string())
-        .unwrap_or(native_session_id);
     let usage_events = crate::usage::extract::extract(provider, path)?;
     let cwd = records
         .iter()
