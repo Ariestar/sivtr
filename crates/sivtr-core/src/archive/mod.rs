@@ -12,6 +12,7 @@
 pub mod ops;
 pub mod schema;
 pub mod semantic;
+pub mod session_store;
 pub mod stats;
 pub mod store;
 pub mod sync;

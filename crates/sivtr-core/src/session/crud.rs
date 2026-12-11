@@ -188,7 +188,7 @@ pub fn fork_at(conn: &Connection, session_id: &SessionId, at: EventSeq) -> Resul
     let mut forked = Session::new(id.clone(), source.provider, events);
     forked.cwd = source.cwd;
     forked.title = source.title;
-    super::ingest(conn, &forked, None)?;
+    crate::archive::session_store::ingest(conn, &forked, None)?;
     Ok(id)
 }
 
@@ -297,7 +297,7 @@ mod tests {
                 crate::test_fixtures::terminal_record("capture", 1, "capture", "body"),
             ))],
         );
-        crate::session::ingest(&conn, &session, None).unwrap();
+        crate::archive::session_store::ingest(&conn, &session, None).unwrap();
         let forked = fork_at(&conn, &id, crate::session::EventSeq::new(1)).unwrap();
         let copy = load(&conn, &forked).unwrap().expect("fork");
         let record = match &copy.events[0] {
@@ -335,7 +335,7 @@ mod tests {
                 },
             ],
         );
-        crate::session::ingest(&conn, &session, None).unwrap();
+        crate::archive::session_store::ingest(&conn, &session, None).unwrap();
         let forked = fork_at(&conn, &id, crate::session::EventSeq::new(1)).unwrap();
         let original = load(&conn, &id).unwrap().expect("source");
         let copy = load(&conn, &forked).unwrap().expect("fork");

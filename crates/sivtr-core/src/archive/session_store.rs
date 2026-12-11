@@ -5,8 +5,8 @@ use rusqlite::{Connection, OptionalExtension};
 
 use std::path::PathBuf;
 
-use super::{project, NativeLink, Session};
-use crate::archive::store::{self, SessionUpsert};
+use super::store::{self, SessionUpsert};
+use crate::session::{project, NativeLink, Session};
 
 /// Persist one complete snapshot of a session.
 ///

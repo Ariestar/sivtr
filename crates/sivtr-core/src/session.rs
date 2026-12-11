@@ -1,7 +1,6 @@
 mod crud;
 mod entry;
 mod import;
-mod ingest;
 mod log;
 mod native_link;
 mod project;
@@ -18,7 +17,6 @@ pub use entry::{
     render_entry_ansi, render_input, save_state, LoadedEntry, SessionEntry, SessionState,
 };
 pub use import::replay_into_agent;
-pub use ingest::ingest;
 pub use log::{load, load_for, replace_events, replay};
 pub(crate) use native_link::upsert_in_tx as upsert_native_link_in_tx;
 pub use native_link::{
