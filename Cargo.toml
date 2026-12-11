@@ -126,6 +126,11 @@ portable-pty = "0.9"
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["consoleapi", "fileapi", "handleapi", "namedpipeapi", "processenv", "processthreadsapi", "synchapi", "winbase", "wincon", "winerror", "winnt", "winuser", "windef", "minwindef"] }
 
+# Desktop appearance probe for the auto light/dark palette. The TUI only calls
+# it off Windows (src/tui/theme.rs gates the call with cfg(not(windows))).
+[target.'cfg(not(windows))'.dependencies]
+dark-light = "3"
+
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
 dhat = "0.3"
