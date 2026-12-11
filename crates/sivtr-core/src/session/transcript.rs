@@ -31,6 +31,11 @@ impl SessionId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Generate a canonical, time-sortable session id.
+    pub fn now_v7() -> Self {
+        Self(uuid::Uuid::now_v7().to_string())
+    }
 }
 
 impl fmt::Display for SessionId {

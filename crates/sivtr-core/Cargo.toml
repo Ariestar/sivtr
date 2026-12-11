@@ -26,7 +26,7 @@ base64 = "0.23"
 ureq = { version = "3.3.0", default-features = false, features = ["rustls"] }
 arboard = "3"
 dirs = "7"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "v7"] }
 getrandom = "0.4"
 aes-gcm = "0.11"
 x25519-dalek = { version = "3", features = ["static_secrets"] }
