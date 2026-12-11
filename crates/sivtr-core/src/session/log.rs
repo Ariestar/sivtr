@@ -1,69 +1,26 @@
 //! Append-only persistence for [`SessionEvent`]s.
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, Transaction};
 
-use super::{EventSeq, SessionEvent, SessionId};
+use super::{SessionEvent, SessionId};
 
-/// Append events to one session timeline and return their assigned positions.
-///
-/// # Errors
-///
-/// Returns an error when the transaction or encoding fails.
-pub fn append(
-    conn: &Connection,
-    provider: &str,
-    session_id: &SessionId,
-    events: &[SessionEvent],
-) -> Result<Vec<EventSeq>> {
-    let tx = conn
-        .unchecked_transaction()
-        .context("failed to start the session event append")?;
-    let mut seq: i64 = tx
-        .query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM session_events
-             WHERE provider = ?1 AND session_id = ?2",
-            params![provider, session_id.as_str()],
-            |row| row.get(0),
-        )
-        .context("failed to read the session head")?;
-    let mut assigned = Vec::with_capacity(events.len());
-    for event in events {
-        seq += 1;
-        let payload = serde_json::to_vec(event).context("failed to encode a session event")?;
-        tx.execute(
-            "INSERT INTO session_events (provider, session_id, seq, payload)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![provider, session_id.as_str(), seq, payload],
-        )
-        .context("failed to append a session event")?;
-        assigned.push(EventSeq::new(seq as u64));
-    }
-    tx.commit()
-        .context("failed to commit the session event append")?;
-    Ok(assigned)
-}
+type SessionMetaRow = (i64, String, String, Option<String>, Option<String>, String);
 
 /// Replay one session timeline in order.
 ///
 /// # Errors
 ///
 /// Returns an error when a stored event cannot be decoded.
-pub fn replay(
-    conn: &Connection,
-    provider: &str,
-    session_id: &SessionId,
-) -> Result<Vec<SessionEvent>> {
+pub fn replay(conn: &Connection, session_row: i64) -> Result<Vec<SessionEvent>> {
     let mut stmt = conn
         .prepare(
             "SELECT payload FROM session_events
-             WHERE provider = ?1 AND session_id = ?2 ORDER BY seq ASC",
+             WHERE session_row = ?1 ORDER BY seq ASC",
         )
         .context("failed to prepare the session replay")?;
     let rows = stmt
-        .query_map(params![provider, session_id.as_str()], |row| {
-            row.get::<_, Vec<u8>>(0)
-        })
+        .query_map([session_row], |row| row.get::<_, Vec<u8>>(0))
         .context("failed to read the session replay")?;
     rows.map(|row| {
         let payload = row.context("failed to read a session event")?;
@@ -78,31 +35,25 @@ pub fn replay(
 ///
 /// Returns an error when the delete or insert fails.
 pub fn replace_events(
-    conn: &Connection,
-    provider: &str,
-    session_id: &SessionId,
+    tx: &Transaction<'_>,
+    session_row: i64,
     events: &[SessionEvent],
 ) -> Result<()> {
-    conn.execute(
-        "DELETE FROM session_events WHERE provider = ?1 AND session_id = ?2",
-        params![provider, session_id.as_str()],
+    tx.execute(
+        "DELETE FROM session_events WHERE session_row = ?1",
+        [session_row],
     )
     .context("failed to clear the session events")?;
-    let mut insert = conn
+    let mut insert = tx
         .prepare(
-            "INSERT INTO session_events (provider, session_id, seq, payload)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO session_events (session_row, seq, event_version, payload)
+             VALUES (?1, ?2, 1, ?3)",
         )
         .context("failed to prepare the session event insert")?;
     for (index, event) in events.iter().enumerate() {
         let payload = serde_json::to_vec(event).context("failed to encode a session event")?;
         insert
-            .execute(params![
-                provider,
-                session_id.as_str(),
-                index as i64 + 1,
-                payload
-            ])
+            .execute(params![session_row, index as i64 + 1, payload])
             .context("failed to replace a session event")?;
     }
     Ok(())
@@ -114,42 +65,101 @@ pub fn replace_events(
 ///
 /// Returns an error when the id names sessions in more than one provider, or
 /// when metadata or events cannot be read.
-pub fn load(conn: &Connection, session_id: &SessionId) -> Result<Option<super::Session>> {
+fn read_meta_rows(conn: &Connection, sql: &str, value: &str) -> Result<Vec<SessionMetaRow>> {
     let mut stmt = conn
-        .prepare("SELECT provider, session_id, canonical_id FROM sessions")
+        .prepare(sql)
         .context("failed to prepare session metadata")?;
     let rows = stmt
-        .query_map([], |row| {
+        .query_map([value], |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
             ))
         })
-        .context("failed to read session metadata")?
-        .collect::<rusqlite::Result<Vec<_>>>()
         .context("failed to read session metadata")?;
-    let mut matches = Vec::new();
-    for (provider, native, canonical) in rows {
-        if native == session_id.as_str()
-            || canonical == session_id.as_str()
-            || crate::record::global_session_id(
-                crate::agents::AgentProvider::parse(&provider).as_ref(),
-                &native,
-            ) == session_id.as_str()
-        {
-            matches.push((provider, native));
-        }
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("failed to read session metadata")
+}
+
+fn read_provider_rows(
+    conn: &Connection,
+    sql: &str,
+    session_id: &str,
+    provider: &str,
+) -> Result<Vec<SessionMetaRow>> {
+    let mut stmt = conn
+        .prepare(sql)
+        .context("failed to prepare session metadata")?;
+    let rows = stmt
+        .query_map(params![session_id, provider], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
+        .context("failed to read session metadata")?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("failed to read session metadata")
+}
+
+fn session_from_row(conn: &Connection, row: SessionMetaRow) -> Result<super::Session> {
+    let (row, provider, native, cwd, title, source_path) = row;
+    let events = replay(conn, row)?;
+    let mut session = super::Session::new(SessionId::new(native)?, provider, events);
+    session.cwd = cwd;
+    session.title = title;
+    session.source_path = Some(source_path);
+    Ok(session)
+}
+
+pub fn load(conn: &Connection, session_id: &SessionId) -> Result<Option<super::Session>> {
+    let tx = conn
+        .unchecked_transaction()
+        .context("failed to start the session load snapshot")?;
+    let session = load_inner(&tx, session_id);
+    tx.commit()
+        .context("failed to close the session load snapshot")?;
+    session
+}
+
+fn load_inner(conn: &Connection, session_id: &SessionId) -> Result<Option<super::Session>> {
+    let columns = "id, provider, session_id, cwd, title, source_path FROM sessions";
+    let mut rows = read_meta_rows(
+        conn,
+        &format!("SELECT {columns} WHERE session_id = ?1 LIMIT 2"),
+        session_id.as_str(),
+    )?;
+    if rows.is_empty() {
+        rows = read_meta_rows(
+            conn,
+            &format!("SELECT {columns} WHERE global_id = ?1 LIMIT 2"),
+            session_id.as_str(),
+        )?;
     }
-    let Some((provider, native)) = matches.first() else {
-        return Ok(None);
-    };
-    if matches.get(1).is_some_and(|(other, _)| other != provider) {
+    if rows.is_empty() {
+        rows = read_meta_rows(
+            conn,
+            &format!("SELECT {columns} WHERE canonical_id = ?1 LIMIT 2"),
+            session_id.as_str(),
+        )?;
+    }
+    if rows.len() > 1 {
         anyhow::bail!(
             "session id `{session_id}` is ambiguous across providers; load it through its provider"
         );
     }
-    load_for(conn, provider, &SessionId::new(native)?)
+    let Some(row) = rows.into_iter().next() else {
+        return Ok(None);
+    };
+    session_from_row(conn, row).map(Some)
 }
 
 /// Load one archived session inside a known provider namespace.
@@ -162,24 +172,42 @@ pub fn load_for(
     provider: &str,
     session_id: &SessionId,
 ) -> Result<Option<super::Session>> {
-    let meta: Option<(Option<String>, Option<String>, String)> = conn
-        .query_row(
-            "SELECT cwd, title, source_path FROM sessions
-             WHERE provider = ?1 AND (session_id = ?2 OR canonical_id = ?2) LIMIT 1",
-            params![provider, session_id.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()
-        .context("failed to read session metadata")?;
-    let Some((cwd, title, source_path)) = meta else {
+    let tx = conn
+        .unchecked_transaction()
+        .context("failed to start the session load snapshot")?;
+    let session = load_for_inner(&tx, provider, session_id);
+    tx.commit()
+        .context("failed to close the session load snapshot")?;
+    session
+}
+
+fn load_for_inner(
+    conn: &Connection,
+    provider: &str,
+    session_id: &SessionId,
+) -> Result<Option<super::Session>> {
+    let columns = "id, provider, session_id, cwd, title, source_path FROM sessions";
+    let mut rows = read_provider_rows(
+        conn,
+        &format!("SELECT {columns} WHERE provider = ?2 AND session_id = ?1 LIMIT 2"),
+        session_id.as_str(),
+        provider,
+    )?;
+    if rows.is_empty() {
+        rows = read_provider_rows(
+            conn,
+            &format!("SELECT {columns} WHERE provider = ?2 AND canonical_id = ?1 LIMIT 2"),
+            session_id.as_str(),
+            provider,
+        )?;
+    }
+    if rows.len() > 1 {
+        anyhow::bail!("session id `{session_id}` is ambiguous inside provider `{provider}`");
+    }
+    let Some(row) = rows.into_iter().next() else {
         return Ok(None);
     };
-    let events = replay(conn, provider, session_id)?;
-    let mut session = super::Session::new(session_id.clone(), provider, events);
-    session.cwd = cwd;
-    session.title = title;
-    session.source_path = Some(source_path);
-    Ok(Some(session))
+    session_from_row(conn, row).map(Some)
 }
 
 #[cfg(test)]
@@ -201,9 +229,11 @@ mod tests {
             event_kind: "future".into(),
             payload: serde_json::json!({ "x": 1 }),
         };
-        let assigned = append(&conn, "terminal", &id, &[first.clone(), second.clone()]).unwrap();
-        assert_eq!(assigned, vec![EventSeq::new(1), EventSeq::new(2)]);
-        assert_eq!(replay(&conn, "terminal", &id).unwrap(), vec![first, second]);
+        let row = seed_session(&conn, "terminal", &id);
+        let tx = conn.unchecked_transaction().unwrap();
+        replace_events(&tx, row, &[first.clone(), second.clone()]).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(replay(&conn, row).unwrap(), vec![first, second]);
     }
 
     #[test]
@@ -221,9 +251,79 @@ mod tests {
             text: "codex".into(),
             at: None,
         };
-        append(&conn, "terminal", &id, std::slice::from_ref(&terminal)).unwrap();
-        append(&conn, "codex", &id, std::slice::from_ref(&codex)).unwrap();
-        assert_eq!(replay(&conn, "terminal", &id).unwrap(), vec![terminal]);
-        assert_eq!(replay(&conn, "codex", &id).unwrap(), vec![codex]);
+        let terminal_row = seed_session(&conn, "terminal", &id);
+        let codex_row = seed_session(&conn, "codex", &id);
+        let tx = conn.unchecked_transaction().unwrap();
+        replace_events(&tx, terminal_row, std::slice::from_ref(&terminal)).unwrap();
+        replace_events(&tx, codex_row, std::slice::from_ref(&codex)).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(replay(&conn, terminal_row).unwrap(), vec![terminal]);
+        assert_eq!(replay(&conn, codex_row).unwrap(), vec![codex]);
+    }
+
+    fn seed_session(conn: &Connection, provider: &str, id: &SessionId) -> i64 {
+        conn.execute(
+            "INSERT INTO sessions (provider, session_id, source_path, global_id)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                provider,
+                id.as_str(),
+                format!("<{}>", id.as_str()),
+                crate::record::global_session_id(
+                    crate::agents::AgentProvider::parse(provider).as_ref(),
+                    id.as_str()
+                ),
+            ],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+    #[test]
+    fn exact_session_key_wins_over_a_canonical_alias() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::archive::schema::init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (provider, session_id, canonical_id, source_path)
+             VALUES ('claude', 'a', 'b', 'memory://a'),
+                    ('claude', 'b', 'b', 'memory://b')",
+            [],
+        )
+        .unwrap();
+        let rows: Vec<i64> = {
+            let mut stmt = conn
+                .prepare("SELECT id FROM sessions WHERE provider = 'claude' ORDER BY session_id")
+                .unwrap();
+            let mapped = stmt.query_map([], |row| row.get(0)).unwrap();
+            mapped.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let tx = conn.unchecked_transaction().unwrap();
+        replace_events(
+            &tx,
+            rows[0],
+            &[SessionEvent::Message {
+                role: MessageRole::User,
+                text: "row a".into(),
+                at: None,
+            }],
+        )
+        .unwrap();
+        replace_events(
+            &tx,
+            rows[1],
+            &[SessionEvent::Message {
+                role: MessageRole::User,
+                text: "row b".into(),
+                at: None,
+            }],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let loaded = load_for(&conn, "claude", &SessionId::new("b").unwrap())
+            .unwrap()
+            .expect("session");
+        assert!(matches!(
+            &loaded.events[0],
+            SessionEvent::Message { text, .. } if text == "row b"
+        ));
     }
 }

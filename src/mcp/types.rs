@@ -106,8 +106,18 @@ pub struct SessionForkParams {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct SessionForkAtParams {
+    pub session_id: String,
+    /// 1-based event position to keep; the source timeline is not truncated.
+    pub at: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct SessionDeleteParams {
     pub session_id: String,
+    /// archive (default) or archive-and-native.
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]

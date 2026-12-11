@@ -109,21 +109,41 @@ pub fn upsert_session_versioned(
     conn: &Connection,
     up: &SessionUpsert,
 ) -> Result<(bool, SessionRow)> {
-    upsert_session_versioned_impl(conn, up, false, false)
+    upsert_session_versioned_impl(conn, up, false, false, None, None)
 }
 
 /// Import commits the replacement records and drops the source cursor in one
 /// transaction: an imported prefix must not be combined with the native
 /// source offset that produced the previous, longer record set.
 pub fn upsert_imported(conn: &Connection, up: &SessionUpsert) -> Result<bool> {
-    Ok(upsert_session_versioned_impl(conn, up, false, true)?.0)
+    Ok(upsert_session_versioned_impl(conn, up, false, true, None, None)?.0)
 }
 
 /// Cloud materialization commits the session and its cloud-backed marker in
 /// one transaction so a failed marker write cannot expose a row to source
 /// reconciliation.
 pub fn upsert_cloud_backed(conn: &Connection, up: &SessionUpsert) -> Result<(bool, SessionRow)> {
-    upsert_session_versioned_impl(conn, up, true, false)
+    upsert_session_versioned_impl(conn, up, true, false, None, None)
+}
+
+/// Upsert one session with an explicit event snapshot. The metadata, events,
+/// records, findings, and usage events commit in one transaction.
+pub fn upsert_session_with_events(
+    conn: &Connection,
+    up: &SessionUpsert,
+    events: &[crate::session::SessionEvent],
+) -> Result<bool> {
+    Ok(upsert_session_versioned_impl(conn, up, false, false, Some(events), None)?.0)
+}
+
+/// Upsert a session snapshot and its native link in one transaction.
+pub fn upsert_session_with_events_and_link(
+    conn: &Connection,
+    up: &SessionUpsert,
+    events: &[crate::session::SessionEvent],
+    link: &crate::session::NativeLink,
+) -> Result<bool> {
+    Ok(upsert_session_versioned_impl(conn, up, false, false, Some(events), Some(link))?.0)
 }
 
 fn upsert_session_versioned_impl(
@@ -131,6 +151,8 @@ fn upsert_session_versioned_impl(
     up: &SessionUpsert,
     cloud_backed: bool,
     clear_cursor: bool,
+    events: Option<&[crate::session::SessionEvent]>,
+    link: Option<&crate::session::NativeLink>,
 ) -> Result<(bool, SessionRow)> {
     let (started_at, ended_at) = session_time_bounds(up.records);
     let cwd_norm = up
@@ -143,6 +165,10 @@ fn upsert_session_versioned_impl(
         .iter()
         .find_map(|record| record.session.canonical_id.clone())
         .unwrap_or_default();
+    let global_id = crate::record::global_session_id(
+        crate::agents::AgentProvider::parse(up.provider).as_ref(),
+        up.session_id,
+    );
 
     let tx = conn
         .unchecked_transaction()
@@ -215,7 +241,7 @@ fn upsert_session_versioned_impl(
                  cwd = ?5, cwd_norm = ?6, workspace_key = ?7, title = ?8, started_at = ?9,
                  ended_at = ?10, record_count = ?11, project = ?12, mtime_secs = ?13,
                  mtime_nanos = ?14, size = ?15, files_fingerprint = ?16,
-                 content_revision = ?17,
+                 content_revision = ?17, global_id = ?18,
                  synced_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
                  WHERE id = ?1",
                 params![
@@ -236,6 +262,7 @@ fn upsert_session_versioned_impl(
                     up.stamp.2 as i64,
                     up.fingerprint as i64,
                     next_revision,
+                    global_id,
                 ],
             )
             .with_context(|| format!("Failed to update archived session {}", up.session_id))?;
@@ -243,16 +270,17 @@ fn upsert_session_versioned_impl(
         }
         None => {
             tx.execute(
-                "INSERT INTO sessions (provider, session_id, canonical_id, source_path, cwd, cwd_norm,
-                 workspace_key, title, started_at, ended_at, record_count, project,
+                "INSERT INTO sessions (provider, session_id, canonical_id, global_id, source_path, cwd,
+                 cwd_norm, workspace_key, title, started_at, ended_at, record_count, project,
                  mtime_secs, mtime_nanos, size, files_fingerprint, content_revision,
                  synced_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1,
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1,
                  strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
                 params![
                     up.provider,
                     up.session_id,
                     canonical_id,
+                    global_id,
                     up.source_path.to_string_lossy(),
                     up.cwd,
                     cwd_norm,
@@ -275,7 +303,6 @@ fn upsert_session_versioned_impl(
     let cloud_backed = cloud_backed || persisted_cloud_backed;
     let inserted = existing_row.is_none();
 
-    replace_records(&tx, session_row, up.records)?;
     replace_secret_findings(&tx, session_row, up.records)?;
     replace_usage_events(&tx, session_row, up.usage_events)?;
     tx.execute(
@@ -295,31 +322,39 @@ fn upsert_session_versioned_impl(
         )
         .context("Failed to invalidate the imported session cursor")?;
     }
-    let first_event: Option<Vec<u8>> = tx
-        .query_row(
-            "SELECT payload FROM session_events
-             WHERE provider = ?1 AND session_id = ?2 ORDER BY seq LIMIT 1",
-            params![up.provider, up.session_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("Failed to check the archived session events")?;
-    let captured_records = first_event
-        .as_deref()
-        .map(|payload| {
-            serde_json::from_slice::<crate::session::SessionEvent>(payload)
-                .map(|event| matches!(event, crate::session::SessionEvent::Record(_)))
-                .unwrap_or(false)
-        })
-        .unwrap_or(true);
-    if captured_records {
-        let session_id = crate::session::SessionId::new(up.session_id)?;
-        crate::session::replace_events(
-            &tx,
-            up.provider,
-            &session_id,
-            &crate::session::events_from_records(up.records),
-        )?;
+    let prior_unreadable = projected_session_records(&tx, session_row).is_err();
+    replace_records(&tx, session_row, up.records, prior_unreadable)?;
+    match events {
+        Some(events) => crate::session::replace_events(&tx, session_row, events)?,
+        None => {
+            let first_event: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT payload FROM session_events
+                     WHERE session_row = ?1 ORDER BY seq LIMIT 1",
+                    [session_row],
+                    |row| row.get(0),
+                )
+                .optional()
+                .context("Failed to check the archived session events")?;
+            let captured_records = first_event
+                .as_deref()
+                .map(|payload| {
+                    serde_json::from_slice::<crate::session::SessionEvent>(payload)
+                        .map(|event| matches!(event, crate::session::SessionEvent::Record(_)))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(true);
+            if captured_records || prior_unreadable {
+                crate::session::replace_events(
+                    &tx,
+                    session_row,
+                    &crate::session::events_from_records(up.records),
+                )?;
+            }
+        }
+    }
+    if let Some(link) = link {
+        crate::session::upsert_native_link_in_tx(&tx, session_row, link)?;
     }
     tx.commit().context("Failed to commit archived session")?;
 
@@ -542,28 +577,62 @@ fn record_columns(record: &WorkRecord) -> (Option<&'static str>, Option<i32>, i6
 /// Upsert one session's record rows: unchanged records keep their row id and
 /// postings; only appended or edited records are re-encoded and re-indexed.
 /// Rows whose index disappeared from the session are deleted.
-fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord]) -> Result<()> {
-    let ids: HashMap<i64, i64> = {
-        let mut stmt = tx
-            .prepare("SELECT idx, id FROM records WHERE session_row = ?1")
-            .context("Failed to prepare archived record lookup")?;
-        let rows = stmt
-            .query_map([session_row], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-            })
-            .context("Failed to read archived records")?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .context("Failed to read archived records")?
-            .into_iter()
-            .collect()
-    };
-    let existing: HashMap<i64, WorkRecord> = if ids.is_empty() {
-        HashMap::new()
+fn replace_records(
+    tx: &Transaction<'_>,
+    session_row: i64,
+    records: &[WorkRecord],
+    rebuild: bool,
+) -> Result<()> {
+    let (ids, existing): (HashMap<i64, i64>, HashMap<i64, WorkRecord>) = if rebuild {
+        tx.execute(
+            "DELETE FROM record_embeddings WHERE record_id IN
+                 (SELECT id FROM records WHERE session_row = ?1)",
+            [session_row],
+        )
+        .context("Failed to clear archived embeddings")?;
+        tx.execute(
+            "DELETE FROM postings WHERE record_id IN
+                 (SELECT id FROM records WHERE session_row = ?1)",
+            [session_row],
+        )
+        .context("Failed to clear archived postings")?;
+        tx.execute(
+            "DELETE FROM part_text WHERE session_row = ?1",
+            [session_row],
+        )
+        .context("Failed to clear archived part text")?;
+        tx.execute("DELETE FROM records WHERE session_row = ?1", [session_row])
+            .context("Failed to clear archived records")?;
+        tx.execute(
+            "DELETE FROM session_kind_stats WHERE session_row = ?1",
+            [session_row],
+        )
+        .context("Failed to clear archived kind stats")?;
+        (HashMap::new(), HashMap::new())
     } else {
-        projected_session_records(tx, session_row)?
-            .into_iter()
-            .map(|record| (record.work_ref.index() as i64, record))
-            .collect()
+        let ids: HashMap<i64, i64> = {
+            let mut stmt = tx
+                .prepare("SELECT idx, id FROM records WHERE session_row = ?1")
+                .context("Failed to prepare archived record lookup")?;
+            let rows = stmt
+                .query_map([session_row], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })
+                .context("Failed to read archived records")?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .context("Failed to read archived records")?
+                .into_iter()
+                .collect()
+        };
+        let existing: HashMap<i64, WorkRecord> = if ids.is_empty() {
+            HashMap::new()
+        } else {
+            projected_session_records(tx, session_row)?
+                .into_iter()
+                .map(|record| (record.work_ref.index() as i64, record))
+                .collect()
+        };
+        (ids, existing)
     };
     let mut kept = HashSet::new();
     for record in records {
@@ -845,25 +914,39 @@ pub fn load_records_batch(
     Ok((per_row.into_iter().collect(), failed))
 }
 
+type ProjectionMeta = (String, String, Option<String>, Option<String>, String);
+
 fn projected_session_records(conn: &Connection, session_row: i64) -> Result<Vec<WorkRecord>> {
-    let meta: Option<(String, String)> = conn
+    let meta: Option<ProjectionMeta> = conn
         .query_row(
-            "SELECT provider, session_id FROM sessions WHERE id = ?1",
+            "SELECT provider, session_id, cwd, title, source_path FROM sessions WHERE id = ?1",
             [session_row],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()
         .context("Failed to read session identity for the event load")?;
-    let Some((provider, session_id)) = meta else {
+    let Some((provider, session_id, cwd, title, source_path)) = meta else {
         anyhow::bail!("archived session row {session_row} has no identity");
     };
-    let id = crate::session::SessionId::new(session_id)?;
-    let Some(document) = crate::session::load_for(conn, &provider, &id)? else {
-        return Ok(Vec::new());
-    };
-    Ok(crate::session::project(&document))
+    let events = crate::session::replay(conn, session_row)?;
+    let mut document = crate::session::Session::new(
+        crate::session::SessionId::new(session_id)?,
+        provider,
+        events,
+    );
+    document.cwd = cwd;
+    document.title = title;
+    document.source_path = Some(source_path);
+    crate::session::project(&document)
 }
-
 /// Load one session's records by archive row.
 fn events_records(conn: &Connection, session_row: i64) -> Result<Vec<WorkRecord>> {
     let projected = projected_session_records(conn, session_row)?;
@@ -884,6 +967,20 @@ fn events_records(conn: &Connection, session_row: i64) -> Result<Vec<WorkRecord>
 }
 
 pub fn load_records_by_row(
+    conn: &Connection,
+    session_row: i64,
+    mode: BlobMode,
+) -> Result<Vec<WorkRecord>> {
+    let tx = conn
+        .unchecked_transaction()
+        .context("Failed to start the record load snapshot")?;
+    let records = load_records_by_row_inner(&tx, session_row, mode);
+    tx.commit()
+        .context("Failed to close the record load snapshot")?;
+    records
+}
+
+fn load_records_by_row_inner(
     conn: &Connection,
     session_row: i64,
     mode: BlobMode,
@@ -1736,7 +1833,7 @@ pub fn offload_session(
         ],
     )
     .context("Failed to record the offloaded session tombstone")?;
-    remove_session_embeddings(&tx, provider, session_id)?;
+    remove_session_embeddings(&tx, row.row_id)?;
     bump_search_revision(&tx, row.row_id)?;
     tx.execute("DELETE FROM sessions WHERE id = ?1", [row.row_id])
         .context("Failed to remove the local archive session")?;
@@ -1744,28 +1841,6 @@ pub fn offload_session(
         .context("Failed to commit the session offload")?;
     offloaded_session(conn, provider, session_id)?
         .context("Failed to read the offloaded session tombstone")
-}
-
-/// Remove vectors whose record ref belongs to one session. Refs carry the
-/// session id (a short prefix of the canonical id), so ownership matches both
-/// the exact id and a prefix of at least 8 characters. Record deletion already
-/// cascades; this also covers rows added before the foreign key existed.
-pub fn remove_session_embeddings(
-    conn: &Connection,
-    provider: &str,
-    session_id: &str,
-) -> Result<usize> {
-    conn.execute(
-        "DELETE FROM record_embeddings WHERE record_ref IN (
-             SELECT r.record_ref FROM embedding_refs r
-             WHERE r.provider = ?1
-               AND ((length(r.session_ref) < 8 AND r.session_ref = ?2)
-                    OR (length(r.session_ref) >= 8
-                        AND substr(r.session_ref, 1, 8) = substr(?2, 1, 8)
-                        AND substr(?2, 1, length(r.session_ref)) = r.session_ref)))",
-        params![provider, session_id],
-    )
-    .context("Failed to remove session embeddings")
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -2040,6 +2115,7 @@ pub fn remove_missing_sessions(
         return Ok(conn.execute(
             "DELETE FROM sessions
              WHERE provider = ?1 AND source_path NOT LIKE ?2
+               AND source_path NOT LIKE 'archive://%'
                AND cloud_backed = 0",
             params![provider, format!("{CAPTURE_SOURCE_PREFIX}%")],
         )?);
@@ -2051,6 +2127,7 @@ pub fn remove_missing_sessions(
         "DELETE FROM sessions
          WHERE provider = ?1 AND source_path NOT LIKE ?2
            AND source_path NOT IN ({placeholders})
+           AND source_path NOT LIKE 'archive://%'
            AND cloud_backed = 0"
     );
     let capture_prefix = format!("{CAPTURE_SOURCE_PREFIX}%");
@@ -2161,11 +2238,20 @@ pub fn ignored_keys(conn: &Connection) -> Result<std::collections::BTreeSet<(Str
     Ok(keys)
 }
 
+fn remove_session_embeddings(conn: &Connection, session_row: i64) -> Result<()> {
+    conn.execute(
+        "DELETE FROM record_embeddings
+         WHERE record_id IN (SELECT id FROM records WHERE session_row = ?1)",
+        [session_row],
+    )
+    .context("Failed to remove session embeddings")?;
+    Ok(())
+}
+
 /// Delete one session from the local archive only. Native source files and
 /// cloud copies are untouched; callers normally record an ignore marker first.
 pub fn delete_local_session(conn: &Connection, provider: &str, session_id: &str) -> Result<bool> {
     let tx = conn.unchecked_transaction()?;
-    remove_session_embeddings(&tx, provider, session_id)?;
     // Cached ranked results must not keep returning a deleted session.
     if let Some(row) = tx
         .query_row(
@@ -2666,18 +2752,26 @@ pub fn load_records_by_key(
     session_id: &str,
     mode: BlobMode,
 ) -> Result<Option<Vec<WorkRecord>>> {
-    let row: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM sessions WHERE provider = ?1 AND session_id = ?2",
-            params![provider, session_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("Failed to look up archived session")?;
-    match row {
-        Some(row) => load_records_by_row(conn, row, mode).map(Some),
-        None => Ok(None),
-    }
+    let tx = conn
+        .unchecked_transaction()
+        .context("Failed to start the key lookup snapshot")?;
+    let result = (|| {
+        let row: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM sessions WHERE provider = ?1 AND session_id = ?2",
+                params![provider, session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("Failed to look up archived session")?;
+        match row {
+            Some(row) => load_records_by_row_inner(&tx, row, mode).map(Some),
+            None => Ok(None),
+        }
+    })();
+    tx.commit()
+        .context("Failed to close the key lookup snapshot")?;
+    result
 }
 
 /// One raw usage event joined with its archive identity.
@@ -3061,6 +3155,12 @@ mod tests {
                 .unwrap()
         };
         let before = stored(&conn);
+        conn.execute(
+            "INSERT INTO record_embeddings (record_id, record_ref, content_hash, vector)
+             VALUES (?1, 'terminal/session_1/1', 'hash', X'00')",
+            [before[0].1],
+        )
+        .unwrap();
 
         let mut edited = first.clone();
         edited[1] = terminal_record("session_1", 2, "beta changed");
@@ -3079,6 +3179,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(changed, 1, "edited record is re-indexed");
+        let embeddings: i64 = conn
+            .query_row("SELECT COUNT(*) FROM record_embeddings", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(embeddings, 1, "re-upsert preserves embeddings");
         let stale: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM postings WHERE record_id = ?1 AND term = 'obsolete'",
@@ -3506,8 +3612,7 @@ mod tests {
         assert!(groups.iter().all(|(_, records)| records.len() == 1));
 
         conn.execute(
-            "UPDATE session_events SET payload = X'00'
-             WHERE session_id = (SELECT session_id FROM sessions WHERE id = ?1)",
+            "UPDATE session_events SET payload = X'00' WHERE session_row = ?1",
             [rows[0]],
         )
         .expect("corrupt one session blob");
@@ -3515,6 +3620,49 @@ mod tests {
             load_records_batch(&conn, &rows, BlobMode::Full).expect("batch load");
         assert_eq!(failed, vec![rows[0]]);
         assert_eq!(groups.len(), 1);
+    }
+
+    #[test]
+    fn explicit_snapshot_repairs_an_unreadable_event_log() {
+        let _guard = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("SIVTR_HOME", dir.path());
+        let conn = crate::archive::open().unwrap();
+        let records = vec![terminal_record("repair", 1, "repair body")];
+        let up = SessionUpsert {
+            provider: "terminal",
+            session_id: "repair",
+            source_path: Path::new("memory://repair"),
+            cwd: None,
+            workspace_key: "",
+            title: None,
+            stamp: (0, 0, 0),
+            fingerprint: 0,
+            records: &records,
+            usage_events: &[],
+        };
+        upsert_session(&conn, &up).unwrap();
+        let row: i64 = conn
+            .query_row(
+                "SELECT id FROM sessions WHERE provider = 'terminal' AND session_id = 'repair'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE session_events SET payload = X'00' WHERE session_row = ?1",
+            [row],
+        )
+        .unwrap();
+        assert!(load_records_by_row(&conn, row, BlobMode::Full).is_err());
+        let events = crate::session::events_from_records(&records);
+        upsert_session_with_events(&conn, &up, &events).unwrap();
+        assert_eq!(
+            load_records_by_row(&conn, row, BlobMode::Full)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -3614,7 +3762,7 @@ mod tests {
         )
         .expect("seed other session");
         conn.execute(
-            "UPDATE session_events SET payload = X'00' WHERE session_id = 'session_1'",
+            "UPDATE session_events SET payload = X'00' WHERE session_row = (SELECT id FROM sessions WHERE session_id = 'session_1')",
             [],
         )
         .expect("corrupt an older record outside the limit");
@@ -3705,7 +3853,7 @@ mod tests {
         )
         .expect("seed newer session");
         conn.execute(
-            "UPDATE session_events SET payload = X'00' WHERE session_id = 'session_2'",
+            "UPDATE session_events SET payload = X'00' WHERE session_row = (SELECT id FROM sessions WHERE session_id = 'session_2')",
             [],
         )
         .expect("corrupt newest blob");
@@ -3873,11 +4021,5 @@ mod tests {
         assert_eq!(health.record_count_mismatches, 0);
         assert_eq!(health.stale_cursors, 0);
         assert_eq!(health.orphan_embeddings, 0);
-
-        // Cleanup resolves the same session-id prefix as the health probe.
-        let removed =
-            remove_session_embeddings(&conn, "codex", "019df7fb-1234-5678-9012-123456789abc")
-                .expect("remove session embeddings");
-        assert_eq!(removed, 1);
     }
 }

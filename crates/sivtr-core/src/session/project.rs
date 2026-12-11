@@ -1,5 +1,7 @@
 //! Project conversation events into the retrieval record model.
 
+use anyhow::{bail, Result};
+
 use crate::agents::{AgentBlock, AgentBlockKind, AgentProvider, AgentSession};
 use crate::record::WorkRecord;
 
@@ -20,7 +22,10 @@ pub fn events_from_records(records: &[WorkRecord]) -> Vec<SessionEvent> {
 /// The projection is lossy by design: events without a provider block (plan,
 /// usage, unknown) are folded into assistant text so their content stays
 /// searchable without inventing new record kinds.
-pub fn project(session: &Session) -> Vec<WorkRecord> {
+pub fn project(session: &Session) -> Result<Vec<WorkRecord>> {
+    if session.events.is_empty() && session.provider == "terminal" {
+        return Ok(Vec::new());
+    }
     let captured: Vec<WorkRecord> = session
         .events
         .iter()
@@ -30,9 +35,16 @@ pub fn project(session: &Session) -> Vec<WorkRecord> {
         })
         .collect();
     if !captured.is_empty() {
-        return captured;
+        if captured.len() != session.events.len() {
+            bail!(
+                "session `{}` mixes captured records with native events",
+                session.id
+            );
+        }
+        return Ok(captured);
     }
-    let provider = AgentProvider::parse(&session.provider).unwrap_or(AgentProvider::Acp);
+    let provider = AgentProvider::parse(&session.provider)
+        .ok_or_else(|| anyhow::anyhow!("unknown session provider `{}`", session.provider))?;
     let native = AgentSession {
         path: session
             .source_path
@@ -44,7 +56,7 @@ pub fn project(session: &Session) -> Vec<WorkRecord> {
         title: session.title.clone(),
         blocks: session.events.iter().filter_map(block_from_event).collect(),
     };
-    WorkRecord::chat_turns(provider, &native)
+    Ok(WorkRecord::chat_turns(provider, &native))
 }
 
 fn block_from_event(event: &super::SessionEvent) -> Option<AgentBlock> {
@@ -145,11 +157,30 @@ mod tests {
                 },
             ],
         );
-        let records = project(&session);
+        let records = project(&session).unwrap();
         assert!(!records.is_empty());
         assert!(records.iter().any(|record| record
             .parts
             .iter()
             .any(|part| part.text().contains("build"))));
+    }
+
+    #[test]
+    fn mixed_captured_and_native_events_are_rejected() {
+        let session = Session::new(
+            SessionId::new("s1").unwrap(),
+            "claude",
+            vec![
+                SessionEvent::Record(Box::new(crate::test_fixtures::terminal_record(
+                    "capture", 1, "captured", "body",
+                ))),
+                SessionEvent::Message {
+                    role: MessageRole::User,
+                    text: "native".into(),
+                    at: None,
+                },
+            ],
+        );
+        assert!(project(&session).is_err());
     }
 }

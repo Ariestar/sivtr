@@ -369,9 +369,9 @@ fn tool_child_body(inner: &str, tool_kind: EmbeddedToolKind) -> Option<String> {
 pub fn write_transcript(
     session: &crate::session::Session,
     projects_root: &Path,
+    mode: super::writer::ExportMode<'_>,
 ) -> Result<PathBuf> {
     use crate::session::SessionEvent;
-    use std::io::Write;
 
     let cwd = session
         .cwd
@@ -435,18 +435,7 @@ pub fn write_transcript(
     }
     let directory = projects_root.join(encode_project_dir(cwd));
     std::fs::create_dir_all(&directory)?;
-    let target = directory.join(format!("{}.jsonl", session.id));
-    if target.exists() {
-        anyhow::bail!("refusing to overwrite {}", target.display());
-    }
-    let temporary = target.with_extension("jsonl.tmp");
-    let mut file = std::fs::File::create(&temporary)?;
-    for line in lines {
-        writeln!(file, "{line}")?;
-    }
-    file.sync_all()?;
-    std::fs::rename(&temporary, &target)?;
-    Ok(target)
+    super::writer::write_text_atomic(&directory, &format!("{}.jsonl", session.id), &lines, mode)
 }
 
 fn encode_project_dir(cwd: &str) -> String {
@@ -480,7 +469,12 @@ mod writer_tests {
             ],
         );
         session.cwd = Some("/repo".into());
-        let path = write_transcript(&session, dir.path()).unwrap();
+        let path = write_transcript(
+            &session,
+            dir.path(),
+            crate::agents::writer::ExportMode::Create,
+        )
+        .unwrap();
         let read =
             crate::agents::session_reader::read_session(AgentProvider::Claude, &path).unwrap();
         assert!(read.events.iter().any(|event| matches!(
@@ -501,7 +495,12 @@ mod writer_tests {
             }],
         );
         session.cwd = Some("/repo".into());
-        assert!(write_transcript(&session, dir.path()).is_err());
+        assert!(write_transcript(
+            &session,
+            dir.path(),
+            crate::agents::writer::ExportMode::Create
+        )
+        .is_err());
     }
 }
 
