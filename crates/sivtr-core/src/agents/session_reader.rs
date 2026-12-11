@@ -45,6 +45,11 @@ pub fn read_session(provider: AgentProvider, path: &Path) -> Result<Session> {
     from_agent_session(provider, native)
 }
 
+/// Convert an already-parsed provider session without reading the file again.
+pub fn session_from_agent(provider: AgentProvider, native: AgentSession) -> Result<Session> {
+    from_agent_session(provider, native)
+}
+
 fn from_agent_session(provider: AgentProvider, native: AgentSession) -> Result<Session> {
     let id = native
         .id
