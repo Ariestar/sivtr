@@ -740,30 +740,6 @@ fn sync_terminals(conn: &Connection, full: bool) -> SourceSyncReport {
     }
 }
 
-/// Mirror a freshly synced native session into the append-only event log.
-/// Idempotent: a session that already has events is left untouched.
-fn mirror_session_events(
-    conn: &Connection,
-    provider: &AgentProvider,
-    path: &Path,
-    session_id: &str,
-) -> Result<()> {
-    let exists: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM session_events WHERE session_id = ?1)",
-            [session_id],
-            |row| row.get(0),
-        )
-        .context("Failed to check mirrored session events")?;
-    if exists {
-        return Ok(());
-    }
-    let mut document = crate::agents::session_reader::read_session(provider.clone(), path)?;
-    document.id = crate::session::SessionId::new(session_id)?;
-    crate::session::append(conn, &document.id, &document.events)?;
-    Ok(())
-}
-
 /// Store one engine-assembled session. Returns `true` when a new row was
 /// created.
 fn sync_engine_session(
@@ -771,7 +747,22 @@ fn sync_engine_session(
     provider: &AgentProvider,
     session: &crate::agents::engine::EngineSession,
 ) -> Result<bool> {
-    let records = WorkRecord::chat_turns(provider.clone(), &session.session);
+    let document = crate::agents::session_reader::session_from_agent(
+        provider.clone(),
+        session.session.clone(),
+    )?;
+    let document_id = crate::session::SessionId::new(session.key.clone())?;
+    let mirrored: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_events WHERE session_id = ?1)",
+            [document_id.as_str()],
+            |row| row.get(0),
+        )
+        .context("Failed to check the session event log")?;
+    if !mirrored {
+        crate::session::append(conn, &document_id, &document.events)?;
+    }
+    let records = crate::session::project(&document);
     let usage_events = crate::usage::extract::extract(provider.command_name(), &session.path)?;
     let workspace_key = session
         .cwd
@@ -795,7 +786,6 @@ fn sync_engine_session(
             usage_events: &usage_events,
         },
     )?;
-    mirror_session_events(conn, provider, &session.path, &session.key)?;
     let cursor = if session.path.extension().and_then(|value| value.to_str()) == Some("jsonl")
         && session.path.file_name().and_then(|value| value.to_str()) == Some("updates.jsonl")
     {
@@ -965,9 +955,33 @@ pub fn sync_session(
     listing_cwd: Option<&str>,
     stamp: Stamp,
 ) -> Result<bool> {
-    let records = SessionSource::parse_file(source, path)?;
     let provider = source.namespace();
-    let session_id = derive_session_id(&records, listing_id)?;
+    let agent_provider = AgentProvider::parse(provider);
+    let document = agent_provider
+        .as_ref()
+        .map(|provider| crate::agents::session_reader::read_session(provider.clone(), path))
+        .transpose()?;
+    let records = match &document {
+        Some(document) => crate::session::project(document),
+        None => SessionSource::parse_file(source, path)?,
+    };
+    let session_id = match &document {
+        Some(document) => document.id.as_str().to_string(),
+        None => derive_session_id(&records, listing_id)?,
+    };
+    if let Some(document) = &document {
+        let document_id = crate::session::SessionId::new(&session_id)?;
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_events WHERE session_id = ?1)",
+                [document_id.as_str()],
+                |row| row.get(0),
+            )
+            .context("Failed to check the session event log")?;
+        if !exists {
+            crate::session::append(conn, &document_id, &document.events)?;
+        }
+    }
     let usage_events = crate::usage::extract::extract(provider, path)?;
     let cwd = records
         .iter()
@@ -994,9 +1008,6 @@ pub fn sync_session(
             usage_events: &usage_events,
         },
     )?;
-    let agent_provider = AgentProvider::parse(provider)
-        .ok_or_else(|| anyhow::anyhow!("unknown agent provider `{provider}`"))?;
-    mirror_session_events(conn, &agent_provider, path, &session_id)?;
     Ok(inserted)
 }
 
