@@ -8,6 +8,15 @@ use std::path::PathBuf;
 use super::store::{self, SessionUpsert};
 use crate::session::{project, NativeLink, Session};
 
+pub use super::session_import::replay_into_agent;
+pub use crate::archive::session_crud::{
+    delete, export_native, fork_at, resolve_reference, DeleteReport, DeleteScope,
+};
+pub use crate::archive::session_log::{load, load_for, replay};
+pub use crate::archive::session_native_link::{
+    for_session as native_link, session_for_native, upsert as upsert_native_link,
+};
+
 /// Persist one complete snapshot of a session.
 ///
 /// This replaces the existing event log; callers must pass the full snapshot,
@@ -95,7 +104,7 @@ mod tests {
             .unwrap();
         assert_eq!(title, "title");
         assert_eq!(
-            crate::session::load(&conn, &session.id)
+            crate::archive::session_log::load(&conn, &session.id)
                 .unwrap()
                 .expect("session")
                 .events,
@@ -103,7 +112,7 @@ mod tests {
         );
         ingest(&conn, &session, None).unwrap();
         assert_eq!(
-            crate::session::load(&conn, &session.id)
+            crate::archive::session_log::load(&conn, &session.id)
                 .unwrap()
                 .expect("session")
                 .events,

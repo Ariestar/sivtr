@@ -5,8 +5,8 @@ use rusqlite::Connection;
 use serde_json::Value;
 use std::path::Path;
 
-use super::{Session, SessionEvent, SessionId};
-use crate::archive::session_store::ingest;
+use super::session_store::ingest;
+use crate::session::{Session, SessionEvent, SessionId};
 
 /// Replay `source` as context for a new agent session.
 ///

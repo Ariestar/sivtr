@@ -12,6 +12,10 @@
 pub mod ops;
 pub mod schema;
 pub mod semantic;
+pub mod session_crud;
+pub mod session_import;
+pub mod session_log;
+pub mod session_native_link;
 pub mod session_store;
 pub mod stats;
 pub mod store;

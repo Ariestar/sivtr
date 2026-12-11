@@ -779,8 +779,11 @@ fn refreshed_native_link(
     session_id: &str,
     path: &Path,
 ) -> Result<Option<crate::session::NativeLink>> {
-    let Some(link) =
-        crate::session::native_link(conn, &crate::session::SessionId::new(session_id)?, provider)?
+    let Some(link) = super::session_native_link::for_session(
+        conn,
+        &crate::session::SessionId::new(session_id)?,
+        provider,
+    )?
     else {
         return Ok(None);
     };
@@ -819,7 +822,7 @@ fn sync_engine_session(
     )?;
     let decoded_id = document.id.as_str().to_string();
     let session_id =
-        crate::session::session_for_native(conn, provider.command_name(), &decoded_id)?
+        super::session_native_link::session_for_native(conn, provider.command_name(), &decoded_id)?
             .map(|id| id.as_str().to_string())
             .unwrap_or_else(|| session.key.clone());
     document.id = crate::session::SessionId::new(session_id.clone())?;
@@ -1030,7 +1033,7 @@ pub fn sync_session(
         Some(mut document) => {
             let native_session_id = document.id.as_str().to_string();
             let session_id =
-                crate::session::session_for_native(conn, provider, &native_session_id)?
+                super::session_native_link::session_for_native(conn, provider, &native_session_id)?
                     .map(|id| id.as_str().to_string())
                     .unwrap_or(native_session_id);
             document.id = crate::session::SessionId::new(session_id.clone())?;

@@ -111,7 +111,10 @@ pub fn execute(command: &SessionCommand) -> Result<()> {
 }
 
 fn canonical_input(source: &str) -> Result<String> {
-    Ok(sivtr_core::session::resolve_reference(source)?.unwrap_or_else(|| source.to_string()))
+    Ok(
+        sivtr_core::archive::session_store::resolve_reference(source)?
+            .unwrap_or_else(|| source.to_string()),
+    )
 }
 
 fn run_export(session_id: &str, provider: &str, root: &Path, json: bool) -> Result<()> {
@@ -119,7 +122,7 @@ fn run_export(session_id: &str, provider: &str, root: &Path, json: bool) -> Resu
         .with_context(|| format!("unknown agent provider `{provider}`"))?;
     let conn = sivtr_core::archive::open()?;
     let id = sivtr_core::session::SessionId::new(session_id)?;
-    let path = sivtr_core::session::export_native(&conn, &id, provider, root)?;
+    let path = sivtr_core::archive::session_store::export_native(&conn, &id, provider, root)?;
     if json {
         println!(
             "{}",

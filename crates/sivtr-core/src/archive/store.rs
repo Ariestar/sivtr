@@ -303,7 +303,7 @@ pub fn write_session(
     let prior_unreadable = projected_session_records(&tx, session_row).is_err();
     replace_records(&tx, session_row, up.records, prior_unreadable)?;
     match events {
-        Some(events) => crate::session::replace_events(&tx, session_row, events)?,
+        Some(events) => super::session_log::replace_events(&tx, session_row, events)?,
         None => {
             let first_event: Option<Vec<u8>> = tx
                 .query_row(
@@ -323,7 +323,7 @@ pub fn write_session(
                 })
                 .unwrap_or(true);
             if captured_records || prior_unreadable {
-                crate::session::replace_events(
+                super::session_log::replace_events(
                     &tx,
                     session_row,
                     &crate::session::events_from_records(up.records),
@@ -332,7 +332,7 @@ pub fn write_session(
         }
     }
     if let Some(link) = link {
-        crate::session::upsert_native_link_in_tx(&tx, session_row, link)?;
+        super::session_native_link::upsert_in_tx(&tx, session_row, link)?;
     }
     tx.commit().context("Failed to commit archived session")?;
 
@@ -914,7 +914,7 @@ fn projected_session_records(conn: &Connection, session_row: i64) -> Result<Vec<
     let Some((provider, session_id, cwd, title, source_path)) = meta else {
         anyhow::bail!("archived session row {session_row} has no identity");
     };
-    let events = crate::session::replay(conn, session_row)?;
+    let events = super::session_log::replay(conn, session_row)?;
     let mut document = crate::session::Session::new(
         crate::session::SessionId::new(session_id)?,
         provider,

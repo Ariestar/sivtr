@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, Transaction};
 
-use super::{SessionEvent, SessionId};
+use crate::session::{SessionEvent, SessionId};
 
 type SessionMetaRow = (i64, String, String, Option<String>, Option<String>, String);
 
@@ -116,17 +116,17 @@ fn read_provider_rows(
         .context("failed to read session metadata")
 }
 
-fn session_from_row(conn: &Connection, row: SessionMetaRow) -> Result<super::Session> {
+fn session_from_row(conn: &Connection, row: SessionMetaRow) -> Result<crate::session::Session> {
     let (row, provider, native, cwd, title, source_path) = row;
     let events = replay(conn, row)?;
-    let mut session = super::Session::new(SessionId::new(native)?, provider, events);
+    let mut session = crate::session::Session::new(SessionId::new(native)?, provider, events);
     session.cwd = cwd;
     session.title = title;
     session.source_path = Some(source_path);
     Ok(session)
 }
 
-pub fn load(conn: &Connection, session_id: &SessionId) -> Result<Option<super::Session>> {
+pub fn load(conn: &Connection, session_id: &SessionId) -> Result<Option<crate::session::Session>> {
     let tx = conn
         .unchecked_transaction()
         .context("failed to start the session load snapshot")?;
@@ -136,7 +136,10 @@ pub fn load(conn: &Connection, session_id: &SessionId) -> Result<Option<super::S
     session
 }
 
-fn load_inner(conn: &Connection, session_id: &SessionId) -> Result<Option<super::Session>> {
+fn load_inner(
+    conn: &Connection,
+    session_id: &SessionId,
+) -> Result<Option<crate::session::Session>> {
     let columns = "id, provider, session_id, cwd, title, source_path FROM sessions";
     let mut rows = read_meta_rows(
         conn,
@@ -170,7 +173,7 @@ pub fn load_for(
     conn: &Connection,
     provider: &str,
     session_id: &SessionId,
-) -> Result<Option<super::Session>> {
+) -> Result<Option<crate::session::Session>> {
     let tx = conn
         .unchecked_transaction()
         .context("failed to start the session load snapshot")?;
@@ -184,7 +187,7 @@ fn load_for_inner(
     conn: &Connection,
     provider: &str,
     session_id: &SessionId,
-) -> Result<Option<super::Session>> {
+) -> Result<Option<crate::session::Session>> {
     let columns = "id, provider, session_id, cwd, title, source_path FROM sessions";
     let rows = read_provider_rows(
         conn,
