@@ -10,7 +10,8 @@ use crate::session::{project, NativeLink, Session};
 
 pub use super::session_import::replay_into_agent;
 pub use crate::archive::session_crud::{
-    delete, export_native, fork_at, resolve_reference, DeleteReport, DeleteScope,
+    delete, delete_session, export_native, export_session, fork_at, resolve_reference,
+    DeleteReport, DeleteRequest, DeleteScope, ExportRequest, SessionQuery,
 };
 pub use crate::archive::session_log::{load, load_for, replay};
 pub use crate::archive::session_native_link::{

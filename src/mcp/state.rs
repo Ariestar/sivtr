@@ -72,7 +72,8 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
         "session_delete" => {
             let params: SessionDeleteParams = serde_json::from_value(params)?;
             let conn = sivtr_core::archive::open()?;
-            let id = sivtr_core::session::SessionId::new(params.session_id)?;
+            let query =
+                sivtr_core::archive::session_store::SessionQuery::parse(&params.session_id)?;
             let scope = match params.scope.as_deref().unwrap_or("archive") {
                 "archive" => sivtr_core::archive::session_store::DeleteScope::Archive,
                 "archive-and-native" => {
@@ -82,7 +83,10 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
                     "unknown delete scope `{other}`; expected archive or archive-and-native"
                 ),
             };
-            let report = sivtr_core::archive::session_store::delete(&conn, &id, scope)?;
+            let report = sivtr_core::archive::session_store::delete_session(
+                &conn,
+                &sivtr_core::archive::session_store::DeleteRequest { query, scope },
+            )?;
             Ok(serde_json::json!({
                 "deleted": report.sessions > 0,
                 "sessions": report.sessions,
@@ -105,23 +109,27 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
             let provider = sivtr_core::agents::AgentProvider::parse(&params.provider)
                 .ok_or_else(|| anyhow::anyhow!("unknown agent provider `{}`", params.provider))?;
             let conn = sivtr_core::archive::open()?;
-            let id = sivtr_core::session::SessionId::new(params.session_id)?;
-            let path = sivtr_core::archive::session_store::export_native(
+            let query =
+                sivtr_core::archive::session_store::SessionQuery::parse(&params.session_id)?;
+            let path = sivtr_core::archive::session_store::export_session(
                 &conn,
-                &id,
-                provider,
-                std::path::Path::new(&params.root),
+                &sivtr_core::archive::session_store::ExportRequest {
+                    query,
+                    provider,
+                    root: std::path::PathBuf::from(&params.root),
+                },
             )?;
             Ok(serde_json::json!({ "path": path.display().to_string() }))
         }
         "session_fork" => {
             let params: SessionForkParams = serde_json::from_value(params)?;
             let conn = sivtr_core::archive::open()?;
-            let source_id = sivtr_core::session::SessionId::new(params.session_id.clone())?;
             let source =
-                sivtr_core::archive::session_store::load(&conn, &source_id)?.ok_or_else(|| {
-                    anyhow::anyhow!("session `{}` has no event log", params.session_id)
-                })?;
+                sivtr_core::archive::session_store::SessionQuery::parse(&params.session_id)?
+                    .load(&conn)?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("session `{}` has no event log", params.session_id)
+                    })?;
             let target = sivtr_core::archive::session_store::replay_into_agent(
                 &conn,
                 &source,
@@ -130,7 +138,7 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
             )?;
             Ok(serde_json::json!({
                 "session_id": target.as_str(),
-                "source_session_id": source_id.as_str(),
+                "source_session_id": source.id.as_str(),
             }))
         }
         "session_resume" => {

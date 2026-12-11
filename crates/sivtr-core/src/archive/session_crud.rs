@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::writer::writer_for;
 use crate::agents::AgentProvider;
-use crate::archive::session_log::load;
+use crate::archive::session_log::{load, load_for};
 use crate::archive::session_native_link::{
     for_session as native_link, upsert as upsert_native_link,
 };
@@ -27,6 +27,140 @@ pub struct DeleteReport {
     pub native_files: usize,
 }
 
+/// One way to address a session for load, delete, or export.
+///
+/// Lifecycle callers resolve through this type instead of each interpreting
+/// bare ids and provider-qualified ids themselves.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionQuery {
+    /// Canonical global id; the public identity.
+    Canonical(SessionId),
+    /// Provider-qualified provider id, for example `codex/<native-id>`.
+    Provider {
+        provider: String,
+        native_id: SessionId,
+    },
+}
+
+impl SessionQuery {
+    /// Parse a `provider/id` reference or a bare canonical id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when either part is empty.
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.split_once('/') {
+            Some((provider, id)) if !provider.is_empty() && !id.is_empty() => Ok(Self::Provider {
+                provider: provider.to_string(),
+                native_id: SessionId::new(id)?,
+            }),
+            _ => Ok(Self::Canonical(SessionId::new(raw)?)),
+        }
+    }
+
+    /// Load the addressed session, or `None` when it is not archived.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the id is ambiguous or the body cannot be read.
+    pub fn load(&self, conn: &Connection) -> Result<Option<Session>> {
+        match self {
+            Self::Canonical(id) => load(conn, id),
+            Self::Provider {
+                provider,
+                native_id,
+            } => load_for(conn, provider, native_id),
+        }
+    }
+
+    /// Resolve the addressed archive row.
+    fn resolve_row(&self, conn: &Connection) -> Result<Option<i64>> {
+        match self {
+            Self::Canonical(id) => {
+                // The canonical id is authoritative; the provider id is a
+                // compatibility fallback only.
+                let mut rows: Vec<i64> = conn
+                    .prepare("SELECT id FROM sessions WHERE global_id = ?1 LIMIT 2")
+                    .context("failed to prepare the session lookup")?
+                    .query_map([id.as_str()], |row| row.get(0))
+                    .context("failed to read the session lookup")?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .context("failed to read the session lookup")?;
+                if rows.is_empty() {
+                    rows = conn
+                        .prepare("SELECT id FROM sessions_native WHERE session_id = ?1 LIMIT 2")
+                        .context("failed to prepare the provider id lookup")?
+                        .query_map([id.as_str()], |row| row.get(0))
+                        .context("failed to read the provider id lookup")?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .context("failed to read the provider id lookup")?;
+                }
+                if rows.len() > 1 {
+                    anyhow::bail!(
+                        "session id `{id}` is ambiguous across providers; load it through its provider"
+                    );
+                }
+                Ok(rows.first().copied())
+            }
+            Self::Provider {
+                provider,
+                native_id,
+            } => conn
+                .query_row(
+                    "SELECT s.id FROM sessions s
+                     JOIN native_links n ON n.session_row = s.id
+                     WHERE n.provider = ?1 AND n.native_id = ?2
+                     LIMIT 2",
+                    rusqlite::params![provider, native_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .context("failed to resolve the provider-qualified session"),
+        }
+    }
+}
+
+/// One session deletion request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteRequest {
+    pub query: SessionQuery,
+    pub scope: DeleteScope,
+}
+
+/// One native export request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportRequest {
+    pub query: SessionQuery,
+    pub provider: AgentProvider,
+    pub root: PathBuf,
+}
+
+/// Delete the addressed session; the single entry for CLI and MCP.
+///
+/// # Errors
+///
+/// Returns an error when resolution or the transactional delete fails.
+pub fn delete_session(conn: &Connection, request: &DeleteRequest) -> Result<DeleteReport> {
+    let Some(row) = request.query.resolve_row(conn)? else {
+        return Ok(DeleteReport::default());
+    };
+    delete_row(conn, row, request.scope)
+}
+
+/// Export the addressed session to a provider-native file.
+///
+/// # Errors
+///
+/// Returns an error when the session is missing or the write fails.
+pub fn export_session(conn: &Connection, request: &ExportRequest) -> Result<PathBuf> {
+    let session = request
+        .query
+        .load(conn)?
+        .context("session has no archived body")?;
+    export_native(conn, &session.id, request.provider.clone(), &request.root)
+}
+
 /// Delete a session and, optionally, its provider-native files.
 ///
 /// The archive row owns its events and native links through foreign keys, so
@@ -41,28 +175,17 @@ pub fn delete(
     session_id: &SessionId,
     scope: DeleteScope,
 ) -> Result<DeleteReport> {
-    let rows: Vec<i64> = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id FROM sessions_native
-                 WHERE global_id = ?1 OR session_id = ?1
-                 LIMIT 2",
-            )
-            .context("failed to prepare the session delete lookup")?;
-        let rows = stmt
-            .query_map([session_id.as_str()], |row| row.get(0))
-            .context("failed to read the session delete lookup")?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .context("failed to read the session delete lookup")?
-    };
-    if rows.len() > 1 {
-        anyhow::bail!(
-            "session id `{session_id}` is ambiguous across providers; delete it through its provider"
-        );
-    }
-    let Some(row) = rows.first() else {
-        return Ok(DeleteReport::default());
-    };
+    delete_session(
+        conn,
+        &DeleteRequest {
+            query: SessionQuery::Canonical(session_id.clone()),
+            scope,
+        },
+    )
+}
+
+/// Remove one resolved archive row and, optionally, its native files.
+fn delete_row(conn: &Connection, row: i64, scope: DeleteScope) -> Result<DeleteReport> {
     let native_paths: Vec<PathBuf> = {
         let mut stmt = conn
             .prepare("SELECT path FROM native_links WHERE session_row = ?1")
@@ -244,6 +367,55 @@ pub fn resolve_reference(raw: &str) -> Result<Option<String>> {
 mod tests {
     use super::*;
     use crate::{record::MessageRole, session::SessionEvent};
+
+    #[test]
+    fn session_query_resolves_provider_and_canonical_ids() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::archive::schema::init_schema(&conn).unwrap();
+        let id = SessionId::new("0190f000-0000-7000-8000-0000000000bb").unwrap();
+        let global = crate::record::global_session_id(Some(&AgentProvider::Claude), id.as_str());
+        conn.execute(
+            "INSERT INTO sessions (provider, session_id, source_path, global_id)
+             VALUES ('claude', ?1, '<test>', ?2)",
+            rusqlite::params![id.as_str(), global],
+        )
+        .unwrap();
+        let row = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO native_links (session_row, provider, native_id, path)
+             VALUES (?1, 'claude', ?2, '<test>')",
+            rusqlite::params![row, id.as_str()],
+        )
+        .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        crate::archive::session_log::replace_body(
+            &tx,
+            row,
+            &SessionBody::events(vec![SessionEvent::Message {
+                role: MessageRole::User,
+                text: "hi".into(),
+                at: None,
+            }]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        let provider_query = SessionQuery::parse(&format!("claude/{}", id.as_str())).unwrap();
+        assert!(provider_query.load(&conn).unwrap().is_some());
+        let canonical_query = SessionQuery::parse(id.as_str()).unwrap();
+        assert!(canonical_query.load(&conn).unwrap().is_some());
+
+        let report = delete_session(
+            &conn,
+            &DeleteRequest {
+                query: provider_query,
+                scope: DeleteScope::Archive,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.sessions, 1);
+        assert!(load(&conn, &id).unwrap().is_none());
+    }
 
     #[test]
     fn delete_removes_events_links_and_rows() {

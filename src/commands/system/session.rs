@@ -121,8 +121,14 @@ fn run_export(session_id: &str, provider: &str, root: &Path, json: bool) -> Resu
     let provider = sivtr_core::agents::AgentProvider::parse(provider)
         .with_context(|| format!("unknown agent provider `{provider}`"))?;
     let conn = sivtr_core::archive::open()?;
-    let id = sivtr_core::session::SessionId::new(session_id)?;
-    let path = sivtr_core::archive::session_store::export_native(&conn, &id, provider, root)?;
+    let path = sivtr_core::archive::session_store::export_session(
+        &conn,
+        &sivtr_core::archive::session_store::ExportRequest {
+            query: sivtr_core::archive::session_store::SessionQuery::parse(session_id)?,
+            provider,
+            root: root.to_path_buf(),
+        },
+    )?;
     if json {
         println!(
             "{}",
