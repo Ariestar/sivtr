@@ -10,6 +10,8 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+
+use rusqlite::OptionalExtension;
 use std::sync::{Mutex, TryLockError};
 
 use anyhow::{Context, Result};
@@ -554,14 +556,34 @@ fn sync_provider(conn: &Connection, provider: &AgentProvider, full: bool) -> Sou
     let provider_name = provider.command_name().to_string();
     for session in scan.sessions {
         let source_path = session.path.to_string_lossy().into_owned();
-        if offloaded_keys.contains(&(provider_name.clone(), session.key.clone()))
+        let archive_id: String = match conn
+            .query_row(
+                "SELECT session_id FROM sessions
+                 WHERE provider = ?1 AND (session_id = ?2 OR source_path = ?3) LIMIT 1",
+                rusqlite::params![provider_name, session.key, source_path],
+                |row| row.get(0),
+            )
+            .optional()
+        {
+            Ok(Some(id)) => id,
+            Ok(None) => session.key.clone(),
+            Err(error) => {
+                counts.failed += 1;
+                failures.push((
+                    session.path.clone(),
+                    format!("failed to resolve the source archive identity: {error:#}"),
+                ));
+                continue;
+            }
+        };
+        if offloaded_keys.contains(&(provider_name.clone(), archive_id.clone()))
             || offloaded_paths.contains(&source_path)
         {
             continue;
         }
         let stamp = crate::agents::engine::ProviderScan::session_stamp(&session);
         let fingerprint = crate::agents::engine::files_fingerprint(&session.files);
-        match store::skip_ignored_session(conn, &provider_name, &session.key, stamp, fingerprint) {
+        match store::skip_ignored_session(conn, &provider_name, &archive_id, stamp, fingerprint) {
             Ok(true) => continue,
             Ok(false) => {}
             Err(error) => {
@@ -799,7 +821,7 @@ fn sync_engine_session(
     let session_id =
         crate::session::session_for_native(conn, provider.command_name(), &decoded_id)?
             .map(|id| id.as_str().to_string())
-            .unwrap_or(decoded_id);
+            .unwrap_or_else(|| session.key.clone());
     document.id = crate::session::SessionId::new(session_id.clone())?;
     let records = crate::session::project(&document)?;
     let usage_events = crate::usage::extract::extract(provider.command_name(), &session.path)?;

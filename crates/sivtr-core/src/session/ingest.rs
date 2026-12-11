@@ -1,6 +1,6 @@
 //! One write path from a decoded session into the archive.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
 
 use std::path::PathBuf;
@@ -37,23 +37,24 @@ fn ingest_snapshot(conn: &Connection, session: &Session, link: Option<&NativeLin
             .clone()
             .unwrap_or_else(|| format!("archive://{}", session.id)),
     );
-    let workspace_key = session
+    let workspace_key = match session
         .cwd
         .as_deref()
         .map(std::path::Path::new)
         .and_then(crate::workspace::repo_identity)
-        .unwrap_or_else(|| {
-            conn.query_row(
+    {
+        Some(key) => key,
+        None => conn
+            .query_row(
                 "SELECT workspace_key FROM sessions
-                 WHERE session_id = ?1 OR canonical_id = ?1 LIMIT 1",
-                [session.id.as_str()],
+                 WHERE provider = ?1 AND session_id = ?2 LIMIT 1",
+                [session.provider.as_str(), session.id.as_str()],
                 |row| row.get(0),
             )
             .optional()
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-        });
+            .context("failed to read the existing session workspace key")?
+            .unwrap_or_default(),
+    };
     let usage_events = if source_path.is_file() {
         crate::usage::extract::extract(&session.provider, &source_path)?
     } else {

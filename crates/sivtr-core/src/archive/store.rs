@@ -344,7 +344,7 @@ fn upsert_session_versioned_impl(
                         .unwrap_or(false)
                 })
                 .unwrap_or(true);
-            if captured_records {
+            if captured_records || prior_unreadable {
                 crate::session::replace_events(
                     &tx,
                     session_row,
