@@ -315,39 +315,24 @@ pub(crate) fn write_text_atomic(
     if target.exists() && !allowed {
         bail!("refusing to overwrite {}", target.display());
     }
-    let temporary = target.with_extension(format!("jsonl.tmp-{}", uuid::Uuid::new_v4()));
-    {
-        let mut file = fs::File::create(&temporary)?;
-        for line in lines {
-            writeln!(file, "{line}")?;
-        }
-        file.sync_all()?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory).with_context(|| {
+        format!(
+            "failed to create a temporary file in {}",
+            directory.display()
+        )
+    })?;
+    for line in lines {
+        writeln!(temporary, "{line}")
+            .with_context(|| format!("failed to write {}", temporary.path().display()))?;
     }
-    replace_file(&temporary, &target)?;
+    temporary
+        .as_file()
+        .sync_all()
+        .with_context(|| format!("failed to sync {}", temporary.path().display()))?;
+    let temporary = temporary.into_temp_path();
+    fs::rename(&temporary, &target)
+        .with_context(|| format!("failed to replace {}", target.display()))?;
     Ok(target)
-}
-
-#[cfg(not(windows))]
-fn replace_file(from: &Path, to: &Path) -> Result<()> {
-    fs::rename(from, to).with_context(|| format!("failed to replace {}", to.display()))?;
-    Ok(())
-}
-
-#[cfg(windows)]
-fn replace_file(from: &Path, to: &Path) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use winapi::um::winbase::MoveFileExW;
-    use winapi::um::winbase::MOVEFILE_REPLACE_EXISTING;
-
-    let target = to.to_path_buf();
-    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
-    let to: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: both paths are NUL-terminated UTF-16 buffers that outlive the call.
-    let result = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
-    if result == 0 {
-        bail!("failed to replace {}", target.display());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

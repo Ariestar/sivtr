@@ -72,6 +72,20 @@ pub fn delete(
             .map(PathBuf::from)
             .collect()
     };
+    let mut native_files = 0;
+    if scope == DeleteScope::ArchiveAndNative {
+        for path in &native_paths {
+            match std::fs::remove_file(path) {
+                Ok(()) => native_files += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("failed to remove native session {}", path.display())
+                    });
+                }
+            }
+        }
+    }
     let tx = conn
         .unchecked_transaction()
         .context("failed to start the session delete")?;
@@ -79,14 +93,7 @@ pub fn delete(
         .execute("DELETE FROM sessions WHERE id = ?1", [row])
         .context("failed to delete the session row")?;
     tx.commit().context("failed to commit the session delete")?;
-    let mut native_files = 0;
-    if scope == DeleteScope::ArchiveAndNative {
-        for path in native_paths {
-            std::fs::remove_file(&path)
-                .with_context(|| format!("failed to remove native session {}", path.display()))?;
-            native_files += 1;
-        }
-    }
+
     Ok(DeleteReport {
         sessions: removed,
         native_files,
@@ -113,7 +120,8 @@ pub fn export_native(
         .with_context(|| format!("session `{}` has no event log", session_id.as_str()))?;
     let writer = writer_for(provider.clone())
         .with_context(|| format!("{} has no native writer", provider.command_name()))?;
-    let previous = super::native_link(conn, session_id, provider.command_name())?
+    let resolved_id = session.id.clone();
+    let previous = super::native_link(conn, &resolved_id, provider.command_name())?
         .and_then(|link| link.path.map(PathBuf::from));
     let path = writer.write(
         &session,
@@ -133,7 +141,7 @@ pub fn export_native(
     upsert_native_link(
         conn,
         &NativeLink {
-            session_id: session_id.clone(),
+            session_id: resolved_id,
             provider: provider.command_name().to_string(),
             native_id: path
                 .file_stem()

@@ -1,7 +1,7 @@
 //! One write path from a decoded session into the archive.
 
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use std::path::PathBuf;
 
@@ -35,20 +35,42 @@ fn ingest_snapshot(conn: &Connection, session: &Session, link: Option<&NativeLin
         session
             .source_path
             .clone()
-            .unwrap_or_else(|| format!("<{}>", session.id)),
+            .unwrap_or_else(|| format!("archive://{}", session.id)),
     );
+    let workspace_key = session
+        .cwd
+        .as_deref()
+        .map(std::path::Path::new)
+        .and_then(crate::workspace::repo_identity)
+        .unwrap_or_else(|| {
+            conn.query_row(
+                "SELECT workspace_key FROM sessions
+                 WHERE session_id = ?1 OR canonical_id = ?1 LIMIT 1",
+                [session.id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+        });
+    let usage_events = if source_path.is_file() {
+        crate::usage::extract::extract(&session.provider, &source_path)?
+    } else {
+        Vec::new()
+    };
     let records = project(session)?;
     let upsert = SessionUpsert {
         provider: &session.provider,
         session_id: session.id.as_str(),
         source_path: &source_path,
         cwd: session.cwd.as_deref(),
-        workspace_key: "",
+        workspace_key: &workspace_key,
         title: session.title.as_deref(),
         stamp: (0, 0, 0),
         fingerprint: 0,
         records: &records,
-        usage_events: &[],
+        usage_events: &usage_events,
     };
     match link {
         Some(link) => {

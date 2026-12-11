@@ -322,7 +322,8 @@ fn upsert_session_versioned_impl(
         )
         .context("Failed to invalidate the imported session cursor")?;
     }
-    let mut rebuild_records = events.is_some();
+    let prior_unreadable = projected_session_records(&tx, session_row).is_err();
+    replace_records(&tx, session_row, up.records, prior_unreadable)?;
     match events {
         Some(events) => crate::session::replace_events(&tx, session_row, events)?,
         None => {
@@ -349,11 +350,9 @@ fn upsert_session_versioned_impl(
                     session_row,
                     &crate::session::events_from_records(up.records),
                 )?;
-                rebuild_records = true;
             }
         }
     }
-    replace_records(&tx, session_row, up.records, rebuild_records)?;
     if let Some(link) = link {
         crate::session::upsert_native_link_in_tx(&tx, session_row, link)?;
     }
@@ -968,6 +967,20 @@ fn events_records(conn: &Connection, session_row: i64) -> Result<Vec<WorkRecord>
 }
 
 pub fn load_records_by_row(
+    conn: &Connection,
+    session_row: i64,
+    mode: BlobMode,
+) -> Result<Vec<WorkRecord>> {
+    let tx = conn
+        .unchecked_transaction()
+        .context("Failed to start the record load snapshot")?;
+    let records = load_records_by_row_inner(&tx, session_row, mode);
+    tx.commit()
+        .context("Failed to close the record load snapshot")?;
+    records
+}
+
+fn load_records_by_row_inner(
     conn: &Connection,
     session_row: i64,
     mode: BlobMode,
@@ -2102,6 +2115,7 @@ pub fn remove_missing_sessions(
         return Ok(conn.execute(
             "DELETE FROM sessions
              WHERE provider = ?1 AND source_path NOT LIKE ?2
+               AND source_path NOT LIKE 'archive://%'
                AND cloud_backed = 0",
             params![provider, format!("{CAPTURE_SOURCE_PREFIX}%")],
         )?);
@@ -2113,6 +2127,7 @@ pub fn remove_missing_sessions(
         "DELETE FROM sessions
          WHERE provider = ?1 AND source_path NOT LIKE ?2
            AND source_path NOT IN ({placeholders})
+           AND source_path NOT LIKE 'archive://%'
            AND cloud_backed = 0"
     );
     let capture_prefix = format!("{CAPTURE_SOURCE_PREFIX}%");
@@ -2737,18 +2752,26 @@ pub fn load_records_by_key(
     session_id: &str,
     mode: BlobMode,
 ) -> Result<Option<Vec<WorkRecord>>> {
-    let row: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM sessions WHERE provider = ?1 AND session_id = ?2",
-            params![provider, session_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("Failed to look up archived session")?;
-    match row {
-        Some(row) => load_records_by_row(conn, row, mode).map(Some),
-        None => Ok(None),
-    }
+    let tx = conn
+        .unchecked_transaction()
+        .context("Failed to start the key lookup snapshot")?;
+    let result = (|| {
+        let row: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM sessions WHERE provider = ?1 AND session_id = ?2",
+                params![provider, session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("Failed to look up archived session")?;
+        match row {
+            Some(row) => load_records_by_row_inner(&tx, row, mode).map(Some),
+            None => Ok(None),
+        }
+    })();
+    tx.commit()
+        .context("Failed to close the key lookup snapshot")?;
+    result
 }
 
 /// One raw usage event joined with its archive identity.
@@ -3132,6 +3155,12 @@ mod tests {
                 .unwrap()
         };
         let before = stored(&conn);
+        conn.execute(
+            "INSERT INTO record_embeddings (record_id, record_ref, content_hash, vector)
+             VALUES (?1, 'terminal/session_1/1', 'hash', X'00')",
+            [before[0].1],
+        )
+        .unwrap();
 
         let mut edited = first.clone();
         edited[1] = terminal_record("session_1", 2, "beta changed");
@@ -3150,6 +3179,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(changed, 1, "edited record is re-indexed");
+        let embeddings: i64 = conn
+            .query_row("SELECT COUNT(*) FROM record_embeddings", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(embeddings, 1, "re-upsert preserves embeddings");
         let stale: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM postings WHERE record_id = ?1 AND term = 'obsolete'",

@@ -751,25 +751,37 @@ fn sync_terminals(conn: &Connection, full: bool) -> SourceSyncReport {
     }
 }
 
-fn refresh_native_link(
+fn refreshed_native_link(
     conn: &Connection,
     provider: &str,
     session_id: &str,
     path: &Path,
-) -> Result<()> {
+) -> Result<Option<crate::session::NativeLink>> {
     let Some(link) =
         crate::session::native_link(conn, &crate::session::SessionId::new(session_id)?, provider)?
     else {
-        return Ok(());
+        return Ok(None);
     };
     let hash = crate::session::content_hash(path)?;
-    if link.content_hash != hash || link.path.as_deref() != Some(path.to_string_lossy().as_ref()) {
-        let mut refreshed = link;
-        refreshed.content_hash = hash;
-        refreshed.path = Some(path.display().to_string());
-        crate::session::upsert_native_link(conn, &refreshed)?;
+    if link.content_hash == hash && link.path.as_deref() == Some(path.to_string_lossy().as_ref()) {
+        return Ok(None);
     }
-    Ok(())
+    let mut refreshed = link;
+    refreshed.content_hash = hash;
+    refreshed.path = Some(path.display().to_string());
+    Ok(Some(refreshed))
+}
+
+fn upsert_snapshot(
+    conn: &Connection,
+    up: &SessionUpsert,
+    events: &[crate::session::SessionEvent],
+    link: Option<&crate::session::NativeLink>,
+) -> Result<bool> {
+    match link {
+        Some(link) => store::upsert_session_with_events_and_link(conn, up, events, link),
+        None => store::upsert_session_with_events(conn, up, events),
+    }
 }
 
 /// Store one engine-assembled session. Returns `true` when a new row was
@@ -783,10 +795,11 @@ fn sync_engine_session(
         provider.clone(),
         session.session.clone(),
     )?;
+    let decoded_id = document.id.as_str().to_string();
     let session_id =
-        crate::session::session_for_native(conn, provider.command_name(), &session.key)?
+        crate::session::session_for_native(conn, provider.command_name(), &decoded_id)?
             .map(|id| id.as_str().to_string())
-            .unwrap_or_else(|| session.key.clone());
+            .unwrap_or(decoded_id);
     document.id = crate::session::SessionId::new(session_id.clone())?;
     let records = crate::session::project(&document)?;
     let usage_events = crate::usage::extract::extract(provider.command_name(), &session.path)?;
@@ -797,8 +810,9 @@ fn sync_engine_session(
         .and_then(workspace::repo_identity)
         .unwrap_or_default();
     let fingerprint = crate::agents::engine::files_fingerprint(&session.files);
-    refresh_native_link(conn, provider.command_name(), &session_id, &session.path)?;
-    let inserted = store::upsert_session_with_events(
+    let refreshed =
+        refreshed_native_link(conn, provider.command_name(), &session_id, &session.path)?;
+    let inserted = upsert_snapshot(
         conn,
         &SessionUpsert {
             provider: provider.command_name(),
@@ -813,6 +827,7 @@ fn sync_engine_session(
             usage_events: &usage_events,
         },
         &document.events,
+        refreshed.as_ref(),
     )?;
     let cursor = if session.path.extension().and_then(|value| value.to_str()) == Some("jsonl")
         && session.path.file_name().and_then(|value| value.to_str()) == Some("updates.jsonl")
@@ -1018,8 +1033,8 @@ pub fn sync_session(
         .and_then(workspace::repo_identity)
         .unwrap_or_default();
 
-    refresh_native_link(conn, provider, &session_id, path)?;
-    let inserted = store::upsert_session_with_events(
+    let refreshed = refreshed_native_link(conn, provider, &session_id, path)?;
+    let inserted = upsert_snapshot(
         conn,
         &SessionUpsert {
             provider,
@@ -1034,6 +1049,7 @@ pub fn sync_session(
             usage_events: &usage_events,
         },
         &events,
+        refreshed.as_ref(),
     )?;
     Ok(inserted)
 }

@@ -121,6 +121,16 @@ fn session_from_row(conn: &Connection, row: SessionMetaRow) -> Result<super::Ses
 }
 
 pub fn load(conn: &Connection, session_id: &SessionId) -> Result<Option<super::Session>> {
+    let tx = conn
+        .unchecked_transaction()
+        .context("failed to start the session load snapshot")?;
+    let session = load_inner(&tx, session_id);
+    tx.commit()
+        .context("failed to close the session load snapshot")?;
+    session
+}
+
+fn load_inner(conn: &Connection, session_id: &SessionId) -> Result<Option<super::Session>> {
     let columns = "id, provider, session_id, cwd, title, source_path FROM sessions";
     let mut rows = read_meta_rows(
         conn,
@@ -158,6 +168,20 @@ pub fn load(conn: &Connection, session_id: &SessionId) -> Result<Option<super::S
 ///
 /// Returns an error when metadata or events cannot be read.
 pub fn load_for(
+    conn: &Connection,
+    provider: &str,
+    session_id: &SessionId,
+) -> Result<Option<super::Session>> {
+    let tx = conn
+        .unchecked_transaction()
+        .context("failed to start the session load snapshot")?;
+    let session = load_for_inner(&tx, provider, session_id);
+    tx.commit()
+        .context("failed to close the session load snapshot")?;
+    session
+}
+
+fn load_for_inner(
     conn: &Connection,
     provider: &str,
     session_id: &SessionId,

@@ -21,14 +21,28 @@ pub struct NativeLink {
 ///
 /// Returns an error when the native id is already linked to another session.
 pub fn upsert(conn: &Connection, link: &NativeLink) -> Result<()> {
-    let session_row: i64 = conn
-        .query_row(
-            "SELECT id FROM sessions WHERE provider = ?2 AND (session_id = ?1 OR canonical_id = ?1) LIMIT 1",
-            params![link.session_id.as_str(), link.provider],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("failed to resolve the native session link owner")?
+    let rows: Vec<i64> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id FROM sessions
+                 WHERE session_id = ?1 OR canonical_id = ?1 LIMIT 2",
+            )
+            .context("failed to prepare the native session link owner")?;
+        let rows = stmt
+            .query_map([link.session_id.as_str()], |row| row.get(0))
+            .context("failed to resolve the native session link owner")?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("failed to resolve the native session link owner")?
+    };
+    if rows.len() > 1 {
+        anyhow::bail!(
+            "session `{}` is ambiguous across providers",
+            link.session_id.as_str()
+        );
+    }
+    let session_row = rows
+        .into_iter()
+        .next()
         .with_context(|| format!("session `{}` is not archived", link.session_id.as_str()))?;
     write_link(conn, session_row, link)
 }

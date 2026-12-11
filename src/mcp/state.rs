@@ -153,32 +153,25 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
             )?;
             let conn = sivtr_core::archive::open()?;
             let native_id = session.id.as_str().to_string();
-            let (canonical, needs_link) = match sivtr_core::session::session_for_native(
+            let canonical = match sivtr_core::session::session_for_native(
                 &conn,
                 &session.provider,
                 &native_id,
             )? {
-                Some(id) => (id, false),
-                None => (sivtr_core::session::SessionId::now_v7(), true),
+                Some(id) => id,
+                None => sivtr_core::session::SessionId::now_v7(),
             };
             session.id = canonical.clone();
-            let link = needs_link
-                .then(|| {
-                    let content_hash =
-                        sivtr_core::session::content_hash(std::path::Path::new(&params.path))?;
-                    Ok::<_, anyhow::Error>(sivtr_core::session::NativeLink {
-                        session_id: canonical.clone(),
-                        provider: session.provider.clone(),
-                        native_id: native_id.clone(),
-                        path: Some(params.path.clone()),
-                        content_hash,
-                    })
-                })
-                .transpose()?;
-            match link.as_ref() {
-                Some(link) => sivtr_core::session::ingest_with_link(&conn, &session, link)?,
-                None => sivtr_core::session::ingest(&conn, &session)?,
-            }
+            let link = sivtr_core::session::NativeLink {
+                session_id: canonical.clone(),
+                provider: session.provider.clone(),
+                native_id: native_id.clone(),
+                path: Some(params.path.clone()),
+                content_hash: sivtr_core::session::content_hash(std::path::Path::new(
+                    &params.path,
+                ))?,
+            };
+            sivtr_core::session::ingest_with_link(&conn, &session, &link)?;
             Ok(serde_json::json!({
                 "session_id": canonical.as_str(),
                 "native_id": native_id,
