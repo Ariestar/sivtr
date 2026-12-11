@@ -5,9 +5,11 @@ name: Cache warm
 # can only fall back to its base/default branch; without this, each new PR
 # compiles the whole dependency graph from scratch.
 #
-# The rust-cache key is derived from Cargo.lock, the toolchain and the
-# environment, so a re-warm is only needed when one of those changes (or when
-# this workflow itself changes). Source-only pushes to main do not need it.
+# The rust-cache key is derived from Cargo.lock, the workspace manifests, the
+# toolchain and the environment, so a re-warm is only needed when one of those
+# changes (or when this workflow itself changes). Source-only pushes to main do
+# not need it. The weekly schedule re-primes the rolling `stable` toolchain,
+# which changes without any repository file changing.
 #
 # `shared-key: ci` must match the key used by rust.yml's ci job; the default
 # key includes the job id, which would never match across jobs.
@@ -18,10 +20,15 @@ on:
       - main
     paths:
       - "Cargo.lock"
+      - "Cargo.toml"
+      - "crates/**/Cargo.toml"
       - "rust-toolchain"
       - "rust-toolchain.toml"
       - ".github/workflows/rust.yml"
       - ".github/workflows/cache-warm.yml"
+  # Rolling `stable` moves without a repository change; keep the cache fresh.
+  schedule:
+    - cron: "41 4 * * 1"
 
 permissions:
   contents: read
@@ -55,5 +62,13 @@ jobs:
         with:
           shared-key: ci
 
-      - name: Build test and binary artifacts
-        run: cargo build --workspace --locked --tests --bins
+      # `--tests` only selects targets: cargo would still build them with the
+      # dev profile, while nextest builds the test profile. `cargo test
+      # --no-run` compiles exactly what nextest will run (test profile,
+      # `[profile.test] debug = 0`), and the separate bin build covers the
+      # `cargo run` smoke test (dev profile).
+      - name: Build test artifacts
+        run: cargo test --workspace --locked --no-run
+
+      - name: Build binary artifacts
+        run: cargo build --workspace --locked --bins
