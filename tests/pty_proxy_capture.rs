@@ -280,7 +280,11 @@ fn the_profile_block_proxies_the_shell_itself() {
     sandbox.install_shell_integration();
 
     let command = sandbox.builder("bash");
-    drive(command, "echo through-the-block\nexit\n");
+    drive_with(command, "echo through-the-block\nexit\n", || {
+        sandbox
+            .recorded("echo through-the-block", DEADLINE)
+            .expect("the profile block must start the proxy");
+    });
 
     let entry = sandbox
         .recorded("echo through-the-block", DEADLINE)
