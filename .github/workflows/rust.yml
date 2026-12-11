@@ -2,8 +2,10 @@ name: Rust
 
 # Merge gate. Required on PRs targeting main:
 #   ci (ubuntu-latest), ci (windows-latest), MSRV
-# Push to main does not re-run this workflow: squash + up-to-date means
-# the PR tree is the tree that lands. release-plz handles versioning.
+# Pushes to main do not re-run the test matrix: squash + up-to-date means
+# the PR tree is the tree that lands. A push to main only warms the cargo
+# cache (see `warm-cache`) so each new PR's first run can reuse it.
+# release-plz handles versioning.
 #
 # The workflow runs for every PR so required checks always report. A change
 # detector skips the expensive steps on docs/config-only PRs.
@@ -14,6 +16,16 @@ name: Rust
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited, ready_for_review]
+  # Cache warm only: the rust-cache key depends on Cargo.lock, the toolchain and
+  # the environment, so it only needs re-priming when one of those changes.
+  push:
+    branches:
+      - main
+    paths:
+      - "Cargo.lock"
+      - "rust-toolchain"
+      - "rust-toolchain.toml"
+      - ".github/workflows/rust.yml"
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
@@ -135,6 +147,11 @@ jobs:
       - name: Cache cargo
         if: needs.changes.outputs.rust == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # Shared with `warm-cache` on main: GitHub scopes caches to a ref, and
+          # a PR can only fall back to its base/default branch, so a PR's first
+          # run needs a main-scoped cache with this exact key.
+          shared-key: ci
 
       - name: Install cargo-nextest
         if: needs.changes.outputs.rust == 'true'
@@ -165,6 +182,33 @@ jobs:
         run: |
           cargo run --quiet -- --version
           cargo run --quiet -- doctor
+
+  # Prime a main-scoped dependency cache. Every PR's first run can then reuse
+  # it instead of compiling the dependency graph from scratch.
+  warm-cache:
+    name: Warm cargo cache (${{ matrix.os }})
+    if: github.event_name == 'push'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ["ubuntu-latest", "windows-latest", "macos-latest"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ci
+
+      - name: Build test and binary artifacts
+        run: cargo build --workspace --locked --tests --bins
 
   msrv:
     name: MSRV
