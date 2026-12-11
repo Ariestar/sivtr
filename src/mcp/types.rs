@@ -89,6 +89,15 @@ pub struct SessionImportParams {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct SessionResumeParams {
+    /// ACP agent command and arguments.
+    pub command: Vec<String>,
+    pub session_id: String,
+    pub cwd: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct ShowParams {
     /// Ref or WorkSet handle, e.g. terminal/session/3, @last, @failures[1]
     pub source: String,
