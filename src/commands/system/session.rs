@@ -110,6 +110,10 @@ pub fn execute(command: &SessionCommand) -> Result<()> {
     }
 }
 
+fn canonical_input(source: &str) -> Result<String> {
+    Ok(sivtr_core::session::resolve_reference(source)?.unwrap_or_else(|| source.to_string()))
+}
+
 fn run_export(session_id: &str, provider: &str, root: &Path, json: bool) -> Result<()> {
     let provider = sivtr_core::agents::AgentProvider::parse(provider)
         .with_context(|| format!("unknown agent provider `{provider}`"))?;
@@ -184,7 +188,8 @@ fn print_tags(report: &ops::SessionTagReport, json: bool) -> Result<()> {
 }
 
 fn offload(source: &str, json: bool) -> Result<()> {
-    let (provider, session_id) = super::parse_provider_session_address(source)?;
+    let source = canonical_input(source)?;
+    let (provider, session_id) = super::parse_provider_session_address(&source)?;
     let runtime = cloud_runtime(None, None)?;
     let offloaded =
         ops::session_offload(&runtime.settings, runtime.backend(), provider, session_id)?;
@@ -252,11 +257,12 @@ fn diff(left: &str, right: &str, json: bool) -> Result<()> {
 }
 
 fn forget(source: &str, yes: bool, json: bool) -> Result<()> {
+    let source = canonical_input(source)?;
     ensure!(
         yes,
         "forget removes the session from this archive; pass --yes to confirm"
     );
-    let (provider, session_id) = super::parse_provider_session_address(source)?;
+    let (provider, session_id) = super::parse_provider_session_address(&source)?;
     let report = ops::session_forget(provider, session_id)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -349,11 +355,12 @@ fn delete(
     key_file: Option<&Path>,
     json: bool,
 ) -> Result<()> {
+    let source = canonical_input(source)?;
     ensure!(
         yes,
         "delete removes the session from this device and the cloud catalog; pass --yes to confirm"
     );
-    let (provider, session_id) = super::parse_provider_session_address(source)?;
+    let (provider, session_id) = super::parse_provider_session_address(&source)?;
     let runtime = cloud_runtime(remote, key_file)?;
     let removed = runtime.delete_session(provider, session_id)?;
     if json {
@@ -381,7 +388,8 @@ fn resolve(
     key_file: Option<&Path>,
     json: bool,
 ) -> Result<()> {
-    let (provider, session_id) = super::parse_provider_session_address(source)?;
+    let source = canonical_input(source)?;
+    let (provider, session_id) = super::parse_provider_session_address(&source)?;
     let runtime = cloud_runtime(remote, key_file)?;
     match policy {
         "take-remote" => {
