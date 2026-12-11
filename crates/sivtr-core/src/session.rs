@@ -1,4 +1,5 @@
 mod entry;
+mod import;
 mod ingest;
 mod log;
 mod transcript;
@@ -12,6 +13,7 @@ pub use entry::{
     append_entry, load_entries, load_state, render_entries, render_entries_ansi, render_entry,
     render_entry_ansi, render_input, save_state, LoadedEntry, SessionEntry, SessionState,
 };
+pub use import::replay_into_agent;
 pub use ingest::ingest;
 pub use log::{append, replay};
 pub use transcript::{
