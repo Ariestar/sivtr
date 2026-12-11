@@ -275,14 +275,6 @@ fn upsert_session_versioned_impl(
     let cloud_backed = cloud_backed || persisted_cloud_backed;
     let inserted = existing_row.is_none();
 
-    ensure_display_id(
-        &tx,
-        session_row,
-        up.provider,
-        up.workspace_key,
-        &canonical_id,
-        up.session_id,
-    )?;
     replace_records(&tx, session_row, up.records)?;
     replace_secret_findings(&tx, session_row, up.records)?;
     replace_usage_events(&tx, session_row, up.usage_events)?;
@@ -305,8 +297,9 @@ fn upsert_session_versioned_impl(
     }
     let first_event: Option<Vec<u8>> = tx
         .query_row(
-            "SELECT payload FROM session_events WHERE session_id = ?1 ORDER BY seq LIMIT 1",
-            [up.session_id],
+            "SELECT payload FROM session_events
+             WHERE provider = ?1 AND session_id = ?2 ORDER BY seq LIMIT 1",
+            params![up.provider, up.session_id],
             |row| row.get(0),
         )
         .optional()
@@ -323,6 +316,7 @@ fn upsert_session_versioned_impl(
         let session_id = crate::session::SessionId::new(up.session_id)?;
         crate::session::replace_events(
             &tx,
+            up.provider,
             &session_id,
             &crate::session::events_from_records(up.records),
         )?;
@@ -483,75 +477,6 @@ fn apply_kind_delta(
         [session_row],
     )
     .context("Failed to clear empty session kind stats")?;
-    Ok(())
-}
-
-/// Replace one session's record rows inside a transaction.
-fn ensure_display_id(
-    conn: &Connection,
-    row: i64,
-    provider: &str,
-    _workspace_key: &str,
-    canonical_id: &str,
-    session_key: &str,
-) -> Result<()> {
-    let existing: Option<String> = conn
-        .query_row(
-            "SELECT display_id FROM sessions WHERE id = ?1 AND display_id != ''",
-            [row],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("Failed to read the frozen display id")?;
-    if let Some(existing) = existing {
-        // A workspace move keeps the id only while no other canonical session
-        // in this provider already reserves it.
-        let conflict: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions
-                 WHERE provider = ?1 AND display_id = ?2 AND id != ?3
-                   AND (canonical_id != ?4 OR canonical_id = ''))",
-                params![provider, existing, row, canonical_id],
-                |row| row.get(0),
-            )
-            .context("Failed to check the frozen display id")?;
-        if !conflict {
-            return Ok(());
-        }
-    }
-    // Duplicate copies of one canonical session share its display id.
-    let shared: Option<String> = conn
-        .query_row(
-            "SELECT display_id FROM sessions
-             WHERE provider = ?1 AND id != ?2
-               AND canonical_id = ?3 AND canonical_id != '' AND display_id != ''
-             LIMIT 1",
-            params![provider, row, canonical_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("Failed to read the shared display id")?;
-    let display = match shared {
-        Some(display) => display,
-        None => {
-            let base = crate::workspace::display_id_base(canonical_id, session_key);
-            crate::workspace::unique_session_prefix(base, |candidate| {
-                conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sessions
-                     WHERE provider = ?1 AND display_id = ?2 AND id != ?3
-                       AND (canonical_id != ?4 OR canonical_id = ''))",
-                    params![provider, candidate, row, canonical_id],
-                    |row| row.get(0),
-                )
-                .context("Failed to check the display id")
-            })?
-        }
-    };
-    conn.execute(
-        "UPDATE sessions SET display_id = ?2 WHERE id = ?1",
-        params![row, display],
-    )
-    .context("Failed to store the frozen display id")?;
     Ok(())
 }
 
@@ -921,19 +846,19 @@ pub fn load_records_batch(
 }
 
 fn projected_session_records(conn: &Connection, session_row: i64) -> Result<Vec<WorkRecord>> {
-    let meta: Option<String> = conn
+    let meta: Option<(String, String)> = conn
         .query_row(
-            "SELECT session_id FROM sessions WHERE id = ?1",
+            "SELECT provider, session_id FROM sessions WHERE id = ?1",
             [session_row],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .context("Failed to read session identity for the event load")?;
-    let Some(session_id) = meta else {
+    let Some((provider, session_id)) = meta else {
         anyhow::bail!("archived session row {session_row} has no identity");
     };
     let id = crate::session::SessionId::new(session_id)?;
-    let Some(document) = crate::session::load(conn, &id)? else {
+    let Some(document) = crate::session::load_for(conn, &provider, &id)? else {
         return Ok(Vec::new());
     };
     Ok(crate::session::project(&document))
@@ -1078,7 +1003,7 @@ fn list_recent_records_snapshot(
         .map(crate::agents::normalize_path_for_match)
         .unwrap_or_default();
     // Order by the record's own timestamp, exactly like WorkTime::primary_at.
-    // Ties use the display id (canonical id, or archive key when none) and the
+    // Ties use the canonical id (or archive key when none) and the
     // textual index, matching ref-string order; the row id keeps paging
     // deterministic.
     let metadata_statement = format!(
@@ -1265,7 +1190,7 @@ pub fn session_ids_matching_in_workspace(
         .prepare(
             "SELECT session_id FROM sessions
              WHERE provider = ?1
-               AND (session_id = ?2 OR canonical_id = ?2 OR display_id = ?2)
+               AND (session_id = ?2 OR canonical_id = ?2)
                AND (?3 = 1 OR cwd_norm = ?4 OR (?5 != '' AND workspace_key = ?5))
              ORDER BY session_id LIMIT 64",
         )
@@ -1291,8 +1216,7 @@ pub fn session_ids_matching_in_workspace(
         .prepare(
             "SELECT session_id FROM sessions
              WHERE provider = ?1
-               AND (session_id LIKE ?2 || '%' OR canonical_id LIKE ?2 || '%'
-                    OR display_id LIKE ?2 || '%')
+               AND (session_id LIKE ?2 || '%' OR canonical_id LIKE ?2 || '%')
                AND (?3 = 1 OR cwd_norm = ?4 OR (?5 != '' AND workspace_key = ?5))
              ORDER BY session_id LIMIT 64",
         )
@@ -1314,9 +1238,8 @@ pub fn session_ids_matching_in_workspace(
     Ok(rows)
 }
 
-/// Distinct canonical ids for one workspace/namespace set. Display ids are
-/// shortest unique prefixes over this set, independent of which records a
-/// bounded window decoded.
+/// Distinct canonical ids for one workspace/namespace set, independent of
+/// which records a bounded window decoded.
 pub fn canonical_ids_for_workspace(
     conn: &Connection,
     namespaces: &[&str],
@@ -1364,126 +1287,13 @@ pub fn canonical_ids_for_workspace(
     Ok(rows)
 }
 
-/// Frozen display ids for one workspace/namespace set.
-pub fn display_ids_for_workspace(
-    conn: &Connection,
-    namespaces: &[&str],
-    cwd: Option<&Path>,
-) -> Result<Vec<(String, String, String)>> {
-    if namespaces.is_empty() {
-        return Ok(Vec::new());
-    }
-    let placeholders = (0..namespaces.len())
-        .map(|offset| format!("?{}", offset + 4))
-        .collect::<Vec<_>>()
-        .join(",");
-    let browsing_key = cwd
-        .and_then(crate::workspace::repo_identity)
-        .unwrap_or_default();
-    let cwd_norm = cwd
-        .map(crate::agents::normalize_path_for_match)
-        .unwrap_or_default();
-    let statement = format!(
-        "SELECT provider, canonical_id, display_id FROM sessions
-         WHERE provider IN ({placeholders}) AND canonical_id != '' AND display_id != ''
-           AND (?1 = 1 OR cwd_norm = ?2 OR (?3 != '' AND workspace_key = ?3))
-         ORDER BY provider, canonical_id"
-    );
-    let mut stmt = conn
-        .prepare(&statement)
-        .context("Failed to prepare the display id lookup")?;
-    let mut values: Vec<rusqlite::types::Value> = vec![
-        rusqlite::types::Value::Integer(cwd.is_none() as i64),
-        rusqlite::types::Value::Text(cwd_norm),
-        rusqlite::types::Value::Text(browsing_key),
-    ];
-    values.extend(
-        namespaces
-            .iter()
-            .map(|namespace| rusqlite::types::Value::Text((*namespace).to_string())),
-    );
-    let rows = stmt
-        .query_map(rusqlite::params_from_iter(values.iter()), |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
-        .context("Failed to read the display id lookup")?
-        .collect::<std::result::Result<_, _>>()
-        .context("Failed to read the display id lookup")?;
-    Ok(rows)
-}
-
-/// Frozen display ids for the given canonical ids only: a query that touches a
-/// few records must not load every session in the workspace.
-pub fn display_ids_for_canonical_ids(
-    conn: &Connection,
-    namespaces: &[&str],
-    cwd: Option<&Path>,
-    canonical_ids: &[String],
-) -> Result<Vec<(String, String, String)>> {
-    if namespaces.is_empty() || canonical_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let namespace_placeholders = (0..namespaces.len())
-        .map(|offset| format!("?{}", offset + 4))
-        .collect::<Vec<_>>()
-        .join(",");
-    let browsing_key = cwd
-        .and_then(crate::workspace::repo_identity)
-        .unwrap_or_default();
-    let cwd_norm = cwd
-        .map(crate::agents::normalize_path_for_match)
-        .unwrap_or_default();
-    let mut rows = Vec::new();
-    for chunk in canonical_ids.chunks(500) {
-        let id_placeholders = (0..chunk.len())
-            .map(|offset| format!("?{}", offset + namespaces.len() + 4))
-            .collect::<Vec<_>>()
-            .join(",");
-        let statement = format!(
-            "SELECT provider, canonical_id, display_id FROM sessions
-             WHERE provider IN ({namespace_placeholders}) AND canonical_id != '' AND display_id != ''
-               AND (?1 = 1 OR cwd_norm = ?2 OR (?3 != '' AND workspace_key = ?3))
-               AND canonical_id IN ({id_placeholders})"
-        );
-        let mut stmt = conn
-            .prepare(&statement)
-            .context("Failed to prepare the display id lookup")?;
-        let mut values: Vec<rusqlite::types::Value> = vec![
-            rusqlite::types::Value::Integer(cwd.is_none() as i64),
-            rusqlite::types::Value::Text(cwd_norm.clone()),
-            rusqlite::types::Value::Text(browsing_key.clone()),
-        ];
-        values.extend(
-            namespaces
-                .iter()
-                .map(|namespace| rusqlite::types::Value::Text((*namespace).to_string())),
-        );
-        values.extend(
-            chunk
-                .iter()
-                .map(|canonical_id| rusqlite::types::Value::Text(canonical_id.clone())),
-        );
-        rows.extend(
-            stmt.query_map(rusqlite::params_from_iter(values.iter()), |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .context("Failed to read the display id lookup")?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .context("Failed to read the display id lookup")?,
-        );
-    }
-    Ok(rows)
-}
-
 /// Resolve display refs to archive record ids in one pass (sessions + records
 /// maps), so embedding writes can carry the foreign key.
 pub fn record_ids_for_refs(conn: &Connection, refs: &[String]) -> Result<HashMap<String, i64>> {
-    let mut by_session = HashMap::new();
-    let mut by_canonical = HashMap::new();
-    let mut by_display = HashMap::new();
+    let mut by_global = HashMap::new();
     {
         let mut stmt = conn
-            .prepare("SELECT id, provider, session_id, canonical_id, display_id FROM sessions")
+            .prepare("SELECT id, provider, session_id FROM sessions")
             .context("Failed to read sessions for ref resolution")?;
         let rows = stmt
             .query_map([], |row| {
@@ -1491,21 +1301,19 @@ pub fn record_ids_for_refs(conn: &Connection, refs: &[String]) -> Result<HashMap
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
                 ))
             })
             .context("Failed to read sessions for ref resolution")?;
         for row in rows {
-            let (id, provider, session_id, canonical_id, display_id) =
+            let (id, provider, session_id) =
                 row.context("Failed to read sessions for ref resolution")?;
-            by_session.insert((provider.clone(), session_id), id);
-            if !canonical_id.is_empty() {
-                by_canonical.insert((provider.clone(), canonical_id), id);
-            }
-            if !display_id.is_empty() {
-                by_display.insert((provider, display_id), id);
-            }
+            by_global.insert(
+                crate::record::global_session_id(
+                    crate::agents::AgentProvider::parse(&provider).as_ref(),
+                    &session_id,
+                ),
+                id,
+            );
         }
     }
     let records: HashMap<(i64, i64), i64> = {
@@ -1526,13 +1334,9 @@ pub fn record_ids_for_refs(conn: &Connection, refs: &[String]) -> Result<HashMap
         let Ok(parsed) = reference.parse::<crate::record::WorkRef>() else {
             continue;
         };
-        let provider = parsed.path.namespace().to_string();
         let session = parsed.path.session().to_string();
         let idx = parsed.path.index() as i64;
-        let session_row = by_display
-            .get(&(provider.clone(), session.clone()))
-            .or_else(|| by_canonical.get(&(provider.clone(), session.clone())))
-            .or_else(|| by_session.get(&(provider, session)));
+        let session_row = by_global.get(&session);
         let Some(session_row) = session_row else {
             continue;
         };
@@ -1943,7 +1747,7 @@ pub fn offload_session(
 }
 
 /// Remove vectors whose record ref belongs to one session. Refs carry the
-/// display id (a short prefix of the canonical id), so ownership matches both
+/// session id (a short prefix of the canonical id), so ownership matches both
 /// the exact id and a prefix of at least 8 characters. Record deletion already
 /// cascades; this also covers rows added before the foreign key existed.
 pub fn remove_session_embeddings(
@@ -2017,7 +1821,7 @@ pub fn archive_health(conn: &Connection) -> Result<ArchiveHealth> {
                                     WHERE s.provider = r.provider
                                       AND s.session_id = r.session_ref))
                 OR (length(r.session_ref) >= 8
-                    AND NOT EXISTS (SELECT 1 FROM sessions s INDEXED BY idx_sessions_display_ref
+                    AND NOT EXISTS (SELECT 1 FROM sessions s INDEXED BY idx_sessions_id_prefix
                                     WHERE s.provider = r.provider
                                       AND substr(s.session_id, 1, 8) = substr(r.session_ref, 1, 8)
                                       AND substr(s.session_id, 1, length(r.session_ref)) = r.session_ref))",
@@ -2053,7 +1857,7 @@ pub fn repair_archive(conn: &Connection) -> Result<ArchiveRepair> {
                                         WHERE s.provider = r.provider
                                           AND s.session_id = r.session_ref))
                     OR (length(r.session_ref) >= 8
-                        AND NOT EXISTS (SELECT 1 FROM sessions s INDEXED BY idx_sessions_display_ref
+                        AND NOT EXISTS (SELECT 1 FROM sessions s INDEXED BY idx_sessions_id_prefix
                                         WHERE s.provider = r.provider
                                           AND substr(s.session_id, 1, 8) = substr(r.session_ref, 1, 8)
                                           AND substr(s.session_id, 1, length(r.session_ref)) = r.session_ref)))",
@@ -2465,7 +2269,7 @@ pub fn replace_session_tags(
 }
 
 /// Resolve a user-typed session address to its archived key. A full id wins;
-/// a unique prefix is accepted so the compact display ids from listings work.
+/// a unique prefix is accepted so compact ids from listings work.
 pub fn resolve_session_id(
     conn: &Connection,
     provider: &str,
@@ -2707,7 +2511,7 @@ pub fn list_scope_record_ids(
          WHERE s.provider IN ({placeholders})
            AND (?1 = 1 OR s.cwd_norm = ?2 OR (?3 != '' AND s.workspace_key = ?3))
          ORDER BY s.provider ASC,
-                  COALESCE(NULLIF(s.display_id, ''), NULLIF(s.canonical_id, ''), s.session_id) ASC,
+                  COALESCE(NULLIF(s.canonical_id, ''), s.session_id) ASC,
                   CAST(r.idx AS TEXT) ASC
          LIMIT ?{}",
         namespaces.len() + 4
@@ -3140,9 +2944,9 @@ mod tests {
                 .parse()
                 .expect("parse terminal work ref"),
             session: WorkSessionRef {
-                id: session.to_string(),
                 canonical_id: Some(session.to_string()),
                 path: None,
+                provider: None,
             },
             cwd: Some("/repo".to_string()),
             time: WorkTime {
@@ -3482,7 +3286,10 @@ mod tests {
         let records = load_records_by_key(&conn, "terminal", &session_id, BlobMode::Full)
             .unwrap()
             .expect("capture is archived");
-        assert_eq!(records[0].session.id, session_id);
+        assert_eq!(
+            records[0].work_ref.path.session(),
+            crate::record::global_session_id(None, &session_id)
+        );
         // The whole capture is one shell action; its output block holds the
         // captured text.
         assert_eq!(records[0].parts[0].text(), "captured");
@@ -4023,7 +3830,7 @@ mod tests {
              VALUES (-1, 'codex/019df7fb/1', 'hash', ?1)",
             params![vec![0_u8]],
         )
-        .expect("seed display-id embedding");
+        .expect("seed session-id embedding");
         conn.execute_batch("PRAGMA foreign_keys = ON;")
             .expect("restore fk after the legacy orphan seed");
         conn.execute(
@@ -4067,7 +3874,7 @@ mod tests {
         assert_eq!(health.stale_cursors, 0);
         assert_eq!(health.orphan_embeddings, 0);
 
-        // Cleanup resolves the same display-id prefix as the health probe.
+        // Cleanup resolves the same session-id prefix as the health probe.
         let removed =
             remove_session_embeddings(&conn, "codex", "019df7fb-1234-5678-9012-123456789abc")
                 .expect("remove session embeddings");

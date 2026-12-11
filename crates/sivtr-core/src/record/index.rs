@@ -40,7 +40,17 @@ mod tests {
 
     #[test]
     fn resolves_records_by_typed_ref() {
-        let records = vec![test_record("pi/abcdef12/2", "abcdef12", 2, "hello\nneedle")];
+        let records = vec![test_record(
+            &crate::record::WorkRef::agent(
+                crate::agents::AgentProvider::parse("pi").unwrap(),
+                "abcdef12",
+                2,
+            )
+            .to_string(),
+            "abcdef12",
+            2,
+            "hello\nneedle",
+        )];
         let index = WorkRecordIndex::new(records);
         let reference = WorkRef::agent(AgentProvider::Pi, "abcdef12", 2);
 
@@ -52,7 +62,12 @@ mod tests {
 
     #[test]
     fn resolves_parts_by_typed_ref() {
-        let record = test_record_with_parts("terminal/current/1", "current", 1, "hello");
+        let record = test_record_with_parts(
+            &crate::record::WorkRef::terminal("current", 1).to_string(),
+            "current",
+            1,
+            "hello",
+        );
         let index = WorkRecordIndex::new(vec![record]);
         let reference = WorkRef::terminal("current", 1).with_part(1);
 
@@ -70,9 +85,9 @@ mod tests {
             schema_version: 1,
             work_ref,
             session: WorkSessionRef {
-                id: session_id.to_string(),
                 canonical_id: Some(session_id.to_string()),
                 path: None,
+                provider: None,
             },
             cwd: None,
             time: WorkTime::default(),
@@ -93,9 +108,9 @@ mod tests {
             schema_version: 1,
             work_ref,
             session: WorkSessionRef {
-                id: session_id.to_string(),
                 canonical_id: Some(session_id.to_string()),
                 path: None,
+                provider: None,
             },
             cwd: None,
             time: WorkTime::default(),

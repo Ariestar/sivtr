@@ -182,7 +182,15 @@ fn parses_one_provider_per_format_family() {
         .iter()
         .map(|record| record.work_ref.to_string())
         .collect();
-    assert_eq!(refs, vec!["claude/claude-g/1"]);
+    assert_eq!(
+        refs,
+        vec![crate::record::WorkRef::agent(
+            crate::agents::AgentProvider::parse("claude").unwrap(),
+            "claude-g",
+            1
+        )
+        .to_string()]
+    );
 
     // Rollout
     let codex_path = write_codex(dir.path());
@@ -196,7 +204,12 @@ fn parses_one_provider_per_format_family() {
     );
     assert_eq!(
         record_refs(AgentProvider::Codex, &codex),
-        vec!["codex/codex-go/1"]
+        vec![crate::record::WorkRef::agent(
+            crate::agents::AgentProvider::parse("codex").unwrap(),
+            "codex-go",
+            1
+        )
+        .to_string()]
     );
 
     // OpenCode SQLite
@@ -215,7 +228,12 @@ fn parses_one_provider_per_format_family() {
     );
     assert_eq!(
         record_refs(AgentProvider::OpenCode, &opencode),
-        vec!["opencode/opencode/1"]
+        vec![crate::record::WorkRef::agent(
+            crate::agents::AgentProvider::parse("opencode").unwrap(),
+            "opencode",
+            1
+        )
+        .to_string()]
     );
     std::env::remove_var("OPENCODE_DB");
 
@@ -235,7 +253,7 @@ fn parses_one_provider_per_format_family() {
     );
     assert_eq!(
         record_refs(AgentProvider::T3Code, &t3),
-        vec!["t3code/t3-golde/1"]
+        vec![crate::record::WorkRef::agent(AgentProvider::T3Code, "t3-golde", 1).to_string()]
     );
     std::env::remove_var("SIVTR_T3_DB");
 
@@ -258,7 +276,7 @@ fn parses_one_provider_per_format_family() {
     );
     assert_eq!(
         record_refs(AgentProvider::Zed, &zed),
-        vec!["zed/zed-gold/1"]
+        vec![crate::record::WorkRef::agent(AgentProvider::Zed, "zed-gold", 1).to_string()]
     );
     std::env::remove_var("ZED_DIR");
 }
@@ -295,7 +313,12 @@ fn acp_store_uses_the_shared_decoder() {
     );
     assert_eq!(
         record_refs(AgentProvider::Acp, &session),
-        vec!["acp/acp-gold/1"]
+        vec![crate::record::WorkRef::agent(
+            crate::agents::AgentProvider::parse("acp").unwrap(),
+            "acp-gold",
+            1
+        )
+        .to_string()]
     );
     std::env::remove_var("SIVTR_HOME");
 }

@@ -391,7 +391,15 @@ mod tests {
             "too large"
         );
         let records = crate::record::WorkRecord::chat_turns(AgentProvider::Zcode, &session);
-        assert_eq!(records[0].work_ref.to_string(), "zcode/uuid-1/1");
+        assert_eq!(
+            records[0].work_ref.to_string(),
+            crate::record::WorkRef::agent(
+                crate::agents::AgentProvider::parse("zcode").unwrap(),
+                "uuid-1",
+                1
+            )
+            .to_string()
+        );
 
         match original {
             Some(value) => std::env::set_var("ZCODE_HOME", value),

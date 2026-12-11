@@ -44,9 +44,9 @@ fn seed_session_keyed(
         schema_version: 1,
         work_ref: WorkRef::terminal(record_session_id, 1),
         session: WorkSessionRef {
-            id: record_session_id.to_string(),
             canonical_id: None,
             path: None,
+            provider: None,
         },
         cwd: None,
         time: WorkTime::from_components(Some("2026-01-01T00:00:00Z".into()), None, None),
@@ -237,7 +237,7 @@ fn hosted_share_defaults_without_personal_cloud() {
 }
 
 #[test]
-fn hosted_share_resolves_short_display_id_to_source_path() {
+fn hosted_share_resolves_short_session_id_to_source_path() {
     let home = tempfile::tempdir().expect("temp home");
     let archive_id = "C:/grok/sessions/01a24017-a063-7bd1-8222-b6ced89e8137";
     seed_session_keyed(

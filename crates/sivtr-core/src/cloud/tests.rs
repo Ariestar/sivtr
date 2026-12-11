@@ -1565,7 +1565,7 @@ fn hosted_selection_keeps_only_selected_parts() {
 }
 
 #[test]
-fn hosted_bundle_resolves_display_id_against_source_path() {
+fn hosted_bundle_resolves_session_prefix_against_source_path() {
     let conn = Connection::open_in_memory().expect("in-memory archive");
     init_schema(&conn).expect("archive schema");
     let session_path = "C:/grok/sessions/01a24017-a063-7bd1-8222-b6ced89e8137";
@@ -1809,7 +1809,11 @@ fn selection_capability_attaches_only_selected_parts() {
         "second",
     ));
     seed_session_records(&conn, "terminal", "part-sel", &[record]);
-    let anchors = vec!["terminal/part-sel/1/p2".parse().expect("part ref")];
+    let anchors = vec![crate::record::WorkRef::terminal("part-sel", 1)
+        .with_part(2)
+        .to_string()
+        .parse()
+        .expect("part ref")];
     let selection = ShareSelection::from_anchors(&conn, &anchors).expect("selection");
     let backend = MemoryBackend::new();
     let library_key = [72_u8; 32];

@@ -638,6 +638,14 @@ mod tests {
         let session = crate::agents::test_parse(AgentProvider::CommandCode, &path).unwrap();
         let records = crate::record::WorkRecord::chat_turns(AgentProvider::CommandCode, &session);
         assert!(!records.is_empty());
-        assert_eq!(records[0].work_ref.to_string(), "cmdc/7f3c1a2e/1");
+        assert_eq!(
+            records[0].work_ref.to_string(),
+            crate::record::WorkRef::agent(
+                crate::agents::AgentProvider::parse("cmdc").unwrap(),
+                "7f3c1a2e",
+                1
+            )
+            .to_string()
+        );
     }
 }

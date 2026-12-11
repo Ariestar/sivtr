@@ -778,7 +778,10 @@ mod tests {
         assert_eq!(sessions.len(), 2);
         let s1 = sessions
             .iter()
-            .find(|s| s.session_id == "s1")
+            .find(|s| {
+                s.session_id
+                    == sivtr_core::record::global_session_id(Some(&AgentProvider::Codex), "s1")
+            })
             .expect("s1 session present");
         // Newest dialogue first: index 2 precedes index 1.
         assert_eq!(
@@ -1141,9 +1144,9 @@ mod tests {
             schema_version: 2,
             work_ref: WorkRef::agent(AgentProvider::Codex, session, index),
             session: WorkSessionRef {
-                id: session.to_string(),
                 canonical_id: Some(session.to_string()),
                 path: None,
+                provider: None,
             },
             cwd: None,
             time: WorkTime::from_components(None, Some(ended.to_string()), None),

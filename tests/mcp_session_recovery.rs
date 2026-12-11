@@ -11,13 +11,33 @@ use serde_json::{json, Value};
 use sivtr_core::workset::WorkSet;
 
 const FIXTURE: &str = include_str!("fixtures/mcp-session-recovery.json");
-const STALE: &str = "codex/synthetic-retry-policy-old/1";
-const UNRELATED: &str = "codex/synthetic-color-theme/1";
-const CURRENT: [&str; 3] = [
-    "codex/synthetic-retry-policy/3",
-    "codex/synthetic-retry-policy/2",
-    "codex/synthetic-retry-policy/1",
-];
+fn stale_ref() -> String {
+    sivtr_core::record::WorkRef::agent(
+        sivtr_core::agents::AgentProvider::Codex,
+        "synthetic-retry-policy-old",
+        1,
+    )
+    .to_string()
+}
+
+fn unrelated_ref() -> String {
+    sivtr_core::record::WorkRef::agent(
+        sivtr_core::agents::AgentProvider::Codex,
+        "synthetic-color-theme",
+        1,
+    )
+    .to_string()
+}
+fn current_refs() -> [String; 3] {
+    [3, 2, 1].map(|index| {
+        sivtr_core::record::WorkRef::agent(
+            sivtr_core::agents::AgentProvider::Codex,
+            "synthetic-retry-policy",
+            index,
+        )
+        .to_string()
+    })
+}
 
 struct McpServer {
     child: Child,
@@ -153,6 +173,7 @@ fn recover_cited_evidence_after_mcp_restart() {
     std::fs::create_dir(&sets).expect("create isolated WorkSet store");
     std::fs::write(sets.join("fixture.json"), FIXTURE).expect("seed synthetic WorkSet");
 
+    let current_refs = current_refs();
     let mut server = McpServer::start(data.path());
     let listed = server.request("tools/list", json!({}));
     let tools = listed["tools"].as_array().expect("list MCP tools");
@@ -172,9 +193,9 @@ fn recover_cited_evidence_after_mcp_restart() {
     let hits = searched["anchors"]
         .as_array()
         .expect("returned search anchors");
-    assert!(hits.contains(&json!(STALE)));
-    assert!(!hits.contains(&json!(UNRELATED)));
-    for reference in CURRENT {
+    assert!(hits.contains(&json!(stale_ref())));
+    assert!(!hits.contains(&json!(unrelated_ref())));
+    for reference in &current_refs {
         assert!(hits.contains(&json!(reference)));
     }
     for item in searched["items"].as_array().expect("timeline provenance") {
@@ -195,7 +216,7 @@ fn recover_cited_evidence_after_mcp_restart() {
     );
     assert_eq!(current["count"], 3);
     assert_eq!(current["saved_as"], "current");
-    assert_eq!(current["anchors"], json!(CURRENT));
+    assert_eq!(current["anchors"], json!(current_refs));
     let selected: WorkSet =
         serde_json::from_value(current["workset"].clone()).expect("decode returned WorkSet");
     selected
@@ -219,7 +240,7 @@ fn recover_cited_evidence_after_mcp_restart() {
         .as_array()
         .expect("materialized evidence")
         .iter()
-        .find(|record| record["work_ref"] == CURRENT[1])
+        .find(|record| record["work_ref"] == json!(current_refs[1]))
         .expect("selected verification record");
     assert_eq!(verification["status"]["outcome"], "success");
     assert_eq!(verification["status"]["exit_code"], 0);
@@ -232,7 +253,7 @@ fn recover_cited_evidence_after_mcp_restart() {
             "source": "@fixture", "match_regex": "color-theme", "limit": 1, "detail": "timeline"
         }),
     );
-    assert_eq!(unrelated["anchors"], json!([UNRELATED]));
+    assert_eq!(unrelated["anchors"], json!([unrelated_ref()]));
     assert_eq!(unrelated["items"][0]["time"], "2026-01-03T10:00:00Z");
     let last = server.call("sivtr_show", json!({"source": "@last", "mode": "refs"}));
     assert_eq!(last["anchors"], unrelated["anchors"]);
@@ -242,9 +263,12 @@ fn recover_cited_evidence_after_mcp_restart() {
     assert!(sets.join("current.json").is_file());
     let mut resumed = McpServer::start(data.path());
     for (reference, evidence) in [
-        (CURRENT[2], "cap retries at 2; keep exponential backoff"),
-        (CURRENT[1], "3 passed; 0 failed"),
-        (CURRENT[0], "add a cancellation case"),
+        (
+            &current_refs[2],
+            "cap retries at 2; keep exponential backoff",
+        ),
+        (&current_refs[1], "3 passed; 0 failed"),
+        (&current_refs[0], "add a cancellation case"),
     ] {
         let position = current["anchors"]
             .as_array()
@@ -261,12 +285,12 @@ fn recover_cited_evidence_after_mcp_restart() {
         );
         assert_eq!(shown["count"], 1);
         assert_eq!(shown["anchors"], json!([reference]));
-        assert_eq!(shown["contents"][0]["ref"], reference);
+        assert_eq!(shown["contents"][0]["ref"], json!(reference));
         let content = shown["contents"][0]["content"]
             .as_str()
             .expect("expanded evidence");
         assert!(content.contains(evidence));
-        if reference == CURRENT[1] {
+        if reference == &current_refs[1] {
             assert!(content.contains("cargo test retry_policy --locked"));
         }
         assert!(!content.contains("proposed retry cap was 5"));

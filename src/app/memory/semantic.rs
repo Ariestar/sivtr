@@ -247,13 +247,13 @@ fn embedding_text(record: &WorkRecord, field: Field) -> String {
     match field {
         Field::Content => record.combined_text(),
         Field::Title => record.title.clone(),
-        Field::Session => record.session.id.clone(),
+        Field::Session => record.work_ref.path.session().to_string(),
         Field::Input | Field::Command => record.input_text().unwrap_or_default(),
         Field::Output => record.output_text().unwrap_or_default(),
         Field::All => format!(
             "{}\n{}\n{}\n{}",
             record.title,
-            record.session.id,
+            record.work_ref.path.session(),
             record.input_text().unwrap_or_default(),
             record.output_text().unwrap_or_default()
         ),
@@ -479,8 +479,22 @@ mod tests {
 
     #[test]
     fn rrf_keeps_deterministic_union() {
-        let a: WorkRef = "codex/a/1".parse().unwrap();
-        let b: WorkRef = "codex/b/1".parse().unwrap();
+        let a: WorkRef = sivtr_core::record::WorkRef::agent(
+            sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+            "a",
+            1,
+        )
+        .to_string()
+        .parse()
+        .unwrap();
+        let b: WorkRef = sivtr_core::record::WorkRef::agent(
+            sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+            "b",
+            1,
+        )
+        .to_string()
+        .parse()
+        .unwrap();
         let ranked = fuse_rrf(&[b.clone(), a.clone()], &[(a.clone(), 0.9)]);
         assert_eq!(ranked, vec![a, b]);
     }

@@ -30,7 +30,7 @@ pub fn ingest(conn: &Connection, session: &Session) -> Result<()> {
         ],
     )
     .context("failed to upsert the session metadata")?;
-    append(conn, &session.id, &session.events)?;
+    append(conn, &session.provider, &session.id, &session.events)?;
     Ok(())
 }
 
@@ -65,6 +65,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(title, "title");
-        assert_eq!(replay(&conn, &session.id).unwrap(), session.events);
+        assert_eq!(
+            replay(&conn, "claude", &session.id).unwrap(),
+            session.events
+        );
     }
 }

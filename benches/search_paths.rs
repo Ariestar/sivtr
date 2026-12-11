@@ -88,9 +88,9 @@ fn record(session: &str, index: usize) -> WorkRecord {
         schema_version: RECORD_SCHEMA_VERSION,
         work_ref: WorkRef::terminal(session, index),
         session: WorkSessionRef {
-            id: session.to_string(),
             canonical_id: Some(session.to_string()),
             path: None,
+            provider: None,
         },
         cwd: None,
         time: WorkTime::default(),

@@ -526,7 +526,7 @@ impl<'a> RecordIndex<'a> {
 fn providers_for_records(records: &[WorkRecord]) -> Vec<AgentProvider> {
     let mut providers = Vec::new();
     for record in records {
-        if let Some(provider) = record.work_ref.provider() {
+        if let Some(provider) = record.provider() {
             if !providers.contains(&provider) {
                 providers.push(provider);
             }
@@ -935,7 +935,7 @@ fn excluded_session_matches(
         return false;
     }
     if !excluded_ids.is_empty()
-        && (excluded_ids.contains(&record.session.id)
+        && (excluded_ids.contains(record.work_ref.path.session())
             || record
                 .session
                 .canonical_id
@@ -1037,7 +1037,10 @@ mod tests {
         let hits = Searcher::new(&records)
             .search(&filter, &anchors(&records), Path::new("."))
             .expect("search");
-        assert_eq!(hits[0].anchor.to_string(), "terminal/s1/2");
+        assert_eq!(
+            hits[0].anchor.to_string(),
+            crate::record::WorkRef::terminal("s1", 2).to_string()
+        );
     }
 
     #[test]
@@ -1060,7 +1063,10 @@ mod tests {
         let hits = Searcher::new(&records)
             .search(&filter, &anchors(&records), Path::new("."))
             .expect("search");
-        assert_eq!(hits[0].anchor.to_string(), "terminal/s1/2");
+        assert_eq!(
+            hits[0].anchor.to_string(),
+            crate::record::WorkRef::terminal("s1", 2).to_string()
+        );
         assert_eq!(hits.len(), 1);
     }
 
@@ -1080,7 +1086,10 @@ mod tests {
             )
             .expect("search");
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].anchor.to_string(), "terminal/s1/1");
+        assert_eq!(
+            hits[0].anchor.to_string(),
+            crate::record::WorkRef::terminal("s1", 1).to_string()
+        );
 
         // A pattern still never matches an empty-part record.
         let filter = Filter {
@@ -1109,7 +1118,10 @@ mod tests {
         let hits = Searcher::new(&records)
             .search(&filter, &anchors(&records), Path::new("."))
             .expect("search");
-        assert_eq!(hits[0].anchor.to_string(), "terminal/s1/2");
+        assert_eq!(
+            hits[0].anchor.to_string(),
+            crate::record::WorkRef::terminal("s1", 2).to_string()
+        );
         assert!(hits[0].score.is_some());
         assert_eq!(hits[0].matched_part, Some(1));
     }
@@ -1128,7 +1140,10 @@ mod tests {
         let hits = Searcher::new(&records)
             .search(&filter, &anchors(&records), Path::new("."))
             .expect("search");
-        assert_eq!(hits[0].anchor.to_string(), "terminal/s1/2");
+        assert_eq!(
+            hits[0].anchor.to_string(),
+            crate::record::WorkRef::terminal("s1", 2).to_string()
+        );
     }
 
     #[test]
@@ -1145,7 +1160,10 @@ mod tests {
             .search(&filter, &anchors(&records), Path::new("."))
             .expect("search");
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].anchor.to_string(), "terminal/s1/1");
+        assert_eq!(
+            hits[0].anchor.to_string(),
+            crate::record::WorkRef::terminal("s1", 1).to_string()
+        );
     }
 
     #[test]
@@ -1163,7 +1181,12 @@ mod tests {
             .search(&filter, &anchors(&records), Path::new("."))
             .expect("search");
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].anchor.to_string(), "terminal/s1/1/p1");
+        assert_eq!(
+            hits[0].anchor.to_string(),
+            crate::record::WorkRef::terminal("s1", 1)
+                .with_part(1)
+                .to_string()
+        );
     }
 
     #[test]
@@ -1199,7 +1222,12 @@ mod tests {
             .search(&output_hit, &anchors(&records), Path::new("."))
             .expect("output search");
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].anchor.to_string(), "terminal/s1/1/p1");
+        assert_eq!(
+            hits[0].anchor.to_string(),
+            crate::record::WorkRef::terminal("s1", 1)
+                .with_part(1)
+                .to_string()
+        );
     }
 
     #[test]
@@ -1237,6 +1265,7 @@ mod tests {
         let mut agent = record("s1", 1, "a", "needle");
         agent.work_ref = WorkRef::agent(AgentProvider::Claude, "session-x", 1);
         agent.session.canonical_id = Some("session-x".into());
+        agent.session.provider = Some(AgentProvider::Claude);
         let records = vec![agent, record("s2", 1, "b", "needle")];
         let filter = Filter {
             exclude_session: Some("session-x".into()),
@@ -1246,6 +1275,9 @@ mod tests {
             .search(&filter, &anchors(&records), Path::new("."))
             .expect("search");
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].anchor.to_string(), "terminal/s2/1");
+        assert_eq!(
+            hits[0].anchor.to_string(),
+            crate::record::WorkRef::terminal("s2", 1).to_string()
+        );
     }
 }

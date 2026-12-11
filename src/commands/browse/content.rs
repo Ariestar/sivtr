@@ -342,9 +342,9 @@ mod tests {
             schema_version: 2,
             work_ref: WorkRef::agent(AgentProvider::Codex, "test", index + 1),
             session: WorkSessionRef {
-                id: "test".to_string(),
                 canonical_id: Some("test-session-0123456789abcdef".to_string()),
                 path: None,
+                provider: None,
             },
             cwd: None,
             time: WorkTime::default(),

@@ -350,27 +350,29 @@ mod tests {
 
         assert_refs(
             navigate(&records, &start, &records, "<").expect("parent"),
-            &["terminal/session_1/2"],
+            &[&sivtr_core::record::WorkRef::terminal("session_1", 2).to_string()],
         );
         assert_refs(
             navigate(&records, &start, &records, "<+1>1").expect("next record first child"),
-            &["terminal/session_1/3/p1"],
+            &[&sivtr_core::record::WorkRef::terminal("session_1", 3)
+                .with_part(1)
+                .to_string()],
         );
         assert_refs(
             navigate(&records, &start, &records, "<[-1..+1]").expect("record window"),
             &[
-                "terminal/session_1/1",
-                "terminal/session_1/2",
-                "terminal/session_1/3",
+                &sivtr_core::record::WorkRef::terminal("session_1", 1).to_string(),
+                &sivtr_core::record::WorkRef::terminal("session_1", 2).to_string(),
+                &sivtr_core::record::WorkRef::terminal("session_1", 3).to_string(),
             ],
         );
         assert_refs(
             navigate(&records, &start, &records, "~").expect("session"),
             &[
-                "terminal/session_1/1",
-                "terminal/session_1/2",
-                "terminal/session_1/3",
-                "terminal/session_1/4",
+                &sivtr_core::record::WorkRef::terminal("session_1", 1).to_string(),
+                &sivtr_core::record::WorkRef::terminal("session_1", 2).to_string(),
+                &sivtr_core::record::WorkRef::terminal("session_1", 3).to_string(),
+                &sivtr_core::record::WorkRef::terminal("session_1", 4).to_string(),
             ],
         );
     }
@@ -380,7 +382,9 @@ mod tests {
         let records = vec![test_record(1)];
         assert_refs(
             navigate(&records, &[records[0].work_ref.whole()], &records, ">3").expect("child"),
-            &["terminal/session_1/1/p2"],
+            &[&sivtr_core::record::WorkRef::terminal("session_1", 1)
+                .with_part(2)
+                .to_string()],
         );
         assert!(navigate(&records, &[records[0].work_ref.whole()], &records, ">0").is_err());
     }
@@ -395,22 +399,26 @@ mod tests {
 
         assert_refs(
             navigate(&records, &start, &records, "+1").expect("remote sibling"),
-            &["desk:terminal/session_1/3"],
+            &[format!("desk:{}", WorkRef::terminal("session_1", 3))],
         );
         assert_refs(
             navigate(&records, &start, &records, "~").expect("remote session"),
             &[
-                "desk:terminal/session_1/1",
-                "desk:terminal/session_1/2",
-                "desk:terminal/session_1/3",
+                format!("desk:{}", WorkRef::terminal("session_1", 1)),
+                format!("desk:{}", WorkRef::terminal("session_1", 2)),
+                format!("desk:{}", WorkRef::terminal("session_1", 3)),
             ],
         );
     }
 
-    fn assert_refs(actual: Vec<WorkRef>, expected: &[&str]) {
+    fn assert_refs<T: AsRef<str> + std::fmt::Debug>(actual: Vec<WorkRef>, expected: &[T]) {
         let actual = actual
             .into_iter()
             .map(|anchor| anchor.to_string())
+            .collect::<Vec<_>>();
+        let expected = expected
+            .iter()
+            .map(|value| value.as_ref().to_string())
             .collect::<Vec<_>>();
         assert_eq!(actual, expected);
     }
@@ -420,9 +428,9 @@ mod tests {
             schema_version: sivtr_core::record::RECORD_SCHEMA_VERSION,
             work_ref: WorkRef::terminal("session_1", index),
             session: WorkSessionRef {
-                id: "session_1".to_string(),
                 canonical_id: Some("session_1".to_string()),
                 path: None,
+                provider: None,
             },
             cwd: None,
             title: format!("record {index}"),

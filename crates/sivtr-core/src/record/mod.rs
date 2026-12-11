@@ -12,4 +12,6 @@ pub use model::{
     WorkPartBody, WorkPartKind, WorkRecord, WorkSessionRef, WorkStatus, WorkTarget, WorkTime,
     RECORD_SCHEMA_VERSION,
 };
-pub use refs::{normalize_scope_name, WorkAt, WorkPath, WorkRef, WorkRefSelector, WorkScope};
+pub use refs::{
+    global_session_id, normalize_scope_name, WorkAt, WorkPath, WorkRef, WorkRefSelector, WorkScope,
+};

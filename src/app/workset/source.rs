@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use sivtr_core::origin::{Entry, Reach};
 use sivtr_core::query::{warn_skipped, LoadMode, NO_RECORD_FOR_SELECTOR};
-use sivtr_core::record::{expand_source, WorkPath, WorkRecord, WorkRef};
+use sivtr_core::record::{expand_source, WorkRecord, WorkRef};
 use sivtr_core::search::Filter;
 
 use crate::output;
@@ -601,12 +601,7 @@ pub fn load_context_records(
     for anchor in source_anchors {
         let record = super::find_record([source_records], anchor)
             .with_context(|| format!("No record found for ref `{anchor}`"))?;
-        let path = match &record.work_ref.path {
-            WorkPath::Terminal { session, .. } => format!("terminal/{session}"),
-            WorkPath::Agent {
-                provider, session, ..
-            } => format!("{}/{session}", provider.command_name()),
-        };
+        let path = record.work_ref.path.stream_path();
         let source = match anchor.scope_name() {
             Some(scope) => format!("{scope}:{path}"),
             None => path,
@@ -651,9 +646,9 @@ mod tests {
                 .parse()
                 .expect("valid work ref"),
             session: WorkSessionRef {
-                id: "session_1".to_string(),
                 canonical_id: Some("session_1".to_string()),
                 path: None,
+                provider: None,
             },
             cwd: None,
             time: WorkTime::default(),
@@ -674,8 +669,31 @@ mod tests {
     #[test]
     fn part_refs_load_in_full_so_the_part_can_be_resolved() {
         let none = Filter::none();
-        assert_eq!(local_load_mode("claude/abc123/2/p1", &none), LoadMode::Full);
-        assert_eq!(local_load_mode("claude/abc123/2", &none), LoadMode::Light);
+        assert_eq!(
+            local_load_mode(
+                &sivtr_core::record::WorkRef::agent(
+                    sivtr_core::agents::AgentProvider::parse("claude").unwrap(),
+                    "abc123",
+                    2
+                )
+                .with_part(1)
+                .to_string(),
+                &none
+            ),
+            LoadMode::Full
+        );
+        assert_eq!(
+            local_load_mode(
+                &sivtr_core::record::WorkRef::agent(
+                    sivtr_core::agents::AgentProvider::parse("claude").unwrap(),
+                    "abc123",
+                    2
+                )
+                .to_string(),
+                &none
+            ),
+            LoadMode::Light
+        );
         assert_eq!(local_load_mode("claude", &none), LoadMode::Light);
     }
 

@@ -105,10 +105,10 @@ mod tests {
                 .map(|record| record.work_ref.to_string())
                 .collect::<Vec<_>>(),
             vec![
-                "terminal/session_1/1",
-                "terminal/session_1/2",
-                "terminal/session_1/3",
-                "terminal/session_1/4",
+                sivtr_core::record::WorkRef::terminal("session_1", 1).to_string(),
+                sivtr_core::record::WorkRef::terminal("session_1", 2).to_string(),
+                sivtr_core::record::WorkRef::terminal("session_1", 3).to_string(),
+                sivtr_core::record::WorkRef::terminal("session_1", 4).to_string(),
             ]
         );
     }
@@ -127,7 +127,10 @@ mod tests {
                 .iter()
                 .map(|record| record.work_ref.to_string())
                 .collect::<Vec<_>>(),
-            vec!["terminal/session_1/1", "terminal/session_1/2"]
+            vec![
+                sivtr_core::record::WorkRef::terminal("session_1", 1).to_string(),
+                sivtr_core::record::WorkRef::terminal("session_1", 2).to_string()
+            ]
         );
     }
 
@@ -136,9 +139,9 @@ mod tests {
             schema_version: 1,
             work_ref: WorkRef::terminal("session_1", index),
             session: WorkSessionRef {
-                id: "session_1".to_string(),
                 canonical_id: Some("session_1".to_string()),
                 path: None,
+                provider: None,
             },
             cwd: None,
             time: WorkTime::default(),

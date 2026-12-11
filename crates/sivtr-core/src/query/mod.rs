@@ -1,7 +1,7 @@
 //! Workspace query orchestration.
 //!
 //! Aggregates terminal and agent records for a workspace, deduplicates them,
-//! and normalizes session display ids. This is the shared read surface used by
+//! and resolves global session ids. This is the shared read surface used by
 //! both the CLI (`show`/`search`/`copy`/`work`/`nav`/`zoom`) and the server
 //! transport (`sivtr serve`). Callers decide how to surface
 //! [`QueryResult::skipped`] parse failures — the core does no printing.
@@ -180,7 +180,6 @@ pub fn load_workspace_records_window_scoped(
     }
     result.skipped.extend(sync_skipped);
     dedup_records(&mut result.records);
-    normalize_session_display_ids_from_archive(&conn, &mut result.records, &namespaces, Some(cwd))?;
     result
         .records
         .sort_by(|a, b| b.time.primary_at().cmp(&a.time.primary_at()));
@@ -294,7 +293,6 @@ pub fn load_ranked_workspace(
             scores.push(Some(hit.score as f32));
         }
     }
-    normalize_session_display_ids_from_archive(&tx, &mut records, &namespaces, Some(cwd))?;
     if records.len() < limit {
         let filler = crate::archive::store::list_scope_record_ids(
             &tx,
@@ -304,11 +302,10 @@ pub fn load_ranked_workspace(
             &ranked_ids,
         )?;
         let filler_records = crate::archive::store::load_records_by_ids(&tx, &filler, mode.into())?;
-        let mut fillers: Vec<WorkRecord> = filler
+        let fillers: Vec<WorkRecord> = filler
             .iter()
             .filter_map(|id| filler_records.get(id).cloned())
             .collect();
-        normalize_session_display_ids_from_archive(&tx, &mut fillers, &namespaces, Some(cwd))?;
         scores.extend(std::iter::repeat_n(None, fillers.len()));
         records.extend(fillers);
     }
@@ -453,11 +450,10 @@ pub fn load_workspace_source_projected(
         }));
     }
     let loaded = crate::archive::store::load_records_by_ids(&conn, &ids, LoadMode::Full.into())?;
-    let mut records: Vec<WorkRecord> = ids
+    let records: Vec<WorkRecord> = ids
         .iter()
         .filter_map(|id| loaded.get(id).cloned())
         .collect();
-    normalize_session_display_ids_from_archive(&conn, &mut records, &namespaces, Some(cwd))?;
     let anchors = records
         .iter()
         .map(|record| record.work_ref.whole())
@@ -495,39 +491,29 @@ pub fn load_workspace_source_window(
         if !reference.is_local() {
             anyhow::bail!("remote aliases are not valid inside a served source");
         }
-        if let Some(provider) = reference.provider() {
-            match load_exact_record(cwd, &provider, reference.session(), reference.index(), mode)? {
-                ExactRecord::Record(record) => {
-                    let record = *record;
-                    let anchor = record.work_ref.with_at(reference.at);
-                    return Ok(SourceQueryResult {
-                        records: vec![record],
-                        anchors: vec![anchor],
-                        skipped: Vec::new(),
-                        matches: Vec::new(),
-                        truncated: false,
-                    });
-                }
-                ExactRecord::OutsideWorkspace => {
-                    anyhow::bail!("No record found for ref `{source}`");
-                }
-                ExactRecord::NoArchiveRow => {}
-            }
-        }
-        let providers = reference
-            .provider()
-            .map(|provider| vec![provider])
-            .unwrap_or_else(all_agent_providers);
-        let result = load_workspace_records(&providers, cwd, None, mode)?;
-        let index = WorkRecordIndex::new(result.records);
-        let record = index
-            .resolve(&reference)
-            .cloned()
+        let path = source.split_once(':').map_or(source, |(_, rest)| rest);
+        let raw_session = path.split('/').nth(1).unwrap_or_default();
+        let raw_provider = path.split('/').next().unwrap_or_default();
+        let (records, skipped) = if let Some(provider) = AgentProvider::parse(raw_provider) {
+            let records = load_exact_records(cwd, provider, raw_session, mode)?
+                .with_context(|| format!("No record found for ref `{source}`"))?;
+            (records, Vec::new())
+        } else {
+            let result = load_workspace_records(&all_agent_providers(), cwd, None, mode)?;
+            (result.records, result.skipped)
+        };
+        let record = records
+            .into_iter()
+            .find(|record| {
+                record.work_ref.whole() == reference.whole()
+                    || (record.session.canonical_id.as_deref() == Some(raw_session)
+                        && record.work_ref.index() == reference.index())
+            })
             .with_context(|| format!("No record found for ref `{source}`"))?;
         return Ok(SourceQueryResult {
             records: vec![record],
             anchors: vec![reference],
-            skipped: result.skipped,
+            skipped,
             matches: Vec::new(),
             truncated: false,
         });
@@ -573,32 +559,46 @@ pub fn load_workspace_source_window(
         effective_window,
     )?;
     let mut exact = match &selector {
-        WorkRefSelector::Terminal { session, .. } | WorkRefSelector::Agent { session, .. } => {
-            session.as_deref()
-        }
+        WorkRefSelector::Terminal { session, .. }
+        | WorkRefSelector::Agent { session, .. }
+        | WorkRefSelector::Session { session, .. } => session.as_deref(),
         WorkRefSelector::Memory => None,
     };
     let mut loaded = result.records;
     if let Some(exact_session) = exact.take() {
         // Exact precedence applies per provider: a canonical match beats a
-        // display-id match, and providers without an exact match keep their
+        // canonical match, and providers without an exact match keep their
         // prefix expansion.
         let mut canonical_exact = HashSet::new();
         let mut display_exact = HashSet::new();
         for record in &loaded {
-            let namespace = record.work_ref.path.namespace().to_string();
+            let namespace = record
+                .provider()
+                .map(|provider| provider.command_name().to_string())
+                .unwrap_or_else(|| "terminal".to_string());
             if record.session.canonical_id.as_deref() == Some(exact_session) {
                 canonical_exact.insert(namespace);
-            } else if record.session.id == exact_session {
+            } else if record.work_ref.path.session() == exact_session
+                || record.work_ref.path.session()
+                    == crate::record::global_session_id(record.provider().as_ref(), exact_session)
+            {
                 display_exact.insert(namespace);
             }
         }
         loaded.retain(|record| {
-            let namespace = record.work_ref.path.namespace();
-            if canonical_exact.contains(namespace) {
+            let namespace = record
+                .provider()
+                .map(|provider| provider.command_name().to_string())
+                .unwrap_or_else(|| "terminal".to_string());
+            if canonical_exact.contains(&namespace) {
                 record.session.canonical_id.as_deref() == Some(exact_session)
-            } else if display_exact.contains(namespace) {
-                record.session.id == exact_session
+            } else if display_exact.contains(&namespace) {
+                record.work_ref.path.session() == exact_session
+                    || record.work_ref.path.session()
+                        == crate::record::global_session_id(
+                            record.provider().as_ref(),
+                            exact_session,
+                        )
             } else {
                 true
             }
@@ -608,7 +608,7 @@ pub fn load_workspace_source_window(
     let mut anchors = Vec::new();
 
     for record in loaded {
-        if !selector.matches_work_ref(&record.work_ref) {
+        if !selector.matches_record(&record) {
             continue;
         }
         anchors.push(record.work_ref.whole());
@@ -656,82 +656,14 @@ fn load_exact_records(
     {
         return Ok(Some(Vec::new()));
     }
-    let mut records = crate::archive::store::load_records_by_key(
+    let records = crate::archive::store::load_records_by_key(
         &connection,
         provider.command_name(),
         session_id,
         mode.into(),
     )?
     .unwrap_or_default();
-    normalize_session_display_ids_from_archive(
-        &connection,
-        &mut records,
-        &[provider.command_name().to_string()],
-        Some(cwd),
-    )?;
     Ok(Some(records))
-}
-
-enum ExactRecord {
-    Record(Box<WorkRecord>),
-    OutsideWorkspace,
-    NoArchiveRow,
-}
-
-/// Refresh one session and decode only the requested record.
-fn load_exact_record(
-    cwd: &Path,
-    provider: &AgentProvider,
-    session_id: &str,
-    index: usize,
-    mode: LoadMode,
-) -> Result<ExactRecord> {
-    let connection = crate::archive::open()?;
-    crate::archive::sync::refresh_session(&connection, provider, session_id, cwd)?;
-    // Resolve within the requested workspace, and only when exactly one row
-    // matches. Prefix collisions keep the selector fallback path.
-    let matches = crate::archive::store::session_ids_matching_in_workspace(
-        &connection,
-        provider.command_name(),
-        session_id,
-        Some(cwd),
-    )?;
-    let [full_id] = matches.as_slice() else {
-        return Ok(ExactRecord::NoArchiveRow);
-    };
-    let Some(meta) =
-        crate::archive::store::session_meta_by_key(&connection, provider.command_name(), full_id)?
-    else {
-        return Ok(ExactRecord::NoArchiveRow);
-    };
-    let target = crate::agents::model::WorkspaceMatchTarget::new(cwd);
-    if !meta
-        .cwd
-        .as_deref()
-        .is_some_and(|path| target.matches(Path::new(path)))
-    {
-        return Ok(ExactRecord::OutsideWorkspace);
-    }
-    Ok(
-        match crate::archive::store::load_record_at(
-            &connection,
-            provider.command_name(),
-            full_id,
-            index,
-            mode.into(),
-        )? {
-            Some(mut record) => {
-                normalize_session_display_ids_from_archive(
-                    &connection,
-                    std::slice::from_mut(&mut record),
-                    &[provider.command_name().to_string()],
-                    Some(cwd),
-                )?;
-                ExactRecord::Record(Box::new(record))
-            }
-            None => ExactRecord::OutsideWorkspace,
-        },
-    )
 }
 
 fn all_agent_providers() -> Vec<AgentProvider> {
@@ -824,200 +756,6 @@ fn record_is_better(candidate: &WorkRecord, existing: &WorkRecord) -> bool {
         })
         .then_with(|| candidate.time.primary_at().cmp(&existing.time.primary_at()))
         .is_gt()
-}
-
-#[cfg(test)]
-fn normalize_session_display_ids(records: &mut [WorkRecord]) {
-    let mut source_sessions: HashMap<String, Vec<String>> = HashMap::new();
-    for record in records.iter() {
-        let Some(canonical_id) = record.session.canonical_id.as_deref() else {
-            continue;
-        };
-        source_sessions
-            .entry(session_source_key(&record.work_ref))
-            .or_default()
-            .push(canonical_id.to_string());
-    }
-    apply_session_display_ids(records, source_sessions);
-}
-
-/// Display ids must be unique across the whole workspace, not just the
-/// decoded window. Archive metadata supplies the canonical ids; record ids
-/// that have not synced yet are folded in as well.
-fn normalize_session_display_ids_from_archive(
-    conn: &rusqlite::Connection,
-    records: &mut [WorkRecord],
-    namespaces: &[String],
-    cwd: Option<&Path>,
-) -> Result<()> {
-    let namespace_refs: Vec<&str> = namespaces.iter().map(String::as_str).collect();
-    // Fast path: fetch display ids only for the canonical sessions this result
-    // touches. Falls back to the full workspace map when an unsynced record has
-    // no frozen id yet (its prefix must not collide with every workspace id).
-    let mut needed_pairs: HashSet<(String, String)> = HashSet::new();
-    for record in records.iter() {
-        if let Some(canonical_id) = record.session.canonical_id.as_deref() {
-            needed_pairs.insert((
-                session_source_key(&record.work_ref),
-                canonical_id.to_string(),
-            ));
-        }
-    }
-    let canonical_ids: Vec<String> = needed_pairs
-        .iter()
-        .map(|(_, canonical_id)| canonical_id.clone())
-        .collect();
-    let relevant: HashMap<(String, String), String> =
-        crate::archive::store::display_ids_for_canonical_ids(
-            conn,
-            &namespace_refs,
-            cwd,
-            &canonical_ids,
-        )?
-        .into_iter()
-        .map(|(provider, canonical_id, display_id)| ((provider, canonical_id), display_id))
-        .collect();
-    if needed_pairs.iter().all(|pair| relevant.contains_key(pair)) {
-        apply_display_ids(records, &relevant);
-        return Ok(());
-    }
-
-    let mut display_ids: HashMap<(String, String), String> = HashMap::new();
-    let mut used: HashMap<String, Vec<String>> = HashMap::new();
-    for (provider, canonical_id, display_id) in
-        crate::archive::store::display_ids_for_workspace(conn, &namespace_refs, cwd)?
-    {
-        used.entry(provider.clone())
-            .or_default()
-            .push(display_id.clone());
-        display_ids.insert((provider, canonical_id), display_id);
-    }
-    // Records that have not synced yet have no frozen id; derive one that does
-    // not collide with the stored prefixes.
-    let mut missing: HashMap<String, Vec<String>> = HashMap::new();
-    for record in records.iter() {
-        let Some(canonical_id) = record.session.canonical_id.as_deref() else {
-            continue;
-        };
-        let namespace = session_source_key(&record.work_ref);
-        if display_ids.contains_key(&(namespace.clone(), canonical_id.to_string())) {
-            continue;
-        }
-        let ids = missing.entry(namespace).or_default();
-        if !ids.iter().any(|existing| existing == canonical_id) {
-            ids.push(canonical_id.to_string());
-        }
-    }
-    for (namespace, mut canonicals) in missing {
-        canonicals.sort_unstable();
-        canonicals.dedup();
-        let mut taken = used.remove(&namespace).unwrap_or_default();
-        for canonical_id in canonicals {
-            let display = unique_prefix_against(&canonical_id, &taken)?;
-            taken.push(display.clone());
-            display_ids.insert((namespace.clone(), canonical_id), display);
-        }
-    }
-    apply_display_ids(records, &display_ids);
-    Ok(())
-}
-
-fn apply_display_ids(records: &mut [WorkRecord], display_ids: &HashMap<(String, String), String>) {
-    for record in records.iter_mut() {
-        let Some(canonical_id) = record.session.canonical_id.as_deref() else {
-            continue;
-        };
-        let source_key = session_source_key(&record.work_ref);
-        let Some(display_id) = display_ids.get(&(source_key, canonical_id.to_string())) else {
-            continue;
-        };
-        if record.session.id != *display_id {
-            rewrite_record_session_display_id(record, display_id);
-        }
-    }
-}
-
-/// Shortest prefix not already used by a frozen display id.
-fn unique_prefix_against(canonical_id: &str, taken: &[String]) -> Result<String> {
-    crate::workspace::unique_session_prefix(canonical_id, |candidate| {
-        Ok(taken.iter().any(|existing| existing == candidate))
-    })
-}
-
-#[cfg(test)]
-fn apply_session_display_ids(
-    records: &mut [WorkRecord],
-    mut source_sessions: HashMap<String, Vec<String>>,
-) {
-    let mut display_ids: HashMap<(String, String), String> = HashMap::new();
-    for (source_key, mut sessions) in source_sessions.drain() {
-        sessions.sort_unstable();
-        sessions.dedup();
-        for (position, canonical_id) in sessions.iter().enumerate() {
-            let display_id = compact_unique_session_id(
-                canonical_id,
-                sessions.get(position.wrapping_sub(1)).map(String::as_str),
-                sessions.get(position + 1).map(String::as_str),
-            );
-            display_ids.insert((source_key.clone(), canonical_id.clone()), display_id);
-        }
-    }
-
-    for record in records.iter_mut() {
-        let Some(canonical_id) = record.session.canonical_id.as_deref() else {
-            continue;
-        };
-        let source_key = session_source_key(&record.work_ref);
-        let Some(display_id) = display_ids.get(&(source_key, canonical_id.to_string())) else {
-            continue;
-        };
-        if record.session.id != *display_id {
-            rewrite_record_session_display_id(record, display_id);
-        }
-    }
-}
-
-fn session_source_key(reference: &WorkRef) -> String {
-    reference.path.namespace().to_string()
-}
-
-/// Shortest prefix that is unique among the sorted neighbours. A prefix can
-/// only collide with the ids immediately before or after in sorted order, so
-/// two comparisons per length replace a scan over every session.
-#[cfg(test)]
-fn compact_unique_session_id(
-    canonical_id: &str,
-    previous: Option<&str>,
-    next: Option<&str>,
-) -> String {
-    let canonical_len = canonical_id.chars().count();
-    if canonical_len <= 8 {
-        return canonical_id.to_string();
-    }
-
-    for prefix_len in 8..=canonical_len {
-        let candidate = prefix_chars(canonical_id, prefix_len);
-        let collides = [previous, next]
-            .into_iter()
-            .flatten()
-            .any(|other| other != canonical_id && prefix_chars(other, prefix_len) == candidate);
-        if !collides {
-            return candidate;
-        }
-    }
-
-    canonical_id.to_string()
-}
-
-#[cfg(test)]
-fn prefix_chars(value: &str, len: usize) -> String {
-    value.chars().take(len).collect()
-}
-
-fn rewrite_record_session_display_id(record: &mut WorkRecord, display_id: &str) {
-    record.session.id = display_id.to_string();
-    // Preserve scope; only the session id in the path changes.
-    record.work_ref = record.work_ref.with_session(display_id);
 }
 
 /// Query one share root for the live peer transport. Records are always
@@ -1133,47 +871,6 @@ mod tests {
     }
 
     /// Browse callers classify this exact error as an empty selection in either load mode.
-    #[test]
-    fn display_ids_use_archive_wide_prefixes() {
-        let _environment = crate::test_fixtures::EnvGuard::capture(&["SIVTR_HOME"]);
-        let directory = tempfile::tempdir().unwrap();
-        std::env::set_var("SIVTR_HOME", directory.path().join("archive"));
-        let connection = crate::archive::open().unwrap();
-        let mut first = crate::test_fixtures::terminal_record("copy-a", 1, "first", "x");
-        first.session.canonical_id = Some("abcdef1234567890".into());
-        let mut second = crate::test_fixtures::terminal_record("copy-b", 1, "second", "y");
-        second.session.canonical_id = Some("abcdef1299999999".into());
-        for (session, path, record) in [
-            ("copy-a", "/repo/copy-a.jsonl", &first),
-            ("copy-b", "/repo/copy-b.jsonl", &second),
-        ] {
-            let records = std::slice::from_ref(record);
-            let up = crate::archive::store::SessionUpsert {
-                provider: "terminal",
-                session_id: session,
-                source_path: Path::new(path),
-                cwd: Some("/repo"),
-                workspace_key: "repo-key",
-                title: None,
-                stamp: (1, 0, 0),
-                fingerprint: 0,
-                records,
-                usage_events: &[],
-            };
-            crate::archive::store::upsert_session(&connection, &up).unwrap();
-        }
-        let mut records = vec![first, second];
-        normalize_session_display_ids_from_archive(
-            &connection,
-            &mut records,
-            &["terminal".to_string()],
-            Some(Path::new("/repo")),
-        )
-        .unwrap();
-        assert_eq!(records[0].session.id, "abcdef12");
-        assert_eq!(records[1].session.id, "abcdef129");
-    }
-
     #[test]
     fn exact_codex_missing_and_empty_sessions_use_selector_not_found() {
         let _environment = crate::test_fixtures::EnvGuard::capture(&["CODEX_HOME", "SIVTR_HOME"]);
@@ -1398,10 +1095,9 @@ mod tests {
         }
         let connection = crate::archive::open().unwrap();
         crate::archive::store::mark_all_sources_synced(&connection, 3600).unwrap();
-        // An exact frozen display id wins over prefix expansion.
+        // Both canonical ids share the prefix, so prefix expansion selects both.
         let exact = load_workspace_source(&workspace, "codex/01234567", LoadMode::Full).unwrap();
-        assert_eq!(exact.records.len(), 1);
-        // A prefix with no exact display id still selects every sibling.
+        assert_eq!(exact.records.len(), 2);
         let result = load_workspace_source(&workspace, "codex/0123456", LoadMode::Full).unwrap();
         assert_eq!(result.records.len(), 2);
         assert_ne!(
@@ -1411,74 +1107,14 @@ mod tests {
     }
 
     #[test]
-    fn keeps_short_session_ids_when_already_unique() {
-        let mut records = vec![test_record(
-            WorkRef::agent(AgentProvider::Codex, "abcdef12", 1),
-            "abcdef12",
-            Some("abcdef1234567890"),
-        )];
-
-        normalize_session_display_ids(&mut records);
-
-        assert_eq!(records[0].session.id, "abcdef12");
-        assert_eq!(records[0].work_ref.to_string(), "codex/abcdef12/1");
-    }
-
-    #[test]
-    fn extends_display_ids_to_break_canonical_prefix_collisions() {
-        let mut records = vec![
-            test_record(
-                WorkRef::agent(AgentProvider::Codex, "abcdef12", 1),
-                "abcdef12",
-                Some("abcdef1234567890"),
-            ),
-            test_record(
-                WorkRef::agent(AgentProvider::Codex, "abcdef12", 2),
-                "abcdef12",
-                Some("abcdef1299999999"),
-            ),
-        ];
-
-        normalize_session_display_ids(&mut records);
-
-        assert_eq!(records[0].session.id, "abcdef123");
-        assert_eq!(records[0].work_ref.to_string(), "codex/abcdef123/1");
-        assert_eq!(records[1].session.id, "abcdef129");
-        assert_eq!(records[1].work_ref.to_string(), "codex/abcdef129/2");
-    }
-
-    #[test]
-    fn keeps_provider_namespaces_independent_for_compaction() {
-        let mut records = vec![
-            test_record(
-                WorkRef::agent(AgentProvider::Codex, "abcdef12", 1),
-                "abcdef12",
-                Some("abcdef1234567890"),
-            ),
-            test_record(
-                WorkRef::agent(AgentProvider::Claude, "abcdef12", 1),
-                "abcdef12",
-                Some("abcdef1299999999"),
-            ),
-        ];
-
-        normalize_session_display_ids(&mut records);
-
-        assert_eq!(records[0].session.id, "abcdef12");
-        assert_eq!(records[1].session.id, "abcdef12");
-    }
-
-    #[test]
     fn deduplicates_canonical_records_and_keeps_more_complete_copy() {
         let mut records = vec![
             test_record(
                 WorkRef::agent(AgentProvider::Codex, "abcdef12", 1),
-                "abcdef12",
                 Some("session-0123456789abcdef"),
             ),
             test_record(
                 WorkRef::agent(AgentProvider::Codex, "session-01234567", 1),
-                "session-01234567",
                 Some("session-0123456789abcdef"),
             ),
         ];
@@ -1495,7 +1131,10 @@ mod tests {
             .parts
             .iter()
             .any(|part| part.text() == "assistant with more detail"));
-        assert_eq!(records[0].session.id, "session-01234567");
+        assert_eq!(
+            records[0].work_ref.path.session(),
+            crate::record::global_session_id(Some(&AgentProvider::Codex), "session-01234567")
+        );
     }
 
     #[test]
@@ -1526,7 +1165,10 @@ mod tests {
             records_from_source(&source, &cwd, Some(10), &mut skipped).expect("load records");
 
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].session.id, "good");
+        assert_eq!(
+            records[0].work_ref.path.session(),
+            crate::record::global_session_id(Some(&AgentProvider::Claude), "good")
+        );
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0].path, PathBuf::from("broken.jsonl"));
         assert_eq!(skipped[0].namespace, "claude");
@@ -1578,14 +1220,14 @@ mod tests {
         }
     }
 
-    fn test_record(work_ref: WorkRef, display_id: &str, canonical_id: Option<&str>) -> WorkRecord {
+    fn test_record(work_ref: WorkRef, canonical_id: Option<&str>) -> WorkRecord {
         WorkRecord {
             schema_version: 1,
             work_ref: work_ref.clone(),
             session: WorkSessionRef {
-                id: display_id.to_string(),
                 canonical_id: canonical_id.map(str::to_string),
                 path: None,
+                provider: Some(AgentProvider::Codex),
             },
             cwd: None,
             time: WorkTime::default(),
@@ -1602,7 +1244,6 @@ mod tests {
     fn cache_record_round_trips_through_bincode() {
         let mut record = test_record(
             WorkRef::agent(AgentProvider::Codex, "abcdef12", 1),
-            "abcdef12",
             Some("abcdef1234567890"),
         );
         record.parts.extend([
@@ -1909,19 +1550,31 @@ mod share_selection_tests {
         record
             .parts
             .push(message_part(2, MessageRole::Assistant, "second part"));
-        let part: WorkRef = "terminal/sel/1/p2".parse().expect("part ref");
+        let part: WorkRef = crate::record::WorkRef::terminal("sel", 1)
+            .with_part(2)
+            .to_string()
+            .parse()
+            .expect("part ref");
         let (records, anchors) = select_share_records(vec![record], &[part]);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].parts.len(), 1);
         assert_eq!(records[0].parts[0].seq, 2);
         assert_eq!(anchors.len(), 1);
-        assert_eq!(anchors[0].to_string(), "terminal/sel/1/p2");
+        assert_eq!(
+            anchors[0].to_string(),
+            crate::record::WorkRef::terminal("sel", 1)
+                .with_part(2)
+                .to_string()
+        );
     }
 
     #[test]
     fn whole_selection_keeps_every_part() {
         let record = terminal_record("sel", 1, "sel", "payload");
-        let whole: WorkRef = "terminal/sel/1".parse().expect("whole ref");
+        let whole: WorkRef = crate::record::WorkRef::terminal("sel", 1)
+            .to_string()
+            .parse()
+            .expect("whole ref");
         let (records, _) = select_share_records(vec![record], &[whole]);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].parts.len(), 1);

@@ -539,9 +539,9 @@ mod tests {
             schema_version: RECORD_SCHEMA_VERSION,
             work_ref: WorkRef::terminal(session, index),
             session: WorkSessionRef {
-                id: session.to_string(),
                 canonical_id: None,
                 path: None,
+                provider: None,
             },
             cwd: None,
             time: WorkTime::default(),
@@ -630,7 +630,10 @@ mod tests {
         ];
         let index = Bm25Index::build(&corpus);
         let ranked = rank_query(&index, "重构");
-        assert_eq!(ranked[0].0.to_string(), "terminal/dev/1");
+        assert_eq!(
+            ranked[0].0.to_string(),
+            crate::record::WorkRef::terminal("dev", 1).to_string()
+        );
     }
 
     #[test]
@@ -652,7 +655,10 @@ mod tests {
         ];
         let index = Bm25Index::build(&corpus);
         let ranked = rank_query(&index, "rollback");
-        assert_eq!(ranked[0].0.to_string(), "terminal/dev/2");
+        assert_eq!(
+            ranked[0].0.to_string(),
+            crate::record::WorkRef::terminal("dev", 2).to_string()
+        );
     }
 
     #[test]
@@ -674,7 +680,10 @@ mod tests {
         ];
         let index = Bm25Index::build(&corpus);
         let ranked = rank_query(&index, "command not found");
-        assert_eq!(ranked[0].0.to_string(), "terminal/dev/1");
+        assert_eq!(
+            ranked[0].0.to_string(),
+            crate::record::WorkRef::terminal("dev", 1).to_string()
+        );
     }
 
     #[test]
@@ -685,7 +694,10 @@ mod tests {
         ];
         let index = Bm25Index::build(&corpus);
         let ranked = rank_query(&index, "command not found");
-        assert_eq!(ranked[0].0.to_string(), "terminal/dev/1");
+        assert_eq!(
+            ranked[0].0.to_string(),
+            crate::record::WorkRef::terminal("dev", 1).to_string()
+        );
     }
 
     #[test]
@@ -701,7 +713,10 @@ mod tests {
         ];
         let index = Bm25Index::build(&corpus);
         let ranked = rank_query(&index, "panicked");
-        assert_eq!(ranked[0].0.to_string(), "terminal/dev/1");
+        assert_eq!(
+            ranked[0].0.to_string(),
+            crate::record::WorkRef::terminal("dev", 1).to_string()
+        );
     }
 
     #[test]
@@ -719,7 +734,10 @@ mod tests {
         ];
         let index = Bm25Index::build(&corpus);
         let ranked = rank_query(&index, "kubectl");
-        assert_eq!(ranked[0].0.to_string(), "terminal/dev/1");
+        assert_eq!(
+            ranked[0].0.to_string(),
+            crate::record::WorkRef::terminal("dev", 1).to_string()
+        );
         assert_eq!(ranked.len(), 1, "non-matching doc must not score");
     }
 
@@ -736,7 +754,10 @@ mod tests {
         ];
         let index = Bm25Index::build(&corpus);
         let ranked = rank_query(&index, "sivtr serve status");
-        assert_eq!(ranked[0].0.to_string(), "terminal/dev/1");
+        assert_eq!(
+            ranked[0].0.to_string(),
+            crate::record::WorkRef::terminal("dev", 1).to_string()
+        );
     }
 
     #[test]
@@ -748,7 +769,10 @@ mod tests {
         let index = Bm25Index::build(&corpus);
         let terms = vec![("cargo".to_string(), 1.0), ("panicked".to_string(), 1.0)];
         let ranked = index.rank_terms_with(&terms, TITLE_WEIGHT);
-        assert_eq!(ranked[0].0.to_string(), "terminal/dev/1");
+        assert_eq!(
+            ranked[0].0.to_string(),
+            crate::record::WorkRef::terminal("dev", 1).to_string()
+        );
     }
 
     #[test]
@@ -780,7 +804,7 @@ mod tests {
         let ranked = rank_query(&index, "kubectl");
         assert_eq!(
             ranked[0].0.to_string(),
-            "terminal/dev/2",
+            crate::record::WorkRef::terminal("dev", 2).to_string(),
             "mid-turn term in its own part must rank first"
         );
     }
@@ -817,7 +841,10 @@ mod tests {
         ];
         let index = Bm25Index::build(&corpus);
         let ranked = rank_query(&index, "sivtr serve status");
-        assert_eq!(ranked[0].0.to_string(), "terminal/dev/1");
+        assert_eq!(
+            ranked[0].0.to_string(),
+            crate::record::WorkRef::terminal("dev", 1).to_string()
+        );
     }
 
     #[test]
@@ -847,6 +874,9 @@ mod tests {
         ];
         let index = Bm25Index::build(&corpus);
         let ranked = rank_query(&index, "connection refused");
-        assert_eq!(ranked[0].0.to_string(), "terminal/dev/1");
+        assert_eq!(
+            ranked[0].0.to_string(),
+            crate::record::WorkRef::terminal("dev", 1).to_string()
+        );
     }
 }

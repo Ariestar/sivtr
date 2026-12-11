@@ -1672,7 +1672,13 @@ mod tests {
         let cli = Cli::try_parse_from([
             "sivtr",
             "copy",
-            "codex/session/3/p1",
+            &sivtr_core::record::WorkRef::agent(
+                sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+                "session",
+                3,
+            )
+            .with_part(1)
+            .to_string(),
             "--print",
             "--regex",
             "error",
@@ -1682,7 +1688,14 @@ mod tests {
         assert_eq!(
             tokens,
             vec![
-                "codex/session/3/p1".to_string(),
+                sivtr_core::record::WorkRef::agent(
+                    sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+                    "session",
+                    3
+                )
+                .with_part(1)
+                .to_string()
+                .to_string(),
                 "--print".to_string(),
                 "--regex".to_string(),
                 "error".to_string(),
@@ -1883,11 +1896,30 @@ mod tests {
 
     #[test]
     fn show_accepts_full_for_any_target() {
-        let cli = Cli::try_parse_from(["sivtr", "show", "pi/019e6c57/17", "--full"]).unwrap();
+        let cli = Cli::try_parse_from([
+            "sivtr",
+            "show",
+            &sivtr_core::record::WorkRef::agent(
+                sivtr_core::agents::AgentProvider::parse("pi").unwrap(),
+                "019e6c57",
+                17,
+            )
+            .to_string(),
+            "--full",
+        ])
+        .unwrap();
 
         match cli.command {
             Some(Commands::Show(args)) => {
-                assert_eq!(args.source, "pi/019e6c57/17");
+                assert_eq!(
+                    args.source,
+                    sivtr_core::record::WorkRef::agent(
+                        sivtr_core::agents::AgentProvider::parse("pi").unwrap(),
+                        "019e6c57",
+                        17
+                    )
+                    .to_string()
+                );
                 assert!(args.full);
             }
             _ => panic!("expected show command"),
@@ -1896,11 +1928,31 @@ mod tests {
 
     #[test]
     fn show_accepts_full_format_for_any_target() {
-        let cli = Cli::try_parse_from(["sivtr", "show", "pi/019e6c57/17", "-f", "full"]).unwrap();
+        let cli = Cli::try_parse_from([
+            "sivtr",
+            "show",
+            &sivtr_core::record::WorkRef::agent(
+                sivtr_core::agents::AgentProvider::parse("pi").unwrap(),
+                "019e6c57",
+                17,
+            )
+            .to_string(),
+            "-f",
+            "full",
+        ])
+        .unwrap();
 
         match cli.command {
             Some(Commands::Show(args)) => {
-                assert_eq!(args.source, "pi/019e6c57/17");
+                assert_eq!(
+                    args.source,
+                    sivtr_core::record::WorkRef::agent(
+                        sivtr_core::agents::AgentProvider::parse("pi").unwrap(),
+                        "019e6c57",
+                        17
+                    )
+                    .to_string()
+                );
                 assert_eq!(args.format, Some(WorkSetOutputFormat::Full));
             }
             _ => panic!("expected show command"),
@@ -1986,7 +2038,12 @@ mod tests {
             "sivtr",
             "work",
             "parts",
-            "codex/019df7fb/3",
+            &sivtr_core::record::WorkRef::agent(
+                sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+                "019df7fb",
+                3,
+            )
+            .to_string(),
             "--kind",
             "assistant",
             "--json",
@@ -1996,7 +2053,15 @@ mod tests {
         match cli.command {
             Some(Commands::Work(cmd)) => match cmd.action {
                 WorkSubcommand::Parts(args) => {
-                    assert_eq!(args.source, "codex/019df7fb/3");
+                    assert_eq!(
+                        args.source,
+                        sivtr_core::record::WorkRef::agent(
+                            sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+                            "019df7fb",
+                            3
+                        )
+                        .to_string()
+                    );
                     assert_eq!(args.kind, Some(PartKind::Assistant));
                     assert!(args.json);
                 }

@@ -30,38 +30,38 @@ impl WorkScope {
     }
 }
 
-/// Scope-local logical path: `source/session/index` (not a filesystem path).
+/// Scope-local logical path: `session/<global-id>/<index>`.
+///
+/// The global id is derived from the provider-native session id, so a path
+/// carries no provider of its own. Provider and native id live on the record's
+/// session metadata; two providers that reuse one native id still get
+/// different paths.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum WorkPath {
-    Terminal {
-        session: String,
-        index: usize,
-    },
-    Agent {
-        provider: AgentProvider,
-        session: String,
-        index: usize,
-    },
+pub struct WorkPath {
+    pub session: String,
+    pub index: usize,
+}
+
+/// Stable, provider-neutral session key for a native session id.
+pub fn global_session_id(provider: Option<&AgentProvider>, session: &str) -> String {
+    let namespace = match provider {
+        Some(provider) => provider.command_name(),
+        None => "terminal",
+    };
+    uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_URL,
+        format!("sivtr:{namespace}:{session}").as_bytes(),
+    )
+    .to_string()
 }
 
 impl WorkPath {
     pub fn session(&self) -> &str {
-        match self {
-            Self::Terminal { session, .. } | Self::Agent { session, .. } => session,
-        }
+        &self.session
     }
 
     pub fn index(&self) -> usize {
-        match self {
-            Self::Terminal { index, .. } | Self::Agent { index, .. } => *index,
-        }
-    }
-
-    pub fn provider(&self) -> Option<AgentProvider> {
-        match self {
-            Self::Terminal { .. } => None,
-            Self::Agent { provider, .. } => Some(provider.clone()),
-        }
+        self.index
     }
 
     /// Query namespace of a source discriminator: `terminal` for `None`
@@ -72,56 +72,20 @@ impl WorkPath {
         provider.map_or("terminal", |provider| provider.command_name())
     }
 
-    /// Query namespace: `terminal` or the provider's command name — the
-    /// cache namespace and selector head of this path.
-    pub fn namespace(&self) -> &str {
-        match self {
-            Self::Terminal { .. } => "terminal",
-            Self::Agent { provider, .. } => provider.command_name(),
-        }
-    }
-
-    /// Session-stream path: `terminal/<session>` or `<provider>/<session>`.
+    /// Session-stream path: `session/<global-id>`.
     pub fn stream_path(&self) -> String {
-        format!("{}/{}", self.namespace(), self.session())
+        format!("session/{}", self.session())
     }
 
-    /// Whether two paths address the same session stream: same namespace
-    /// (terminal vs agent, or different providers are distinct) and same
-    /// session.
+    /// Whether two paths address the same session stream.
     pub fn same_stream(&self, other: &Self) -> bool {
-        self.provider() == other.provider() && self.session() == other.session()
-    }
-
-    pub fn with_session(&self, session: impl Into<String>) -> Self {
-        match self {
-            Self::Terminal { index, .. } => Self::Terminal {
-                session: session.into(),
-                index: *index,
-            },
-            Self::Agent {
-                provider, index, ..
-            } => Self::Agent {
-                provider: provider.clone(),
-                session: session.into(),
-                index: *index,
-            },
-        }
+        self.session == other.session
     }
 }
 
 impl fmt::Display for WorkPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Terminal { session, index } => {
-                write!(f, "terminal/{session}/{index}")
-            }
-            Self::Agent {
-                provider,
-                session,
-                index,
-            } => write!(f, "{}/{session}/{index}", provider.command_name()),
-        }
+        write!(f, "session/{}/{}", self.session, self.index)
     }
 }
 
@@ -151,6 +115,11 @@ pub enum WorkRefSelector {
         session: Option<String>,
         records: Option<Vec<usize>>,
     },
+    /// A provider-neutral session address (`session/<global-id>`).
+    Session {
+        session: Option<String>,
+        records: Option<Vec<usize>>,
+    },
     /// The whole workspace: terminal plus every agent provider.
     Memory,
 }
@@ -158,7 +127,10 @@ pub enum WorkRefSelector {
 impl WorkRefSelector {
     /// Whether the selector can address terminal records.
     pub fn includes_terminal(&self) -> bool {
-        matches!(self, Self::Terminal { .. } | Self::Memory)
+        matches!(
+            self,
+            Self::Terminal { .. } | Self::Session { .. } | Self::Memory
+        )
     }
 
     /// Whether the selector addresses a whole source (no session/record
@@ -169,6 +141,7 @@ impl WorkRefSelector {
             Self::Agent {
                 session, records, ..
             } => session.is_none() && records.is_none(),
+            Self::Session { session, records } => session.is_none() && records.is_none(),
             Self::Memory => true,
         }
     }
@@ -180,53 +153,56 @@ impl WorkRefSelector {
                 provider: Some(provider),
                 ..
             } => vec![provider.clone()],
-            Self::Agent { provider: None, .. } | Self::Memory => AgentProvider::all()
-                .iter()
-                .map(|spec| spec.provider.clone())
-                .collect(),
+            Self::Agent { provider: None, .. } | Self::Memory | Self::Session { .. } => {
+                AgentProvider::all()
+                    .iter()
+                    .map(|spec| spec.provider.clone())
+                    .collect()
+            }
         }
     }
 
-    pub fn matches_work_ref(&self, reference: &WorkRef) -> bool {
+    /// Whether this selector addresses a record. Provider and native session
+    /// id come from the record's session metadata; the path itself is
+    /// provider-neutral.
+    pub fn matches_record(&self, record: &crate::record::WorkRecord) -> bool {
         if matches!(self, Self::Memory) {
             return true;
         }
-        let (session, records) = match (self, &reference.path) {
-            (
-                Self::Terminal {
-                    session, records, ..
-                },
-                WorkPath::Terminal { .. },
-            ) => (session, records),
-            (
-                Self::Agent {
-                    provider: None,
-                    session,
-                    records,
-                    ..
-                },
-                WorkPath::Agent { .. },
-            ) => (session, records),
-            (
-                Self::Agent {
-                    provider: Some(expected),
-                    session,
-                    records,
-                    ..
-                },
-                WorkPath::Agent { provider, .. },
-            ) if expected == provider => (session, records),
-            _ => return false,
+        let (session, records) = match self {
+            Self::Terminal { session, records } => {
+                if record.provider().is_some() {
+                    return false;
+                }
+                (session, records)
+            }
+            Self::Agent {
+                provider,
+                session,
+                records,
+            } => {
+                match (provider, record.provider()) {
+                    (Some(expected), Some(actual)) if expected == &actual => {}
+                    (None, Some(_)) => {}
+                    _ => return false,
+                }
+                (session, records)
+            }
+            Self::Session { session, records } => (session, records),
+            Self::Memory => unreachable!("memory returned above"),
         };
 
         if let Some(expected) = session.as_deref() {
-            if !segment_matches(expected, reference.session()) {
+            let native = record.session.canonical_id.as_deref().unwrap_or("");
+            if !segment_matches(expected, native)
+                && !segment_matches(expected, record.work_ref.session())
+            {
                 return false;
             }
         }
 
         if let Some(records) = records {
-            if !records.contains(&reference.index()) {
+            if !records.contains(&record.work_ref.index()) {
                 return false;
             }
         }
@@ -237,10 +213,11 @@ impl WorkRefSelector {
 
 impl WorkRef {
     pub fn terminal(session: impl Into<String>, index: usize) -> Self {
+        let session = session.into();
         Self {
             scope: WorkScope::Local,
-            path: WorkPath::Terminal {
-                session: session.into(),
+            path: WorkPath {
+                session: global_session_id(None, &session),
                 index,
             },
             at: WorkAt::Whole,
@@ -248,11 +225,11 @@ impl WorkRef {
     }
 
     pub fn agent(provider: AgentProvider, session: impl Into<String>, index: usize) -> Self {
+        let session = session.into();
         Self {
             scope: WorkScope::Local,
-            path: WorkPath::Agent {
-                provider,
-                session: session.into(),
+            path: WorkPath {
+                session: global_session_id(Some(&provider), &session),
                 index,
             },
             at: WorkAt::Whole,
@@ -279,18 +256,6 @@ impl WorkRef {
         self.with_scope(WorkScope::Named(name.into()))
     }
 
-    pub fn with_path(&self, path: WorkPath) -> Self {
-        Self {
-            scope: self.scope.clone(),
-            path,
-            at: self.at,
-        }
-    }
-
-    pub fn with_session(&self, session: impl Into<String>) -> Self {
-        self.with_path(self.path.with_session(session))
-    }
-
     pub fn with_part(&self, seq: usize) -> Self {
         self.with_at(WorkAt::Part(seq))
     }
@@ -312,10 +277,6 @@ impl WorkRef {
             WorkAt::Part(seq) => Some(seq),
             WorkAt::Whole => None,
         }
-    }
-
-    pub fn provider(&self) -> Option<AgentProvider> {
-        self.path.provider()
     }
 
     pub fn session(&self) -> &str {
@@ -388,6 +349,8 @@ impl FromStr for WorkRefSelector {
                 );
             }
             WorkRefSelector::Memory
+        } else if parts[0].eq_ignore_ascii_case("session") {
+            WorkRefSelector::Session { session, records }
         } else if parts[0].eq_ignore_ascii_case("terminal") {
             WorkRefSelector::Terminal { session, records }
         } else if parts[0].eq_ignore_ascii_case("agent") {
@@ -459,7 +422,7 @@ fn parse_path_and_at(value: &str) -> Result<(WorkPath, WorkAt)> {
         .collect::<Vec<_>>();
     if !(3..=4).contains(&parts.len()) {
         bail!(
-            "Invalid work ref `{value}`; expected terminal/<session>/<index>[/p<part>] or <provider>/<session>/<index>[/p<part>]"
+            "Invalid work ref `{value}`; expected session/<global-id>/<index>[/p<part>] or <provider>/<session>/<index>[/p<part>]"
         );
     }
 
@@ -470,30 +433,25 @@ fn parse_path_and_at(value: &str) -> Result<(WorkPath, WorkAt)> {
     };
     let index = parse_one_based(parts[2], "index", value)?;
 
-    if parts[0].eq_ignore_ascii_case("terminal") {
-        return Ok((
-            WorkPath::Terminal {
-                session: parts[1].to_string(),
-                index,
-            },
-            at,
-        ));
-    }
+    let session = if parts[0].eq_ignore_ascii_case("session") {
+        parts[1].to_string()
+    } else if parts[0].eq_ignore_ascii_case("terminal") {
+        global_session_id(None, parts[1])
+    } else if parts[0].eq_ignore_ascii_case("agent") {
+        bail!(
+            "Invalid work ref `{value}`; `agent` is a selector, use a concrete provider or `session/<global-id>`"
+        );
+    } else {
+        let provider = AgentProvider::parse(parts[0]).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid work ref `{value}`; unknown provider `{}`",
+                parts[0]
+            )
+        })?;
+        global_session_id(Some(&provider), parts[1])
+    };
 
-    let provider = AgentProvider::parse(parts[0]).ok_or_else(|| {
-        anyhow::anyhow!(
-            "Invalid work ref `{value}`; unknown provider `{}`",
-            parts[0]
-        )
-    })?;
-    Ok((
-        WorkPath::Agent {
-            provider,
-            session: parts[1].to_string(),
-            index,
-        },
-        at,
-    ))
+    Ok((WorkPath { session, index }, at))
 }
 
 /// Normalize a scope name: `name`, `device/workspace`, or `group/member/share`
@@ -586,6 +544,10 @@ fn segment_matches(expected: &str, actual: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn key(provider: Option<AgentProvider>, session: &str) -> String {
+        global_session_id(provider.as_ref(), session)
+    }
+
     #[test]
     fn selectors_report_whether_they_bound_sessions() {
         let whole: WorkRefSelector = "claude".parse().unwrap();
@@ -594,14 +556,15 @@ mod tests {
         assert!(agent.unconstrained());
         let session: WorkRefSelector = "claude/session-1".parse().unwrap();
         assert!(!session.unconstrained());
-        let terminal: WorkRefSelector = "terminal/current/3".parse().unwrap();
+        let terminal: WorkRefSelector = crate::record::WorkRef::terminal("current", 3)
+            .to_string()
+            .parse()
+            .unwrap();
         assert!(!terminal.unconstrained());
         let memory: WorkRefSelector = "memory".parse().unwrap();
         assert!(memory.unconstrained());
         assert!(memory.includes_terminal());
         assert_eq!(memory.providers().len(), AgentProvider::all().len());
-        assert!(memory.matches_work_ref(&"terminal/current/3".parse().unwrap()));
-        assert!(memory.matches_work_ref(&"claude/session-1/2".parse().unwrap()));
         assert!("memory/extra".parse::<WorkRefSelector>().is_err());
     }
 
@@ -609,106 +572,128 @@ mod tests {
     fn round_trips_runtime_provider_ids() {
         let reference: WorkRef = "mybot/session-1/2".parse().unwrap();
         assert_eq!(
-            reference
-                .path
-                .provider()
-                .map(|provider| provider.command_name().to_string()),
-            Some("mybot".to_string())
+            reference.to_string(),
+            format!(
+                "session/{}/2",
+                key(AgentProvider::parse("mybot"), "session-1")
+            )
         );
-        assert_eq!(reference.to_string(), "mybot/session-1/2");
         let normalized: WorkRef = "MyBot/session-1/2".parse().unwrap();
-        assert_eq!(normalized.to_string(), "mybot/session-1/2");
+        assert_eq!(normalized, reference);
         assert!("bad/name/session/1".parse::<WorkRef>().is_err());
     }
 
     #[test]
     fn parses_and_renders_terminal_refs() {
-        let reference: WorkRef = "terminal/current/3".parse().unwrap();
+        let reference: WorkRef = crate::record::WorkRef::terminal("current", 3)
+            .to_string()
+            .parse()
+            .unwrap();
         assert_eq!(
             reference,
             WorkRef {
                 scope: WorkScope::Local,
-                path: WorkPath::Terminal {
-                    session: "current".to_string(),
+                path: WorkPath {
+                    session: key(None, "current"),
                     index: 3,
                 },
                 at: WorkAt::Whole,
             }
         );
-        assert_eq!(reference.to_string(), "terminal/current/3");
+        assert_eq!(
+            reference.to_string(),
+            format!("session/{}/3", key(None, "current"))
+        );
     }
 
     #[test]
     fn parses_and_renders_terminal_part_refs() {
-        let reference: WorkRef = "terminal/current/3/p2".parse().unwrap();
-        assert_eq!(
-            reference,
-            WorkRef {
-                scope: WorkScope::Local,
-                path: WorkPath::Terminal {
-                    session: "current".to_string(),
-                    index: 3,
-                },
-                at: WorkAt::Part(2),
-            }
-        );
+        let reference: WorkRef = crate::record::WorkRef::terminal("current", 3)
+            .with_part(2)
+            .to_string()
+            .parse()
+            .unwrap();
         assert_eq!(reference.part(), Some(2));
-        assert_eq!(reference.to_string(), "terminal/current/3/p2");
-        assert_eq!(reference.whole().to_string(), "terminal/current/3");
+        assert_eq!(
+            reference.to_string(),
+            format!("session/{}/3/p2", key(None, "current"))
+        );
+        assert_eq!(
+            reference.whole().to_string(),
+            format!("session/{}/3", key(None, "current"))
+        );
     }
 
     #[test]
     fn parses_and_renders_agent_refs() {
-        let reference: WorkRef = "pi/abcdef12/2".parse().unwrap();
+        let reference: WorkRef = crate::record::WorkRef::agent(
+            crate::agents::AgentProvider::parse("pi").unwrap(),
+            "abcdef12",
+            2,
+        )
+        .to_string()
+        .parse()
+        .unwrap();
         assert_eq!(
             reference,
             WorkRef {
                 scope: WorkScope::Local,
-                path: WorkPath::Agent {
-                    provider: AgentProvider::Pi,
-                    session: "abcdef12".to_string(),
+                path: WorkPath {
+                    session: key(Some(AgentProvider::Pi), "abcdef12"),
                     index: 2,
                 },
                 at: WorkAt::Whole,
             }
         );
-        assert_eq!(reference.with_part(3).to_string(), "pi/abcdef12/2/p3");
+        assert_eq!(
+            reference.with_part(3).to_string(),
+            format!("session/{}/2/p3", key(Some(AgentProvider::Pi), "abcdef12"))
+        );
+    }
+
+    #[test]
+    fn global_session_path_is_accepted_directly() {
+        let reference: WorkRef = "session/01234567-89ab-cdef-0123-456789abcdef/4"
+            .parse()
+            .unwrap();
+        assert_eq!(reference.session(), "01234567-89ab-cdef-0123-456789abcdef");
+        assert_eq!(reference.index(), 4);
     }
 
     #[test]
     fn local_scope_is_shorthand_for_local() {
-        let bare: WorkRef = "terminal/session_42/3".parse().unwrap();
+        let bare: WorkRef = crate::record::WorkRef::terminal("session_42", 3)
+            .to_string()
+            .parse()
+            .unwrap();
         let explicit: WorkRef = "local:terminal/session_42/3".parse().unwrap();
         assert_eq!(bare, explicit);
         assert!(bare.is_local());
         assert_eq!(bare.scope_name(), None);
-        assert_eq!(bare.to_string(), "terminal/session_42/3");
     }
 
     #[test]
     fn named_scope_parses_and_renders() {
         let reference: WorkRef = "desk:terminal/session_42/3/p1".parse().unwrap();
-        assert_eq!(
-            reference,
-            WorkRef {
-                scope: WorkScope::Named("desk".to_string()),
-                path: WorkPath::Terminal {
-                    session: "session_42".to_string(),
-                    index: 3,
-                },
-                at: WorkAt::Part(1),
-            }
-        );
         assert!(!reference.is_local());
         assert_eq!(reference.scope_name(), Some("desk"));
-        assert_eq!(reference.to_string(), "desk:terminal/session_42/3/p1");
+        assert_eq!(
+            reference.to_string(),
+            format!("desk:session/{}/3/p1", key(None, "session_42"))
+        );
     }
 
     #[test]
     fn device_workspace_scope_parses_and_renders() {
         let reference: WorkRef = "alice/sivtr:codex/abc123/5".parse().unwrap();
         assert_eq!(reference.scope_name(), Some("alice/sivtr"));
-        assert_eq!(reference.to_string(), "alice/sivtr:codex/abc123/5");
+        assert_eq!(
+            reference.to_string(),
+            format!(
+                "alice/sivtr:session/{}/5",
+                key(Some(AgentProvider::Codex), "abc123")
+            )
+        );
     }
 
     #[test]
@@ -716,24 +701,27 @@ mod tests {
         let reference: WorkRef = "laptop:codex/abc123/5".parse().unwrap();
         assert_eq!(
             reference.with_part(2).to_string(),
-            "laptop:codex/abc123/5/p2"
+            format!(
+                "laptop:session/{}/5/p2",
+                key(Some(AgentProvider::Codex), "abc123")
+            )
         );
-        assert_eq!(reference.whole().to_string(), "laptop:codex/abc123/5");
     }
 
     #[test]
     fn named_refs_serialize_as_display_form() {
         let reference = WorkRef {
             scope: WorkScope::Named("desk".to_string()),
-            path: WorkPath::Terminal {
-                session: "session_42".to_string(),
+            path: WorkPath {
+                session: key(None, "session_42"),
                 index: 3,
             },
             at: WorkAt::Whole,
         };
-        assert_eq!(reference.to_string(), "desk:terminal/session_42/3");
+        let rendered = format!("desk:session/{}/3", key(None, "session_42"));
+        assert_eq!(reference.to_string(), rendered);
         let json = serde_json::to_string(&reference).unwrap();
-        assert_eq!(json, "\"desk:terminal/session_42/3\"");
+        assert_eq!(json, format!("\"{rendered}\""));
         let restored: WorkRef = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, reference);
     }
@@ -742,11 +730,9 @@ mod tests {
     fn named_scope_uppercased_normalized_to_lowercase() {
         let reference: WorkRef = "Desk:terminal/session_42/3".parse().unwrap();
         assert_eq!(reference.scope_name(), Some("desk"));
-        assert_eq!(reference.to_string(), "desk:terminal/session_42/3");
 
         let full: WorkRef = "Alice/Sivtr:terminal/session_42/3".parse().unwrap();
         assert_eq!(full.scope_name(), Some("alice/sivtr"));
-        assert_eq!(full.to_string(), "alice/sivtr:terminal/session_42/3");
     }
 
     #[test]
@@ -754,7 +740,6 @@ mod tests {
         assert!("dev_2:terminal/x/1".parse::<WorkRef>().is_ok());
         assert!("my-box:terminal/x/1".parse::<WorkRef>().is_ok());
         assert!("alice/sivtr:terminal/x/1".parse::<WorkRef>().is_ok());
-        // Three segments: group member share selection (`team/alice/proj-b`).
         assert!("team/alice/proj-b:terminal/x/1".parse::<WorkRef>().is_ok());
         assert_eq!(
             "Dev_2:terminal/x/1"
@@ -767,15 +752,29 @@ mod tests {
         assert!("dev!:terminal/x/1".parse::<WorkRef>().is_err());
         assert!(":terminal/x/1".parse::<WorkRef>().is_err());
         assert!("desk://terminal/x/1".parse::<WorkRef>().is_err());
-        // Four segments exceed the group/device/workspace hierarchy.
         assert!("a/b/c/d:terminal/x/1".parse::<WorkRef>().is_err());
         assert!("local:terminal/x/1".parse::<WorkRef>().is_ok());
     }
 
     #[test]
     fn rejects_zero_indices() {
-        assert!("pi/session/0".parse::<WorkRef>().is_err());
-        assert!("pi/session/1/p0".parse::<WorkRef>().is_err());
+        assert!(crate::record::WorkRef::agent(
+            crate::agents::AgentProvider::parse("pi").unwrap(),
+            "session",
+            0
+        )
+        .to_string()
+        .parse::<WorkRef>()
+        .is_err());
+        assert!(crate::record::WorkRef::agent(
+            crate::agents::AgentProvider::parse("pi").unwrap(),
+            "session",
+            1
+        )
+        .with_part(0)
+        .to_string()
+        .parse::<WorkRef>()
+        .is_err());
     }
 
     #[test]
