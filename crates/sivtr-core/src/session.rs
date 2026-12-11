@@ -16,7 +16,7 @@ pub use entry::{
 };
 pub use import::replay_into_agent;
 pub use ingest::ingest;
-pub use log::{append, replay};
+pub use log::{append, load, replay};
 pub use project::project;
 pub use transcript::{
     replay_fork, EventSeq, ForkPoint, PermissionDecision, Session, SessionEvent, SessionId,

@@ -69,6 +69,24 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
                 save,
             )?)?)
         }
+        "session_fork" => {
+            let params: SessionForkParams = serde_json::from_value(params)?;
+            let conn = sivtr_core::archive::open()?;
+            let source_id = sivtr_core::session::SessionId::new(params.session_id.clone())?;
+            let source = sivtr_core::session::load(&conn, &source_id)?.ok_or_else(|| {
+                anyhow::anyhow!("session `{}` has no event log", params.session_id)
+            })?;
+            let target = sivtr_core::session::replay_into_agent(
+                &conn,
+                &source,
+                &params.command,
+                std::path::Path::new(&params.cwd),
+            )?;
+            Ok(serde_json::json!({
+                "session_id": target.as_str(),
+                "source_session_id": source_id.as_str(),
+            }))
+        }
         "session_resume" => {
             let params: SessionResumeParams = serde_json::from_value(params)?;
             let turn = sivtr_core::acp::resume(
