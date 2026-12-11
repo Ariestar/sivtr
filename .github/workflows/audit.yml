@@ -34,7 +34,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        uses: taiki-e/install-action@bb95e69b49e5ba728abc0e6d79646d350c0d9468 # v2
+        with:
+          tool: cargo-audit
 
       - name: Audit Cargo.lock
         # Fails only on known vulnerabilities. Two transitive advisories
