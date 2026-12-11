@@ -486,23 +486,32 @@ fn collect_candidates(
 
 pub(crate) fn parse_aider(path: &Path) -> Result<AgentDraft> {
     let (physical, selected) = split_aider_virtual_path(path);
-    let mut runs = Vec::new();
-    for_each_aider_run(&physical, |run| {
-        runs.push(run);
-        Ok(())
-    })?;
-    let selected_runs = match selected {
-        Some(index) => vec![runs
-            .get(index)
-            .with_context(|| format!("Aider run {index} is not present in {}", physical.display()))?
-            .clone()],
-        None => runs,
-    };
     let mut session = empty_session(path);
     session.id = Some(path_id(path));
     session.cwd = physical.parent().map(|parent| parent.display().to_string());
-    for run in selected_runs {
-        parse_aider_run_body(&mut session, &run.header, &run.body);
+    match selected {
+        Some(wanted) => {
+            let mut index = 0usize;
+            let mut found = false;
+            for_each_aider_run(&physical, |run| {
+                if index == wanted {
+                    parse_aider_run_body(&mut session, &run.header, &run.body);
+                    found = true;
+                }
+                index += 1;
+                Ok(())
+            })?;
+            if !found {
+                anyhow::bail!(
+                    "Aider run {wanted} is not present in {}",
+                    physical.display()
+                );
+            }
+        }
+        None => for_each_aider_run(&physical, |run| {
+            parse_aider_run_body(&mut session, &run.header, &run.body);
+            Ok(())
+        })?,
     }
     Ok(session)
 }

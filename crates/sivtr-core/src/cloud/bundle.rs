@@ -82,9 +82,8 @@ impl ShareSelection {
     pub fn try_from_scope(conn: &Connection, scope: &CapabilityScope) -> Result<Option<Self>> {
         let mut rows = rows_for_scope(conn, scope)?;
         if rows.is_empty() {
-            if let CapabilityScope::Session(session_id) = scope {
-                anyhow::bail!("session `{session_id}` matched no archived session");
-            }
+            // A locally absent session can still exist remotely; the caller
+            // decides whether that is acceptable.
             return Ok(None);
         }
         rows.sort_by_cached_key(|row| {

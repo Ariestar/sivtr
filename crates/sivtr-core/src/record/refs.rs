@@ -48,11 +48,7 @@ pub fn global_session_id(provider: Option<&AgentProvider>, session: &str) -> Str
         Some(provider) => provider.command_name(),
         None => "terminal",
     };
-    uuid::Uuid::new_v5(
-        &uuid::Uuid::NAMESPACE_URL,
-        format!("sivtr:{namespace}:{session}").as_bytes(),
-    )
-    .to_string()
+    global_session_id_for(namespace, session)
 }
 
 /// Stable session key for a raw provider namespace string.
@@ -65,9 +61,16 @@ pub fn global_session_id_for(provider: &str, session: &str) -> String {
         Some(provider) => provider.command_name().to_string(),
         None => provider.to_string(),
     };
+    // Length-prefix both parts: a provider or id containing `:` must not be
+    // able to masquerade as a different pair.
     uuid::Uuid::new_v5(
         &uuid::Uuid::NAMESPACE_URL,
-        format!("sivtr:{namespace}:{session}").as_bytes(),
+        format!(
+            "sivtr:{}:{namespace}:{}:{session}",
+            namespace.len(),
+            session.len()
+        )
+        .as_bytes(),
     )
     .to_string()
 }
