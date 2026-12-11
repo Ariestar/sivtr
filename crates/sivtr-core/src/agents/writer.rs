@@ -44,6 +44,9 @@ impl AgentWriter for CodexWriter {
         if native_id.get_version_num() != 7 {
             bail!("Codex writer needs a UUIDv7 session id");
         }
+        let events = session.body.as_events().ok_or_else(|| {
+            anyhow::anyhow!("captured records do not have a Codex transcript form")
+        })?;
         let mut lines = Vec::new();
         let now = chrono::Utc::now();
         let timestamp = now.to_rfc3339();
@@ -129,7 +132,7 @@ impl AgentWriter for CodexWriter {
                 "sandbox_policy": { "type": "danger-full-access" },
             },
         }));
-        for (ordinal, event) in session.events.iter().enumerate() {
+        for (ordinal, event) in events.iter().enumerate() {
             let ordinal = ordinal + 4;
             lines.push(match event {
                 SessionEvent::Message { role, text, at } => json!({
@@ -179,8 +182,7 @@ impl AgentWriter for CodexWriter {
                 _ => bail!("Codex writer cannot represent this event without losing data"),
             });
         }
-        let last_agent_message = session
-            .events
+        let last_agent_message = events
             .iter()
             .rev()
             .find_map(|event| match event {
@@ -194,7 +196,7 @@ impl AgentWriter for CodexWriter {
             .unwrap_or_default();
         lines.push(json!({
             "timestamp": timestamp,
-            "ordinal": session.events.len() + 4,
+            "ordinal": events.len() + 4,
             "type": "event_msg",
             "payload": {
                 "type": "task_complete",
@@ -219,13 +221,17 @@ impl AgentWriter for CodexWriter {
 
 impl AgentWriter for PiWriter {
     fn write(&self, session: &Session, root: &Path, mode: ExportMode<'_>) -> Result<PathBuf> {
+        let events = session
+            .body
+            .as_events()
+            .ok_or_else(|| anyhow::anyhow!("captured records do not have a Pi transcript form"))?;
         let mut lines = vec![json!({
             "type": "session",
             "id": session.id.as_str(),
             "cwd": session.cwd,
             "timestamp": chrono::Utc::now().to_rfc3339(),
         })];
-        for event in &session.events {
+        for event in events {
             lines.push(match event {
                 SessionEvent::Message { role, text, at } => json!({
                     "type": "message",
@@ -341,7 +347,7 @@ mod tests {
     use crate::session::SessionId;
 
     fn sample() -> Session {
-        let mut session = Session::new(
+        let mut session = Session::from_events(
             SessionId::new("01a256af-d5c0-7262-a5b5-65b2313e77aa").unwrap(),
             "codex",
             vec![
@@ -369,20 +375,30 @@ mod tests {
             .unwrap();
         let read =
             crate::agents::session_reader::read_session(AgentProvider::Codex, &path).unwrap();
-        assert!(read.events.iter().any(|event| matches!(
-            event,
-            SessionEvent::Message { text, .. } if text.contains("fix it")
-        )));
+        assert!(read
+            .body
+            .as_events()
+            .expect("events")
+            .iter()
+            .any(|event| matches!(
+                event,
+                SessionEvent::Message { text, .. } if text.contains("fix it")
+            )));
 
         let pi = tempfile::tempdir().unwrap();
         let path = PiWriter
             .write(&sample(), pi.path(), ExportMode::Create)
             .unwrap();
         let read = crate::agents::session_reader::read_session(AgentProvider::Pi, &path).unwrap();
-        assert!(read.events.iter().any(|event| matches!(
-            event,
-            SessionEvent::Message { text, .. } if text.contains("done")
-        )));
+        assert!(read
+            .body
+            .as_events()
+            .expect("events")
+            .iter()
+            .any(|event| matches!(
+                event,
+                SessionEvent::Message { text, .. } if text.contains("done")
+            )));
     }
 
     #[test]

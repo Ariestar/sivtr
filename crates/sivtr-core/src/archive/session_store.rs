@@ -68,7 +68,7 @@ pub fn ingest(conn: &Connection, session: &Session, link: Option<&NativeLink>) -
         records: &records,
         usage_events: &usage_events,
     };
-    store::write_session(conn, &upsert, false, false, Some(&session.events), link)?;
+    store::write_session(conn, &upsert, false, false, Some(&session.body), link)?;
     Ok(())
 }
 
@@ -82,7 +82,7 @@ mod tests {
     fn ingest_writes_metadata_and_events() {
         let conn = Connection::open_in_memory().unwrap();
         crate::archive::schema::init_schema(&conn).unwrap();
-        let mut session = Session::new(
+        let mut session = Session::from_events(
             SessionId::new("s1").unwrap(),
             "claude",
             vec![SessionEvent::Message {
@@ -107,16 +107,16 @@ mod tests {
             crate::archive::session_log::load(&conn, &session.id)
                 .unwrap()
                 .expect("session")
-                .events,
-            session.events
+                .body,
+            session.body
         );
         ingest(&conn, &session, None).unwrap();
         assert_eq!(
             crate::archive::session_log::load(&conn, &session.id)
                 .unwrap()
                 .expect("session")
-                .events,
-            session.events,
+                .body,
+            session.body,
             "re-import must be idempotent"
         );
     }

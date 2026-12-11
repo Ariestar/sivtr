@@ -377,13 +377,14 @@ pub fn write_transcript(
         .cwd
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("Claude transcript needs a cwd"))?;
+    let events = session
+        .body
+        .as_events()
+        .ok_or_else(|| anyhow::anyhow!("captured records do not have a Claude transcript form"))?;
     let mut lines = Vec::new();
-    for (index, event) in session.events.iter().enumerate() {
+    for (index, event) in events.iter().enumerate() {
         let uuid = format!("{}-{index}", session.id);
         let line = match event {
-            SessionEvent::Record(_) => {
-                anyhow::bail!("captured records do not have a Claude transcript form")
-            }
             SessionEvent::Message { role, text, at } => {
                 let kind = match role {
                     crate::record::MessageRole::User => "user",
@@ -452,7 +453,7 @@ mod writer_tests {
     #[test]
     fn written_transcript_reads_back() {
         let dir = tempfile::tempdir().unwrap();
-        let mut session = Session::new(
+        let mut session = Session::from_events(
             SessionId::new("writer-test").unwrap(),
             "claude",
             vec![
@@ -477,16 +478,21 @@ mod writer_tests {
         .unwrap();
         let read =
             crate::agents::session_reader::read_session(AgentProvider::Claude, &path).unwrap();
-        assert!(read.events.iter().any(|event| matches!(
-            event,
-            SessionEvent::Message { text, .. } if text == "done"
-        )));
+        assert!(read
+            .body
+            .as_events()
+            .expect("events")
+            .iter()
+            .any(|event| matches!(
+                event,
+                SessionEvent::Message { text, .. } if text == "done"
+            )));
     }
 
     #[test]
     fn unknown_events_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
-        let mut session = Session::new(
+        let mut session = Session::from_events(
             SessionId::new("writer-unknown").unwrap(),
             "claude",
             vec![SessionEvent::Unknown {

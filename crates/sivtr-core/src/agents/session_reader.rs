@@ -42,7 +42,7 @@ fn from_agent_session(provider: AgentProvider, native: AgentSession) -> Result<S
                 .filter(|value| !value.is_empty())
         })
         .with_context(|| format!("{} session has no id", provider.command_name()))?;
-    let mut session = Session::new(
+    let mut session = Session::from_events(
         SessionId::new(id)?,
         provider.command_name(),
         native.blocks.iter().map(event_from_block).collect(),
@@ -131,7 +131,7 @@ mod tests {
         let session = from_agent_session(AgentProvider::Claude, native).unwrap();
         assert_eq!(session.id.as_str(), "abc");
         assert_eq!(
-            session.events[0],
+            session.body.as_events().expect("events")[0],
             SessionEvent::Message {
                 role: MessageRole::User,
                 text: "hi".into(),
@@ -139,7 +139,7 @@ mod tests {
             }
         );
         assert!(matches!(
-            session.events[1],
+            session.body.as_events().expect("events")[1],
             SessionEvent::ToolCall { ref call_id, .. } if call_id == "c1"
         ));
     }

@@ -11,7 +11,7 @@ use crate::archive::session_native_link::{
     for_session as native_link, upsert as upsert_native_link,
 };
 use crate::record::WorkRef;
-use crate::session::{EventSeq, NativeLink, Session, SessionEvent, SessionId};
+use crate::session::{EventSeq, NativeLink, Session, SessionBody, SessionId};
 
 /// Which side of a session deletion to remove.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,30 +166,36 @@ pub fn fork_at(conn: &Connection, session_id: &SessionId, at: EventSeq) -> Resul
     let source = load(conn, session_id)?
         .with_context(|| format!("session `{}` has no event log", session_id.as_str()))?;
     let count = at.get() as usize;
-    if count == 0 || count > source.events.len() {
+    if count == 0 || count > source.body.len() {
         anyhow::bail!(
-            "cannot fork `{}` at event {}; the log has {} events",
+            "cannot fork `{}` at event {}; the log has {} entries",
             session_id.as_str(),
             at.get(),
-            source.events.len()
+            source.body.len()
         );
     }
     let id = SessionId::now_v7();
-    let provider = AgentProvider::parse(&source.provider);
-    let mut events: Vec<SessionEvent> = source.events.iter().take(count).cloned().collect();
-    for event in &mut events {
-        if let SessionEvent::Record(record) = event {
-            let index = record.work_ref.index();
-            let reference = match &provider {
-                Some(provider) => WorkRef::agent(provider.clone(), id.as_str(), index),
-                None => WorkRef::terminal(id.as_str(), index),
-            };
-            record.work_ref = reference.with_at(record.work_ref.at);
-            record.session.canonical_id = Some(id.as_str().to_string());
-            record.session.provider = provider.clone();
+    let body = match &source.body {
+        SessionBody::Events { events } => {
+            SessionBody::events(events.iter().take(count).cloned().collect())
         }
-    }
-    let mut forked = Session::new(id.clone(), source.provider, events);
+        SessionBody::Captured { records } => {
+            let provider = AgentProvider::parse(&source.provider);
+            let mut forked_records: Vec<_> = records.iter().take(count).cloned().collect();
+            for record in &mut forked_records {
+                let index = record.work_ref.index();
+                let reference = match &provider {
+                    Some(provider) => WorkRef::agent(provider.clone(), id.as_str(), index),
+                    None => WorkRef::terminal(id.as_str(), index),
+                };
+                record.work_ref = reference.with_at(record.work_ref.at);
+                record.session.canonical_id = Some(id.as_str().to_string());
+                record.session.provider = provider.clone();
+            }
+            SessionBody::captured(forked_records)
+        }
+    };
+    let mut forked = Session::new(id.clone(), source.provider, body);
     forked.cwd = source.cwd;
     forked.title = source.title;
     crate::archive::session_store::ingest(conn, &forked, None)?;
@@ -250,14 +256,14 @@ mod tests {
         .unwrap();
         let row = conn.last_insert_rowid();
         let tx = conn.unchecked_transaction().unwrap();
-        crate::archive::session_log::replace_events(
+        crate::archive::session_log::replace_body(
             &tx,
             row,
-            &[SessionEvent::Message {
+            &SessionBody::events(vec![SessionEvent::Message {
                 role: MessageRole::User,
                 text: "hi".into(),
                 at: None,
-            }],
+            }]),
         )
         .unwrap();
         tx.commit().unwrap();
@@ -279,7 +285,7 @@ mod tests {
             }
         );
         assert!(load(&conn, &id).unwrap().is_none());
-        for table in ["session_events", "native_links"] {
+        for table in ["session_events", "session_captured_records", "native_links"] {
             let count: i64 = conn
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
                     row.get(0)
@@ -294,20 +300,17 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         crate::archive::schema::init_schema(&conn).unwrap();
         let id = SessionId::new("0190f000-0000-7000-8000-000000000012").unwrap();
-        let session = crate::session::Session::new(
+        let session = crate::session::Session::from_records(
             id.clone(),
             "terminal",
-            vec![SessionEvent::Record(Box::new(
-                crate::test_fixtures::terminal_record("capture", 1, "capture", "body"),
-            ))],
+            vec![crate::test_fixtures::terminal_record(
+                "capture", 1, "capture", "body",
+            )],
         );
         crate::archive::session_store::ingest(&conn, &session, None).unwrap();
         let forked = fork_at(&conn, &id, crate::session::EventSeq::new(1)).unwrap();
         let copy = load(&conn, &forked).unwrap().expect("fork");
-        let record = match &copy.events[0] {
-            SessionEvent::Record(record) => record,
-            other => panic!("expected captured record, got {other:?}"),
-        };
+        let record = &copy.body.as_records().expect("captured fork")[0];
         assert_eq!(
             record.session.canonical_id.as_deref(),
             Some(forked.as_str())
@@ -323,7 +326,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         crate::archive::schema::init_schema(&conn).unwrap();
         let id = SessionId::new("0190f000-0000-7000-8000-000000000011").unwrap();
-        let session = crate::session::Session::new(
+        let session = crate::session::Session::from_events(
             id.clone(),
             "claude",
             vec![
@@ -343,7 +346,7 @@ mod tests {
         let forked = fork_at(&conn, &id, crate::session::EventSeq::new(1)).unwrap();
         let original = load(&conn, &id).unwrap().expect("source");
         let copy = load(&conn, &forked).unwrap().expect("fork");
-        assert_eq!(original.events.len(), 2);
-        assert_eq!(copy.events.len(), 1);
+        assert_eq!(original.body.len(), 2);
+        assert_eq!(copy.body.len(), 1);
     }
 }

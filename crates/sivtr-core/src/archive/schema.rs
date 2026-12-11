@@ -5,10 +5,12 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::record::WorkRecord;
+
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 27;
+pub const SCHEMA_VERSION: i64 = 28;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -136,6 +138,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     )?;
     migrate_cloud_backed_markers(conn)?;
     ensure_column(conn, "global_id", "TEXT")?;
+    ensure_column(conn, "body_kind", "TEXT NOT NULL DEFAULT 'events'")?;
     let stored = stored_schema_version(conn)?;
     match stored {
         None => {
@@ -202,6 +205,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v24_to_v25(conn)?;
             migrate_v25_to_v26(conn)?;
             migrate_v26_to_v27(conn)?;
+            migrate_v27_to_v28(conn)?;
         }
         Some(19) => {
             migrate_v19_to_v20(conn)?;
@@ -212,6 +216,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v24_to_v25(conn)?;
             migrate_v25_to_v26(conn)?;
             migrate_v26_to_v27(conn)?;
+            migrate_v27_to_v28(conn)?;
         }
         Some(20) => {
             migrate_v20_to_v21(conn)?;
@@ -221,6 +226,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v24_to_v25(conn)?;
             migrate_v25_to_v26(conn)?;
             migrate_v26_to_v27(conn)?;
+            migrate_v27_to_v28(conn)?;
         }
         Some(21) => {
             migrate_v21_to_v22(conn)?;
@@ -229,6 +235,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v24_to_v25(conn)?;
             migrate_v25_to_v26(conn)?;
             migrate_v26_to_v27(conn)?;
+            migrate_v27_to_v28(conn)?;
         }
         Some(22) => {
             migrate_v22_to_v23(conn)?;
@@ -236,18 +243,31 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v24_to_v25(conn)?;
             migrate_v25_to_v26(conn)?;
             migrate_v26_to_v27(conn)?;
+            migrate_v27_to_v28(conn)?;
         }
         Some(23) => {
             migrate_v23_to_v24(conn)?;
             migrate_v24_to_v25(conn)?;
             migrate_v25_to_v26(conn)?;
             migrate_v26_to_v27(conn)?;
+            migrate_v27_to_v28(conn)?;
         }
         Some(24) => {
             migrate_v24_to_v25(conn)?;
             migrate_v25_to_v26(conn)?;
             migrate_v26_to_v27(conn)?;
+            migrate_v27_to_v28(conn)?;
         }
+        Some(25) => {
+            migrate_v25_to_v26(conn)?;
+            migrate_v26_to_v27(conn)?;
+            migrate_v27_to_v28(conn)?;
+        }
+        Some(26) => {
+            migrate_v26_to_v27(conn)?;
+            migrate_v27_to_v28(conn)?;
+        }
+        Some(27) => migrate_v27_to_v28(conn)?,
         Some(_) => {}
     }
     // Additive migrations run only after a possible rebuild, so they never
@@ -334,6 +354,121 @@ fn migrate_v26_to_v27(conn: &Connection) -> Result<()> {
     )
     .context("Failed to stamp the v27 schema version")?;
     Ok(())
+}
+
+fn migrate_v27_to_v28(conn: &Connection) -> Result<()> {
+    if !table_has_column(conn, "sessions", "body_kind")? {
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN body_kind TEXT NOT NULL DEFAULT 'events'",
+            [],
+        )
+        .context("Failed to add the session body kind column")?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS session_captured_records (
+             session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+             seq         INTEGER NOT NULL,
+             payload     BLOB NOT NULL,
+             created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+             PRIMARY KEY (session_row, seq)
+         ) WITHOUT ROWID;",
+    )
+    .context("Failed to create the captured record table")?;
+
+    // v27 stored captured records as `SessionEvent::Record` events. Move each
+    // such session's records into the dedicated table and mark its body kind;
+    // no row is left readable both ways.
+    let rows: Vec<(i64, Vec<u8>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_row, payload FROM session_events
+                 ORDER BY session_row, seq ASC",
+            )
+            .context("Failed to read legacy session events")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .context("Failed to read legacy session events")?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to read legacy session events")?
+    };
+    let mut by_session: Vec<(i64, Vec<Vec<u8>>)> = Vec::new();
+    for (session_row, payload) in rows {
+        match by_session.last_mut() {
+            Some((row, payloads)) if *row == session_row => payloads.push(payload),
+            _ => by_session.push((session_row, vec![payload])),
+        }
+    }
+    let mut captured: Vec<(i64, Vec<WorkRecord>)> = Vec::new();
+    for (session_row, payloads) in by_session {
+        if decode_legacy_captured(&payloads[0])?.is_none() {
+            continue;
+        }
+        let mut records = Vec::with_capacity(payloads.len());
+        for payload in &payloads {
+            match decode_legacy_captured(payload)? {
+                Some(record) => records.push(record),
+                None => anyhow::bail!(
+                    "session row {session_row} mixes captured records with native events"
+                ),
+            }
+        }
+        captured.push((session_row, records));
+    }
+
+    let tx = conn
+        .unchecked_transaction()
+        .context("Failed to start the capture body migration")?;
+    for (session_row, records) in captured {
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO session_captured_records (session_row, seq, payload)
+                     VALUES (?1, ?2, ?3)",
+                )
+                .context("Failed to prepare the captured record insert")?;
+            for (index, record) in records.iter().enumerate() {
+                let payload =
+                    serde_json::to_vec(record).context("Failed to encode a captured record")?;
+                insert
+                    .execute(params![session_row, index as i64 + 1, payload])
+                    .context("Failed to move a captured record")?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM session_events WHERE session_row = ?1",
+            [session_row],
+        )
+        .context("Failed to clear migrated session events")?;
+        tx.execute(
+            "UPDATE sessions SET body_kind = 'captured' WHERE id = ?1",
+            [session_row],
+        )
+        .context("Failed to mark a captured session body")?;
+    }
+    tx.execute(
+        "UPDATE archive_meta SET value = '28' WHERE key = 'schema_version'",
+        [],
+    )
+    .context("Failed to stamp the v28 schema version")?;
+    tx.commit()
+        .context("Failed to commit the capture body migration")?;
+    Ok(())
+}
+
+/// Decode a v27 `SessionEvent::Record` payload. Returns `None` for any other
+/// event kind.
+fn decode_legacy_captured(payload: &[u8]) -> Result<Option<WorkRecord>> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(payload).context("Failed to decode a legacy session event")?;
+    if value.get("kind").and_then(serde_json::Value::as_str) != Some("record") {
+        return Ok(None);
+    }
+    if let Some(object) = value.as_object_mut() {
+        object.remove("kind");
+    }
+    let record =
+        serde_json::from_value(value).context("Failed to decode a legacy captured record")?;
+    Ok(Some(record))
 }
 
 fn migrate_v25_to_v26(conn: &Connection) -> Result<()> {
@@ -694,6 +829,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     provider      TEXT NOT NULL,
     session_id    TEXT NOT NULL,
     global_id     TEXT,
+    body_kind     TEXT NOT NULL DEFAULT 'events',
     source_path   TEXT NOT NULL,
     cwd           TEXT,
     cwd_norm      TEXT NOT NULL DEFAULT '',
@@ -732,6 +868,17 @@ CREATE TABLE IF NOT EXISTS session_events (
     event_version INTEGER NOT NULL,
     payload       BLOB NOT NULL,
     created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    PRIMARY KEY (session_row, seq)
+) WITHOUT ROWID;
+
+-- Capture truth for sessions whose body is captured: the materialized
+-- WorkRecords, in ref order. `payload` is the serialized record. A session
+-- body is exactly one kind (`sessions.body_kind`); the other table stays empty.
+CREATE TABLE IF NOT EXISTS session_captured_records (
+    session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    seq         INTEGER NOT NULL,
+    payload     BLOB NOT NULL,
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     PRIMARY KEY (session_row, seq)
 ) WITHOUT ROWID;
 
@@ -1127,7 +1274,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, "27");
+        assert_eq!(version, "28");
         let global: String = conn
             .query_row(
                 "SELECT global_id FROM sessions WHERE session_id = 's1'",
@@ -1185,7 +1332,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, "27");
+        assert_eq!(version, "28");
         let events: i64 = conn
             .query_row("SELECT COUNT(*) FROM session_events", [], |row| row.get(0))
             .unwrap();
@@ -1232,5 +1379,91 @@ mod tests {
             mapped.collect::<rusqlite::Result<Vec<_>>>().unwrap()
         };
         assert_eq!(rows, vec![("claude".to_string(), "native-1".to_string())]);
+    }
+
+    #[test]
+    fn v27_captured_events_move_to_captured_records() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (provider, session_id, source_path)
+             VALUES ('terminal', 'capture-1', 'capture://capture-1.jsonl')",
+            [],
+        )
+        .unwrap();
+        let row = conn.last_insert_rowid();
+        let first = crate::test_fixtures::terminal_record("capture", 1, "first", "one");
+        let second = crate::test_fixtures::terminal_record("capture", 2, "second", "two");
+        let mut insert = conn
+            .prepare(
+                "INSERT INTO session_events (session_row, seq, event_version, payload)
+                 VALUES (?1, ?2, 1, ?3)",
+            )
+            .unwrap();
+        for (index, record) in [&first, &second].into_iter().enumerate() {
+            let mut value = serde_json::to_value(record).unwrap();
+            value
+                .as_object_mut()
+                .unwrap()
+                .insert("kind".into(), serde_json::Value::from("record"));
+            insert
+                .execute(params![
+                    row,
+                    index as i64 + 1,
+                    serde_json::to_vec(&value).unwrap()
+                ])
+                .unwrap();
+        }
+        drop(insert);
+
+        // Shape the archive like a v27 database: no captured table, no body
+        // kind column.
+        conn.execute_batch(
+            "DROP TABLE session_captured_records;
+             ALTER TABLE sessions DROP COLUMN body_kind;
+             UPDATE archive_meta SET value = '27' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+
+        let kind: String = conn
+            .query_row(
+                "SELECT body_kind FROM sessions WHERE id = ?1",
+                [row],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kind, "captured");
+        let events: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_events WHERE session_row = ?1",
+                [row],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(events, 0, "captured records must not remain as events");
+        let stored: Vec<crate::record::WorkRecord> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT payload FROM session_captured_records
+                     WHERE session_row = ?1 ORDER BY seq",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map([row], |row| row.get::<_, Vec<u8>>(0))
+                .unwrap();
+            rows.map(|payload| serde_json::from_slice(&payload.unwrap()).unwrap())
+                .collect()
+        };
+        assert_eq!(stored, vec![first, second]);
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM archive_meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, "28");
     }
 }

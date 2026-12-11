@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::path::Path;
 
 use super::session_store::ingest;
-use crate::session::{Session, SessionEvent, SessionId};
+use crate::session::{Session, SessionBody, SessionEvent, SessionId};
 
 /// Replay `source` as context for a new agent session.
 ///
@@ -30,7 +30,7 @@ pub fn replay_into_agent(
     let turn = crate::acp::run(argv, cwd, &prompt)?;
     let target_id = SessionId::new(turn.session_id.clone())
         .context("ACP target returned an invalid session id")?;
-    let mut target = Session::new(
+    let mut target = Session::from_events(
         target_id.clone(),
         "acp",
         turn.updates.iter().map(event_from_update).collect(),
@@ -46,26 +46,38 @@ pub(crate) fn render_context(session: &Session) -> String {
     if let Some(title) = &session.title {
         lines.push(format!("# {title}"));
     }
-    for event in &session.events {
-        match event {
-            SessionEvent::Message { role, text, .. } => {
-                lines.push(format!("{role:?}: {text}"));
-            }
-            SessionEvent::ToolCall { name, input, .. } => {
-                lines.push(format!("tool {name}: {input}"));
-            }
-            SessionEvent::ToolUpdate { output, .. } => {
-                if let Some(output) = output {
-                    lines.push(format!("tool output: {output}"));
+    match &session.body {
+        SessionBody::Events { events } => {
+            for event in events {
+                match event {
+                    SessionEvent::Message { role, text, .. } => {
+                        lines.push(format!("{role:?}: {text}"));
+                    }
+                    SessionEvent::ToolCall { name, input, .. } => {
+                        lines.push(format!("tool {name}: {input}"));
+                    }
+                    SessionEvent::ToolUpdate { output, .. } => {
+                        if let Some(output) = output {
+                            lines.push(format!("tool output: {output}"));
+                        }
+                    }
+                    SessionEvent::Plan { items } => {
+                        lines.push(format!("plan: {}", items.join("; ")));
+                    }
+                    SessionEvent::Permission { request, decision } => {
+                        lines.push(format!("permission {request}: {decision:?}"));
+                    }
+                    SessionEvent::Usage { .. } => {}
+                    SessionEvent::Unknown { payload, .. } => {
+                        lines.push(format!("event: {payload}"));
+                    }
                 }
             }
-            SessionEvent::Plan { items } => lines.push(format!("plan: {}", items.join("; "))),
-            SessionEvent::Permission { request, decision } => {
-                lines.push(format!("permission {request}: {decision:?}"));
+        }
+        SessionBody::Captured { records } => {
+            for record in records {
+                lines.push(format!("record: {}", record.title));
             }
-            SessionEvent::Usage { .. } => {}
-            SessionEvent::Unknown { payload, .. } => lines.push(format!("event: {payload}")),
-            SessionEvent::Record(record) => lines.push(format!("record: {}", record.title)),
         }
     }
     lines.join("\n")
@@ -102,7 +114,7 @@ mod tests {
 
     #[test]
     fn context_keeps_messages_and_tools() {
-        let session = Session::new(
+        let session = Session::from_events(
             SessionId::new("s1").unwrap(),
             "claude",
             vec![
