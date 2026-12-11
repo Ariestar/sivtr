@@ -414,7 +414,7 @@ fn load_refs(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, (String, Str
             .join(",");
         let sql = format!(
             "SELECT r.id, s.provider,
-                    COALESCE(NULLIF(s.canonical_id, ''), s.session_id),
+                    s.session_id,
                     r.idx, COALESCE(r.ended_at, r.started_at, '')
              FROM records r JOIN sessions s ON s.id = r.session_row
              WHERE r.id IN ({placeholders})"

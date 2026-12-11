@@ -160,11 +160,6 @@ fn upsert_session_versioned_impl(
         .map(|cwd| crate::agents::normalize_path_for_match(Path::new(cwd)))
         .unwrap_or_default();
     let project = project_from_cwd(up.cwd);
-    let canonical_id = up
-        .records
-        .iter()
-        .find_map(|record| record.session.canonical_id.clone())
-        .unwrap_or_default();
     let global_id = crate::record::global_session_id(
         crate::agents::AgentProvider::parse(up.provider).as_ref(),
         up.session_id,
@@ -237,17 +232,16 @@ fn upsert_session_versioned_impl(
         Some((row, revision, starred, persisted_cloud_backed)) => {
             let next_revision = revision.saturating_add(1);
             tx.execute(
-                "UPDATE sessions SET session_id = ?2, canonical_id = ?3, source_path = ?4,
-                 cwd = ?5, cwd_norm = ?6, workspace_key = ?7, title = ?8, started_at = ?9,
-                 ended_at = ?10, record_count = ?11, project = ?12, mtime_secs = ?13,
-                 mtime_nanos = ?14, size = ?15, files_fingerprint = ?16,
-                 content_revision = ?17, global_id = ?18,
+                "UPDATE sessions SET session_id = ?2, source_path = ?3,
+                 cwd = ?4, cwd_norm = ?5, workspace_key = ?6, title = ?7, started_at = ?8,
+                 ended_at = ?9, record_count = ?10, project = ?11, mtime_secs = ?12,
+                 mtime_nanos = ?13, size = ?14, files_fingerprint = ?15,
+                 content_revision = ?16, global_id = ?17,
                  synced_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
                  WHERE id = ?1",
                 params![
                     row,
                     up.session_id,
-                    canonical_id,
                     up.source_path.to_string_lossy(),
                     up.cwd,
                     cwd_norm,
@@ -270,16 +264,15 @@ fn upsert_session_versioned_impl(
         }
         None => {
             tx.execute(
-                "INSERT INTO sessions (provider, session_id, canonical_id, global_id, source_path, cwd,
+                "INSERT INTO sessions (provider, session_id, global_id, source_path, cwd,
                  cwd_norm, workspace_key, title, started_at, ended_at, record_count, project,
                  mtime_secs, mtime_nanos, size, files_fingerprint, content_revision,
                  synced_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1,
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1,
                  strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
                 params![
                     up.provider,
                     up.session_id,
-                    canonical_id,
                     global_id,
                     up.source_path.to_string_lossy(),
                     up.cwd,
@@ -1113,7 +1106,7 @@ fn list_recent_records_snapshot(
            AND (?{max_param} IS NULL OR r.duration_ms <= ?{max_param})
          ORDER BY COALESCE(r.ended_at, r.started_at) DESC,
                   s.provider ASC,
-                  COALESCE(NULLIF(s.canonical_id, ''), s.session_id) ASC,
+                  s.session_id ASC,
                   CAST(r.idx AS TEXT) ASC,
                   r.id ASC
          LIMIT ?{limit_param} OFFSET ?{offset_param}"
@@ -1287,7 +1280,7 @@ pub fn session_ids_matching_in_workspace(
         .prepare(
             "SELECT session_id FROM sessions
              WHERE provider = ?1
-               AND (session_id = ?2 OR canonical_id = ?2)
+               AND session_id = ?2
                AND (?3 = 1 OR cwd_norm = ?4 OR (?5 != '' AND workspace_key = ?5))
              ORDER BY session_id LIMIT 64",
         )
@@ -1313,7 +1306,7 @@ pub fn session_ids_matching_in_workspace(
         .prepare(
             "SELECT session_id FROM sessions
              WHERE provider = ?1
-               AND (session_id LIKE ?2 || '%' OR canonical_id LIKE ?2 || '%')
+               AND session_id LIKE ?2 || '%'
                AND (?3 = 1 OR cwd_norm = ?4 OR (?5 != '' AND workspace_key = ?5))
              ORDER BY session_id LIMIT 64",
         )
@@ -1332,55 +1325,6 @@ pub fn session_ids_matching_in_workspace(
         .context("Failed to read the session prefix lookup")?
         .collect::<std::result::Result<_, _>>()
         .context("Failed to read the session prefix lookup")?;
-    Ok(rows)
-}
-
-/// Distinct canonical ids for one workspace/namespace set, independent of
-/// which records a bounded window decoded.
-pub fn canonical_ids_for_workspace(
-    conn: &Connection,
-    namespaces: &[&str],
-    cwd: Option<&Path>,
-) -> Result<Vec<(String, String)>> {
-    if namespaces.is_empty() {
-        return Ok(Vec::new());
-    }
-    let placeholders = (0..namespaces.len())
-        .map(|offset| format!("?{}", offset + 4))
-        .collect::<Vec<_>>()
-        .join(",");
-    let browsing_key = cwd
-        .and_then(crate::workspace::repo_identity)
-        .unwrap_or_default();
-    let cwd_norm = cwd
-        .map(crate::agents::normalize_path_for_match)
-        .unwrap_or_default();
-    let statement = format!(
-        "SELECT DISTINCT provider, canonical_id FROM sessions
-         WHERE provider IN ({placeholders}) AND canonical_id != ''
-           AND (?1 = 1 OR cwd_norm = ?2 OR (?3 != '' AND workspace_key = ?3))
-         ORDER BY provider, canonical_id"
-    );
-    let mut stmt = conn
-        .prepare(&statement)
-        .context("Failed to prepare the canonical id lookup")?;
-    let mut values: Vec<rusqlite::types::Value> = vec![
-        rusqlite::types::Value::Integer(cwd.is_none() as i64),
-        rusqlite::types::Value::Text(cwd_norm),
-        rusqlite::types::Value::Text(browsing_key),
-    ];
-    values.extend(
-        namespaces
-            .iter()
-            .map(|namespace| rusqlite::types::Value::Text((*namespace).to_string())),
-    );
-    let rows = stmt
-        .query_map(rusqlite::params_from_iter(values.iter()), |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .context("Failed to read the canonical id lookup")?
-        .collect::<std::result::Result<_, _>>()
-        .context("Failed to read the canonical id lookup")?;
     Ok(rows)
 }
 
@@ -2364,7 +2308,7 @@ pub fn resolve_session_id(
     let exact: Option<String> = conn
         .query_row(
             "SELECT session_id FROM sessions
-             WHERE provider = ?1 AND (session_id = ?2 OR canonical_id = ?2)
+             WHERE provider = ?1 AND session_id = ?2
              LIMIT 1",
             params![provider, session_id],
             |row| row.get(0),
@@ -2375,7 +2319,7 @@ pub fn resolve_session_id(
     }
     let mut stmt = conn.prepare(
         "SELECT session_id FROM sessions
-         WHERE provider = ?1 AND (session_id LIKE ?2 || '%' OR canonical_id LIKE ?2 || '%')
+         WHERE provider = ?1 AND session_id LIKE ?2 || '%'
          ORDER BY 1 LIMIT 2",
     )?;
     let mut rows = stmt
@@ -2597,7 +2541,7 @@ pub fn list_scope_record_ids(
          WHERE s.provider IN ({placeholders})
            AND (?1 = 1 OR s.cwd_norm = ?2 OR (?3 != '' AND s.workspace_key = ?3))
          ORDER BY s.provider ASC,
-                  COALESCE(NULLIF(s.canonical_id, ''), s.session_id) ASC,
+                  s.session_id ASC,
                   CAST(r.idx AS TEXT) ASC
          LIMIT ?{}",
         namespaces.len() + 4
@@ -3868,37 +3812,6 @@ mod tests {
         assert_eq!(records.len(), 1, "the healthy session refills the window");
         assert!(records[0].title.starts_with("record"));
         assert_eq!(failed.len(), 1);
-    }
-
-    #[test]
-    fn workspace_lookup_prefers_the_local_canonical_id() {
-        let conn = Connection::open_in_memory().expect("open in-memory archive");
-        crate::archive::schema::init_schema(&conn).expect("init schema");
-        for (session, cwd) in [("a", "/repo/a"), ("b", "/repo/b")] {
-            let records = vec![terminal_record("shared-canonical", 1, "output")];
-            let source_path = format!("/repo/{session}.jsonl");
-            let up = SessionUpsert {
-                provider: "terminal",
-                session_id: session,
-                source_path: Path::new(&source_path),
-                cwd: Some(cwd),
-                workspace_key: "",
-                title: None,
-                stamp: (1, 0, 0),
-                fingerprint: 0,
-                records: &records,
-                usage_events: &[],
-            };
-            upsert_session(&conn, &up).expect("seed duplicate canonical session");
-        }
-        let local = session_ids_matching_in_workspace(
-            &conn,
-            "terminal",
-            "shared-canonical",
-            Some(Path::new("/repo/b")),
-        )
-        .expect("workspace lookup");
-        assert_eq!(local, vec!["b".to_string()]);
     }
 
     #[test]

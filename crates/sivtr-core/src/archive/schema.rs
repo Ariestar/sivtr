@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 25;
+pub const SCHEMA_VERSION: i64 = 26;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -135,7 +135,6 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         "INTEGER NOT NULL DEFAULT 0",
     )?;
     migrate_cloud_backed_markers(conn)?;
-    ensure_column(conn, "canonical_id", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column(conn, "global_id", "TEXT")?;
     let stored = stored_schema_version(conn)?;
     match stored {
@@ -201,6 +200,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v22_to_v23(conn)?;
             migrate_v23_to_v24(conn)?;
             migrate_v24_to_v25(conn)?;
+            migrate_v25_to_v26(conn)?;
         }
         Some(19) => {
             migrate_v19_to_v20(conn)?;
@@ -209,6 +209,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v22_to_v23(conn)?;
             migrate_v23_to_v24(conn)?;
             migrate_v24_to_v25(conn)?;
+            migrate_v25_to_v26(conn)?;
         }
         Some(20) => {
             migrate_v20_to_v21(conn)?;
@@ -216,34 +217,34 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v22_to_v23(conn)?;
             migrate_v23_to_v24(conn)?;
             migrate_v24_to_v25(conn)?;
+            migrate_v25_to_v26(conn)?;
         }
         Some(21) => {
             migrate_v21_to_v22(conn)?;
             migrate_v22_to_v23(conn)?;
             migrate_v23_to_v24(conn)?;
             migrate_v24_to_v25(conn)?;
+            migrate_v25_to_v26(conn)?;
         }
         Some(22) => {
             migrate_v22_to_v23(conn)?;
             migrate_v23_to_v24(conn)?;
             migrate_v24_to_v25(conn)?;
+            migrate_v25_to_v26(conn)?;
         }
         Some(23) => {
             migrate_v23_to_v24(conn)?;
             migrate_v24_to_v25(conn)?;
+            migrate_v25_to_v26(conn)?;
         }
         Some(24) => {
             migrate_v24_to_v25(conn)?;
+            migrate_v25_to_v26(conn)?;
         }
         Some(_) => {}
     }
     // Additive migrations run only after a possible rebuild, so they never
     // decode blobs the rebuild is about to discard.
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_sessions_canonical
-             ON sessions(provider, canonical_id);",
-    )
-    .context("Failed to index canonical session ids")?;
     conn.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_global ON sessions(global_id);
          CREATE INDEX IF NOT EXISTS idx_native_links_provider ON native_links(provider, native_id);",
@@ -313,6 +314,21 @@ fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool
         |row| row.get(0),
     )
     .context("Failed to inspect a schema column")
+}
+
+fn migrate_v25_to_v26(conn: &Connection) -> Result<()> {
+    conn.execute_batch("DROP INDEX IF EXISTS idx_sessions_canonical;")
+        .context("Failed to drop the canonical session index")?;
+    if table_has_column(conn, "sessions", "canonical_id")? {
+        conn.execute("ALTER TABLE sessions DROP COLUMN canonical_id", [])
+            .context("Failed to remove the duplicate canonical session id")?;
+    }
+    conn.execute(
+        "UPDATE archive_meta SET value = '26' WHERE key = 'schema_version'",
+        [],
+    )
+    .context("Failed to stamp the v26 schema version")?;
+    Ok(())
 }
 
 fn migrate_v24_to_v25(conn: &Connection) -> Result<()> {
@@ -659,7 +675,6 @@ CREATE TABLE IF NOT EXISTS sessions (
     id            INTEGER PRIMARY KEY,
     provider      TEXT NOT NULL,
     session_id    TEXT NOT NULL,
-    canonical_id  TEXT NOT NULL DEFAULT '',
     global_id     TEXT,
     source_path   TEXT NOT NULL,
     cwd           TEXT,
@@ -1094,7 +1109,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, "25");
+        assert_eq!(version, "26");
         let global: String = conn
             .query_row(
                 "SELECT global_id FROM sessions WHERE session_id = 's1'",
@@ -1152,7 +1167,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, "25");
+        assert_eq!(version, "26");
         let events: i64 = conn
             .query_row("SELECT COUNT(*) FROM session_events", [], |row| row.get(0))
             .unwrap();

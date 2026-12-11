@@ -25,7 +25,7 @@ pub fn upsert(conn: &Connection, link: &NativeLink) -> Result<()> {
         let mut stmt = conn
             .prepare(
                 "SELECT id FROM sessions
-                 WHERE session_id = ?1 OR canonical_id = ?1 LIMIT 2",
+                 WHERE session_id = ?1 OR global_id = ?1 LIMIT 2",
             )
             .context("failed to prepare the native session link owner")?;
         let rows = stmt
