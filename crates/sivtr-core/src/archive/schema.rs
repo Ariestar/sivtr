@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 26;
+pub const SCHEMA_VERSION: i64 = 27;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -201,6 +201,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v23_to_v24(conn)?;
             migrate_v24_to_v25(conn)?;
             migrate_v25_to_v26(conn)?;
+            migrate_v26_to_v27(conn)?;
         }
         Some(19) => {
             migrate_v19_to_v20(conn)?;
@@ -210,6 +211,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v23_to_v24(conn)?;
             migrate_v24_to_v25(conn)?;
             migrate_v25_to_v26(conn)?;
+            migrate_v26_to_v27(conn)?;
         }
         Some(20) => {
             migrate_v20_to_v21(conn)?;
@@ -218,6 +220,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v23_to_v24(conn)?;
             migrate_v24_to_v25(conn)?;
             migrate_v25_to_v26(conn)?;
+            migrate_v26_to_v27(conn)?;
         }
         Some(21) => {
             migrate_v21_to_v22(conn)?;
@@ -225,21 +228,25 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v23_to_v24(conn)?;
             migrate_v24_to_v25(conn)?;
             migrate_v25_to_v26(conn)?;
+            migrate_v26_to_v27(conn)?;
         }
         Some(22) => {
             migrate_v22_to_v23(conn)?;
             migrate_v23_to_v24(conn)?;
             migrate_v24_to_v25(conn)?;
             migrate_v25_to_v26(conn)?;
+            migrate_v26_to_v27(conn)?;
         }
         Some(23) => {
             migrate_v23_to_v24(conn)?;
             migrate_v24_to_v25(conn)?;
             migrate_v25_to_v26(conn)?;
+            migrate_v26_to_v27(conn)?;
         }
         Some(24) => {
             migrate_v24_to_v25(conn)?;
             migrate_v25_to_v26(conn)?;
+            migrate_v26_to_v27(conn)?;
         }
         Some(_) => {}
     }
@@ -316,6 +323,19 @@ fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool
     .context("Failed to inspect a schema column")
 }
 
+fn migrate_v26_to_v27(conn: &Connection) -> Result<()> {
+    if table_has_column(conn, "native_links", "content_hash")? {
+        conn.execute("ALTER TABLE native_links DROP COLUMN content_hash", [])
+            .context("Failed to remove the duplicate native content hash")?;
+    }
+    conn.execute(
+        "UPDATE archive_meta SET value = '27' WHERE key = 'schema_version'",
+        [],
+    )
+    .context("Failed to stamp the v27 schema version")?;
+    Ok(())
+}
+
 fn migrate_v25_to_v26(conn: &Connection) -> Result<()> {
     conn.execute_batch("DROP INDEX IF EXISTS idx_sessions_canonical;")
         .context("Failed to drop the canonical session index")?;
@@ -367,13 +387,12 @@ fn migrate_v24_to_v25(conn: &Connection) -> Result<()> {
                  provider     TEXT NOT NULL,
                  native_id    TEXT NOT NULL,
                  path         TEXT,
-                 content_hash TEXT NOT NULL,
                  updated_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
                  PRIMARY KEY(session_row, provider),
                  UNIQUE(provider, native_id)
              ) WITHOUT ROWID;
-             INSERT INTO native_links_v25 (session_row, provider, native_id, path, content_hash, updated_at)
-             SELECT s.id, n.provider, n.native_id, n.path, n.content_hash, n.created_at
+             INSERT INTO native_links_v25 (session_row, provider, native_id, path, updated_at)
+             SELECT s.id, n.provider, n.native_id, n.path, n.created_at
              FROM native_links n
              JOIN sessions s ON s.provider = n.provider AND s.session_id = n.session_id;
              DROP TABLE native_links;
@@ -651,7 +670,6 @@ CREATE TABLE IF NOT EXISTS native_links (
     provider     TEXT NOT NULL,
     native_id    TEXT NOT NULL,
     path         TEXT,
-    content_hash TEXT NOT NULL,
     updated_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     PRIMARY KEY(session_row, provider),
     UNIQUE(provider, native_id)
@@ -1109,7 +1127,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, "26");
+        assert_eq!(version, "27");
         let global: String = conn
             .query_row(
                 "SELECT global_id FROM sessions WHERE session_id = 's1'",
@@ -1167,7 +1185,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, "26");
+        assert_eq!(version, "27");
         let events: i64 = conn
             .query_row("SELECT COUNT(*) FROM session_events", [], |row| row.get(0))
             .unwrap();

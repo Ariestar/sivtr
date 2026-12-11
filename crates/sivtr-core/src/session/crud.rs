@@ -4,8 +4,6 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
-
 use super::{load, upsert_native_link, EventSeq, NativeLink, Session, SessionEvent, SessionId};
 use crate::agents::writer::writer_for;
 use crate::agents::AgentProvider;
@@ -137,7 +135,6 @@ pub fn export_native(
             })?;
         }
     }
-    let content_hash = content_hash(&path)?;
     upsert_native_link(
         conn,
         &NativeLink {
@@ -148,22 +145,9 @@ pub fn export_native(
                 .map(|stem| stem.to_string_lossy().into_owned())
                 .unwrap_or_else(|| session_id.as_str().to_string()),
             path: Some(path.display().to_string()),
-            content_hash,
         },
     )?;
     Ok(path)
-}
-
-pub fn content_hash(path: &Path) -> Result<String> {
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("failed to read native session {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
 }
 
 /// Fork a session at an event boundary.
@@ -280,7 +264,6 @@ mod tests {
                 provider: "claude".into(),
                 native_id: "native-1".into(),
                 path: Some("/tmp/native-1".into()),
-                content_hash: "hash".into(),
             },
         )
         .unwrap();

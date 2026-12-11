@@ -784,12 +784,10 @@ fn refreshed_native_link(
     else {
         return Ok(None);
     };
-    let hash = crate::session::content_hash(path)?;
-    if link.content_hash == hash && link.path.as_deref() == Some(path.to_string_lossy().as_ref()) {
+    if link.path.as_deref() == Some(path.to_string_lossy().as_ref()) {
         return Ok(None);
     }
     let mut refreshed = link;
-    refreshed.content_hash = hash;
     refreshed.path = Some(path.display().to_string());
     Ok(Some(refreshed))
 }

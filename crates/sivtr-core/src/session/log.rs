@@ -13,17 +13,23 @@ type SessionMetaRow = (i64, String, String, Option<String>, Option<String>, Stri
 ///
 /// Returns an error when a stored event cannot be decoded.
 pub fn replay(conn: &Connection, session_row: i64) -> Result<Vec<SessionEvent>> {
+    const EVENT_VERSION: i64 = 1;
     let mut stmt = conn
         .prepare(
-            "SELECT payload FROM session_events
+            "SELECT payload, event_version FROM session_events
              WHERE session_row = ?1 ORDER BY seq ASC",
         )
         .context("failed to prepare the session replay")?;
     let rows = stmt
-        .query_map([session_row], |row| row.get::<_, Vec<u8>>(0))
+        .query_map([session_row], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+        })
         .context("failed to read the session replay")?;
     rows.map(|row| {
-        let payload = row.context("failed to read a session event")?;
+        let (payload, version) = row.context("failed to read a session event")?;
+        if version != EVENT_VERSION {
+            anyhow::bail!("unsupported session event version {version}");
+        }
         serde_json::from_slice(&payload).context("failed to decode a session event")
     })
     .collect()

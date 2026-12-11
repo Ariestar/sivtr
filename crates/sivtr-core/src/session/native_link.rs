@@ -12,7 +12,6 @@ pub struct NativeLink {
     pub provider: String,
     pub native_id: String,
     pub path: Option<String>,
-    pub content_hash: String,
 }
 
 /// Create or replace the link for one (session, provider).
@@ -57,20 +56,13 @@ pub(crate) fn upsert_in_tx(
 
 fn write_link(conn: &Connection, session_row: i64, link: &NativeLink) -> Result<()> {
     conn.execute(
-        "INSERT INTO native_links (session_row, provider, native_id, path, content_hash, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+        "INSERT INTO native_links (session_row, provider, native_id, path, updated_at)
+         VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
          ON CONFLICT(session_row, provider) DO UPDATE SET
              native_id = excluded.native_id,
              path = excluded.path,
-             content_hash = excluded.content_hash,
              updated_at = excluded.updated_at",
-        params![
-            session_row,
-            link.provider,
-            link.native_id,
-            link.path,
-            link.content_hash,
-        ],
+        params![session_row, link.provider, link.native_id, link.path,],
     )
     .context("failed to store the native session link")?;
     Ok(())
@@ -87,7 +79,7 @@ pub fn for_session(
     provider: &str,
 ) -> Result<Option<NativeLink>> {
     conn.query_row(
-        "SELECT s.session_id, n.provider, n.native_id, n.path, n.content_hash
+        "SELECT s.session_id, n.provider, n.native_id, n.path
          FROM native_links n JOIN sessions s ON s.id = n.session_row
          WHERE s.session_id = ?1 AND n.provider = ?2",
         params![session_id.as_str(), provider],
@@ -127,7 +119,6 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NativeLink> {
         provider: row.get(1)?,
         native_id: row.get(2)?,
         path: row.get(3)?,
-        content_hash: row.get(4)?,
     })
 }
 
@@ -161,7 +152,6 @@ mod tests {
             provider: "claude".into(),
             native_id: "abc".into(),
             path: Some("/tmp/abc.jsonl".into()),
-            content_hash: "hash".into(),
         };
         upsert(&conn, &link).unwrap();
         assert_eq!(for_session(&conn, &session, "claude").unwrap(), Some(link));
@@ -177,7 +167,6 @@ mod tests {
                 provider: "claude".into(),
                 native_id: "abc".into(),
                 path: None,
-                content_hash: String::new(),
             },
         )
         .unwrap_err();

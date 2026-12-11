@@ -167,9 +167,6 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
                 provider: session.provider.clone(),
                 native_id: native_id.clone(),
                 path: Some(params.path.clone()),
-                content_hash: sivtr_core::session::content_hash(std::path::Path::new(
-                    &params.path,
-                ))?,
             };
             sivtr_core::session::ingest(&conn, &session, Some(&link))?;
             Ok(serde_json::json!({
