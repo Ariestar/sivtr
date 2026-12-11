@@ -121,13 +121,6 @@ pub enum SessionEvent {
     },
 }
 
-/// Where a session forked from its parent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ForkPoint {
-    pub parent: SessionId,
-    pub fork_seq: EventSeq,
-}
-
 /// Replay result for one timeline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
@@ -137,8 +130,6 @@ pub struct Session {
     pub cwd: Option<String>,
     pub title: Option<String>,
     pub events: Vec<SessionEvent>,
-    pub parent: Option<ForkPoint>,
-    pub merge_parents: Vec<SessionId>,
 }
 
 impl Session {
@@ -150,34 +141,8 @@ impl Session {
             cwd: None,
             title: None,
             events,
-            parent: None,
-            merge_parents: Vec::new(),
         }
     }
-}
-
-/// Replay a branch: the parent prefix up to `fork_seq`, then the child events.
-///
-/// # Errors
-///
-/// Returns an error when `fork_seq` is past the end of the parent events.
-pub fn replay_fork(
-    parent_events: &[SessionEvent],
-    fork_seq: EventSeq,
-    child_events: &[SessionEvent],
-) -> Result<Vec<SessionEvent>> {
-    let cut = usize::try_from(fork_seq.get()).unwrap_or(usize::MAX);
-    if cut > parent_events.len() {
-        bail!(
-            "fork seq {} is past the parent's {} events",
-            fork_seq.get(),
-            parent_events.len()
-        );
-    }
-    let mut replayed = Vec::with_capacity(cut + child_events.len());
-    replayed.extend_from_slice(&parent_events[..cut]);
-    replayed.extend_from_slice(child_events);
-    Ok(replayed)
 }
 
 #[cfg(test)]
@@ -195,34 +160,5 @@ mod tests {
             serde_json::from_str::<SessionEvent>(&encoded).unwrap(),
             event
         );
-    }
-
-    #[test]
-    fn fork_replay_keeps_prefix_and_child_events() {
-        let parent = vec![
-            SessionEvent::Message {
-                role: MessageRole::User,
-                text: "a".into(),
-                at: None,
-            },
-            SessionEvent::Message {
-                role: MessageRole::Assistant,
-                text: "b".into(),
-                at: None,
-            },
-        ];
-        let child = vec![SessionEvent::Message {
-            role: MessageRole::User,
-            text: "c".into(),
-            at: None,
-        }];
-        let replayed = replay_fork(&parent, EventSeq::new(1), &child).unwrap();
-        assert_eq!(replayed, vec![parent[0].clone(), child[0].clone()]);
-    }
-
-    #[test]
-    fn fork_seq_past_parent_is_rejected() {
-        let error = replay_fork(&[], EventSeq::new(1), &[]).unwrap_err();
-        assert!(error.to_string().contains("past the parent"));
     }
 }

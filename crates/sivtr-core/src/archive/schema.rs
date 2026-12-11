@@ -135,10 +135,6 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     migrate_cloud_backed_markers(conn)?;
     ensure_column(conn, "canonical_id", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column(conn, "display_id", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(conn, "parent_id", "TEXT")?;
-    ensure_column(conn, "fork_seq", "INTEGER")?;
-    ensure_column(conn, "merge_parents", "TEXT")?;
-    ensure_column(conn, "head_seq", "INTEGER NOT NULL DEFAULT 0")?;
     let stored = stored_schema_version(conn)?;
     match stored {
         None => {
