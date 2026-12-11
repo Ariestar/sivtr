@@ -44,7 +44,7 @@ pub fn delete(
     let rows: Vec<i64> = {
         let mut stmt = conn
             .prepare(
-                "SELECT id FROM sessions
+                "SELECT id FROM sessions_native
                  WHERE global_id = ?1 OR session_id = ?1
                  LIMIT 2",
             )
@@ -228,8 +228,8 @@ pub fn resolve_reference(raw: &str) -> Result<Option<String>> {
     let conn = crate::archive::open()?;
     let row: Option<(String, String)> = conn
         .query_row(
-            "SELECT provider, session_id FROM sessions
-             WHERE global_id = ?1 OR session_id = ?1
+            "SELECT provider, session_id FROM sessions_native
+             WHERE global_id = ?1
              LIMIT 1",
             [session_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -251,15 +251,18 @@ mod tests {
         crate::archive::schema::init_schema(&conn).unwrap();
         let id = SessionId::new("0190f000-0000-7000-8000-000000000010").unwrap();
         conn.execute(
-            "INSERT INTO sessions (provider, session_id, source_path, global_id)
-             VALUES ('claude', ?1, '<test>', ?2)",
-            rusqlite::params![
-                id.as_str(),
-                crate::record::global_session_id(Some(&AgentProvider::Claude), id.as_str())
-            ],
+            "INSERT INTO sessions (provider, global_id, source_path)
+             VALUES ('claude', ?1, '<test>')",
+            rusqlite::params![id.as_str()],
         )
         .unwrap();
         let row = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO native_links (session_row, provider, native_id, path)
+             VALUES (?1, 'claude', ?2, '<test>')",
+            rusqlite::params![row, id.as_str()],
+        )
+        .unwrap();
         let tx = conn.unchecked_transaction().unwrap();
         crate::archive::session_log::replace_body(
             &tx,

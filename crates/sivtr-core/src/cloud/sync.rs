@@ -617,7 +617,8 @@ pub fn delete_remote_session(
     let envelope = encrypt(&plaintext, key, &manifest_aad())?;
     backend.put(CATALOG_KEY, &envelope)?;
     conn.execute(
-        "DELETE FROM sessions WHERE provider = ?1 AND session_id = ?2",
+        "DELETE FROM sessions WHERE id IN
+             (SELECT id FROM sessions_native WHERE provider = ?1 AND session_id = ?2)",
         rusqlite::params![provider, session_id],
     )
     .context("Failed to delete the local session after removing the remote entry")?;

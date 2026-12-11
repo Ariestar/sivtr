@@ -76,7 +76,7 @@ pub fn compute(conn: &Connection, query: &StatsQuery) -> Result<StatsSummary> {
         "SELECT COUNT(*), COALESCE(SUM(record_count), 0),
                 COALESCE(SUM(starred), 0),
                 COUNT(DISTINCT date(COALESCE(ended_at, started_at)))
-         FROM sessions
+         FROM sessions_native
          WHERE (?1 IS NULL OR provider = ?1)
            AND (?2 IS NULL OR date(COALESCE(ended_at, started_at)) >= date(?2))
            AND (?3 IS NULL OR date(COALESCE(ended_at, started_at)) <= date(?3))",
@@ -112,7 +112,7 @@ pub fn compute(conn: &Connection, query: &StatsQuery) -> Result<StatsSummary> {
     };
     let mut stmt = conn.prepare(
         "SELECT r.ended_at, r.outcome, r.duration_ms
-         FROM records r JOIN sessions s ON s.id = r.session_row
+         FROM records r JOIN sessions_native s ON s.id = r.session_row
          WHERE (?1 IS NULL OR s.provider = ?1)
            AND (?2 IS NULL OR date(COALESCE(s.ended_at, s.started_at)) >= date(?2))
            AND (?3 IS NULL OR date(COALESCE(s.ended_at, s.started_at)) <= date(?3))",
@@ -144,7 +144,7 @@ pub fn compute(conn: &Connection, query: &StatsQuery) -> Result<StatsSummary> {
 
     let secret_findings = conn.query_row(
         "SELECT COALESCE(SUM(f.occurrences), 0)
-         FROM secret_findings f JOIN sessions s ON s.id = f.session_row
+         FROM secret_findings f JOIN sessions_native s ON s.id = f.session_row
          WHERE (?1 IS NULL OR s.provider = ?1)
            AND (?2 IS NULL OR date(COALESCE(s.ended_at, s.started_at)) >= date(?2))
            AND (?3 IS NULL OR date(COALESCE(s.ended_at, s.started_at)) <= date(?3))",
@@ -181,7 +181,7 @@ fn grouped_buckets(
 ) -> Result<Vec<StatsBucket>> {
     let sql = format!(
         "SELECT {group_expression}, COUNT(*), COALESCE(SUM(record_count), 0)
-         FROM sessions
+         FROM sessions_native
          WHERE (?1 IS NULL OR provider = ?1)
            AND (?2 IS NULL OR date(COALESCE(ended_at, started_at)) >= date(?2))
            AND (?3 IS NULL OR date(COALESCE(ended_at, started_at)) <= date(?3))
@@ -210,20 +210,57 @@ mod tests {
     fn computes_provider_project_and_day_buckets() {
         let conn = Connection::open_in_memory().unwrap();
         crate::archive::schema::init_schema(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO sessions
-             (provider, session_id, source_path, project, starred, record_count, started_at, ended_at)
-             VALUES ('codex', 'one', 'one.jsonl', 'sivtr', 1, 2, '2026-08-31T01:00:00Z', '2026-08-31T02:00:00Z')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO sessions
-             (provider, session_id, source_path, project, starred, record_count, started_at, ended_at)
-             VALUES ('claude', 'two', 'two.jsonl', '', 0, 3, '2026-08-30T01:00:00Z', '2026-08-30T02:00:00Z')",
-            [],
-        )
-        .unwrap();
+        for (provider, native, project, starred, records, start, end) in [
+            (
+                "codex",
+                "one",
+                "sivtr",
+                1,
+                2,
+                "2026-08-31T01:00:00Z",
+                "2026-08-31T02:00:00Z",
+            ),
+            (
+                "claude",
+                "two",
+                "",
+                0,
+                3,
+                "2026-08-30T01:00:00Z",
+                "2026-08-30T02:00:00Z",
+            ),
+        ] {
+            let global = crate::record::global_session_id(
+                crate::agents::AgentProvider::parse(provider).as_ref(),
+                native,
+            );
+            conn.execute(
+                "INSERT INTO sessions
+                 (provider, global_id, source_path, project, starred, record_count, started_at, ended_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    provider,
+                    global,
+                    format!("{native}.jsonl"),
+                    project,
+                    starred,
+                    records,
+                    start,
+                    end
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO native_links (session_row, provider, native_id, path) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    conn.last_insert_rowid(),
+                    provider,
+                    native,
+                    format!("{native}.jsonl")
+                ],
+            )
+            .unwrap();
+        }
 
         let report = compute(&conn, &StatsQuery::default()).unwrap();
         assert_eq!(report.sessions, 2);

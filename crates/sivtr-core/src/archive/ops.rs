@@ -999,7 +999,8 @@ mod tests {
             .expect("seed session");
             if starred {
                 conn.execute(
-                    "UPDATE sessions SET starred = 1 WHERE provider = 'terminal' AND session_id = ?1",
+                    "UPDATE sessions SET starred = 1 WHERE id IN
+                     (SELECT id FROM sessions_native WHERE provider = 'terminal' AND session_id = ?1)",
                     [session],
                 )
                 .expect("star");

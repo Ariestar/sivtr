@@ -77,7 +77,7 @@ pub fn stats(connection: &Connection) -> Result<WebLibraryStats> {
                 COUNT(DISTINCT substr(COALESCE(ended_at, started_at), 1, 10)),
                 COALESCE(SUM(CASE WHEN starred = 1 THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM((julianday(COALESCE(ended_at, started_at)) - julianday(started_at)) * 86400000), 0)
-         FROM sessions",
+         FROM sessions_native",
         [],
         |row| {
             Ok((
@@ -114,7 +114,7 @@ pub fn stats(connection: &Connection) -> Result<WebLibraryStats> {
     let providers = connection
         .prepare(
             "SELECT provider AS key, COUNT(*) AS sessions, COALESCE(SUM(record_count), 0) AS records
-             FROM sessions GROUP BY provider ORDER BY sessions DESC",
+             FROM sessions_native GROUP BY provider ORDER BY sessions DESC",
         )?
         .query_map([], |row| {
             Ok(WebStatBucket {
@@ -129,7 +129,7 @@ pub fn stats(connection: &Connection) -> Result<WebLibraryStats> {
             "SELECT COALESCE(NULLIF(project, ''), '—') AS key,
                     COUNT(*) AS sessions,
                     COALESCE(SUM(record_count), 0) AS records
-             FROM sessions GROUP BY project ORDER BY sessions DESC",
+             FROM sessions_native GROUP BY project ORDER BY sessions DESC",
         )?
         .query_map([], |row| {
             Ok(WebStatBucket {
@@ -162,7 +162,7 @@ pub fn sessions(connection: &Connection) -> Result<Vec<WebSessionRow>> {
                     COALESCE(SUM(u.output_tokens), 0),
                     COALESCE(SUM(u.cache_read_tokens), 0),
                     GROUP_CONCAT(DISTINCT u.model)
-             FROM sessions s
+             FROM sessions_native s
              LEFT JOIN usage_events u ON u.session_row = s.id
              GROUP BY s.id
              ORDER BY COALESCE(s.ended_at, s.started_at, '') DESC",
@@ -199,7 +199,7 @@ pub fn session_records(
 ) -> Result<Option<SessionRecordPage>> {
     let session_row: Option<i64> = connection
         .query_row(
-            "SELECT id FROM sessions WHERE provider = ?1 AND session_id = ?2",
+            "SELECT id FROM sessions_native WHERE provider = ?1 AND session_id = ?2",
             rusqlite::params![provider, session_id],
             |row| row.get(0),
         )

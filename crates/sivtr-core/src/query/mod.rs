@@ -384,7 +384,7 @@ pub fn load_workspace_source_projected(
     let sql = format!(
         "SELECT pt.record_id, pt.role, pt.target, pt.text
          FROM part_text pt
-         JOIN sessions s ON s.id = pt.session_row
+         JOIN sessions_native s ON s.id = pt.session_row
          WHERE s.provider IN ({placeholders})
            AND (?1 = 1 OR s.cwd_norm = ?2 OR (?3 != '' AND s.workspace_key = ?3))"
     );

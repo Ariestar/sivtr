@@ -179,31 +179,30 @@ pub fn write_session(
     let tx = conn
         .unchecked_transaction()
         .context("Failed to begin the archive upsert transaction")?;
-    let id_row: Option<(i64, String, i64, i64, i64)> = tx
+    let id_row: Option<(i64, i64, i64, i64)> = tx
         .query_row(
-            "SELECT id, session_id, content_revision, starred, cloud_backed
-             FROM sessions WHERE provider = ?1 AND session_id = ?2",
-            params![up.provider, up.session_id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
+            "SELECT id, content_revision, starred, cloud_backed
+             FROM sessions
+             WHERE global_id = ?1 OR global_id = ?2
+               OR id IN (SELECT session_row FROM native_links
+                         WHERE provider = ?3 AND native_id = ?2)
+             LIMIT 2",
+            params![global_id, up.session_id, up.provider],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .context("Failed to look up archived session by id")?;
     // Only a native source has a path identity; managed rows store an empty
-    // path and are matched by session id alone.
-    let path_row: Option<(i64, String, i64, i64, i64)> =
+    // path and are matched by canonical id alone.
+    let path_row: Option<(i64, Option<String>, i64, i64, i64)> =
         if origin.is_native() && !up.source_path.as_os_str().is_empty() {
             tx.query_row(
-                "SELECT id, session_id, content_revision, starred, cloud_backed
-                 FROM sessions WHERE provider = ?1 AND source_path = ?2
-                   AND origin = 'native'",
+                "SELECT s.id,
+                        (SELECT n.native_id FROM native_links n
+                          WHERE n.session_row = s.id AND n.provider = s.provider),
+                        s.content_revision, s.starred, s.cloud_backed
+                 FROM sessions_native s
+                 WHERE s.provider = ?1 AND s.source_path = ?2 AND s.origin = 'native'",
                 params![up.provider, up.source_path.to_string_lossy()],
                 |row| {
                     Ok((
@@ -225,24 +224,26 @@ pub fn write_session(
     // id adopted); a genuine new session inserts. A session id that now
     // belongs to a different file loses that claim: the current file wins
     // the id, keeping one row per source file.
+    let adopted_by_path = path_row
+        .as_ref()
+        .is_some_and(|(path, _, _, _, _)| id_row.as_ref().is_none_or(|(id, _, _, _)| *id != *path));
     let existing_row = match (id_row, path_row) {
         (
-            Some((id, _, _, _, id_backed)),
-            Some((path, path_session_id, revision, starred, path_backed)),
+            Some((id, _, _, id_backed)),
+            Some((path, path_native, revision, starred, path_backed)),
         ) if id != path => {
             tx.execute("DELETE FROM sessions WHERE id = ?1", [id])
                 .context("Failed to release a session id claimed by another file")?;
-            let backed = id_backed != 0 || (path_session_id == up.session_id && path_backed != 0);
+            let backed = id_backed != 0
+                || (path_native.as_deref() == Some(up.session_id) && path_backed != 0);
             Some((path, revision, starred, backed))
         }
-        (Some((row, _, revision, starred, backed)), _) => {
-            Some((row, revision, starred, backed != 0))
-        }
-        (_, Some((row, session_id, revision, starred, backed))) => Some((
+        (Some((row, revision, starred, backed)), _) => Some((row, revision, starred, backed != 0)),
+        (_, Some((row, native_id, revision, starred, backed))) => Some((
             row,
             revision,
             starred,
-            session_id == up.session_id && backed != 0,
+            native_id.as_deref() == Some(up.session_id) && backed != 0,
         )),
         (None, None) => None,
     };
@@ -250,16 +251,15 @@ pub fn write_session(
         Some((row, revision, starred, persisted_cloud_backed)) => {
             let next_revision = revision.saturating_add(1);
             tx.execute(
-                "UPDATE sessions SET session_id = ?2, source_path = ?3,
-                 cwd = ?4, cwd_norm = ?5, workspace_key = ?6, title = ?7, started_at = ?8,
-                 ended_at = ?9, record_count = ?10, project = ?11, mtime_secs = ?12,
-                 mtime_nanos = ?13, size = ?14, files_fingerprint = ?15,
-                 content_revision = ?16, global_id = ?17, origin = ?18,
+                "UPDATE sessions SET source_path = ?2,
+                 cwd = ?3, cwd_norm = ?4, workspace_key = ?5, title = ?6, started_at = ?7,
+                 ended_at = ?8, record_count = ?9, project = ?10, mtime_secs = ?11,
+                 mtime_nanos = ?12, size = ?13, files_fingerprint = ?14,
+                 content_revision = ?15, origin = ?16,
                  synced_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
                  WHERE id = ?1",
                 params![
                     row,
-                    up.session_id,
                     up.source_path.to_string_lossy(),
                     up.cwd,
                     cwd_norm,
@@ -274,7 +274,6 @@ pub fn write_session(
                     up.stamp.2 as i64,
                     up.fingerprint as i64,
                     next_revision,
-                    global_id,
                     origin.as_str(),
                 ],
             )
@@ -283,15 +282,14 @@ pub fn write_session(
         }
         None => {
             tx.execute(
-                "INSERT INTO sessions (provider, session_id, global_id, source_path, cwd,
+                "INSERT INTO sessions (provider, global_id, source_path, cwd,
                  cwd_norm, workspace_key, title, started_at, ended_at, record_count, project,
                  mtime_secs, mtime_nanos, size, files_fingerprint, content_revision,
                  origin, synced_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?,
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?,
                  strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
                 params![
                     up.provider,
-                    up.session_id,
                     global_id,
                     up.source_path.to_string_lossy(),
                     up.cwd,
@@ -346,7 +344,7 @@ pub fn write_session(
         // body kind.
         let kind: Option<String> = tx
             .query_row(
-                "SELECT body_kind FROM sessions WHERE id = ?1",
+                "SELECT body_kind FROM sessions_native WHERE id = ?1",
                 [session_row],
                 |row| row.get(0),
             )
@@ -362,8 +360,12 @@ pub fn write_session(
             .context("Failed to check the stored session body")?;
         let captured = kind.as_deref() == Some("captured");
         if !captured && prior_unreadable {
+            let cause = projected_session_records(&tx, session_row)
+                .err()
+                .map(|error| format!("{error:#}"))
+                .unwrap_or_default();
             anyhow::bail!(
-                "archived session `{}` has an unreadable body; rebuild or re-import it instead of reporting success",
+                "archived session `{}` has an unreadable body ({cause}); rebuild or re-import it instead of reporting success",
                 up.session_id
             );
         }
@@ -375,8 +377,24 @@ pub fn write_session(
             )?;
         }
     }
-    if let Some(link) = link {
-        super::session_native_link::upsert_in_tx(&tx, session_row, link)?;
+    match link {
+        Some(link) => super::session_native_link::upsert_in_tx(&tx, session_row, link)?,
+        None => {
+            // Every session keeps a native link row: it is the only place the
+            // provider's own id is stored.
+            let native = crate::session::NativeLink {
+                session_id: crate::session::SessionId::new(up.session_id)?,
+                provider: up.provider.to_string(),
+                native_id: up.session_id.to_string(),
+                path: (!up.source_path.as_os_str().is_empty())
+                    .then(|| up.source_path.to_string_lossy().into_owned()),
+            };
+            if adopted_by_path && origin.is_native() {
+                super::session_native_link::upsert_in_tx(&tx, session_row, &native)?;
+            } else {
+                super::session_native_link::insert_ignore_in_tx(&tx, session_row, &native)?;
+            }
+        }
     }
     tx.commit().context("Failed to commit archived session")?;
 
@@ -769,7 +787,7 @@ pub fn prune_search_cache(conn: &Connection) -> Result<()> {
 fn bump_search_revision(conn: &Connection, session_row: i64) -> Result<()> {
     let workspace_key: String = conn
         .query_row(
-            "SELECT workspace_key FROM sessions WHERE id = ?1",
+            "SELECT workspace_key FROM sessions_native WHERE id = ?1",
             [session_row],
             |row| row.get(0),
         )
@@ -849,7 +867,7 @@ pub fn fresh_session_row(
     let row = conn
         .query_row(
             "SELECT id, provider, session_id, source_path, mtime_secs, mtime_nanos, size
-             FROM sessions WHERE provider = ?1 AND source_path = ?2",
+             FROM sessions_native WHERE provider = ?1 AND source_path = ?2",
             params![provider, source_path.to_string_lossy()],
             |row| {
                 Ok(ArchiveSession {
@@ -899,7 +917,7 @@ fn load_records_for_deleted_source(
 ) -> Result<Option<Vec<WorkRecord>>> {
     let row: Option<i64> = conn
         .query_row(
-            "SELECT id FROM sessions WHERE provider = ?1 AND source_path = ?2",
+            "SELECT id FROM sessions_native WHERE provider = ?1 AND source_path = ?2",
             params![provider, source_path.to_string_lossy()],
             |row| row.get(0),
         )
@@ -946,7 +964,8 @@ type ProjectionMeta = (String, String, Option<String>, Option<String>, String);
 fn projected_session_records(conn: &Connection, session_row: i64) -> Result<Vec<WorkRecord>> {
     let meta: Option<ProjectionMeta> = conn
         .query_row(
-            "SELECT provider, session_id, cwd, title, source_path FROM sessions WHERE id = ?1",
+            "SELECT provider, COALESCE(session_id, global_id), cwd, title, source_path
+             FROM sessions_native WHERE id = ?1",
             [session_row],
             |row| {
                 Ok((
@@ -1052,7 +1071,7 @@ pub fn list_workspace_sessions(
         let limit = recent_per_namespace.map(|limit| limit as i64).unwrap_or(-1);
         let no_filter = cwd.is_none() as i64;
         let mut stmt = conn.prepare(
-            "SELECT id, source_path FROM sessions
+            "SELECT id, source_path FROM sessions_native
              WHERE provider = ?1
                AND (?4 = 1
                     OR cwd_norm = ?2
@@ -1128,7 +1147,7 @@ fn list_recent_records_snapshot(
     // textual index, matching ref-string order; the row id keeps paging
     // deterministic.
     let metadata_statement = format!(
-        "SELECT r.session_row, r.idx FROM records r JOIN sessions s ON s.id = r.session_row
+        "SELECT r.session_row, r.idx FROM records r JOIN sessions_native s ON s.id = r.session_row
          WHERE s.provider IN ({placeholders})
            AND (?1 = 1 OR s.cwd_norm = ?2 OR (?3 != '' AND s.workspace_key = ?3))
            AND (?{status_param} IS NULL OR r.outcome = ?{status_param})
@@ -1309,7 +1328,7 @@ pub fn session_ids_matching_in_workspace(
     };
     let mut stmt = conn
         .prepare(
-            "SELECT session_id FROM sessions
+            "SELECT session_id FROM sessions_native
              WHERE provider = ?1
                AND session_id = ?2
                AND (?3 = 1 OR cwd_norm = ?4 OR (?5 != '' AND workspace_key = ?5))
@@ -1335,7 +1354,7 @@ pub fn session_ids_matching_in_workspace(
     }
     let mut stmt = conn
         .prepare(
-            "SELECT session_id FROM sessions
+            "SELECT session_id FROM sessions_native
              WHERE provider = ?1
                AND session_id LIKE ?2 || '%'
                AND (?3 = 1 OR cwd_norm = ?4 OR (?5 != '' AND workspace_key = ?5))
@@ -1365,7 +1384,7 @@ pub fn record_ids_for_refs(conn: &Connection, refs: &[String]) -> Result<HashMap
     let mut by_global = HashMap::new();
     {
         let mut stmt = conn
-            .prepare("SELECT id, provider, session_id FROM sessions")
+            .prepare("SELECT id, provider, session_id FROM sessions_native")
             .context("Failed to read sessions for ref resolution")?;
         let rows = stmt
             .query_map([], |row| {
@@ -1431,8 +1450,9 @@ pub fn session_identity_for_rows(
         .map(|offset| format!("?{}", offset + 1))
         .collect::<Vec<_>>()
         .join(",");
-    let statement =
-        format!("SELECT id, provider, source_path FROM sessions WHERE id IN ({placeholders})");
+    let statement = format!(
+        "SELECT id, provider, source_path FROM sessions_native WHERE id IN ({placeholders})"
+    );
     let mut stmt = conn
         .prepare(&statement)
         .context("Failed to prepare the skipped session lookup")?;
@@ -1453,7 +1473,7 @@ pub fn provider_stamps(
     provider: &str,
 ) -> Result<std::collections::HashMap<String, Stamp>> {
     let mut stmt = conn.prepare(
-        "SELECT source_path, mtime_secs, mtime_nanos, size FROM sessions WHERE provider = ?1",
+        "SELECT source_path, mtime_secs, mtime_nanos, size FROM sessions_native WHERE provider = ?1",
     )?;
     let rows = stmt
         .query_map([provider], |row| {
@@ -1475,8 +1495,9 @@ pub fn provider_fingerprints(
     conn: &Connection,
     provider: &str,
 ) -> Result<std::collections::HashMap<String, u64>> {
-    let mut stmt =
-        conn.prepare("SELECT source_path, files_fingerprint FROM sessions WHERE provider = ?1")?;
+    let mut stmt = conn.prepare(
+        "SELECT source_path, files_fingerprint FROM sessions_native WHERE provider = ?1",
+    )?;
     let rows = stmt
         .query_map([provider], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
@@ -1565,7 +1586,7 @@ pub fn list_session_rows(
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {SESSION_ROW_COLUMNS}
-             FROM sessions
+             FROM sessions_native
              WHERE (?1 IS NULL OR provider = ?1)
                AND (?2 IS NULL OR session_id = ?2)
                AND (?3 IS NULL OR starred = ?3)
@@ -1609,7 +1630,7 @@ pub fn list_session_rows_matching(
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {SESSION_ROW_COLUMNS}
-             FROM sessions
+             FROM sessions_native
              WHERE (?1 IS NULL OR sivtr_lower(provider) = sivtr_lower(?1))
                AND (?2 IS NULL OR workspace_key = ?2
                     OR (?3 IS NOT NULL AND cwd = ?3))
@@ -1623,8 +1644,8 @@ pub fn list_session_rows_matching(
                AND (?6 IS NULL OR starred = ?6)
                AND (?7 IS NULL
                     OR EXISTS (SELECT 1 FROM session_tags t
-                               WHERE t.provider = sessions.provider
-                                 AND t.session_id = sessions.session_id
+                               WHERE t.provider = sessions_native.provider
+                                 AND t.session_id = sessions_native.session_id
                                  AND sivtr_lower(t.tag) = sivtr_lower(?7)))
                AND (?8 IS NULL
                     OR julianday(COALESCE(ended_at, started_at)) >= julianday(?8))
@@ -1660,7 +1681,7 @@ pub fn session_row_by_key(
 ) -> Result<Option<SessionRow>> {
     conn.query_row(
         &format!(
-            "SELECT {SESSION_ROW_COLUMNS} FROM sessions WHERE provider = ?1 AND session_id = ?2"
+            "SELECT {SESSION_ROW_COLUMNS} FROM sessions_native WHERE provider = ?1 AND session_id = ?2"
         ),
         params![provider, session_id],
         session_row_from,
@@ -1844,21 +1865,21 @@ fn count(conn: &Connection, sql: &str) -> Result<usize> {
 
 pub fn archive_health(conn: &Connection) -> Result<ArchiveHealth> {
     Ok(ArchiveHealth {
-        sessions: count(conn, "SELECT COUNT(*) FROM sessions")?,
+        sessions: count(conn, "SELECT COUNT(*) FROM sessions_native")?,
         zero_record_sessions: count(
             conn,
-            "SELECT COUNT(*) FROM sessions s
+            "SELECT COUNT(*) FROM sessions_native s
              WHERE NOT EXISTS (SELECT 1 FROM records r WHERE r.session_row = s.id)",
         )?,
         record_count_mismatches: count(
             conn,
-            "SELECT COUNT(*) FROM sessions s
+            "SELECT COUNT(*) FROM sessions_native s
              WHERE s.record_count != (SELECT COUNT(*) FROM records r WHERE r.session_row = s.id)",
         )?,
         stale_cursors: count(
             conn,
             "SELECT COUNT(*) FROM session_cursors c
-             WHERE NOT EXISTS (SELECT 1 FROM sessions s
+             WHERE NOT EXISTS (SELECT 1 FROM sessions_native s
                                WHERE s.provider = c.provider AND s.session_id = c.session_id)
                AND NOT EXISTS (SELECT 1 FROM offloaded_sessions o
                                WHERE o.provider = c.provider AND o.session_id = c.session_id)",
@@ -1867,11 +1888,11 @@ pub fn archive_health(conn: &Connection) -> Result<ArchiveHealth> {
             conn,
             "SELECT COUNT(*) FROM embedding_refs r
              WHERE (length(r.session_ref) < 8
-                    AND NOT EXISTS (SELECT 1 FROM sessions s
+                    AND NOT EXISTS (SELECT 1 FROM sessions_native s
                                     WHERE s.provider = r.provider
                                       AND s.session_id = r.session_ref))
                 OR (length(r.session_ref) >= 8
-                    AND NOT EXISTS (SELECT 1 FROM sessions s INDEXED BY idx_sessions_id_prefix
+                    AND NOT EXISTS (SELECT 1 FROM sessions_native s
                                     WHERE s.provider = r.provider
                                       AND substr(s.session_id, 1, 8) = substr(r.session_ref, 1, 8)
                                       AND substr(s.session_id, 1, length(r.session_ref)) = r.session_ref))",
@@ -1889,7 +1910,7 @@ pub fn repair_archive(conn: &Connection) -> Result<ArchiveRepair> {
     let stale_cursors_removed = tx
         .execute(
             "DELETE FROM session_cursors
-             WHERE NOT EXISTS (SELECT 1 FROM sessions s
+             WHERE NOT EXISTS (SELECT 1 FROM sessions_native s
                                WHERE s.provider = session_cursors.provider
                                  AND s.session_id = session_cursors.session_id)
                AND NOT EXISTS (SELECT 1 FROM offloaded_sessions o
@@ -1903,11 +1924,11 @@ pub fn repair_archive(conn: &Connection) -> Result<ArchiveRepair> {
             "DELETE FROM record_embeddings WHERE record_ref IN (
                  SELECT r.record_ref FROM embedding_refs r
                  WHERE (length(r.session_ref) < 8
-                        AND NOT EXISTS (SELECT 1 FROM sessions s
+                        AND NOT EXISTS (SELECT 1 FROM sessions_native s
                                         WHERE s.provider = r.provider
                                           AND s.session_id = r.session_ref))
                     OR (length(r.session_ref) >= 8
-                        AND NOT EXISTS (SELECT 1 FROM sessions s INDEXED BY idx_sessions_id_prefix
+                        AND NOT EXISTS (SELECT 1 FROM sessions_native s
                                         WHERE s.provider = r.provider
                                           AND substr(s.session_id, 1, 8) = substr(r.session_ref, 1, 8)
                                           AND substr(s.session_id, 1, length(r.session_ref)) = r.session_ref)))",
@@ -2024,7 +2045,7 @@ pub fn store_cloud_hashes(conn: &Connection, entries: &[(SessionRow, String)]) -
         for (row, content_hash) in entries {
             let revision: Option<i64> = transaction
                 .query_row(
-                    "SELECT content_revision FROM sessions WHERE id = ?1",
+                    "SELECT content_revision FROM sessions_native WHERE id = ?1",
                     [row.row_id],
                     |result| result.get(0),
                 )
@@ -2065,8 +2086,9 @@ pub fn mark_cloud_backed(conn: &Connection, keys: &[(String, String, i64)]) -> R
         let mut statement = transaction
             .prepare(
                 "UPDATE sessions SET cloud_backed = 1
-                 WHERE provider = ?1 AND session_id = ?2 AND content_revision = ?3
-                   AND cloud_backed = 0",
+                 WHERE id IN (SELECT id FROM sessions_native
+                              WHERE provider = ?1 AND session_id = ?2)
+                   AND content_revision = ?3 AND cloud_backed = 0",
             )
             .context("Failed to prepare cloud-backed marker updates")?;
         for (provider, session_id, content_revision) in keys {
@@ -2079,6 +2101,39 @@ pub fn mark_cloud_backed(conn: &Connection, keys: &[(String, String, i64)]) -> R
         .commit()
         .context("Failed to commit cloud-backed markers")?;
     Ok(updated)
+}
+
+/// Seed one session row plus its native link for tests: v30 has no
+/// `sessions.session_id`, and the read view derives it from this link.
+#[cfg(test)]
+pub(crate) fn seed_session_row(
+    conn: &Connection,
+    provider: &str,
+    native_id: &str,
+    source_path: &str,
+) -> i64 {
+    let global = crate::record::global_session_id(
+        crate::agents::AgentProvider::parse(provider).as_ref(),
+        native_id,
+    );
+    conn.execute(
+        "INSERT INTO sessions (provider, global_id, source_path) VALUES (?1, ?2, ?3)",
+        params![provider, global, source_path],
+    )
+    .expect("seed session row");
+    let row = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO native_links (session_row, provider, native_id, path)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            row,
+            provider,
+            native_id,
+            (!source_path.is_empty()).then_some(source_path)
+        ],
+    )
+    .expect("seed native link");
+    row
 }
 
 pub fn remove_missing_sessions(
@@ -2225,7 +2280,7 @@ pub fn delete_local_session(conn: &Connection, provider: &str, session_id: &str)
     // Cached ranked results must not keep returning a deleted session.
     if let Some(row) = tx
         .query_row(
-            "SELECT id FROM sessions WHERE provider = ?1 AND session_id = ?2",
+            "SELECT id FROM sessions_native WHERE provider = ?1 AND session_id = ?2",
             params![provider, session_id],
             |row| row.get::<_, i64>(0),
         )
@@ -2234,7 +2289,8 @@ pub fn delete_local_session(conn: &Connection, provider: &str, session_id: &str)
         bump_search_revision(&tx, row)?;
     }
     let removed = tx.execute(
-        "DELETE FROM sessions WHERE provider = ?1 AND session_id = ?2",
+        "DELETE FROM sessions WHERE id IN
+             (SELECT id FROM sessions_native WHERE provider = ?1 AND session_id = ?2)",
         params![provider, session_id],
     )? > 0;
     tx.execute(
@@ -2255,7 +2311,8 @@ pub fn set_session_starred(
         anyhow::anyhow!("archived session `{provider}/{session_id}` was not found")
     })?;
     conn.execute(
-        "UPDATE sessions SET starred = ?3 WHERE provider = ?1 AND session_id = ?2",
+        "UPDATE sessions SET starred = ?3 WHERE id IN
+             (SELECT id FROM sessions_native WHERE provider = ?1 AND session_id = ?2)",
         params![provider, resolved, i64::from(starred)],
     )?;
     Ok(())
@@ -2333,7 +2390,7 @@ pub fn resolve_session_id(
 ) -> Result<Option<String>> {
     let exact: Option<String> = conn
         .query_row(
-            "SELECT session_id FROM sessions
+            "SELECT session_id FROM sessions_native
              WHERE provider = ?1 AND session_id = ?2
              LIMIT 1",
             params![provider, session_id],
@@ -2344,7 +2401,7 @@ pub fn resolve_session_id(
         return Ok(exact);
     }
     let mut stmt = conn.prepare(
-        "SELECT session_id FROM sessions
+        "SELECT session_id FROM sessions_native
          WHERE provider = ?1 AND session_id LIKE ?2 || '%'
          ORDER BY 1 LIMIT 2",
     )?;
@@ -2399,7 +2456,7 @@ pub struct SecretFinding {
 pub fn list_secret_findings(conn: &Connection) -> Result<Vec<SecretFinding>> {
     let mut stmt = conn.prepare(
         "SELECT s.provider, s.session_id, s.project, f.kind, f.occurrences
-         FROM secret_findings f JOIN sessions s ON s.id = f.session_row
+         FROM secret_findings f JOIN sessions_native s ON s.id = f.session_row
          ORDER BY s.provider, s.session_id, f.kind",
     )?;
     let rows = stmt
@@ -2420,7 +2477,7 @@ pub fn list_secret_findings(conn: &Connection) -> Result<Vec<SecretFinding>> {
 pub fn provider_counts(conn: &Connection) -> Result<Vec<ProviderCount>> {
     let mut stmt = conn.prepare(
         "SELECT s.provider, COUNT(DISTINCT s.id), COALESCE(SUM(s.record_count), 0)
-         FROM sessions s GROUP BY s.provider ORDER BY s.provider ASC",
+         FROM sessions_native s GROUP BY s.provider ORDER BY s.provider ASC",
     )?;
     let rows = stmt
         .query_map([], |row| {
@@ -2442,7 +2499,7 @@ pub fn session_source_state(
     session_id: &str,
 ) -> Result<Option<(String, Stamp)>> {
     conn.query_row(
-        "SELECT source_path, mtime_secs, mtime_nanos, size FROM sessions
+        "SELECT source_path, mtime_secs, mtime_nanos, size FROM sessions_native
          WHERE provider = ?1 AND session_id = ?2",
         params![provider, session_id],
         |row| {
@@ -2501,7 +2558,7 @@ pub(crate) fn rebuild_postings(conn: &Connection) -> Result<()> {
     };
     let sessions: Vec<i64> = {
         let mut stmt = tx
-            .prepare("SELECT id FROM sessions")
+            .prepare("SELECT id FROM sessions_native")
             .context("Failed to prepare the postings rebuild sessions")?;
         let rows = stmt
             .query_map([], |row| row.get(0))
@@ -2563,7 +2620,7 @@ pub fn list_scope_record_ids(
         .map(crate::agents::normalize_path_for_match)
         .unwrap_or_default();
     let sql = format!(
-        "SELECT r.id FROM records r JOIN sessions s ON s.id = r.session_row
+        "SELECT r.id FROM records r JOIN sessions_native s ON s.id = r.session_row
          WHERE s.provider IN ({placeholders})
            AND (?1 = 1 OR s.cwd_norm = ?2 OR (?3 != '' AND s.workspace_key = ?3))
          ORDER BY s.provider ASC,
@@ -2669,7 +2726,7 @@ pub fn load_record_at(
     let meta: Option<(i64, i64)> = conn
         .query_row(
             "SELECT r.session_row, r.id FROM records r
-             JOIN sessions s ON s.id = r.session_row
+             JOIN sessions_native s ON s.id = r.session_row
              WHERE s.provider = ?1 AND s.session_id = ?2 AND r.idx = ?3",
             params![provider, session_id, index as i64],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -2695,7 +2752,7 @@ pub fn session_meta_by_key(
 ) -> Result<Option<SessionMeta>> {
     conn.query_row(
         "SELECT provider, session_id, title, cwd, started_at, ended_at, record_count, project, starred
-         FROM sessions WHERE provider = ?1 AND session_id = ?2",
+         FROM sessions_native WHERE provider = ?1 AND session_id = ?2",
         params![provider, session_id],
         |row| {
             Ok(SessionMeta {
@@ -2728,7 +2785,7 @@ pub fn load_records_by_key(
     let result = (|| {
         let row: Option<i64> = tx
             .query_row(
-                "SELECT id FROM sessions WHERE provider = ?1 AND session_id = ?2",
+                "SELECT id FROM sessions_native WHERE provider = ?1 AND session_id = ?2",
                 params![provider, session_id],
                 |row| row.get(0),
             )
@@ -2818,7 +2875,7 @@ pub fn load_usage_events(
     let mut stmt = conn.prepare(
         "SELECT s.provider, s.session_id, u.model, u.input_tokens, u.output_tokens,
                 u.cache_read_tokens, u.cache_creation_tokens, u.occurred_at, u.dedup_key
-         FROM usage_events u JOIN sessions s ON s.id = u.session_row
+         FROM usage_events u JOIN sessions_native s ON s.id = u.session_row
          WHERE (?1 IS NULL OR s.provider = ?1)
            AND (?2 IS NULL OR s.session_id = ?2)
            AND (?3 IS NULL OR date(u.occurred_at) >= date(?3))
@@ -3115,7 +3172,7 @@ mod tests {
             let mut stmt = conn
                 .prepare(
                     "SELECT r.idx, r.id FROM records r
-                     JOIN sessions s ON s.id = r.session_row
+                     JOIN sessions_native s ON s.id = r.session_row
                      WHERE s.provider = 'terminal' AND s.session_id = 'session_1'
                      ORDER BY r.idx",
                 )
@@ -3174,7 +3231,7 @@ mod tests {
         let passages: i64 = conn
             .query_row(
                 "SELECT COALESCE(SUM(k.passages), 0) FROM session_kind_stats k
-                 JOIN sessions s ON s.id = k.session_row
+                 JOIN sessions_native s ON s.id = k.session_row
                  WHERE s.session_id = 'session_1'",
                 [],
                 |row| row.get(0),
@@ -3226,7 +3283,7 @@ mod tests {
         assert!(!upsert_session(&conn, &up).unwrap(), "path match updates");
         let saved: String = conn
             .query_row(
-                "SELECT session_id FROM sessions WHERE source_path = ?1",
+                "SELECT session_id FROM sessions_native WHERE source_path = ?1",
                 [up.source_path.to_string_lossy()],
                 |row| row.get(0),
             )
@@ -3258,7 +3315,7 @@ mod tests {
         assert_eq!(reloaded[0].parts[0].text(), "renamed payload");
 
         let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM sessions_native", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 1, "no duplicate rows");
         std::env::remove_var("SIVTR_HOME");
@@ -3569,7 +3626,7 @@ mod tests {
         .expect("seed second session");
         let rows: Vec<i64> = {
             let mut stmt = conn
-                .prepare("SELECT id FROM sessions ORDER BY id")
+                .prepare("SELECT id FROM sessions_native ORDER BY id")
                 .expect("prepare session rows");
             stmt.query_map([], |row| row.get(0))
                 .expect("query session rows")
@@ -3615,7 +3672,7 @@ mod tests {
         upsert_session(&conn, &up).unwrap();
         let row: i64 = conn
             .query_row(
-                "SELECT id FROM sessions WHERE provider = 'terminal' AND session_id = 'repair'",
+                "SELECT id FROM sessions_native WHERE provider = 'terminal' AND session_id = 'repair'",
                 [],
                 |row| row.get(0),
             )
@@ -3742,7 +3799,7 @@ mod tests {
         )
         .expect("seed other session");
         conn.execute(
-            "UPDATE session_captured_records SET payload = X'00' WHERE session_row = (SELECT id FROM sessions WHERE session_id = 'session_1')",
+            "UPDATE session_captured_records SET payload = X'00' WHERE session_row = (SELECT id FROM sessions_native WHERE session_id = 'session_1')",
             [],
         )
         .expect("corrupt an older record outside the limit");
@@ -3833,7 +3890,7 @@ mod tests {
         )
         .expect("seed newer session");
         conn.execute(
-            "UPDATE session_captured_records SET payload = X'00' WHERE session_row = (SELECT id FROM sessions WHERE session_id = 'session_2')",
+            "UPDATE session_captured_records SET payload = X'00' WHERE session_row = (SELECT id FROM sessions_native WHERE session_id = 'session_2')",
             [],
         )
         .expect("corrupt newest blob");
@@ -3887,12 +3944,14 @@ mod tests {
         )
         .expect("seed drifted session");
         conn.execute(
-            "UPDATE sessions SET record_count = 99 WHERE session_id = 'session_1'",
+            "UPDATE sessions SET record_count = 99 WHERE id IN
+                 (SELECT id FROM sessions_native WHERE session_id = 'session_1')",
             [],
         )
         .expect("corrupt record count above the stored records");
         conn.execute(
-            "UPDATE sessions SET record_count = 0 WHERE session_id = 'session_2'",
+            "UPDATE sessions SET record_count = 0 WHERE id IN
+                 (SELECT id FROM sessions_native WHERE session_id = 'session_2')",
             [],
         )
         .expect("corrupt record count below the stored records");
@@ -3910,18 +3969,18 @@ mod tests {
             params![vec![0_u8]],
         )
         .expect("seed orphan embedding");
+        let empty_row = seed_session_row(&conn, "codex", "empty", "/tmp/empty.jsonl");
         conn.execute(
-            "INSERT INTO sessions(provider, session_id, source_path, record_count)
-             VALUES ('codex', 'empty', '/tmp/empty.jsonl', 5)",
-            [],
+            "UPDATE sessions SET record_count = 5 WHERE id = ?1",
+            [empty_row],
         )
         .expect("seed empty session with a nonzero count");
-        conn.execute(
-            "INSERT INTO sessions(provider, session_id, source_path)
-             VALUES ('codex', '019df7fb-1234-5678-9012-123456789abc', '/tmp/codex.jsonl')",
-            [],
-        )
-        .expect("seed session with a display-shortened ref");
+        seed_session_row(
+            &conn,
+            "codex",
+            "019df7fb-1234-5678-9012-123456789abc",
+            "/tmp/codex.jsonl",
+        );
         conn.execute(
             "INSERT INTO record_embeddings(record_id, record_ref, content_hash, vector)
              VALUES (-1, 'codex/019df7fb/1', 'hash', ?1)",
@@ -3982,7 +4041,7 @@ mod tests {
 
     fn session_exists(conn: &Connection, id: &str) -> bool {
         conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM sessions_native WHERE session_id = ?1)",
             [id],
             |row| row.get(0),
         )
@@ -4044,7 +4103,7 @@ mod tests {
         assert_eq!(records[0].title, "record 1");
         let origin: String = conn
             .query_row(
-                "SELECT origin FROM sessions WHERE session_id = 'fork_1'",
+                "SELECT origin FROM sessions_native WHERE session_id = 'fork_1'",
                 [],
                 |row| row.get(0),
             )

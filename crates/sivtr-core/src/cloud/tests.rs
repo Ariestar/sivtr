@@ -497,7 +497,8 @@ fn excluded_session_does_not_remove_a_stale_remote_path_owner() {
     let key = [55_u8; 32];
     sync_push(&conn, &backend, &key, "device").expect("initial push");
     conn.execute(
-        "DELETE FROM sessions WHERE provider = 'terminal' AND session_id = 'remote-owner'",
+        "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions_native
+             WHERE provider = 'terminal' AND session_id = 'remote-owner')",
         [],
     )
     .expect("delete local owner");
@@ -1200,7 +1201,7 @@ fn offload_keeps_cloud_copy_and_restore_rehydrates_one_session() {
     }
     conn.execute(
         "INSERT INTO record_embeddings (record_id, record_ref, content_hash, vector)
-             VALUES ((SELECT r.id FROM records r JOIN sessions s ON s.id = r.session_row
+             VALUES ((SELECT r.id FROM records r JOIN sessions_native s ON s.id = r.session_row
                       WHERE s.session_id = 'offload'), 'terminal/offload/1', 'hash', X'00')",
         [],
     )

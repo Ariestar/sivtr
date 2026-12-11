@@ -39,16 +39,21 @@ pub fn ingest(
         .and_then(crate::workspace::repo_identity)
     {
         Some(key) => key,
-        None => conn
-            .query_row(
+        None => {
+            let global = crate::record::global_session_id(
+                crate::agents::AgentProvider::parse(&session.provider).as_ref(),
+                session.id.as_str(),
+            );
+            conn.query_row(
                 "SELECT workspace_key FROM sessions
-                 WHERE provider = ?1 AND session_id = ?2 LIMIT 1",
-                [session.provider.as_str(), session.id.as_str()],
+                 WHERE provider = ?1 AND global_id = ?2 LIMIT 1",
+                [session.provider.to_string(), global],
                 |row| row.get(0),
             )
             .optional()
             .context("failed to read the existing session workspace key")?
-            .unwrap_or_default(),
+            .unwrap_or_default()
+        }
     };
     let usage_events = if source_path.is_file() {
         crate::usage::extract::extract(&session.provider, &source_path)?
@@ -105,7 +110,7 @@ mod tests {
 
         let title: String = conn
             .query_row(
-                "SELECT title FROM sessions WHERE provider = 'claude' AND session_id = 's1'",
+                "SELECT title FROM sessions_native WHERE provider = 'claude' AND session_id = 's1'",
                 [],
                 |row| row.get(0),
             )
