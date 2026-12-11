@@ -383,8 +383,19 @@ fn sync_acp_provider(conn: &Connection, full: bool) -> SourceSyncReport {
             .map(Path::new)
             .and_then(workspace::repo_identity)
             .unwrap_or_default();
-        let usage_events = crate::usage::extract::extract("acp", &info.path).unwrap_or_default();
-        let stamp = crate::cache::file_stamp(&info.path).unwrap_or((0, 0, 0));
+        let usage_events = match crate::usage::extract::extract("acp", &info.path) {
+            Ok(events) => events,
+            Err(error) => {
+                failures.push((info.path.clone(), format!("{error:#}")));
+                counts.failed += 1;
+                continue;
+            }
+        };
+        let Some(stamp) = crate::cache::file_stamp(&info.path) else {
+            failures.push((info.path.clone(), "session file disappeared".to_string()));
+            counts.failed += 1;
+            continue;
+        };
         match store::skip_ignored_session(conn, "acp", &session_id, stamp, 0) {
             Ok(true) => continue,
             Ok(false) => {}
