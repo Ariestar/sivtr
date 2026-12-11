@@ -377,48 +377,67 @@ fn migrate_v27_to_v28(conn: &Connection) -> Result<()> {
 
     // v27 stored captured records as `SessionEvent::Record` events. Move each
     // such session's records into the dedicated table and mark its body kind;
-    // no row is left readable both ways.
-    let rows: Vec<(i64, Vec<u8>)> = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT session_row, payload FROM session_events
-                 ORDER BY session_row, seq ASC",
-            )
-            .context("Failed to read legacy session events")?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .context("Failed to read legacy session events")?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .context("Failed to read legacy session events")?
-    };
-    let mut by_session: Vec<(i64, Vec<Vec<u8>>)> = Vec::new();
-    for (session_row, payload) in rows {
-        match by_session.last_mut() {
-            Some((row, payloads)) if *row == session_row => payloads.push(payload),
-            _ => by_session.push((session_row, vec![payload])),
-        }
-    }
-    let mut captured: Vec<(i64, Vec<WorkRecord>)> = Vec::new();
-    for (session_row, payloads) in by_session {
-        if decode_legacy_captured(&payloads[0])?.is_none() {
-            continue;
-        }
-        let mut records = Vec::with_capacity(payloads.len());
-        for payload in &payloads {
-            match decode_legacy_captured(payload)? {
-                Some(record) => records.push(record),
-                None => anyhow::bail!(
-                    "session row {session_row} mixes captured records with native events"
-                ),
-            }
-        }
-        captured.push((session_row, records));
-    }
-
+    // no row is left readable both ways. Reads and writes share one
+    // transaction, and only one session's payloads are held in memory at a
+    // time, so a large archive and a concurrent writer both stay safe.
     let tx = conn
         .unchecked_transaction()
         .context("Failed to start the capture body migration")?;
-    for (session_row, records) in captured {
+    let session_rows: Vec<i64> = {
+        let mut stmt = tx
+            .prepare("SELECT DISTINCT session_row FROM session_events ORDER BY session_row")
+            .context("Failed to read legacy session rows")?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))
+            .context("Failed to read legacy session rows")?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to read legacy session rows")?
+    };
+    for session_row in session_rows {
+        let payloads: Vec<Vec<u8>> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT payload FROM session_events
+                     WHERE session_row = ?1 ORDER BY seq ASC",
+                )
+                .context("Failed to read legacy session events")?;
+            let rows = stmt
+                .query_map([session_row], |row| row.get(0))
+                .context("Failed to read legacy session events")?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .context("Failed to read legacy session events")?
+        };
+        let Some(first) = payloads.first() else {
+            continue;
+        };
+        let mut records: Option<Vec<WorkRecord>> = None;
+        match decode_legacy_payload(first) {
+            LegacyEventPayload::Record(record) => records = Some(vec![*record]),
+            LegacyEventPayload::Other | LegacyEventPayload::Unreadable => {}
+        }
+        for payload in payloads.iter().skip(1) {
+            match decode_legacy_payload(payload) {
+                LegacyEventPayload::Record(record) => match &mut records {
+                    Some(records) => records.push(*record),
+                    None => anyhow::bail!(
+                        "session row {session_row} mixes native events with captured records"
+                    ),
+                },
+                LegacyEventPayload::Other | LegacyEventPayload::Unreadable => {
+                    if records.is_some() {
+                        anyhow::bail!(
+                            "session row {session_row} mixes captured records with native events"
+                        );
+                    }
+                }
+            }
+        }
+        let Some(records) = records else {
+            // Native (or unreadable) logs stay in the event table. An
+            // unreadable log must not block the upgrade; replay reports it
+            // when that session is read.
+            continue;
+        };
         {
             let mut insert = tx
                 .prepare(
@@ -455,20 +474,29 @@ fn migrate_v27_to_v28(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Decode a v27 `SessionEvent::Record` payload. Returns `None` for any other
-/// event kind.
-fn decode_legacy_captured(payload: &[u8]) -> Result<Option<WorkRecord>> {
-    let mut value: serde_json::Value =
-        serde_json::from_slice(payload).context("Failed to decode a legacy session event")?;
+/// One v27 event payload, as far as this migration cares.
+enum LegacyEventPayload {
+    Record(Box<WorkRecord>),
+    Other,
+    Unreadable,
+}
+
+/// Decode a v27 event payload. `Unreadable` covers bytes that do not parse;
+/// those are treated as an opaque native log rather than blocking the upgrade.
+fn decode_legacy_payload(payload: &[u8]) -> LegacyEventPayload {
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        return LegacyEventPayload::Unreadable;
+    };
     if value.get("kind").and_then(serde_json::Value::as_str) != Some("record") {
-        return Ok(None);
+        return LegacyEventPayload::Other;
     }
     if let Some(object) = value.as_object_mut() {
         object.remove("kind");
     }
-    let record =
-        serde_json::from_value(value).context("Failed to decode a legacy captured record")?;
-    Ok(Some(record))
+    match serde_json::from_value(value) {
+        Ok(record) => LegacyEventPayload::Record(Box::new(record)),
+        Err(_) => LegacyEventPayload::Unreadable,
+    }
 }
 
 fn migrate_v25_to_v26(conn: &Connection) -> Result<()> {
@@ -1379,6 +1407,95 @@ mod tests {
             mapped.collect::<rusqlite::Result<Vec<_>>>().unwrap()
         };
         assert_eq!(rows, vec![("claude".to_string(), "native-1".to_string())]);
+    }
+
+    fn downgrade_events_to_v27(conn: &Connection) {
+        conn.execute_batch(
+            "DROP TABLE session_captured_records;
+             ALTER TABLE sessions DROP COLUMN body_kind;
+             UPDATE archive_meta SET value = '27' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn v27_unreadable_native_event_does_not_block_the_upgrade() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (provider, session_id, source_path)
+             VALUES ('claude', 'native-corrupt', '/repo/native.jsonl')",
+            [],
+        )
+        .unwrap();
+        let row = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO session_events (session_row, seq, event_version, payload)
+             VALUES (?1, 1, 1, X'00')",
+            [row],
+        )
+        .unwrap();
+        downgrade_events_to_v27(&conn);
+
+        init_schema(&conn).expect("a corrupt native log must not block the upgrade");
+        let kind: String = conn
+            .query_row(
+                "SELECT body_kind FROM sessions WHERE id = ?1",
+                [row],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kind, "events");
+        let events: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_events WHERE session_row = ?1",
+                [row],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(events, 1, "the unreadable payload stays where it was");
+    }
+
+    #[test]
+    fn v27_mixed_native_then_captured_log_is_rejected() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (provider, session_id, source_path)
+             VALUES ('claude', 'mixed', '/repo/mixed.jsonl')",
+            [],
+        )
+        .unwrap();
+        let row = conn.last_insert_rowid();
+        let message = serde_json::json!({
+            "kind": "message",
+            "role": "user",
+            "text": "hello",
+            "at": null
+        });
+        let record = crate::test_fixtures::terminal_record("mixed", 1, "captured", "body");
+        let mut record_value = serde_json::to_value(record).unwrap();
+        record_value
+            .as_object_mut()
+            .unwrap()
+            .insert("kind".into(), serde_json::Value::from("record"));
+        conn.execute(
+            "INSERT INTO session_events (session_row, seq, event_version, payload)
+             VALUES (?1, 1, 1, ?2), (?1, 2, 1, ?3)",
+            params![
+                row,
+                serde_json::to_vec(&message).unwrap(),
+                serde_json::to_vec(&record_value).unwrap()
+            ],
+        )
+        .unwrap();
+        downgrade_events_to_v27(&conn);
+
+        let error = init_schema(&conn).expect_err("mixed logs must be rejected");
+        assert!(
+            format!("{error:#}").contains("mixes"),
+            "unexpected: {error:#}"
+        );
     }
 
     #[test]

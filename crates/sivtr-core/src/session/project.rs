@@ -10,9 +10,10 @@ use super::{Session, SessionBody, SessionEvent};
 /// Build retrieval records from one session's body.
 ///
 /// A captured body projects to its stored records unchanged; a native body's
-/// events are lossy by design: events without a provider block (plan, usage,
-/// unknown) are folded into assistant text so their content stays searchable
-/// without inventing new record kinds.
+/// events are lossy by design: events without a provider block (plan, unknown)
+/// are folded into assistant text so their content stays searchable without
+/// inventing new record kinds. `Usage` folds to empty text: tokens are not
+/// searched.
 pub fn project(session: &Session) -> Result<Vec<WorkRecord>> {
     match &session.body {
         SessionBody::Captured { records } => Ok(records.clone()),

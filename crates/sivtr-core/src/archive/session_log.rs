@@ -15,37 +15,48 @@ type SessionMetaRow = (i64, String, String, Option<String>, Option<String>, Stri
 /// Returns an error when a stored event or record cannot be decoded.
 pub fn replay(conn: &Connection, session_row: i64) -> Result<SessionBody> {
     const EVENT_VERSION: i64 = 1;
-    let kind: Option<String> = conn
-        .query_row(
-            "SELECT body_kind FROM sessions WHERE id = ?1",
-            [session_row],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("failed to read the session body kind")?;
-    if kind.as_deref() == Some("captured") {
-        return Ok(SessionBody::captured(read_captured(conn, session_row)?));
-    }
-    let mut stmt = conn
-        .prepare(
-            "SELECT payload, event_version FROM session_events
-             WHERE session_row = ?1 ORDER BY seq ASC",
-        )
-        .context("failed to prepare the session replay")?;
-    let rows = stmt
-        .query_map([session_row], |row| {
-            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
-        })
-        .context("failed to read the session replay")?;
-    rows.map(|row| {
-        let (payload, version) = row.context("failed to read a session event")?;
-        if version != EVENT_VERSION {
-            anyhow::bail!("unsupported session event version {version}");
+    // The body kind and the rows must come from one snapshot: a writer
+    // replacing the body between the two reads would mix a kind with the
+    // other table's rows.
+    conn.execute_batch("SAVEPOINT sivtr_session_body")
+        .context("failed to open the session body snapshot")?;
+    let body = (|| {
+        let kind: Option<String> = conn
+            .query_row(
+                "SELECT body_kind FROM sessions WHERE id = ?1",
+                [session_row],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("failed to read the session body kind")?;
+        if kind.as_deref() == Some("captured") {
+            return read_captured(conn, session_row).map(SessionBody::captured);
         }
-        serde_json::from_slice(&payload).context("failed to decode a session event")
-    })
-    .collect::<Result<Vec<_>>>()
-    .map(SessionBody::events)
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload, event_version FROM session_events
+                 WHERE session_row = ?1 ORDER BY seq ASC",
+            )
+            .context("failed to prepare the session replay")?;
+        let rows = stmt
+            .query_map([session_row], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+            })
+            .context("failed to read the session replay")?;
+        let events = rows
+            .map(|row| {
+                let (payload, version) = row.context("failed to read a session event")?;
+                if version != EVENT_VERSION {
+                    anyhow::bail!("unsupported session event version {version}");
+                }
+                serde_json::from_slice(&payload).context("failed to decode a session event")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(SessionBody::events(events))
+    })();
+    conn.execute_batch("RELEASE sivtr_session_body")
+        .context("failed to close the session body snapshot")?;
+    body
 }
 
 fn read_captured(conn: &Connection, session_row: i64) -> Result<Vec<WorkRecord>> {
@@ -180,7 +191,7 @@ fn read_provider_rows(
 fn session_from_row(conn: &Connection, row: SessionMetaRow) -> Result<crate::session::Session> {
     let (row, provider, native, cwd, title, source_path) = row;
     let body = replay(conn, row)?;
-    let mut session = crate::session::Session::new(SessionId::new(native)?, provider, body);
+    let mut session = crate::session::Session::new(SessionId::new(native)?, &provider, body);
     session.cwd = cwd;
     session.title = title;
     session.source_path = Some(source_path);

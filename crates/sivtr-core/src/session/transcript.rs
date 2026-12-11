@@ -191,10 +191,10 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(id: SessionId, provider: impl Into<String>, body: SessionBody) -> Self {
+    pub fn new(id: SessionId, provider: &str, body: SessionBody) -> Self {
         Self {
             id,
-            provider: provider.into(),
+            provider: provider.to_string(),
             source_path: None,
             cwd: None,
             title: None,
@@ -203,20 +203,12 @@ impl Session {
     }
 
     /// Build a session made of provider events.
-    pub fn from_events(
-        id: SessionId,
-        provider: impl Into<String>,
-        events: Vec<SessionEvent>,
-    ) -> Self {
+    pub fn from_events(id: SessionId, provider: &str, events: Vec<SessionEvent>) -> Self {
         Self::new(id, provider, SessionBody::events(events))
     }
 
     /// Build a session made of captured records.
-    pub fn from_records(
-        id: SessionId,
-        provider: impl Into<String>,
-        records: Vec<WorkRecord>,
-    ) -> Self {
+    pub fn from_records(id: SessionId, provider: &str, records: Vec<WorkRecord>) -> Self {
         Self::new(id, provider, SessionBody::captured(records))
     }
 }

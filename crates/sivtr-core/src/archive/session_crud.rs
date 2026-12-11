@@ -195,7 +195,7 @@ pub fn fork_at(conn: &Connection, session_id: &SessionId, at: EventSeq) -> Resul
             SessionBody::captured(forked_records)
         }
     };
-    let mut forked = Session::new(id.clone(), source.provider, body);
+    let mut forked = Session::new(id.clone(), &source.provider, body);
     forked.cwd = source.cwd;
     forked.title = source.title;
     crate::archive::session_store::ingest(conn, &forked, None)?;

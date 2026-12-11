@@ -326,6 +326,12 @@ pub fn write_session(
             )
             .context("Failed to check the stored session body")?;
         let captured = kind.as_deref() == Some("captured");
+        if !captured && prior_unreadable {
+            anyhow::bail!(
+                "archived session `{}` has an unreadable body; rebuild or re-import it instead of reporting success",
+                up.session_id
+            );
+        }
         if captured || (!has_body && !up.records.is_empty()) {
             super::session_log::replace_body(
                 &tx,
@@ -919,7 +925,7 @@ fn projected_session_records(conn: &Connection, session_row: i64) -> Result<Vec<
     };
     let body = super::session_log::replay(conn, session_row)?;
     let mut document =
-        crate::session::Session::new(crate::session::SessionId::new(session_id)?, provider, body);
+        crate::session::Session::new(crate::session::SessionId::new(session_id)?, &provider, body);
     document.cwd = cwd;
     document.title = title;
     document.source_path = Some(source_path);
