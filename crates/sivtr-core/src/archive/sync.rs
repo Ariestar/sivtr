@@ -798,13 +798,14 @@ fn refreshed_native_link(
 fn upsert_snapshot(
     conn: &Connection,
     up: &SessionUpsert,
+    origin: crate::archive::SessionOrigin,
     body: &crate::session::SessionBody,
     link: Option<&crate::session::NativeLink>,
 ) -> Result<bool> {
     match link {
-        Some(link) => store::write_session(conn, up, false, false, Some(body), Some(link))
+        Some(link) => store::write_session(conn, up, false, false, origin, Some(body), Some(link))
             .map(|(inserted, _)| inserted),
-        None => store::write_session(conn, up, false, false, Some(body), None)
+        None => store::write_session(conn, up, false, false, origin, Some(body), None)
             .map(|(inserted, _)| inserted),
     }
 }
@@ -851,6 +852,7 @@ fn sync_engine_session(
             records: &records,
             usage_events: &usage_events,
         },
+        crate::archive::SessionOrigin::Native,
         &document.body,
         refreshed.as_ref(),
     )?;
@@ -1029,7 +1031,7 @@ pub fn sync_session(
         .as_ref()
         .map(|provider| crate::agents::session_reader::read_session(provider.clone(), path))
         .transpose()?;
-    let (records, body, session_id) = match document.take() {
+    let (records, body, origin, session_id) = match document.take() {
         Some(mut document) => {
             let native_session_id = document.id.as_str().to_string();
             let session_id =
@@ -1038,13 +1040,23 @@ pub fn sync_session(
                     .unwrap_or(native_session_id);
             document.id = crate::session::SessionId::new(session_id.clone())?;
             let records = crate::session::project(&document)?;
-            (records, document.body, session_id)
+            (
+                records,
+                document.body,
+                crate::archive::SessionOrigin::Native,
+                session_id,
+            )
         }
         None => {
             let records = SessionSource::parse_file(source, path)?;
             let session_id = derive_session_id(&records, listing_id)?;
             let body = crate::session::SessionBody::captured(records.clone());
-            (records, body, session_id)
+            (
+                records,
+                body,
+                crate::archive::SessionOrigin::Capture,
+                session_id,
+            )
         }
     };
     let usage_events = crate::usage::extract::extract(provider, path)?;
@@ -1073,6 +1085,7 @@ pub fn sync_session(
             records: &records,
             usage_events: &usage_events,
         },
+        origin,
         &body,
         refreshed.as_ref(),
     )?;

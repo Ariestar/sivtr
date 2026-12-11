@@ -198,7 +198,12 @@ pub fn fork_at(conn: &Connection, session_id: &SessionId, at: EventSeq) -> Resul
     let mut forked = Session::new(id.clone(), &source.provider, body);
     forked.cwd = source.cwd;
     forked.title = source.title;
-    crate::archive::session_store::ingest(conn, &forked, None)?;
+    crate::archive::session_store::ingest(
+        conn,
+        &forked,
+        None,
+        crate::archive::SessionOrigin::ArchiveFork,
+    )?;
     Ok(id)
 }
 
@@ -307,7 +312,13 @@ mod tests {
                 "capture", 1, "capture", "body",
             )],
         );
-        crate::archive::session_store::ingest(&conn, &session, None).unwrap();
+        crate::archive::session_store::ingest(
+            &conn,
+            &session,
+            None,
+            crate::archive::SessionOrigin::Capture,
+        )
+        .unwrap();
         let forked = fork_at(&conn, &id, crate::session::EventSeq::new(1)).unwrap();
         let copy = load(&conn, &forked).unwrap().expect("fork");
         let record = &copy.body.as_records().expect("captured fork")[0];
@@ -342,7 +353,13 @@ mod tests {
                 },
             ],
         );
-        crate::archive::session_store::ingest(&conn, &session, None).unwrap();
+        crate::archive::session_store::ingest(
+            &conn,
+            &session,
+            None,
+            crate::archive::SessionOrigin::Capture,
+        )
+        .unwrap();
         let forked = fork_at(&conn, &id, crate::session::EventSeq::new(1)).unwrap();
         let original = load(&conn, &id).unwrap().expect("source");
         let copy = load(&conn, &forked).unwrap().expect("fork");

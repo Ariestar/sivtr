@@ -10,7 +10,7 @@ use crate::record::WorkRecord;
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 28;
+pub const SCHEMA_VERSION: i64 = 29;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -139,6 +139,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     migrate_cloud_backed_markers(conn)?;
     ensure_column(conn, "global_id", "TEXT")?;
     ensure_column(conn, "body_kind", "TEXT NOT NULL DEFAULT 'events'")?;
+    ensure_column(conn, "origin", "TEXT NOT NULL DEFAULT 'native'")?;
     let stored = stored_schema_version(conn)?;
     match stored {
         None => {
@@ -206,6 +207,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v25_to_v26(conn)?;
             migrate_v26_to_v27(conn)?;
             migrate_v27_to_v28(conn)?;
+            migrate_v28_to_v29(conn)?;
         }
         Some(19) => {
             migrate_v19_to_v20(conn)?;
@@ -217,6 +219,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v25_to_v26(conn)?;
             migrate_v26_to_v27(conn)?;
             migrate_v27_to_v28(conn)?;
+            migrate_v28_to_v29(conn)?;
         }
         Some(20) => {
             migrate_v20_to_v21(conn)?;
@@ -227,6 +230,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v25_to_v26(conn)?;
             migrate_v26_to_v27(conn)?;
             migrate_v27_to_v28(conn)?;
+            migrate_v28_to_v29(conn)?;
         }
         Some(21) => {
             migrate_v21_to_v22(conn)?;
@@ -236,6 +240,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v25_to_v26(conn)?;
             migrate_v26_to_v27(conn)?;
             migrate_v27_to_v28(conn)?;
+            migrate_v28_to_v29(conn)?;
         }
         Some(22) => {
             migrate_v22_to_v23(conn)?;
@@ -244,6 +249,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v25_to_v26(conn)?;
             migrate_v26_to_v27(conn)?;
             migrate_v27_to_v28(conn)?;
+            migrate_v28_to_v29(conn)?;
         }
         Some(23) => {
             migrate_v23_to_v24(conn)?;
@@ -251,23 +257,31 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v25_to_v26(conn)?;
             migrate_v26_to_v27(conn)?;
             migrate_v27_to_v28(conn)?;
+            migrate_v28_to_v29(conn)?;
         }
         Some(24) => {
             migrate_v24_to_v25(conn)?;
             migrate_v25_to_v26(conn)?;
             migrate_v26_to_v27(conn)?;
             migrate_v27_to_v28(conn)?;
+            migrate_v28_to_v29(conn)?;
         }
         Some(25) => {
             migrate_v25_to_v26(conn)?;
             migrate_v26_to_v27(conn)?;
             migrate_v27_to_v28(conn)?;
+            migrate_v28_to_v29(conn)?;
         }
         Some(26) => {
             migrate_v26_to_v27(conn)?;
             migrate_v27_to_v28(conn)?;
+            migrate_v28_to_v29(conn)?;
         }
-        Some(27) => migrate_v27_to_v28(conn)?,
+        Some(27) => {
+            migrate_v27_to_v28(conn)?;
+            migrate_v28_to_v29(conn)?;
+        }
+        Some(28) => migrate_v28_to_v29(conn)?,
         Some(_) => {}
     }
     // Additive migrations run only after a possible rebuild, so they never
@@ -287,6 +301,34 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     .context("Failed to stamp the part text projection")?;
     crate::archive::store::rebuild_postings(conn)?;
     ensure_part_text_session_index(conn)?;
+    ensure_session_source_path_index(conn)?;
+    Ok(())
+}
+
+/// The source-path uniqueness rule applies to native rows only: managed rows
+/// carry an empty path, so the old index would collide them. Older archives
+/// have the unconditional index until the v29 migration replaces it.
+fn ensure_session_source_path_index(conn: &Connection) -> Result<()> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_sessions_source_path'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("Failed to inspect the session source path index")?;
+    if existing
+        .as_deref()
+        .is_some_and(|sql| sql.contains("WHERE origin"))
+    {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_sessions_source_path;
+         CREATE UNIQUE INDEX idx_sessions_source_path
+             ON sessions(provider, source_path) WHERE origin = 'native';",
+    )
+    .context("Failed to index native session source paths")?;
     Ok(())
 }
 
@@ -497,6 +539,42 @@ fn decode_legacy_payload(payload: &[u8]) -> LegacyEventPayload {
         Ok(record) => LegacyEventPayload::Record(Box::new(record)),
         Err(_) => LegacyEventPayload::Unreadable,
     }
+}
+
+fn migrate_v28_to_v29(conn: &Connection) -> Result<()> {
+    if !table_has_column(conn, "sessions", "origin")? {
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN origin TEXT NOT NULL DEFAULT 'native'",
+            [],
+        )
+        .context("Failed to add the session origin column")?;
+    }
+    let tx = conn
+        .unchecked_transaction()
+        .context("Failed to start the session origin migration")?;
+    // Legacy rows carry their origin in the source path. Classify once, then
+    // drop the path itself for managed rows: from here on `origin` is the only
+    // source of truth.
+    tx.execute_batch(
+        "UPDATE sessions SET origin = 'capture' WHERE source_path LIKE 'capture://%';
+         UPDATE sessions SET origin = 'archive_fork'
+             WHERE source_path LIKE 'archive://%' AND provider <> 'acp';
+         UPDATE sessions SET origin = 'import'
+             WHERE source_path LIKE 'archive://%' AND provider = 'acp';
+         UPDATE sessions SET source_path = '' WHERE origin IN ('archive_fork', 'import');
+         DROP INDEX IF EXISTS idx_sessions_source_path;
+         CREATE UNIQUE INDEX idx_sessions_source_path
+             ON sessions(provider, source_path) WHERE origin = 'native';",
+    )
+    .context("Failed to classify legacy session origins")?;
+    tx.execute(
+        "UPDATE archive_meta SET value = '29' WHERE key = 'schema_version'",
+        [],
+    )
+    .context("Failed to stamp the v29 schema version")?;
+    tx.commit()
+        .context("Failed to commit the session origin migration")?;
+    Ok(())
 }
 
 fn migrate_v25_to_v26(conn: &Connection) -> Result<()> {
@@ -858,6 +936,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     session_id    TEXT NOT NULL,
     global_id     TEXT,
     body_kind     TEXT NOT NULL DEFAULT 'events',
+    origin        TEXT NOT NULL DEFAULT 'native',
     source_path   TEXT NOT NULL,
     cwd           TEXT,
     cwd_norm      TEXT NOT NULL DEFAULT '',
@@ -877,8 +956,6 @@ CREATE TABLE IF NOT EXISTS sessions (
     synced_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     UNIQUE(provider, session_id)
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_source_path
-    ON sessions(provider, source_path);
 CREATE INDEX IF NOT EXISTS idx_sessions_workspace
     ON sessions(workspace_key);
 CREATE INDEX IF NOT EXISTS idx_sessions_mtime
@@ -1302,7 +1379,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, "28");
+        assert_eq!(version, "29");
         let global: String = conn
             .query_row(
                 "SELECT global_id FROM sessions WHERE session_id = 's1'",
@@ -1360,7 +1437,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, "28");
+        assert_eq!(version, "29");
         let events: i64 = conn
             .query_row("SELECT COUNT(*) FROM session_events", [], |row| row.get(0))
             .unwrap();
@@ -1581,6 +1658,74 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, "28");
+        assert_eq!(version, "29");
+    }
+
+    #[test]
+    fn v28_classifies_legacy_origin_paths() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO sessions (provider, session_id, source_path)
+                 VALUES ('terminal', 'cap', 'capture://cap.jsonl');
+             INSERT INTO sessions (provider, session_id, source_path)
+                 VALUES ('claude', 'fork', 'archive://fork');
+             INSERT INTO sessions (provider, session_id, source_path)
+                 VALUES ('acp', 'imported', 'archive://imported');
+             INSERT INTO sessions (provider, session_id, source_path)
+                 VALUES ('claude', 'native', '/repo/native.jsonl');",
+        )
+        .unwrap();
+
+        // Shape the archive like v28: unconditional path index, no origin.
+        conn.execute_batch(
+            "DROP INDEX idx_sessions_source_path;
+             CREATE UNIQUE INDEX idx_sessions_source_path
+                 ON sessions(provider, source_path);
+             ALTER TABLE sessions DROP COLUMN origin;
+             UPDATE archive_meta SET value = '28' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+
+        let rows: Vec<(String, String, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT session_id, origin, source_path FROM sessions ORDER BY id")
+                .unwrap();
+            let mapped = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap();
+            mapped.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert_eq!(
+            rows,
+            vec![
+                ("cap".into(), "capture".into(), "capture://cap.jsonl".into()),
+                ("fork".into(), "archive_fork".into(), "".into()),
+                ("imported".into(), "import".into(), "".into()),
+                (
+                    "native".into(),
+                    "native".into(),
+                    "/repo/native.jsonl".into()
+                ),
+            ]
+        );
+        let index_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_sessions_source_path'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(index_sql.contains("WHERE origin"), "{index_sql}");
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM archive_meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, "29");
     }
 }

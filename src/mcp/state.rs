@@ -171,7 +171,12 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
                 native_id: native_id.clone(),
                 path: Some(params.path.clone()),
             };
-            sivtr_core::archive::session_store::ingest(&conn, &session, Some(&link))?;
+            sivtr_core::archive::session_store::ingest(
+                &conn,
+                &session,
+                Some(&link),
+                sivtr_core::archive::SessionOrigin::Import,
+            )?;
             Ok(serde_json::json!({
                 "session_id": canonical.as_str(),
                 "native_id": native_id,
