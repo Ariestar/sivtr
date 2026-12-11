@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 21;
+pub const SCHEMA_VERSION: i64 = 22;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -195,13 +195,19 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v18_to_v19(conn)?;
             migrate_v19_to_v20(conn)?;
             migrate_v20_to_v21(conn)?;
+            migrate_v21_to_v22(conn)?;
         }
         Some(19) => {
             migrate_v19_to_v20(conn)?;
             migrate_v20_to_v21(conn)?;
+            migrate_v21_to_v22(conn)?;
         }
         Some(20) => {
             migrate_v20_to_v21(conn)?;
+            migrate_v21_to_v22(conn)?;
+        }
+        Some(21) => {
+            migrate_v21_to_v22(conn)?;
         }
         Some(_) => {}
     }
@@ -212,8 +218,6 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
              ON sessions(provider, canonical_id);",
     )
     .context("Failed to index canonical session ids")?;
-    backfill_record_durations(conn)?;
-    backfill_canonical_session_ids(conn)?;
     backfill_display_ids(conn)?;
     // Every record in a v13 archive has been projected (fresh archives and
     // migrations included); the marker lets pattern queries trust the table.
@@ -312,6 +316,18 @@ fn migrate_v20_to_v21(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Records are read from the event log; the payload copy is gone.
+fn migrate_v21_to_v22(conn: &Connection) -> Result<()> {
+    conn.execute("DROP TABLE IF EXISTS record_payloads", [])
+        .context("Failed to drop the duplicate record payload table")?;
+    conn.execute(
+        "UPDATE archive_meta SET value = '22' WHERE key = 'schema_version'",
+        [],
+    )
+    .context("Failed to stamp the v22 schema version")?;
+    Ok(())
+}
+
 /// Terminal captures live only in the archive: they have no native source file
 /// to re-import, so a destructive rebuild must not drop them silently.
 fn capture_session_count(conn: &Connection) -> Result<i64> {
@@ -373,123 +389,6 @@ fn stored_schema_version(conn: &Connection) -> Result<Option<i64>> {
     )
     .optional()
     .context("Failed to read archive schema version")
-}
-
-/// Populate the new `records.duration_ms` column once, so stats never has to
-/// decode record blobs again.
-fn backfill_record_durations(conn: &Connection) -> Result<()> {
-    const KEY: &str = "record_duration_backfill";
-    let has_marker: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM archive_meta WHERE key = ?1)",
-            params![KEY],
-            |row| row.get(0),
-        )
-        .context("Failed to read the record duration backfill marker")?;
-    if has_marker {
-        return Ok(());
-    }
-    let rows: Vec<(i64, Vec<u8>)> = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT r.id, p.full FROM records r
-                 JOIN record_payloads p ON p.record_id = r.id
-                 WHERE r.duration_ms = 0",
-            )
-            .context("Failed to prepare the record duration backfill")?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .context("Failed to read records for the duration backfill")?;
-        rows.collect::<std::result::Result<_, _>>()
-            .context("Failed to read records for the duration backfill")?
-    };
-    for (id, blob) in rows {
-        let record = match rmp_serde::from_slice::<crate::record::WorkRecord>(&blob) {
-            Ok(record) => record,
-            Err(error) => {
-                crate::diagnostics::warn(format!(
-                    "skipped corrupt record {id} during duration backfill: {error}"
-                ));
-                continue;
-            }
-        };
-        if let Some(duration) = record.time.duration_ms {
-            let duration = i64::try_from(duration).unwrap_or(i64::MAX);
-            conn.execute(
-                "UPDATE records SET duration_ms = ?2 WHERE id = ?1",
-                params![id, duration],
-            )
-            .context("Failed to store a backfilled record duration")?;
-        }
-    }
-    conn.execute(
-        "INSERT INTO archive_meta (key, value) VALUES (?1, '1')
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![KEY],
-    )
-    .context("Failed to mark the record duration backfill")?;
-    Ok(())
-}
-
-/// Backfill the canonical session id (the id records and work refs carry)
-/// once, so exact refs resolve without listing the provider.
-fn backfill_canonical_session_ids(conn: &Connection) -> Result<()> {
-    const KEY: &str = "canonical_id_backfill";
-    let done: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM archive_meta WHERE key = ?1)",
-            params![KEY],
-            |row| row.get(0),
-        )
-        .context("Failed to read the canonical id backfill marker")?;
-    if done {
-        return Ok(());
-    }
-    let rows: Vec<(i64, Vec<u8>)> = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT r.session_row, p.full FROM records r
-                 JOIN record_payloads p ON p.record_id = r.id
-                 WHERE r.session_row IN (SELECT id FROM sessions WHERE canonical_id = '')
-                 ORDER BY r.session_row, r.idx",
-            )
-            .context("Failed to prepare the canonical id backfill")?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .context("Failed to read records for the canonical id backfill")?;
-        rows.collect::<std::result::Result<_, _>>()
-            .context("Failed to read records for the canonical id backfill")?
-    };
-    let mut updated = std::collections::HashSet::new();
-    for (session_row, blob) in rows {
-        if !updated.insert(session_row) {
-            continue;
-        }
-        let record = match rmp_serde::from_slice::<crate::record::WorkRecord>(&blob) {
-            Ok(record) => record,
-            Err(error) => {
-                crate::diagnostics::warn(format!(
-                    "skipped corrupt session row {session_row} during canonical id backfill: {error}"
-                ));
-                continue;
-            }
-        };
-        let Some(canonical_id) = record.session.canonical_id else {
-            continue;
-        };
-        conn.execute(
-            "UPDATE sessions SET canonical_id = ?2 WHERE id = ?1",
-            params![session_row, canonical_id],
-        )
-        .context("Failed to store a backfilled canonical session id")?;
-    }
-    conn.execute(
-        "INSERT INTO archive_meta (key, value) VALUES (?1, '1')
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![KEY],
-    )
-    .context("Failed to mark the canonical id backfill")?;
-    Ok(())
 }
 
 /// Freeze one display id per session: the shortest canonical prefix that is
@@ -795,13 +694,6 @@ CREATE TABLE IF NOT EXISTS session_kind_stats (
     tokens      INTEGER NOT NULL,
     PRIMARY KEY(session_row, kind)
 ) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS record_payloads (
-    record_id    INTEGER PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
-    codec        TEXT NOT NULL,
-    full         BLOB NOT NULL,
-    content_hash TEXT NOT NULL DEFAULT ''
-);
 
 -- Part text projection for regex filters: queries scan text without decoding
 -- every record payload. `role`/`target` carry the part kind discriminators.

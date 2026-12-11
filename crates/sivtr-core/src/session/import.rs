@@ -65,6 +65,7 @@ pub(crate) fn render_context(session: &Session) -> String {
             }
             SessionEvent::Usage { .. } => {}
             SessionEvent::Unknown { payload, .. } => lines.push(format!("event: {payload}")),
+            SessionEvent::Record(record) => lines.push(format!("record: {}", record.title)),
         }
     }
     lines.join("\n")

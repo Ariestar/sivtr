@@ -19,7 +19,7 @@ pub use entry::{
 };
 pub use import::replay_into_agent;
 pub use ingest::ingest;
-pub use log::{append, load, replay};
+pub use log::{append, load, replace_events, replay};
 pub use native_link::{
     for_session as native_link, session_for_native, upsert as upsert_native_link, NativeLink,
 };

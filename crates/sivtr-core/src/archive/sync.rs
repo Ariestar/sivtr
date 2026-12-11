@@ -752,16 +752,7 @@ fn sync_engine_session(
         session.session.clone(),
     )?;
     let document_id = crate::session::SessionId::new(session.key.clone())?;
-    let mirrored: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM session_events WHERE session_id = ?1)",
-            [document_id.as_str()],
-            |row| row.get(0),
-        )
-        .context("Failed to check the session event log")?;
-    if !mirrored {
-        crate::session::append(conn, &document_id, &document.events)?;
-    }
+    crate::session::replace_events(conn, &document_id, &document.events)?;
     let records = crate::session::project(&document);
     let usage_events = crate::usage::extract::extract(provider.command_name(), &session.path)?;
     let workspace_key = session

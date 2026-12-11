@@ -1,72 +1,18 @@
 //! Project conversation events into the retrieval record model.
 
 use crate::agents::{AgentBlock, AgentBlockKind, AgentProvider, AgentSession};
-use crate::record::{WorkActionStatus, WorkPartBody, WorkRecord};
+use crate::record::WorkRecord;
 
-use super::{Session, SessionEvent, ToolStatus};
+use super::{Session, SessionEvent};
 
 /// Build events from materialized records, for capture paths that do not have
 /// a native transcript.
 pub fn events_from_records(records: &[WorkRecord]) -> Vec<SessionEvent> {
-    let mut events = Vec::new();
-    for record in records {
-        for part in &record.parts {
-            match &part.body {
-                WorkPartBody::Message { role, content, .. } => events.push(SessionEvent::Message {
-                    role: *role,
-                    text: content.text().into_owned(),
-                    at: part.occurred_at.clone(),
-                }),
-                WorkPartBody::Action {
-                    target,
-                    input,
-                    output,
-                    status,
-                    ..
-                } => {
-                    let call_id = format!("{}-{}", record.work_ref.index(), part.seq);
-                    let name = target.label().unwrap_or("tool").to_string();
-                    let input = input
-                        .as_ref()
-                        .map(|content| match content {
-                            crate::record::WorkContent::Text { content, .. } => {
-                                serde_json::json!({ "text": content })
-                            }
-                            crate::record::WorkContent::Json(value) => value.clone(),
-                        })
-                        .unwrap_or(serde_json::Value::Null);
-                    let tool_status = match status {
-                        WorkActionStatus::Completed => ToolStatus::Completed,
-                        WorkActionStatus::Failed | WorkActionStatus::Cancelled => {
-                            ToolStatus::Failed
-                        }
-                        WorkActionStatus::Pending | WorkActionStatus::InProgress => {
-                            ToolStatus::Pending
-                        }
-                    };
-                    events.push(SessionEvent::ToolCall {
-                        call_id: call_id.clone(),
-                        name,
-                        input,
-                        status: tool_status,
-                    });
-                    let text = output
-                        .iter()
-                        .map(|block| block.content.text())
-                        .collect::<Vec<_>>()
-                        .join("");
-                    if !text.trim().is_empty() {
-                        events.push(SessionEvent::ToolUpdate {
-                            call_id,
-                            status: ToolStatus::Completed,
-                            output: Some(text),
-                        });
-                    }
-                }
-            }
-        }
-    }
-    events
+    records
+        .iter()
+        .cloned()
+        .map(|record| SessionEvent::Record(Box::new(record)))
+        .collect()
 }
 
 /// Build retrieval records from one session's event log.
@@ -75,6 +21,17 @@ pub fn events_from_records(records: &[WorkRecord]) -> Vec<SessionEvent> {
 /// usage, unknown) are folded into assistant text so their content stays
 /// searchable without inventing new record kinds.
 pub fn project(session: &Session) -> Vec<WorkRecord> {
+    let captured: Vec<WorkRecord> = session
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::Record(record) => Some((**record).clone()),
+            _ => None,
+        })
+        .collect();
+    if !captured.is_empty() {
+        return captured;
+    }
     let provider = AgentProvider::parse(&session.provider).unwrap_or(AgentProvider::Acp);
     let native = AgentSession {
         path: session
@@ -85,13 +42,13 @@ pub fn project(session: &Session) -> Vec<WorkRecord> {
         id: Some(session.id.as_str().to_string()),
         cwd: session.cwd.clone(),
         title: session.title.clone(),
-        blocks: session.events.iter().map(block_from_event).collect(),
+        blocks: session.events.iter().filter_map(block_from_event).collect(),
     };
     WorkRecord::chat_turns(provider, &native)
 }
 
-fn block_from_event(event: &super::SessionEvent) -> AgentBlock {
-    match event {
+fn block_from_event(event: &super::SessionEvent) -> Option<AgentBlock> {
+    let block = match event {
         super::SessionEvent::Message { role, text, at } => AgentBlock {
             kind: match role {
                 crate::record::MessageRole::User => AgentBlockKind::User,
@@ -159,7 +116,9 @@ fn block_from_event(event: &super::SessionEvent) -> AgentBlock {
             start_line: None,
             text: payload.to_string(),
         },
-    }
+        super::SessionEvent::Record(_) => return None,
+    };
+    Some(block)
 }
 
 #[cfg(test)]

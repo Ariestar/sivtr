@@ -116,6 +116,9 @@ pub fn canonical_reference(reference: &crate::record::WorkRef) -> Result<String>
     let Some(provider) = reference.provider() else {
         return Ok(reference.to_string());
     };
+    if !crate::archive::schema::db_path().exists() {
+        return Ok(reference.to_string());
+    }
     let conn = crate::archive::open()?;
     let Some(canonical) = session_for_native(&conn, provider.command_name(), reference.session())?
     else {

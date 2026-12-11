@@ -303,6 +303,30 @@ fn upsert_session_versioned_impl(
         )
         .context("Failed to invalidate the imported session cursor")?;
     }
+    let first_event: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT payload FROM session_events WHERE session_id = ?1 ORDER BY seq LIMIT 1",
+            [up.session_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("Failed to check the archived session events")?;
+    let captured_records = first_event
+        .as_deref()
+        .map(|payload| {
+            serde_json::from_slice::<crate::session::SessionEvent>(payload)
+                .map(|event| matches!(event, crate::session::SessionEvent::Record(_)))
+                .unwrap_or(false)
+        })
+        .unwrap_or(true);
+    if captured_records {
+        let session_id = crate::session::SessionId::new(up.session_id)?;
+        crate::session::replace_events(
+            &tx,
+            &session_id,
+            &crate::session::events_from_records(up.records),
+        )?;
+    }
     tx.commit().context("Failed to commit archived session")?;
 
     Ok((
@@ -372,9 +396,6 @@ pub fn insert_terminal_capture(
             usage_events: &usage_events,
         },
     )?;
-    let capture_id = crate::session::SessionId::new(session_id.clone())?;
-    let events = crate::session::events_from_records(std::slice::from_ref(&record));
-    crate::session::append(&conn, &capture_id, &events)?;
     Ok(session_id)
 }
 
@@ -463,24 +484,6 @@ fn apply_kind_delta(
     )
     .context("Failed to clear empty session kind stats")?;
     Ok(())
-}
-
-/// Decode one stored record by row id (used for delta accounting).
-fn stored_record(conn: &Connection, record_id: i64) -> Result<Option<WorkRecord>> {
-    let blob: Option<Vec<u8>> = conn
-        .query_row(
-            "SELECT full FROM record_payloads WHERE record_id = ?1",
-            [record_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("Failed to read a stored record")?;
-    match blob {
-        Some(blob) => Ok(Some(
-            rmp_serde::from_slice(&blob).context("Failed to decode a stored record")?,
-        )),
-        None => Ok(None),
-    }
 }
 
 /// Replace one session's record rows inside a transaction.
@@ -615,27 +618,26 @@ fn record_columns(record: &WorkRecord) -> (Option<&'static str>, Option<i32>, i6
 /// postings; only appended or edited records are re-encoded and re-indexed.
 /// Rows whose index disappeared from the session are deleted.
 fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord]) -> Result<()> {
-    let existing: HashMap<i64, (i64, String)> = {
+    let ids: HashMap<i64, i64> = {
         let mut stmt = tx
-            .prepare(
-                "SELECT r.idx, r.id, p.content_hash FROM records r
-                 JOIN record_payloads p ON p.record_id = r.id
-                 WHERE r.session_row = ?1",
-            )
+            .prepare("SELECT idx, id FROM records WHERE session_row = ?1")
             .context("Failed to prepare archived record lookup")?;
         let rows = stmt
             .query_map([session_row], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
             })
             .context("Failed to read archived records")?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .context("Failed to read archived records")?
             .into_iter()
-            .map(|(idx, id, hash)| (idx, (id, hash)))
+            .collect()
+    };
+    let existing: HashMap<i64, WorkRecord> = if ids.is_empty() {
+        HashMap::new()
+    } else {
+        projected_session_records(tx, session_row)?
+            .into_iter()
+            .map(|record| (record.work_ref.index() as i64, record))
             .collect()
     };
     let mut kept = HashSet::new();
@@ -643,24 +645,10 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
         let idx = record.work_ref.index() as i64;
         kept.insert(idx);
         let (outcome, exit_code, duration) = record_columns(record);
-        let full = encode_record(record)?;
-        let hash = payload_hash(&full);
-        match existing.get(&idx) {
-            Some((id, stored_hash)) if stored_hash == &hash => continue,
-            Some((id, stored_hash)) => {
-                let old = stored_record(tx, *id)?;
-                // Legacy rows carry no hash; decode once to decide, then stamp.
-                let unchanged =
-                    stored_hash.is_empty() && old.as_ref().is_some_and(|old| old == record);
-                if unchanged {
-                    tx.execute(
-                        "UPDATE record_payloads SET content_hash = ?2 WHERE record_id = ?1",
-                        params![id, hash],
-                    )
-                    .context("Failed to stamp the record content hash")?;
-                    continue;
-                }
-                if let Some(old) = &old {
+        match ids.get(&idx) {
+            Some(_) if existing.get(&idx) == Some(record) => continue,
+            Some(id) => {
+                if let Some(old) = existing.get(&idx) {
                     apply_kind_delta(tx, session_row, &kind_stats(old), -1)?;
                 }
                 tx.execute(
@@ -678,13 +666,6 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
                     ],
                 )
                 .context("Failed to update archived record")?;
-                tx.execute(
-                    "UPDATE record_payloads
-                     SET codec = 'msgpack', full = ?2, content_hash = ?3
-                     WHERE record_id = ?1",
-                    params![id, full, hash],
-                )
-                .context("Failed to update archived record payload")?;
                 index_record_postings(tx, *id, record)?;
                 index_part_text(tx, *id, session_row, record)?;
                 apply_kind_delta(tx, session_row, &kind_stats(record), 1)?;
@@ -707,22 +688,16 @@ fn replace_records(tx: &Transaction<'_>, session_row: i64, records: &[WorkRecord
                 )
                 .context("Failed to insert archived record")?;
                 let id = tx.last_insert_rowid();
-                tx.execute(
-                    "INSERT INTO record_payloads (record_id, codec, full, content_hash)
-                     VALUES (?1, 'msgpack', ?2, ?3)",
-                    params![id, full, hash],
-                )
-                .context("Failed to insert archived record payload")?;
                 index_record_postings(tx, id, record)?;
                 index_part_text(tx, id, session_row, record)?;
                 apply_kind_delta(tx, session_row, &kind_stats(record), 1)?;
             }
         }
     }
-    for (idx, (id, _)) in existing {
+    for (idx, id) in ids {
         if !kept.contains(&idx) {
-            if let Some(old) = stored_record(tx, id)? {
-                apply_kind_delta(tx, session_row, &kind_stats(&old), -1)?;
+            if let Some(old) = existing.get(&idx) {
+                apply_kind_delta(tx, session_row, &kind_stats(old), -1)?;
             }
             tx.execute("DELETE FROM records WHERE id = ?1", [id])
                 .context("Failed to delete archived record")?;
@@ -797,25 +772,6 @@ fn outcome_label(outcome: WorkOutcome) -> &'static str {
 
 /// Content hash of an encoded payload, used to detect unchanged records
 /// without decoding them.
-pub(crate) fn payload_hash(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-fn encode_record(record: &WorkRecord) -> Result<Vec<u8>> {
-    let mut serializer = rmp_serde::encode::Serializer::new(Vec::new()).with_struct_map();
-    record
-        .serialize(&mut serializer)
-        .context("Failed to encode record blob")?;
-    Ok(serializer.into_inner())
-}
-
 /// Metadata view of a record: light fields only, part text emptied.
 pub fn without_parts(record: &WorkRecord) -> WorkRecord {
     let mut meta = record.clone();
@@ -945,78 +901,47 @@ pub fn load_records_batch(
     session_rows: &[i64],
     mode: BlobMode,
 ) -> Result<BatchedRecords> {
-    // Light mode decodes the full blob and strips parts in memory: the light
-    // copy duplicated metadata the records/sessions columns already hold.
-    let column = "full";
     let mut per_row: HashMap<i64, Vec<WorkRecord>> = HashMap::new();
-    let mut failed = HashSet::new();
-    for chunk in session_rows.chunks(500) {
-        let placeholders = std::iter::repeat_n("?", chunk.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let statement = format!(
-            "SELECT r.session_row, p.{column} FROM records r
-             JOIN record_payloads p ON p.record_id = r.id
-             WHERE r.session_row IN ({placeholders}) ORDER BY r.session_row, r.idx"
-        );
-        let mut stmt = conn
-            .prepare(&statement)
-            .with_context(|| "Failed to prepare archived record batch load")?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })
-            .context("Failed to read archived record batch")?;
-        for row in rows {
-            let (session_row, blob) = row.context("Failed to read archived record batch")?;
-            if failed.contains(&session_row) {
-                continue;
+    let mut failed = Vec::new();
+    for session_row in session_rows {
+        match events_records(conn, *session_row) {
+            Ok(records) => {
+                per_row.insert(
+                    *session_row,
+                    records
+                        .into_iter()
+                        .map(|record| strip_record(record, mode))
+                        .collect(),
+                );
             }
-            match rmp_serde::from_slice::<WorkRecord>(&blob) {
-                Ok(record) => per_row
-                    .entry(session_row)
-                    .or_default()
-                    .push(strip_record(record, mode)),
-                Err(_) => {
-                    // A session with one unreadable blob is skipped whole.
-                    failed.insert(session_row);
-                    per_row.remove(&session_row);
-                }
-            }
+            Err(_) => failed.push(*session_row),
         }
     }
-    Ok((per_row.into_iter().collect(), failed.into_iter().collect()))
+    Ok((per_row.into_iter().collect(), failed))
 }
 
-/// Load one session's records by archive row.
-/// Read a session's records from its event log, when it has one.
-fn events_records(conn: &Connection, session_row: i64) -> Result<Option<Vec<WorkRecord>>> {
-    let meta: Option<(String, String)> = conn
+fn projected_session_records(conn: &Connection, session_row: i64) -> Result<Vec<WorkRecord>> {
+    let meta: Option<String> = conn
         .query_row(
-            "SELECT provider, session_id FROM sessions WHERE id = ?1",
+            "SELECT session_id FROM sessions WHERE id = ?1",
             [session_row],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )
         .optional()
         .context("Failed to read session identity for the event load")?;
-    let Some((_provider, session_id)) = meta else {
-        return Ok(None);
+    let Some(session_id) = meta else {
+        anyhow::bail!("archived session row {session_row} has no identity");
     };
     let id = crate::session::SessionId::new(session_id)?;
-    let has_events: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM session_events WHERE session_id = ?1)",
-            [id.as_str()],
-            |row| row.get(0),
-        )
-        .context("Failed to check the session event log")?;
-    if !has_events {
-        return Ok(None);
-    }
     let Some(document) = crate::session::load(conn, &id)? else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
-    let projected = crate::session::project(&document);
+    Ok(crate::session::project(&document))
+}
+
+/// Load one session's records by archive row.
+fn events_records(conn: &Connection, session_row: i64) -> Result<Vec<WorkRecord>> {
+    let projected = projected_session_records(conn, session_row)?;
     let expected: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM records WHERE session_row = ?1",
@@ -1025,11 +950,12 @@ fn events_records(conn: &Connection, session_row: i64) -> Result<Option<Vec<Work
         )
         .context("Failed to count the session records")?;
     if i64::try_from(projected.len()).unwrap_or(i64::MAX) != expected {
-        // The event projection would change record boundaries; keep the
-        // materialized payload until the projection is loss-free.
-        return Ok(None);
+        anyhow::bail!(
+            "session row {session_row} projection produced {} records but the archive holds {expected}; run `sivtr sync` to rebuild it",
+            projected.len()
+        );
     }
-    Ok(Some(projected))
+    Ok(projected)
 }
 
 pub fn load_records_by_row(
@@ -1037,36 +963,10 @@ pub fn load_records_by_row(
     session_row: i64,
     mode: BlobMode,
 ) -> Result<Vec<WorkRecord>> {
-    if let Some(records) = events_records(conn, session_row)? {
-        return Ok(records
-            .into_iter()
-            .map(|record| strip_record(record, mode))
-            .collect());
-    }
-    // Light mode decodes the full blob and strips parts in memory: the light
-    // copy duplicated metadata the records/sessions columns already hold.
-    let column = "full";
-    let statement = format!(
-        "SELECT p.{column} FROM records r
-         JOIN record_payloads p ON p.record_id = r.id
-         WHERE r.session_row = ?1 ORDER BY r.idx ASC"
-    );
-    let mut stmt = conn
-        .prepare(&statement)
-        .with_context(|| "Failed to prepare archived record load")?;
-    let blobs: Vec<Vec<u8>> = stmt
-        .query_map([session_row], |row| row.get(0))
-        .context("Failed to read archived record blobs")?
-        .collect::<std::result::Result<_, _>>()
-        .context("Failed to read archived record blobs")?;
-
-    let mut records = Vec::with_capacity(blobs.len());
-    for blob in blobs {
-        let record: WorkRecord =
-            rmp_serde::from_slice(&blob).context("Failed to decode archived record blob")?;
-        records.push(strip_record(record, mode));
-    }
-    Ok(records)
+    Ok(events_records(conn, session_row)?
+        .into_iter()
+        .map(|record| strip_record(record, mode))
+        .collect())
 }
 
 /// A session row listed for query loading: identity plus its records loaded
@@ -1161,9 +1061,6 @@ fn list_recent_records_snapshot(
     if namespaces.is_empty() || window.limit == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
-    // Light mode decodes the full blob and strips parts in memory: the light
-    // copy duplicated metadata the records/sessions columns already hold.
-    let column = "full";
     let placeholders = (0..namespaces.len())
         .map(|offset| format!("?{}", offset + 4))
         .collect::<Vec<_>>()
@@ -1241,7 +1138,6 @@ fn list_recent_records_snapshot(
     const PAGE: usize = 256;
     let mut records: Vec<(i64, String, WorkRecord)> = Vec::new();
     let mut failed = HashSet::new();
-    let mut validated = HashSet::new();
     let mut offset = 0_i64;
     loop {
         let mut values = page_values.clone();
@@ -1259,59 +1155,36 @@ fn list_recent_records_snapshot(
         }
         offset += candidates.len() as i64;
 
-        let pairs = std::iter::repeat_n("(?, ?)", candidates.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let blob_statement = format!(
-            "SELECT r.session_row, r.idx, p.{column} FROM records r
-             JOIN record_payloads p ON p.record_id = r.id
-             WHERE (r.session_row, r.idx) IN ({pairs})"
-        );
-        let mut blob_stmt = conn
-            .prepare(&blob_statement)
-            .with_context(|| "Failed to prepare the window page blobs")?;
-        let mut blob_values = Vec::with_capacity(candidates.len() * 2);
-        for (session_row, idx) in &candidates {
-            blob_values.push(rusqlite::types::Value::Integer(*session_row));
-            blob_values.push(rusqlite::types::Value::Integer(*idx));
-        }
-        let mut blobs = HashMap::with_capacity(candidates.len());
-        for row in blob_stmt
-            .query_map(rusqlite::params_from_iter(blob_values.iter()), |row| {
-                Ok((
-                    (row.get::<_, i64>(0)?, row.get::<_, i64>(1)?),
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })
-            .context("Failed to read the window page blobs")?
-        {
-            let (key, blob) = row.context("Failed to read the window page blobs")?;
-            blobs.insert(key, blob);
+        let mut projected: HashMap<i64, HashMap<i64, WorkRecord>> = HashMap::new();
+        for (session_row, _) in &candidates {
+            if projected.contains_key(session_row) || failed.contains(session_row) {
+                continue;
+            }
+            match events_records(conn, *session_row) {
+                Ok(records) => {
+                    projected.insert(
+                        *session_row,
+                        records
+                            .into_iter()
+                            .map(|record| (record.work_ref.index() as i64, record))
+                            .collect(),
+                    );
+                }
+                Err(_) => {
+                    failed.insert(*session_row);
+                }
+            }
         }
 
         for (session_row, idx) in &candidates {
             if failed.contains(session_row) {
                 continue;
             }
-            // A session is included whole or not at all: validate every blob
-            // before its first record can take a window slot, so corruption
-            // outside the requested count cannot leak a partial session.
-            if !validated.contains(session_row) {
-                if !session_records_are_intact(conn, *session_row)? {
-                    failed.insert(*session_row);
-                    records.retain(|(row, _, _)| row != session_row);
-                    continue;
-                }
-                validated.insert(*session_row);
-            }
-            let Some(blob) = blobs.remove(&(*session_row, *idx)) else {
-                failed.insert(*session_row);
-                records.retain(|(row, _, _)| row != session_row);
-                continue;
-            };
-            let Ok(record) = rmp_serde::from_slice::<WorkRecord>(&blob) else {
-                // A corrupt session is skipped whole: drop any of its records
-                // already collected in this page and keep refilling.
+            let Some(record) = projected
+                .get(session_row)
+                .and_then(|records| records.get(idx))
+                .cloned()
+            else {
                 failed.insert(*session_row);
                 records.retain(|(row, _, _)| row != session_row);
                 continue;
@@ -1345,31 +1218,6 @@ fn list_recent_records_snapshot(
         records.into_iter().map(|(_, _, record)| record).collect(),
         failed.into_iter().collect(),
     ))
-}
-
-/// Whether every stored blob of one session decodes. The window validates a
-/// session once, before counting any of its records.
-fn session_records_are_intact(conn: &Connection, session_row: i64) -> Result<bool> {
-    // Light mode decodes the full blob and strips parts in memory: the light
-    // copy duplicated metadata the records/sessions columns already hold.
-    let column = "full";
-    let mut stmt = conn
-        .prepare(&format!(
-            "SELECT p.{column} FROM records r
-             JOIN record_payloads p ON p.record_id = r.id
-             WHERE r.session_row = ?1"
-        ))
-        .context("Failed to prepare the session integrity check")?;
-    let rows = stmt
-        .query_map([session_row], |row| row.get::<_, Vec<u8>>(0))
-        .context("Failed to read the session integrity check")?;
-    for blob in rows {
-        let blob = blob.context("Failed to read the session integrity check")?;
-        if rmp_serde::from_slice::<WorkRecord>(&blob).is_err() {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 /// Compare two copies of one logical record: more parts, then more text.
@@ -2781,32 +2629,44 @@ pub(crate) fn rebuild_postings(conn: &Connection) -> Result<()> {
         .context("Failed to clear kind stats for rebuild")?;
     tx.execute("DELETE FROM part_text", [])
         .context("Failed to clear part text for rebuild")?;
-    let rows: Vec<(i64, i64, Vec<u8>)> = {
+    let ids: HashMap<(i64, i64), i64> = {
         let mut stmt = tx
-            .prepare(
-                "SELECT r.id, r.session_row, p.full FROM records r
-                 JOIN record_payloads p ON p.record_id = r.id",
-            )
+            .prepare("SELECT session_row, idx, id FROM records")
             .context("Failed to prepare the postings rebuild")?;
         let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .query_map([], |row| Ok(((row.get(0)?, row.get(1)?), row.get(2)?)))
             .context("Failed to read records for the postings rebuild")?;
         rows.collect::<std::result::Result<_, _>>()
             .context("Failed to read records for the postings rebuild")?
     };
-    for (id, session_row, blob) in rows {
-        let record: WorkRecord = match rmp_serde::from_slice(&blob) {
-            Ok(record) => record,
+    let sessions: Vec<i64> = {
+        let mut stmt = tx
+            .prepare("SELECT id FROM sessions")
+            .context("Failed to prepare the postings rebuild sessions")?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))
+            .context("Failed to read sessions for the postings rebuild")?;
+        rows.collect::<std::result::Result<_, _>>()
+            .context("Failed to read sessions for the postings rebuild")?
+    };
+    for session_row in sessions {
+        let records = match events_records(&tx, session_row) {
+            Ok(records) => records,
             Err(error) => {
                 crate::diagnostics::warn(format!(
-                    "skipped corrupt record {id} during the postings rebuild: {error}"
+                    "skipped session {session_row} during the postings rebuild: {error}"
                 ));
                 continue;
             }
         };
-        index_record_postings(&tx, id, &record)?;
-        index_part_text(&tx, id, session_row, &record)?;
-        apply_kind_delta(&tx, session_row, &kind_stats(&record), 1)?;
+        for record in records {
+            let Some(id) = ids.get(&(session_row, record.work_ref.index() as i64)) else {
+                continue;
+            };
+            index_record_postings(&tx, *id, &record)?;
+            index_part_text(&tx, *id, session_row, &record)?;
+            apply_kind_delta(&tx, session_row, &kind_stats(&record), 1)?;
+        }
     }
     tx.execute(
         "INSERT INTO archive_meta (key, value) VALUES (?1, ?2)
@@ -2894,7 +2754,6 @@ pub fn load_records_by_ids(
     mode: BlobMode,
 ) -> Result<HashMap<i64, WorkRecord>> {
     let mut records = HashMap::new();
-    let mut missing = Vec::new();
     for chunk in ids.chunks(500) {
         let placeholders = (0..chunk.len())
             .map(|offset| format!("?{}", offset + 1))
@@ -2924,48 +2783,13 @@ pub fn load_records_by_ids(
                 .push((id, usize::try_from(idx).unwrap_or(usize::MAX)));
         }
         for (session_row, wanted) in by_session {
-            if let Some(projected) = events_records(conn, session_row)? {
-                for (id, idx) in wanted {
-                    if let Some(record) = projected
-                        .iter()
-                        .find(|record| record.work_ref.index() == idx)
-                    {
-                        records.insert(id, strip_record(record.clone(), mode));
-                        continue;
-                    }
-                    missing.push(id);
-                }
-            } else {
-                missing.extend(wanted.into_iter().map(|(id, _)| id));
-            }
-        }
-    }
-    for chunk in missing.chunks(500) {
-        let placeholders = (0..chunk.len())
-            .map(|offset| format!("?{}", offset + 1))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT r.id, p.full FROM records r
-             JOIN record_payloads p ON p.record_id = r.id
-             WHERE r.id IN ({placeholders})"
-        );
-        let mut stmt = conn
-            .prepare(&sql)
-            .context("Failed to prepare the ranked record load")?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })
-            .context("Failed to read ranked records")?;
-        for row in rows {
-            let (id, blob) = row.context("Failed to read ranked records")?;
-            match rmp_serde::from_slice(&blob) {
-                Ok(record) => {
-                    records.insert(id, strip_record(record, mode));
-                }
-                Err(error) => {
-                    crate::diagnostics::warn(format!("skipped corrupt ranked record {id}: {error}"))
+            let projected = events_records(conn, session_row)?;
+            for (id, idx) in wanted {
+                if let Some(record) = projected
+                    .iter()
+                    .find(|record| record.work_ref.index() == idx)
+                {
+                    records.insert(id, strip_record(record.clone(), mode));
                 }
             }
         }
@@ -2993,40 +2817,15 @@ pub fn load_record_at(
         .optional()
         .context("Failed to read the archived record identity")?;
     if let Some((session_row, _id)) = meta {
-        if let Some(projected) = events_records(conn, session_row)? {
-            if let Some(record) = projected
-                .into_iter()
-                .find(|record| record.work_ref.index() == index)
-            {
-                return Ok(Some(strip_record(record, mode)));
-            }
+        let projected = events_records(conn, session_row)?;
+        if let Some(record) = projected
+            .into_iter()
+            .find(|record| record.work_ref.index() == index)
+        {
+            return Ok(Some(strip_record(record, mode)));
         }
     }
-    // Light mode decodes the full blob and strips parts in memory: the light
-    // copy duplicated metadata the records/sessions columns already hold.
-    let column = "full";
-    let statement = format!(
-        "SELECT p.{column} FROM records r
-         JOIN sessions s ON s.id = r.session_row
-         JOIN record_payloads p ON p.record_id = r.id
-         WHERE s.provider = ?1 AND s.session_id = ?2 AND r.idx = ?3"
-    );
-    let blob: Option<Vec<u8>> = conn
-        .query_row(
-            &statement,
-            params![provider, session_id, index as i64],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("Failed to read the archived record")?;
-    match blob {
-        Some(blob) => {
-            let record =
-                rmp_serde::from_slice(&blob).context("Failed to decode the archived record")?;
-            Ok(Some(strip_record(record, mode)))
-        }
-        None => Ok(None),
-    }
+    Ok(None)
 }
 
 pub fn session_meta_by_key(
@@ -3900,8 +3699,8 @@ mod tests {
         assert!(groups.iter().all(|(_, records)| records.len() == 1));
 
         conn.execute(
-            "UPDATE record_payloads SET full = X'00'
-             WHERE record_id IN (SELECT id FROM records WHERE session_row = ?1)",
+            "UPDATE session_events SET payload = X'00'
+             WHERE session_id = (SELECT session_id FROM sessions WHERE id = ?1)",
             [rows[0]],
         )
         .expect("corrupt one session blob");
@@ -4008,12 +3807,7 @@ mod tests {
         )
         .expect("seed other session");
         conn.execute(
-            "UPDATE record_payloads SET full = X'00'
-             WHERE record_id IN (
-                 SELECT r.id FROM records r
-                 WHERE r.session_row = (SELECT id FROM sessions WHERE session_id = 'session_1')
-                   AND r.idx = 1
-             )",
+            "UPDATE session_events SET payload = X'00' WHERE session_id = 'session_1'",
             [],
         )
         .expect("corrupt an older record outside the limit");
@@ -4104,11 +3898,7 @@ mod tests {
         )
         .expect("seed newer session");
         conn.execute(
-            "UPDATE record_payloads SET full = X'00'
-             WHERE record_id IN (
-                 SELECT r.id FROM records r
-                 WHERE r.session_row = (SELECT id FROM sessions WHERE session_id = 'session_2')
-             )",
+            "UPDATE session_events SET payload = X'00' WHERE session_id = 'session_2'",
             [],
         )
         .expect("corrupt newest blob");
