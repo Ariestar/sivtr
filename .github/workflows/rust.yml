@@ -140,12 +140,15 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         uses: taiki-e/install-action@bb95e69b49e5ba728abc0e6d79646d350c0d9468 # nextest
 
+      # Lint and format run once: they are source-level checks, and the Windows
+      # leg is the merge-gate critical path. Every OS still builds and runs the
+      # full test suite below.
       - name: Format check
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust == 'true' && matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust == 'true' && matrix.os == 'ubuntu-latest'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
