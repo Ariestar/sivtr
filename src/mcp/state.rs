@@ -176,7 +176,7 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
                 "session_id": canonical.as_str(),
                 "native_id": native_id,
                 "provider": session.provider,
-                "events": session.events.len(),
+                "events": session.body.len(),
             }))
         }
         "status" => {

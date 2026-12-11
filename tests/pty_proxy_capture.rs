@@ -197,7 +197,15 @@ fn drive_with(command: CommandBuilder, input: &str, mut after_first_line: impl F
         writer.flush().expect("flush");
         std::thread::sleep(Duration::from_millis(50));
         if index == 0 {
-            after_first_line();
+            // A panic here must not leave the child running: it would keep
+            // the pty open and the drain thread alive.
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut after_first_line))
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                std::panic::resume_unwind(payload);
+            }
         }
     }
     drop(writer);
@@ -236,7 +244,11 @@ fn records_a_command_run_in_a_proxied_shell() {
 
     let mut command = sandbox.builder(sivtr());
     command.args(["pty-proxy", "run", "bash"]);
-    drive(command, "echo hello\nexit\n");
+    drive_with(command, "echo hello\nexit\n", || {
+        sandbox
+            .recorded("echo hello", DEADLINE)
+            .expect("the proxy must record `echo hello`");
+    });
 
     let entry = sandbox
         .recorded("echo hello", DEADLINE)
@@ -262,7 +274,11 @@ fn records_a_failing_command() {
 
     let mut command = sandbox.builder(sivtr());
     command.args(["pty-proxy", "run", "bash"]);
-    drive(command, "printf 'boom\\n'; false\nexit\n");
+    drive_with(command, "printf 'boom\\n'; false\nexit\n", || {
+        sandbox
+            .recorded("printf 'boom\\n'; false", DEADLINE)
+            .expect("the proxy must record the failing command");
+    });
 
     let entry = sandbox
         .recorded("printf 'boom\\n'; false", DEADLINE)
@@ -280,7 +296,11 @@ fn the_profile_block_proxies_the_shell_itself() {
     sandbox.install_shell_integration();
 
     let command = sandbox.builder("bash");
-    drive(command, "echo through-the-block\nexit\n");
+    drive_with(command, "echo through-the-block\nexit\n", || {
+        sandbox
+            .recorded("echo through-the-block", DEADLINE)
+            .expect("the profile block must start the proxy");
+    });
 
     let entry = sandbox
         .recorded("echo through-the-block", DEADLINE)

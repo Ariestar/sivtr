@@ -124,11 +124,59 @@ pub enum SessionEvent {
         event_kind: String,
         payload: Value,
     },
-    /// A fully materialized record captured before the event log existed.
-    ///
-    /// Capture paths have no native transcript to re-parse; this variant keeps
-    /// their retrieval projection exact instead of re-deriving turn boundaries.
-    Record(Box<WorkRecord>),
+}
+
+/// What a session is made of.
+///
+/// Capture paths have no native transcript to re-parse, so they keep their
+/// materialized records instead of re-deriving turn boundaries. A session is
+/// exactly one kind: the body cannot mix events and records, and the archive
+/// stores each kind in its own table.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "body", rename_all = "snake_case")]
+pub enum SessionBody {
+    Events { events: Vec<SessionEvent> },
+    Captured { records: Vec<WorkRecord> },
+}
+
+impl SessionBody {
+    pub fn events(events: Vec<SessionEvent>) -> Self {
+        Self::Events { events }
+    }
+
+    pub fn captured(records: Vec<WorkRecord>) -> Self {
+        Self::Captured { records }
+    }
+
+    pub fn as_events(&self) -> Option<&[SessionEvent]> {
+        match self {
+            Self::Events { events } => Some(events),
+            Self::Captured { .. } => None,
+        }
+    }
+
+    pub fn as_records(&self) -> Option<&[WorkRecord]> {
+        match self {
+            Self::Events { .. } => None,
+            Self::Captured { records } => Some(records),
+        }
+    }
+
+    pub fn is_captured(&self) -> bool {
+        matches!(self, Self::Captured { .. })
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Events { events } => events.len(),
+            Self::Captured { records } => records.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// Replay result for one timeline.
@@ -139,19 +187,29 @@ pub struct Session {
     pub source_path: Option<String>,
     pub cwd: Option<String>,
     pub title: Option<String>,
-    pub events: Vec<SessionEvent>,
+    pub body: SessionBody,
 }
 
 impl Session {
-    pub fn new(id: SessionId, provider: impl Into<String>, events: Vec<SessionEvent>) -> Self {
+    pub fn new(id: SessionId, provider: &str, body: SessionBody) -> Self {
         Self {
             id,
-            provider: provider.into(),
+            provider: provider.to_string(),
             source_path: None,
             cwd: None,
             title: None,
-            events,
+            body,
         }
+    }
+
+    /// Build a session made of provider events.
+    pub fn from_events(id: SessionId, provider: &str, events: Vec<SessionEvent>) -> Self {
+        Self::new(id, provider, SessionBody::events(events))
+    }
+
+    /// Build a session made of captured records.
+    pub fn from_records(id: SessionId, provider: &str, records: Vec<WorkRecord>) -> Self {
+        Self::new(id, provider, SessionBody::captured(records))
     }
 }
 

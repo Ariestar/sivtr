@@ -1,67 +1,48 @@
-//! Project conversation events into the retrieval record model.
+//! Project a session body into the retrieval record model.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 
 use crate::agents::{AgentBlock, AgentBlockKind, AgentProvider, AgentSession};
 use crate::record::WorkRecord;
 
-use super::{Session, SessionEvent};
+use super::{Session, SessionBody, SessionEvent};
 
-/// Build events from materialized records, for capture paths that do not have
-/// a native transcript.
-pub fn events_from_records(records: &[WorkRecord]) -> Vec<SessionEvent> {
-    records
-        .iter()
-        .cloned()
-        .map(|record| SessionEvent::Record(Box::new(record)))
-        .collect()
-}
-
-/// Build retrieval records from one session's event log.
+/// Build retrieval records from one session's body.
 ///
-/// The projection is lossy by design: events without a provider block (plan,
-/// usage, unknown) are folded into assistant text so their content stays
-/// searchable without inventing new record kinds.
+/// A captured body projects to its stored records unchanged; a native body's
+/// events are lossy by design: events without a provider block (plan, unknown)
+/// are folded into assistant text so their content stays searchable without
+/// inventing new record kinds. `Usage` folds to empty text: tokens are not
+/// searched.
 pub fn project(session: &Session) -> Result<Vec<WorkRecord>> {
-    if session.events.is_empty() && session.provider == "terminal" {
-        return Ok(Vec::new());
-    }
-    let captured: Vec<WorkRecord> = session
-        .events
-        .iter()
-        .filter_map(|event| match event {
-            SessionEvent::Record(record) => Some((**record).clone()),
-            _ => None,
-        })
-        .collect();
-    if !captured.is_empty() {
-        if captured.len() != session.events.len() {
-            bail!(
-                "session `{}` mixes captured records with native events",
-                session.id
-            );
+    match &session.body {
+        SessionBody::Captured { records } => Ok(records.clone()),
+        SessionBody::Events { events } => {
+            if events.is_empty() && session.provider == "terminal" {
+                return Ok(Vec::new());
+            }
+            let provider = AgentProvider::parse(&session.provider).ok_or_else(|| {
+                anyhow::anyhow!("unknown session provider `{}`", session.provider)
+            })?;
+            let native = AgentSession {
+                path: session
+                    .source_path
+                    .as_deref()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_default(),
+                id: Some(session.id.as_str().to_string()),
+                cwd: session.cwd.clone(),
+                title: session.title.clone(),
+                blocks: events.iter().filter_map(block_from_event).collect(),
+            };
+            Ok(WorkRecord::chat_turns(provider, &native))
         }
-        return Ok(captured);
     }
-    let provider = AgentProvider::parse(&session.provider)
-        .ok_or_else(|| anyhow::anyhow!("unknown session provider `{}`", session.provider))?;
-    let native = AgentSession {
-        path: session
-            .source_path
-            .as_deref()
-            .map(std::path::PathBuf::from)
-            .unwrap_or_default(),
-        id: Some(session.id.as_str().to_string()),
-        cwd: session.cwd.clone(),
-        title: session.title.clone(),
-        blocks: session.events.iter().filter_map(block_from_event).collect(),
-    };
-    Ok(WorkRecord::chat_turns(provider, &native))
 }
 
-fn block_from_event(event: &super::SessionEvent) -> Option<AgentBlock> {
+fn block_from_event(event: &SessionEvent) -> Option<AgentBlock> {
     let block = match event {
-        super::SessionEvent::Message { role, text, at } => AgentBlock {
+        SessionEvent::Message { role, text, at } => AgentBlock {
             kind: match role {
                 crate::record::MessageRole::User => AgentBlockKind::User,
                 crate::record::MessageRole::Reasoning => AgentBlockKind::Thinking,
@@ -73,7 +54,7 @@ fn block_from_event(event: &super::SessionEvent) -> Option<AgentBlock> {
             start_line: None,
             text: text.clone(),
         },
-        super::SessionEvent::ToolCall {
+        SessionEvent::ToolCall {
             call_id,
             name,
             input,
@@ -86,7 +67,7 @@ fn block_from_event(event: &super::SessionEvent) -> Option<AgentBlock> {
             start_line: None,
             text: input.to_string(),
         },
-        super::SessionEvent::ToolUpdate {
+        SessionEvent::ToolUpdate {
             call_id, output, ..
         } => AgentBlock {
             kind: AgentBlockKind::ToolOutput,
@@ -96,7 +77,7 @@ fn block_from_event(event: &super::SessionEvent) -> Option<AgentBlock> {
             start_line: None,
             text: output.clone().unwrap_or_default(),
         },
-        super::SessionEvent::Plan { items } => AgentBlock {
+        SessionEvent::Plan { items } => AgentBlock {
             kind: AgentBlockKind::Assistant,
             timestamp: None,
             label: None,
@@ -104,7 +85,7 @@ fn block_from_event(event: &super::SessionEvent) -> Option<AgentBlock> {
             start_line: None,
             text: format!("plan: {}", items.join("\n")),
         },
-        super::SessionEvent::Permission { request, decision } => AgentBlock {
+        SessionEvent::Permission { request, decision } => AgentBlock {
             kind: AgentBlockKind::Assistant,
             timestamp: None,
             label: None,
@@ -112,7 +93,7 @@ fn block_from_event(event: &super::SessionEvent) -> Option<AgentBlock> {
             start_line: None,
             text: format!("permission {request}: {decision:?}"),
         },
-        super::SessionEvent::Usage { .. } => AgentBlock {
+        SessionEvent::Usage { .. } => AgentBlock {
             kind: AgentBlockKind::Assistant,
             timestamp: None,
             label: None,
@@ -120,7 +101,7 @@ fn block_from_event(event: &super::SessionEvent) -> Option<AgentBlock> {
             start_line: None,
             text: String::new(),
         },
-        super::SessionEvent::Unknown { payload, .. } => AgentBlock {
+        SessionEvent::Unknown { payload, .. } => AgentBlock {
             kind: AgentBlockKind::Assistant,
             timestamp: None,
             label: None,
@@ -128,7 +109,6 @@ fn block_from_event(event: &super::SessionEvent) -> Option<AgentBlock> {
             start_line: None,
             text: payload.to_string(),
         },
-        super::SessionEvent::Record(_) => return None,
     };
     Some(block)
 }
@@ -137,11 +117,11 @@ fn block_from_event(event: &super::SessionEvent) -> Option<AgentBlock> {
 mod tests {
     use super::*;
     use crate::record::MessageRole;
-    use crate::session::{SessionEvent, SessionId};
+    use crate::session::{SessionBody, SessionEvent, SessionId};
 
     #[test]
     fn messages_become_searchable_records() {
-        let session = Session::new(
+        let session = Session::from_events(
             SessionId::new("s1").unwrap(),
             "claude",
             vec![
@@ -166,21 +146,30 @@ mod tests {
     }
 
     #[test]
-    fn mixed_captured_and_native_events_are_rejected() {
-        let session = Session::new(
+    fn captured_body_projects_its_records_unchanged() {
+        let captured = crate::test_fixtures::terminal_record("capture", 1, "captured", "body");
+        let session = Session::from_records(
             SessionId::new("s1").unwrap(),
-            "claude",
-            vec![
-                SessionEvent::Record(Box::new(crate::test_fixtures::terminal_record(
-                    "capture", 1, "captured", "body",
-                ))),
-                SessionEvent::Message {
-                    role: MessageRole::User,
-                    text: "native".into(),
-                    at: None,
-                },
-            ],
+            "terminal",
+            vec![captured.clone()],
         );
-        assert!(project(&session).is_err());
+        assert_eq!(project(&session).unwrap(), vec![captured]);
+    }
+
+    #[test]
+    fn a_body_is_exactly_one_kind() {
+        let captured = SessionBody::captured(vec![crate::test_fixtures::terminal_record(
+            "capture", 1, "captured", "body",
+        )]);
+        assert!(captured.as_events().is_none());
+        assert!(captured.as_records().is_some());
+
+        let native = SessionBody::events(vec![SessionEvent::Message {
+            role: MessageRole::User,
+            text: "native".into(),
+            at: None,
+        }]);
+        assert!(native.as_records().is_none());
+        assert!(native.as_events().is_some());
     }
 }

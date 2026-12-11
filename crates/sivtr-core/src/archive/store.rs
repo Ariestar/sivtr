@@ -136,7 +136,7 @@ pub fn write_session(
     up: &SessionUpsert,
     cloud_backed: bool,
     clear_cursor: bool,
-    events: Option<&[crate::session::SessionEvent]>,
+    body: Option<&crate::session::SessionBody>,
     link: Option<&crate::session::NativeLink>,
 ) -> Result<(bool, SessionRow)> {
     let (started_at, ended_at) = session_time_bounds(up.records);
@@ -302,33 +302,42 @@ pub fn write_session(
     }
     let prior_unreadable = projected_session_records(&tx, session_row).is_err();
     replace_records(&tx, session_row, up.records, prior_unreadable)?;
-    match events {
-        Some(events) => super::session_log::replace_events(&tx, session_row, events)?,
-        None => {
-            let first_event: Option<Vec<u8>> = tx
-                .query_row(
-                    "SELECT payload FROM session_events
-                     WHERE session_row = ?1 ORDER BY seq LIMIT 1",
-                    [session_row],
-                    |row| row.get(0),
-                )
-                .optional()
-                .context("Failed to check the archived session events")?;
-            let captured_records = first_event
-                .as_deref()
-                .map(|payload| {
-                    serde_json::from_slice::<crate::session::SessionEvent>(payload)
-                        .map(|event| matches!(event, crate::session::SessionEvent::Record(_)))
-                        .unwrap_or(false)
-                })
-                .unwrap_or(true);
-            if captured_records || prior_unreadable {
-                super::session_log::replace_events(
-                    &tx,
-                    session_row,
-                    &crate::session::events_from_records(up.records),
-                )?;
-            }
+    if let Some(body) = body {
+        super::session_log::replace_body(&tx, session_row, body)?;
+    } else {
+        // Callers that upsert records without a body (legacy capture paths)
+        // still get their records stored as the captured truth; a native event
+        // log is never rewritten from records, because that would change the
+        // body kind.
+        let kind: Option<String> = tx
+            .query_row(
+                "SELECT body_kind FROM sessions WHERE id = ?1",
+                [session_row],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("Failed to read the session body kind")?;
+        let has_body: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_events WHERE session_row = ?1)
+                     OR EXISTS(SELECT 1 FROM session_captured_records WHERE session_row = ?1)",
+                [session_row],
+                |row| row.get(0),
+            )
+            .context("Failed to check the stored session body")?;
+        let captured = kind.as_deref() == Some("captured");
+        if !captured && prior_unreadable {
+            anyhow::bail!(
+                "archived session `{}` has an unreadable body; rebuild or re-import it instead of reporting success",
+                up.session_id
+            );
+        }
+        if captured || (!has_body && !up.records.is_empty()) {
+            super::session_log::replace_body(
+                &tx,
+                session_row,
+                &crate::session::SessionBody::captured(up.records.to_vec()),
+            )?;
         }
     }
     if let Some(link) = link {
@@ -914,12 +923,9 @@ fn projected_session_records(conn: &Connection, session_row: i64) -> Result<Vec<
     let Some((provider, session_id, cwd, title, source_path)) = meta else {
         anyhow::bail!("archived session row {session_row} has no identity");
     };
-    let events = super::session_log::replay(conn, session_row)?;
-    let mut document = crate::session::Session::new(
-        crate::session::SessionId::new(session_id)?,
-        provider,
-        events,
-    );
+    let body = super::session_log::replay(conn, session_row)?;
+    let mut document =
+        crate::session::Session::new(crate::session::SessionId::new(session_id)?, &provider, body);
     document.cwd = cwd;
     document.title = title;
     document.source_path = Some(source_path);
@@ -3541,7 +3547,7 @@ mod tests {
         assert!(groups.iter().all(|(_, records)| records.len() == 1));
 
         conn.execute(
-            "UPDATE session_events SET payload = X'00' WHERE session_row = ?1",
+            "UPDATE session_captured_records SET payload = X'00' WHERE session_row = ?1",
             [rows[0]],
         )
         .expect("corrupt one session blob");
@@ -3579,13 +3585,13 @@ mod tests {
             )
             .unwrap();
         conn.execute(
-            "UPDATE session_events SET payload = X'00' WHERE session_row = ?1",
+            "UPDATE session_captured_records SET payload = X'00' WHERE session_row = ?1",
             [row],
         )
         .unwrap();
         assert!(load_records_by_row(&conn, row, BlobMode::Full).is_err());
-        let events = crate::session::events_from_records(&records);
-        write_session(&conn, &up, false, false, Some(&events), None).unwrap();
+        let body = crate::session::SessionBody::captured(records.clone());
+        write_session(&conn, &up, false, false, Some(&body), None).unwrap();
         assert_eq!(
             load_records_by_row(&conn, row, BlobMode::Full)
                 .unwrap()
@@ -3691,7 +3697,7 @@ mod tests {
         )
         .expect("seed other session");
         conn.execute(
-            "UPDATE session_events SET payload = X'00' WHERE session_row = (SELECT id FROM sessions WHERE session_id = 'session_1')",
+            "UPDATE session_captured_records SET payload = X'00' WHERE session_row = (SELECT id FROM sessions WHERE session_id = 'session_1')",
             [],
         )
         .expect("corrupt an older record outside the limit");
@@ -3782,7 +3788,7 @@ mod tests {
         )
         .expect("seed newer session");
         conn.execute(
-            "UPDATE session_events SET payload = X'00' WHERE session_row = (SELECT id FROM sessions WHERE session_id = 'session_2')",
+            "UPDATE session_captured_records SET payload = X'00' WHERE session_row = (SELECT id FROM sessions WHERE session_id = 'session_2')",
             [],
         )
         .expect("corrupt newest blob");

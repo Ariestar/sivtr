@@ -13,8 +13,10 @@ pub use entry::{
     render_entry_ansi, render_input, save_state, LoadedEntry, SessionEntry, SessionState,
 };
 pub use native_link::NativeLink;
-pub use project::{events_from_records, project};
-pub use transcript::{EventSeq, PermissionDecision, Session, SessionEvent, SessionId, ToolStatus};
+pub use project::project;
+pub use transcript::{
+    EventSeq, PermissionDecision, Session, SessionBody, SessionEvent, SessionId, ToolStatus,
+};
 
 /// Session log for the terminal running this process, when it is inside a repo.
 pub fn current_log_path() -> Result<Option<PathBuf>> {

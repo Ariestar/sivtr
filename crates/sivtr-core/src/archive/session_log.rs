@@ -1,67 +1,139 @@
-//! Append-only persistence for [`SessionEvent`]s.
+//! Persistence for one session body: native events or captured records.
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
-use crate::session::{SessionEvent, SessionId};
+use crate::record::WorkRecord;
+use crate::session::{SessionBody, SessionId};
 
 type SessionMetaRow = (i64, String, String, Option<String>, Option<String>, String);
 
-/// Replay one session timeline in order.
+/// Replay one session body.
 ///
 /// # Errors
 ///
-/// Returns an error when a stored event cannot be decoded.
-pub fn replay(conn: &Connection, session_row: i64) -> Result<Vec<SessionEvent>> {
+/// Returns an error when a stored event or record cannot be decoded.
+pub fn replay(conn: &Connection, session_row: i64) -> Result<SessionBody> {
     const EVENT_VERSION: i64 = 1;
+    // The body kind and the rows must come from one snapshot: a writer
+    // replacing the body between the two reads would mix a kind with the
+    // other table's rows.
+    conn.execute_batch("SAVEPOINT sivtr_session_body")
+        .context("failed to open the session body snapshot")?;
+    let body = (|| {
+        let kind: Option<String> = conn
+            .query_row(
+                "SELECT body_kind FROM sessions WHERE id = ?1",
+                [session_row],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("failed to read the session body kind")?;
+        if kind.as_deref() == Some("captured") {
+            return read_captured(conn, session_row).map(SessionBody::captured);
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload, event_version FROM session_events
+                 WHERE session_row = ?1 ORDER BY seq ASC",
+            )
+            .context("failed to prepare the session replay")?;
+        let rows = stmt
+            .query_map([session_row], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+            })
+            .context("failed to read the session replay")?;
+        let events = rows
+            .map(|row| {
+                let (payload, version) = row.context("failed to read a session event")?;
+                if version != EVENT_VERSION {
+                    anyhow::bail!("unsupported session event version {version}");
+                }
+                serde_json::from_slice(&payload).context("failed to decode a session event")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(SessionBody::events(events))
+    })();
+    conn.execute_batch("RELEASE sivtr_session_body")
+        .context("failed to close the session body snapshot")?;
+    body
+}
+
+fn read_captured(conn: &Connection, session_row: i64) -> Result<Vec<WorkRecord>> {
     let mut stmt = conn
         .prepare(
-            "SELECT payload, event_version FROM session_events
+            "SELECT payload FROM session_captured_records
              WHERE session_row = ?1 ORDER BY seq ASC",
         )
-        .context("failed to prepare the session replay")?;
+        .context("failed to prepare the captured record replay")?;
     let rows = stmt
-        .query_map([session_row], |row| {
-            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
-        })
-        .context("failed to read the session replay")?;
-    rows.map(|row| {
-        let (payload, version) = row.context("failed to read a session event")?;
-        if version != EVENT_VERSION {
-            anyhow::bail!("unsupported session event version {version}");
-        }
-        serde_json::from_slice(&payload).context("failed to decode a session event")
+        .query_map([session_row], |row| row.get::<_, Vec<u8>>(0))
+        .context("failed to read the captured records")?;
+    rows.map(|payload| {
+        let payload = payload.context("failed to read a captured record")?;
+        serde_json::from_slice(&payload).context("failed to decode a captured record")
     })
     .collect()
 }
 
-/// Replace a session's event log inside an existing transaction.
+/// Replace a session body inside an existing transaction.
+///
+/// Writes exactly one table and records the body kind; the other table is
+/// cleared so a session can never be readable as both.
 ///
 /// # Errors
 ///
 /// Returns an error when the delete or insert fails.
-pub fn replace_events(
-    tx: &Transaction<'_>,
-    session_row: i64,
-    events: &[SessionEvent],
-) -> Result<()> {
+pub fn replace_body(tx: &Transaction<'_>, session_row: i64, body: &SessionBody) -> Result<()> {
     tx.execute(
         "DELETE FROM session_events WHERE session_row = ?1",
         [session_row],
     )
     .context("failed to clear the session events")?;
-    let mut insert = tx
-        .prepare(
-            "INSERT INTO session_events (session_row, seq, event_version, payload)
-             VALUES (?1, ?2, 1, ?3)",
-        )
-        .context("failed to prepare the session event insert")?;
-    for (index, event) in events.iter().enumerate() {
-        let payload = serde_json::to_vec(event).context("failed to encode a session event")?;
-        insert
-            .execute(params![session_row, index as i64 + 1, payload])
-            .context("failed to replace a session event")?;
-    }
+    tx.execute(
+        "DELETE FROM session_captured_records WHERE session_row = ?1",
+        [session_row],
+    )
+    .context("failed to clear the captured records")?;
+    let kind = match body {
+        SessionBody::Events { events } => {
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO session_events (session_row, seq, event_version, payload)
+                     VALUES (?1, ?2, 1, ?3)",
+                )
+                .context("failed to prepare the session event insert")?;
+            for (index, event) in events.iter().enumerate() {
+                let payload =
+                    serde_json::to_vec(event).context("failed to encode a session event")?;
+                insert
+                    .execute(params![session_row, index as i64 + 1, payload])
+                    .context("failed to replace a session event")?;
+            }
+            "events"
+        }
+        SessionBody::Captured { records } => {
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO session_captured_records (session_row, seq, payload)
+                     VALUES (?1, ?2, ?3)",
+                )
+                .context("failed to prepare the captured record insert")?;
+            for (index, record) in records.iter().enumerate() {
+                let payload =
+                    serde_json::to_vec(record).context("failed to encode a captured record")?;
+                insert
+                    .execute(params![session_row, index as i64 + 1, payload])
+                    .context("failed to replace a captured record")?;
+            }
+            "captured"
+        }
+    };
+    tx.execute(
+        "UPDATE sessions SET body_kind = ?2 WHERE id = ?1",
+        params![session_row, kind],
+    )
+    .context("failed to persist the session body kind")?;
     Ok(())
 }
 
@@ -118,8 +190,8 @@ fn read_provider_rows(
 
 fn session_from_row(conn: &Connection, row: SessionMetaRow) -> Result<crate::session::Session> {
     let (row, provider, native, cwd, title, source_path) = row;
-    let events = replay(conn, row)?;
-    let mut session = crate::session::Session::new(SessionId::new(native)?, provider, events);
+    let body = replay(conn, row)?;
+    let mut session = crate::session::Session::new(SessionId::new(native)?, &provider, body);
     session.cwd = cwd;
     session.title = title;
     session.source_path = Some(source_path);
@@ -208,6 +280,7 @@ fn load_for_inner(
 mod tests {
     use super::*;
     use crate::record::MessageRole;
+    use crate::session::SessionEvent;
 
     #[test]
     fn append_assigns_sequences_and_replay_preserves_order() {
@@ -224,10 +297,11 @@ mod tests {
             payload: serde_json::json!({ "x": 1 }),
         };
         let row = seed_session(&conn, "terminal", &id);
+        let body = SessionBody::events(vec![first, second]);
         let tx = conn.unchecked_transaction().unwrap();
-        replace_events(&tx, row, &[first.clone(), second.clone()]).unwrap();
+        replace_body(&tx, row, &body).unwrap();
         tx.commit().unwrap();
-        assert_eq!(replay(&conn, row).unwrap(), vec![first, second]);
+        assert_eq!(replay(&conn, row).unwrap(), body);
     }
 
     #[test]
@@ -248,11 +322,22 @@ mod tests {
         let terminal_row = seed_session(&conn, "terminal", &id);
         let codex_row = seed_session(&conn, "codex", &id);
         let tx = conn.unchecked_transaction().unwrap();
-        replace_events(&tx, terminal_row, std::slice::from_ref(&terminal)).unwrap();
-        replace_events(&tx, codex_row, std::slice::from_ref(&codex)).unwrap();
+        replace_body(
+            &tx,
+            terminal_row,
+            &SessionBody::events(vec![terminal.clone()]),
+        )
+        .unwrap();
+        replace_body(&tx, codex_row, &SessionBody::events(vec![codex.clone()])).unwrap();
         tx.commit().unwrap();
-        assert_eq!(replay(&conn, terminal_row).unwrap(), vec![terminal]);
-        assert_eq!(replay(&conn, codex_row).unwrap(), vec![codex]);
+        assert_eq!(
+            replay(&conn, terminal_row).unwrap(),
+            SessionBody::events(vec![terminal])
+        );
+        assert_eq!(
+            replay(&conn, codex_row).unwrap(),
+            SessionBody::events(vec![codex])
+        );
     }
 
     fn seed_session(conn: &Connection, provider: &str, id: &SessionId) -> i64 {
