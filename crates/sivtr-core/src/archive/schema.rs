@@ -5,8 +5,6 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::record::WorkRecord;
-
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
@@ -155,13 +153,11 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
                 db_path().display()
             );
         }
-        Some(version) if version < 18 => {
-            // The archive is a derived store of the source session files, so
-            // a breaking schema change rebuilds it from scratch: the previous
-            // record blobs decode under the old model only. Sessions are
-            // re-archived on the next sync — except terminal captures, which
-            // have no native source to re-import. Refuse to destroy them
-            // silently.
+        Some(version) if version == SCHEMA_VERSION => {}
+        Some(version) => {
+            // The archive is derived state: an older layout is rebuilt from
+            // the native sources. Terminal captures exist only here, so refuse
+            // to destroy them silently.
             let captures = capture_session_count(conn)?;
             if captures > 0 && std::env::var_os("SIVTR_ALLOW_CAPTURE_REBUILD").is_none() {
                 anyhow::bail!(
@@ -170,7 +166,8 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
                 );
             }
             conn.execute_batch(
-                "DROP TABLE IF EXISTS record_embeddings;
+                "DROP VIEW IF EXISTS sessions_native;
+                 DROP TABLE IF EXISTS record_embeddings;
                  DROP TABLE IF EXISTS embedding_generations;
                  DROP TABLE IF EXISTS embedding_state;
                  DROP TABLE IF EXISTS cloud_restored_sessions;
@@ -183,6 +180,9 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
                  DROP TABLE IF EXISTS postings;
                  DROP TABLE IF EXISTS record_payloads;
                  DROP TABLE IF EXISTS session_tags;
+                 DROP TABLE IF EXISTS session_captured_records;
+                 DROP TABLE IF EXISTS session_events;
+                 DROP TABLE IF EXISTS native_links;
                  DROP TABLE IF EXISTS records;
                  DROP TABLE IF EXISTS sessions;
                  DROP TABLE IF EXISTS archive_meta;",
@@ -196,107 +196,6 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             )
             .context("Failed to stamp archive schema version")?;
         }
-        Some(18) => {
-            migrate_v18_to_v19(conn)?;
-            migrate_v19_to_v20(conn)?;
-            migrate_v20_to_v21(conn)?;
-            migrate_v21_to_v22(conn)?;
-            migrate_v22_to_v23(conn)?;
-            migrate_v23_to_v24(conn)?;
-            migrate_v24_to_v25(conn)?;
-            migrate_v25_to_v26(conn)?;
-            migrate_v26_to_v27(conn)?;
-            migrate_v27_to_v28(conn)?;
-            migrate_v28_to_v29(conn)?;
-            migrate_v29_to_v30(conn)?;
-        }
-        Some(19) => {
-            migrate_v19_to_v20(conn)?;
-            migrate_v20_to_v21(conn)?;
-            migrate_v21_to_v22(conn)?;
-            migrate_v22_to_v23(conn)?;
-            migrate_v23_to_v24(conn)?;
-            migrate_v24_to_v25(conn)?;
-            migrate_v25_to_v26(conn)?;
-            migrate_v26_to_v27(conn)?;
-            migrate_v27_to_v28(conn)?;
-            migrate_v28_to_v29(conn)?;
-            migrate_v29_to_v30(conn)?;
-        }
-        Some(20) => {
-            migrate_v20_to_v21(conn)?;
-            migrate_v21_to_v22(conn)?;
-            migrate_v22_to_v23(conn)?;
-            migrate_v23_to_v24(conn)?;
-            migrate_v24_to_v25(conn)?;
-            migrate_v25_to_v26(conn)?;
-            migrate_v26_to_v27(conn)?;
-            migrate_v27_to_v28(conn)?;
-            migrate_v28_to_v29(conn)?;
-            migrate_v29_to_v30(conn)?;
-        }
-        Some(21) => {
-            migrate_v21_to_v22(conn)?;
-            migrate_v22_to_v23(conn)?;
-            migrate_v23_to_v24(conn)?;
-            migrate_v24_to_v25(conn)?;
-            migrate_v25_to_v26(conn)?;
-            migrate_v26_to_v27(conn)?;
-            migrate_v27_to_v28(conn)?;
-            migrate_v28_to_v29(conn)?;
-            migrate_v29_to_v30(conn)?;
-        }
-        Some(22) => {
-            migrate_v22_to_v23(conn)?;
-            migrate_v23_to_v24(conn)?;
-            migrate_v24_to_v25(conn)?;
-            migrate_v25_to_v26(conn)?;
-            migrate_v26_to_v27(conn)?;
-            migrate_v27_to_v28(conn)?;
-            migrate_v28_to_v29(conn)?;
-            migrate_v29_to_v30(conn)?;
-        }
-        Some(23) => {
-            migrate_v23_to_v24(conn)?;
-            migrate_v24_to_v25(conn)?;
-            migrate_v25_to_v26(conn)?;
-            migrate_v26_to_v27(conn)?;
-            migrate_v27_to_v28(conn)?;
-            migrate_v28_to_v29(conn)?;
-            migrate_v29_to_v30(conn)?;
-        }
-        Some(24) => {
-            migrate_v24_to_v25(conn)?;
-            migrate_v25_to_v26(conn)?;
-            migrate_v26_to_v27(conn)?;
-            migrate_v27_to_v28(conn)?;
-            migrate_v28_to_v29(conn)?;
-            migrate_v29_to_v30(conn)?;
-        }
-        Some(25) => {
-            migrate_v25_to_v26(conn)?;
-            migrate_v26_to_v27(conn)?;
-            migrate_v27_to_v28(conn)?;
-            migrate_v28_to_v29(conn)?;
-            migrate_v29_to_v30(conn)?;
-        }
-        Some(26) => {
-            migrate_v26_to_v27(conn)?;
-            migrate_v27_to_v28(conn)?;
-            migrate_v28_to_v29(conn)?;
-            migrate_v29_to_v30(conn)?;
-        }
-        Some(27) => {
-            migrate_v27_to_v28(conn)?;
-            migrate_v28_to_v29(conn)?;
-            migrate_v29_to_v30(conn)?;
-        }
-        Some(28) => {
-            migrate_v28_to_v29(conn)?;
-            migrate_v29_to_v30(conn)?;
-        }
-        Some(29) => migrate_v29_to_v30(conn)?,
-        Some(_) => {}
     }
     // Additive migrations run only after a possible rebuild, so they never
     // decode blobs the rebuild is about to discard.
@@ -313,9 +212,30 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         [],
     )
     .context("Failed to stamp the part text projection")?;
+    ensure_sessions_native_view(conn)?;
     crate::archive::store::rebuild_postings(conn)?;
     ensure_part_text_session_index(conn)?;
     ensure_session_source_path_index(conn)?;
+    Ok(())
+}
+
+/// Read-only projection: the provider's own id comes from native_links, the
+/// only place it is stored. Created after migrations because a pre-v25 archive
+/// has no native_links table at open time.
+fn ensure_sessions_native_view(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "DROP VIEW IF EXISTS sessions_native;
+         CREATE VIEW sessions_native AS
+         SELECT s.id, s.provider,
+                (SELECT n.native_id FROM native_links n
+                  WHERE n.session_row = s.id AND n.provider = s.provider) AS session_id,
+                s.global_id, s.body_kind, s.origin, s.source_path, s.cwd, s.cwd_norm,
+                s.workspace_key, s.title, s.started_at, s.ended_at, s.record_count,
+                s.project, s.starred, s.files_fingerprint, s.content_revision,
+                s.cloud_backed, s.mtime_secs, s.mtime_nanos, s.size, s.synced_at
+         FROM sessions s;",
+    )
+    .context("Failed to create the native-id session view")?;
     Ok(())
 }
 
@@ -365,509 +285,6 @@ fn ensure_part_text_session_index(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn migrate_v23_to_v24(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "DROP INDEX IF EXISTS idx_sessions_display;
-         DROP INDEX IF EXISTS idx_sessions_provider_display;
-         ALTER TABLE sessions DROP COLUMN display_id;",
-    )
-    .context("Failed to remove the display id column")?;
-    conn.execute(
-        "INSERT INTO archive_meta (key, value) VALUES ('schema_version', ?1)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        [24],
-    )
-    .context("Failed to stamp archive schema version")?;
-    Ok(())
-}
-
-fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        [table],
-        |row| row.get(0),
-    )
-    .context("Failed to inspect a schema table")
-}
-
-fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
-        params![table, column],
-        |row| row.get(0),
-    )
-    .context("Failed to inspect a schema column")
-}
-
-fn migrate_v26_to_v27(conn: &Connection) -> Result<()> {
-    if table_has_column(conn, "native_links", "content_hash")? {
-        conn.execute("ALTER TABLE native_links DROP COLUMN content_hash", [])
-            .context("Failed to remove the duplicate native content hash")?;
-    }
-    conn.execute(
-        "UPDATE archive_meta SET value = '27' WHERE key = 'schema_version'",
-        [],
-    )
-    .context("Failed to stamp the v27 schema version")?;
-    Ok(())
-}
-
-fn migrate_v27_to_v28(conn: &Connection) -> Result<()> {
-    if !table_has_column(conn, "sessions", "body_kind")? {
-        conn.execute(
-            "ALTER TABLE sessions ADD COLUMN body_kind TEXT NOT NULL DEFAULT 'events'",
-            [],
-        )
-        .context("Failed to add the session body kind column")?;
-    }
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS session_captured_records (
-             session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-             seq         INTEGER NOT NULL,
-             payload     BLOB NOT NULL,
-             created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-             PRIMARY KEY (session_row, seq)
-         ) WITHOUT ROWID;",
-    )
-    .context("Failed to create the captured record table")?;
-
-    // v27 stored captured records as `SessionEvent::Record` events. Move each
-    // such session's records into the dedicated table and mark its body kind;
-    // no row is left readable both ways. Reads and writes share one
-    // transaction, and only one session's payloads are held in memory at a
-    // time, so a large archive and a concurrent writer both stay safe.
-    let tx = conn
-        .unchecked_transaction()
-        .context("Failed to start the capture body migration")?;
-    let session_rows: Vec<i64> = {
-        let mut stmt = tx
-            .prepare("SELECT DISTINCT session_row FROM session_events ORDER BY session_row")
-            .context("Failed to read legacy session rows")?;
-        let rows = stmt
-            .query_map([], |row| row.get(0))
-            .context("Failed to read legacy session rows")?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .context("Failed to read legacy session rows")?
-    };
-    for session_row in session_rows {
-        let payloads: Vec<Vec<u8>> = {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT payload FROM session_events
-                     WHERE session_row = ?1 ORDER BY seq ASC",
-                )
-                .context("Failed to read legacy session events")?;
-            let rows = stmt
-                .query_map([session_row], |row| row.get(0))
-                .context("Failed to read legacy session events")?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()
-                .context("Failed to read legacy session events")?
-        };
-        let Some(first) = payloads.first() else {
-            continue;
-        };
-        let mut records: Option<Vec<WorkRecord>> = None;
-        match decode_legacy_payload(first) {
-            LegacyEventPayload::Record(record) => records = Some(vec![*record]),
-            LegacyEventPayload::Other | LegacyEventPayload::Unreadable => {}
-        }
-        for payload in payloads.iter().skip(1) {
-            match decode_legacy_payload(payload) {
-                LegacyEventPayload::Record(record) => match &mut records {
-                    Some(records) => records.push(*record),
-                    None => anyhow::bail!(
-                        "session row {session_row} mixes native events with captured records"
-                    ),
-                },
-                LegacyEventPayload::Other | LegacyEventPayload::Unreadable => {
-                    if records.is_some() {
-                        anyhow::bail!(
-                            "session row {session_row} mixes captured records with native events"
-                        );
-                    }
-                }
-            }
-        }
-        let Some(records) = records else {
-            // Native (or unreadable) logs stay in the event table. An
-            // unreadable log must not block the upgrade; replay reports it
-            // when that session is read.
-            continue;
-        };
-        {
-            let mut insert = tx
-                .prepare(
-                    "INSERT OR REPLACE INTO session_captured_records (session_row, seq, payload)
-                     VALUES (?1, ?2, ?3)",
-                )
-                .context("Failed to prepare the captured record insert")?;
-            for (index, record) in records.iter().enumerate() {
-                let payload =
-                    serde_json::to_vec(record).context("Failed to encode a captured record")?;
-                insert
-                    .execute(params![session_row, index as i64 + 1, payload])
-                    .context("Failed to move a captured record")?;
-            }
-        }
-        tx.execute(
-            "DELETE FROM session_events WHERE session_row = ?1",
-            [session_row],
-        )
-        .context("Failed to clear migrated session events")?;
-        tx.execute(
-            "UPDATE sessions SET body_kind = 'captured' WHERE id = ?1",
-            [session_row],
-        )
-        .context("Failed to mark a captured session body")?;
-    }
-    tx.execute(
-        "UPDATE archive_meta SET value = '28' WHERE key = 'schema_version'",
-        [],
-    )
-    .context("Failed to stamp the v28 schema version")?;
-    tx.commit()
-        .context("Failed to commit the capture body migration")?;
-    Ok(())
-}
-
-/// One v27 event payload, as far as this migration cares.
-enum LegacyEventPayload {
-    Record(Box<WorkRecord>),
-    Other,
-    Unreadable,
-}
-
-/// Decode a v27 event payload. `Unreadable` covers bytes that do not parse;
-/// those are treated as an opaque native log rather than blocking the upgrade.
-fn decode_legacy_payload(payload: &[u8]) -> LegacyEventPayload {
-    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(payload) else {
-        return LegacyEventPayload::Unreadable;
-    };
-    if value.get("kind").and_then(serde_json::Value::as_str) != Some("record") {
-        return LegacyEventPayload::Other;
-    }
-    if let Some(object) = value.as_object_mut() {
-        object.remove("kind");
-    }
-    match serde_json::from_value(value) {
-        Ok(record) => LegacyEventPayload::Record(Box::new(record)),
-        Err(_) => LegacyEventPayload::Unreadable,
-    }
-}
-
-fn migrate_v28_to_v29(conn: &Connection) -> Result<()> {
-    if !table_has_column(conn, "sessions", "origin")? {
-        conn.execute(
-            "ALTER TABLE sessions ADD COLUMN origin TEXT NOT NULL DEFAULT 'native'",
-            [],
-        )
-        .context("Failed to add the session origin column")?;
-    }
-    let tx = conn
-        .unchecked_transaction()
-        .context("Failed to start the session origin migration")?;
-    // Legacy rows carry their origin in the source path. Classify once, then
-    // drop the path itself for managed rows: from here on `origin` is the only
-    // source of truth.
-    tx.execute_batch(
-        "UPDATE sessions SET origin = 'capture' WHERE source_path LIKE 'capture://%';
-         UPDATE sessions SET origin = 'archive_fork'
-             WHERE source_path LIKE 'archive://%' AND provider <> 'acp';
-         UPDATE sessions SET origin = 'import'
-             WHERE source_path LIKE 'archive://%' AND provider = 'acp';
-         UPDATE sessions SET source_path = '' WHERE origin IN ('archive_fork', 'import');
-         DROP INDEX IF EXISTS idx_sessions_source_path;
-         CREATE UNIQUE INDEX idx_sessions_source_path
-             ON sessions(provider, source_path) WHERE origin = 'native';",
-    )
-    .context("Failed to classify legacy session origins")?;
-    tx.execute(
-        "UPDATE archive_meta SET value = '29' WHERE key = 'schema_version'",
-        [],
-    )
-    .context("Failed to stamp the v29 schema version")?;
-    tx.commit()
-        .context("Failed to commit the session origin migration")?;
-    Ok(())
-}
-
-/// v30 completes the identity backfill: every session row gets a canonical
-/// global id and a native link. The public address is the global id; the
-/// provider id is readable only through the link table.
-fn migrate_v29_to_v30(conn: &Connection) -> Result<()> {
-    let tx = conn
-        .unchecked_transaction()
-        .context("Failed to start the identity backfill")?;
-    let rows: Vec<(i64, String, String, String)> = {
-        let mut stmt = tx
-            .prepare("SELECT id, provider, session_id, source_path FROM sessions")
-            .context("Failed to read legacy session identity")?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-            .context("Failed to read legacy session identity")?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .context("Failed to read legacy session identity")?
-    };
-    for (row, provider, native_id, source_path) in rows {
-        tx.execute(
-            "UPDATE sessions SET global_id = ?2 WHERE id = ?1 AND global_id IS NULL",
-            params![
-                row,
-                crate::record::global_session_id(
-                    crate::agents::AgentProvider::parse(&provider).as_ref(),
-                    &native_id
-                )
-            ],
-        )
-        .context("Failed to backfill a canonical session id")?;
-        let path = if source_path.is_empty() {
-            None
-        } else {
-            Some(source_path)
-        };
-        tx.execute(
-            "INSERT OR IGNORE INTO native_links (session_row, provider, native_id, path)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![row, provider, native_id, path],
-        )
-        .context("Failed to backfill a native session link")?;
-    }
-    tx.execute(
-        "UPDATE archive_meta SET value = '30' WHERE key = 'schema_version'",
-        [],
-    )
-    .context("Failed to stamp the v30 schema version")?;
-    tx.commit()
-        .context("Failed to commit the identity backfill")?;
-    Ok(())
-}
-
-fn migrate_v25_to_v26(conn: &Connection) -> Result<()> {
-    conn.execute_batch("DROP INDEX IF EXISTS idx_sessions_canonical;")
-        .context("Failed to drop the canonical session index")?;
-    if table_has_column(conn, "sessions", "canonical_id")? {
-        conn.execute("ALTER TABLE sessions DROP COLUMN canonical_id", [])
-            .context("Failed to remove the duplicate canonical session id")?;
-    }
-    conn.execute(
-        "UPDATE archive_meta SET value = '26' WHERE key = 'schema_version'",
-        [],
-    )
-    .context("Failed to stamp the v26 schema version")?;
-    Ok(())
-}
-
-fn migrate_v24_to_v25(conn: &Connection) -> Result<()> {
-    let tx = conn
-        .unchecked_transaction()
-        .context("Failed to start the session identity migration")?;
-    let events_target = table_exists(&tx, "session_events")?
-        && table_has_column(&tx, "session_events", "session_row")?;
-    let links_target =
-        table_exists(&tx, "native_links")? && table_has_column(&tx, "native_links", "session_row")?;
-    if !events_target {
-        tx.execute_batch(
-            "DROP TABLE IF EXISTS session_events_v25;
-             CREATE TABLE session_events_v25 (
-                 session_row   INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                 seq           INTEGER NOT NULL,
-                 event_version INTEGER NOT NULL,
-                 payload       BLOB NOT NULL,
-                 created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-                 PRIMARY KEY (session_row, seq)
-             ) WITHOUT ROWID;
-             INSERT INTO session_events_v25 (session_row, seq, event_version, payload, created_at)
-             SELECT s.id, e.seq, 1, e.payload, e.created_at
-             FROM session_events e
-             JOIN sessions s ON s.provider = e.provider AND s.session_id = e.session_id;
-             DROP TABLE session_events;
-             ALTER TABLE session_events_v25 RENAME TO session_events;",
-        )
-        .context("Failed to rebuild the session event table")?;
-    }
-    if !links_target {
-        tx.execute_batch(
-            "DROP TABLE IF EXISTS native_links_v25;
-             CREATE TABLE native_links_v25 (
-                 session_row  INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                 provider     TEXT NOT NULL,
-                 native_id    TEXT NOT NULL,
-                 path         TEXT,
-                 updated_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-                 PRIMARY KEY(session_row, provider),
-                 UNIQUE(provider, native_id)
-             ) WITHOUT ROWID;
-             INSERT INTO native_links_v25 (session_row, provider, native_id, path, updated_at)
-             SELECT s.id, n.provider, n.native_id, n.path, n.created_at
-             FROM native_links n
-             JOIN sessions s ON s.provider = n.provider AND s.session_id = n.session_id;
-             DROP TABLE native_links;
-             ALTER TABLE native_links_v25 RENAME TO native_links;",
-        )
-        .context("Failed to rebuild the native link table")?;
-    }
-    let rows: Vec<(i64, String, String)> = {
-        let mut stmt = tx
-            .prepare("SELECT id, provider, session_id FROM sessions")
-            .context("Failed to read sessions for global ids")?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .context("Failed to read sessions for global ids")?;
-        rows.collect::<std::result::Result<_, _>>()
-            .context("Failed to read sessions for global ids")?
-    };
-    for (row, provider, session_id) in rows {
-        let global_id = crate::record::global_session_id(
-            crate::agents::AgentProvider::parse(&provider).as_ref(),
-            &session_id,
-        );
-        tx.execute(
-            "UPDATE sessions SET global_id = ?2 WHERE id = ?1",
-            params![row, global_id],
-        )
-        .context("Failed to backfill a global session id")?;
-    }
-    tx.execute_batch(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_global ON sessions(global_id);",
-    )
-    .context("Failed to index global session ids")?;
-    tx.execute(
-        "UPDATE archive_meta SET value = '25' WHERE key = 'schema_version'",
-        [],
-    )
-    .context("Failed to stamp the v25 schema version")?;
-    tx.commit()
-        .context("Failed to commit the session identity migration")?;
-    Ok(())
-}
-
-fn migrate_v18_to_v19(conn: &Connection) -> Result<()> {
-    if table_exists(conn, "session_events")?
-        && table_has_column(conn, "session_events", "session_row")?
-    {
-        conn.execute("DROP TABLE session_events", [])
-            .context("Failed to clear a target-shaped event table")?;
-    }
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS session_events (
-             session_id TEXT NOT NULL,
-             seq        INTEGER NOT NULL,
-             payload    BLOB NOT NULL,
-             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-             PRIMARY KEY (session_id, seq)
-         ) WITHOUT ROWID;",
-    )
-    .context("Failed to create the session event log")?;
-    conn.execute(
-        "UPDATE archive_meta SET value = '19' WHERE key = 'schema_version'",
-        [],
-    )
-    .context("Failed to stamp the v19 schema version")?;
-    Ok(())
-}
-
-/// v20 adds the canonical session → native provider link table.
-fn migrate_v19_to_v20(conn: &Connection) -> Result<()> {
-    if table_exists(conn, "native_links")? && table_has_column(conn, "native_links", "session_row")?
-    {
-        conn.execute("DROP TABLE native_links", [])
-            .context("Failed to clear a target-shaped native link table")?;
-    }
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS native_links (
-             session_id   TEXT NOT NULL,
-             provider     TEXT NOT NULL,
-             native_id    TEXT NOT NULL,
-             path         TEXT,
-             content_hash TEXT NOT NULL DEFAULT '',
-             created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-             PRIMARY KEY(session_id, provider),
-             UNIQUE(provider, native_id)
-         ) WITHOUT ROWID;",
-    )
-    .context("Failed to create native session links")?;
-    conn.execute(
-        "UPDATE archive_meta SET value = '20' WHERE key = 'schema_version'",
-        [],
-    )
-    .context("Failed to stamp the v20 schema version")?;
-    Ok(())
-}
-
-/// v20 left parent/fork/merge columns that no code reads; drop them.
-fn migrate_v20_to_v21(conn: &Connection) -> Result<()> {
-    for column in ["parent_id", "fork_seq", "merge_parents", "head_seq"] {
-        let exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = ?1)",
-                [column],
-                |row| row.get(0),
-            )
-            .context("Failed to inspect unused session columns")?;
-        if exists {
-            conn.execute(&format!("ALTER TABLE sessions DROP COLUMN {column}"), [])
-                .with_context(|| format!("Failed to drop unused session column {column}"))?;
-        }
-    }
-    conn.execute(
-        "UPDATE archive_meta SET value = '21' WHERE key = 'schema_version'",
-        [],
-    )
-    .context("Failed to stamp the v21 schema version")?;
-    Ok(())
-}
-
-/// Records are read from the event log; the payload copy is gone.
-fn migrate_v21_to_v22(conn: &Connection) -> Result<()> {
-    conn.execute("DROP TABLE IF EXISTS record_payloads", [])
-        .context("Failed to drop the duplicate record payload table")?;
-    conn.execute(
-        "UPDATE archive_meta SET value = '22' WHERE key = 'schema_version'",
-        [],
-    )
-    .context("Failed to stamp the v22 schema version")?;
-    Ok(())
-}
-
-/// Provider is part of the event-log key: native session ids are only unique
-/// within one provider, so `(session_id, seq)` alone can merge two timelines.
-fn migrate_v22_to_v23(conn: &Connection) -> Result<()> {
-    if table_exists(conn, "session_events")?
-        && table_has_column(conn, "session_events", "session_row")?
-    {
-        conn.execute(
-            "UPDATE archive_meta SET value = '23' WHERE key = 'schema_version'",
-            [],
-        )
-        .context("Failed to stamp the v23 schema version")?;
-        return Ok(());
-    }
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS session_events_v23 (
-             provider   TEXT NOT NULL,
-             session_id TEXT NOT NULL,
-             seq        INTEGER NOT NULL,
-             payload    BLOB NOT NULL,
-             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-             PRIMARY KEY (provider, session_id, seq)
-         ) WITHOUT ROWID;
-         INSERT INTO session_events_v23 (provider, session_id, seq, payload, created_at)
-         SELECT s.provider, e.session_id, e.seq, e.payload, e.created_at
-         FROM session_events e JOIN sessions s ON s.session_id = e.session_id;
-         DROP TABLE session_events;
-         ALTER TABLE session_events_v23 RENAME TO session_events;",
-    )
-    .context("Failed to key session events by provider")?;
-    conn.execute(
-        "UPDATE archive_meta SET value = '23' WHERE key = 'schema_version'",
-        [],
-    )
-    .context("Failed to stamp the v23 schema version")?;
-    Ok(())
-}
-
 /// Terminal captures live only in the archive: they have no native source file
 /// to re-import, so a destructive rebuild must not drop them silently.
 fn capture_session_count(conn: &Connection) -> Result<i64> {
@@ -892,7 +309,7 @@ fn capture_session_count(conn: &Connection) -> Result<i64> {
         return Ok(0);
     }
     conn.query_row(
-        "SELECT COUNT(*) FROM sessions
+        "SELECT COUNT(*) FROM sessions_native
          WHERE provider = 'terminal' AND source_path LIKE 'capture://%'",
         [],
         |row| row.get(0),
@@ -1000,8 +417,7 @@ CREATE TABLE IF NOT EXISTS session_cursors (
 CREATE TABLE IF NOT EXISTS sessions (
     id            INTEGER PRIMARY KEY,
     provider      TEXT NOT NULL,
-    session_id    TEXT NOT NULL,
-    global_id     TEXT,
+    global_id     TEXT NOT NULL,
     body_kind     TEXT NOT NULL DEFAULT 'events',
     origin        TEXT NOT NULL DEFAULT 'native',
     source_path   TEXT NOT NULL,
@@ -1020,18 +436,14 @@ CREATE TABLE IF NOT EXISTS sessions (
     mtime_secs    INTEGER NOT NULL DEFAULT 0,
     mtime_nanos   INTEGER NOT NULL DEFAULT 0,
     size          INTEGER NOT NULL DEFAULT 0,
-    synced_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-    UNIQUE(provider, session_id)
+    synced_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_global
+    ON sessions(global_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_workspace
     ON sessions(workspace_key);
 CREATE INDEX IF NOT EXISTS idx_sessions_mtime
     ON sessions(provider, mtime_secs DESC, mtime_nanos DESC);
--- Embedding refs carry a session id; at least the first 8 characters let
--- orphan probes resolve ownership through an index instead of scanning one
--- provider's sessions per embedding.
-CREATE INDEX IF NOT EXISTS idx_sessions_id_prefix
-    ON sessions(provider, (substr(session_id, 1, 8)));
 -- Append-only conversation facts. `payload` is the serialized SessionEvent;
 -- `seq` is the position inside one session timeline.
 CREATE TABLE IF NOT EXISTS session_events (
@@ -1247,7 +659,7 @@ CREATE TABLE IF NOT EXISTS session_tags (
     tag         TEXT NOT NULL,
     created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     PRIMARY KEY (provider, session_id, tag),
-    FOREIGN KEY (provider, session_id) REFERENCES sessions(provider, session_id)
+    FOREIGN KEY (provider, session_id) REFERENCES native_links(provider, native_id)
         ON UPDATE CASCADE
         ON DELETE CASCADE
 );
@@ -1257,17 +669,37 @@ CREATE TABLE IF NOT EXISTS session_tags (
 mod tests {
     use super::*;
 
+    fn seed_v30_session(
+        conn: &Connection,
+        provider: &str,
+        native_id: &str,
+        source_path: &str,
+    ) -> i64 {
+        let global = crate::record::global_session_id(
+            crate::agents::AgentProvider::parse(provider).as_ref(),
+            native_id,
+        );
+        conn.execute(
+            "INSERT INTO sessions (provider, global_id, source_path) VALUES (?1, ?2, ?3)",
+            params![provider, global, source_path],
+        )
+        .unwrap();
+        let row = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO native_links (session_row, provider, native_id, path)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![row, provider, native_id, source_path],
+        )
+        .unwrap();
+        row
+    }
+
     #[test]
     fn capture_rebuild_requires_explicit_opt_in() {
         let _guard = crate::test_env_lock();
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO sessions (provider, session_id, source_path)
-             VALUES ('terminal', 'capture-1', 'capture://capture-1.jsonl')",
-            [],
-        )
-        .unwrap();
+        seed_v30_session(&conn, "terminal", "capture-1", "capture://capture-1.jsonl");
         conn.execute(
             "UPDATE archive_meta SET value = '7' WHERE key = 'schema_version'",
             [],
@@ -1353,501 +785,5 @@ mod tests {
         assert_eq!(surviving, 1, "inspection must not drop archived rows");
         drop(check);
         std::env::remove_var("SIVTR_HOME");
-    }
-
-    #[test]
-    fn replaces_the_previous_multi_generation_embedding_index() {
-        let _guard = crate::test_env_lock();
-        let dir = tempfile::tempdir().unwrap();
-        std::env::set_var("SIVTR_HOME", dir.path());
-        let path = db_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create archive cache dir");
-        }
-        let old = Connection::open(&path).unwrap();
-        old.execute_batch(
-            "CREATE TABLE archive_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             INSERT INTO archive_meta (key, value) VALUES ('schema_version', '3');
-             CREATE TABLE embedding_generations (
-                 id TEXT PRIMARY KEY, model TEXT NOT NULL, dimensions INTEGER NOT NULL,
-                 status TEXT NOT NULL
-             );
-             CREATE TABLE record_embeddings (
-                 generation_id TEXT NOT NULL, record_ref TEXT NOT NULL,
-                 content_hash TEXT NOT NULL, vector BLOB NOT NULL,
-                 PRIMARY KEY (generation_id, record_ref)
-             );",
-        )
-        .unwrap();
-        drop(old);
-
-        let conn = open().unwrap();
-        let has_generation_id: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM pragma_table_info('record_embeddings')
-                 WHERE name = 'generation_id'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let has_embedding_state: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master
-                 WHERE type = 'table' AND name = 'embedding_state'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(has_generation_id, 0);
-        assert_eq!(has_embedding_state, 1);
-        std::env::remove_var("SIVTR_HOME");
-    }
-    #[test]
-    fn v24_schema_migrates_session_lifecycle_tables() {
-        let conn = Connection::open_in_memory().unwrap();
-        init_schema(&conn).unwrap();
-        conn.execute_batch(
-            "DROP INDEX IF EXISTS idx_sessions_global;
-             DROP TABLE session_events;
-             DROP TABLE native_links;
-             ALTER TABLE sessions DROP COLUMN global_id;
-             CREATE TABLE session_events (
-                 provider TEXT NOT NULL,
-                 session_id TEXT NOT NULL,
-                 seq INTEGER NOT NULL,
-                 payload BLOB NOT NULL,
-                 created_at TEXT NOT NULL DEFAULT '',
-                 PRIMARY KEY (provider, session_id, seq)
-             ) WITHOUT ROWID;
-             CREATE TABLE native_links (
-                 session_id TEXT NOT NULL,
-                 provider TEXT NOT NULL,
-                 native_id TEXT NOT NULL,
-                 path TEXT,
-                 content_hash TEXT NOT NULL DEFAULT '',
-                 created_at TEXT NOT NULL DEFAULT '',
-                 PRIMARY KEY(session_id, provider),
-                 UNIQUE(provider, native_id)
-             ) WITHOUT ROWID;
-             INSERT INTO sessions (provider, session_id, source_path)
-                 VALUES ('claude', 's1', 'memory://s1');
-             INSERT INTO session_events (provider, session_id, seq, payload)
-                 VALUES ('claude', 's1', 1, X'7B7D');
-             INSERT INTO native_links (session_id, provider, native_id, path, content_hash)
-                 VALUES ('s1', 'claude', 'native-1', '/tmp/native-1', 'hash');
-             UPDATE archive_meta SET value = '24' WHERE key = 'schema_version';",
-        )
-        .unwrap();
-        init_schema(&conn).unwrap();
-        let version: String = conn
-            .query_row(
-                "SELECT value FROM archive_meta WHERE key = 'schema_version'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(version, "30");
-        let global: String = conn
-            .query_row(
-                "SELECT global_id FROM sessions WHERE session_id = 's1'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(!global.is_empty());
-        let events: i64 = conn
-            .query_row("SELECT COUNT(*) FROM session_events", [], |row| row.get(0))
-            .unwrap();
-        let links: i64 = conn
-            .query_row("SELECT COUNT(*) FROM native_links", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(events, 1);
-        assert_eq!(links, 1);
-        let event_columns: i64 = conn
-            .query_row("SELECT COUNT(*) FROM pragma_table_info('session_events') WHERE name = 'session_row'", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(event_columns, 1);
-    }
-    #[test]
-    fn v19_without_native_links_migrates_to_v25() {
-        let conn = Connection::open_in_memory().unwrap();
-        init_schema(&conn).unwrap();
-        conn.execute_batch(
-            "DROP INDEX IF EXISTS idx_sessions_global;
-             DROP TABLE native_links;
-             DROP TABLE session_events;
-             CREATE TABLE session_events (
-                 session_id TEXT NOT NULL,
-                 seq INTEGER NOT NULL,
-                 payload BLOB NOT NULL,
-                 created_at TEXT NOT NULL DEFAULT '',
-                 PRIMARY KEY (session_id, seq)
-             ) WITHOUT ROWID;
-             ALTER TABLE sessions DROP COLUMN global_id;
-             ALTER TABLE sessions ADD COLUMN display_id TEXT NOT NULL DEFAULT '';
-             INSERT INTO sessions (provider, session_id, source_path)
-                 VALUES ('claude', 's1', 'memory://s1');
-             UPDATE archive_meta SET value = '19' WHERE key = 'schema_version';",
-        )
-        .unwrap();
-        let payload = br#"{"kind":"message","role":"user","text":"hi"}"#.to_vec();
-        conn.execute(
-            "INSERT INTO session_events (session_id, seq, payload) VALUES ('s1', 1, ?1)",
-            [payload],
-        )
-        .unwrap();
-        init_schema(&conn).unwrap();
-        let version: String = conn
-            .query_row(
-                "SELECT value FROM archive_meta WHERE key = 'schema_version'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(version, "30");
-        let events: i64 = conn
-            .query_row("SELECT COUNT(*) FROM session_events", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(events, 1);
-        let links: i64 = conn
-            .query_row("SELECT COUNT(*) FROM native_links", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(links, 1, "the v30 backfill links every session row");
-    }
-
-    #[test]
-    fn v24_legacy_native_links_resolve_one_owner() {
-        let conn = Connection::open_in_memory().unwrap();
-        init_schema(&conn).unwrap();
-        conn.execute_batch(
-            "DROP TABLE native_links;
-             CREATE TABLE native_links (
-                 session_id TEXT NOT NULL,
-                 provider TEXT NOT NULL,
-                 native_id TEXT NOT NULL,
-                 path TEXT,
-                 content_hash TEXT NOT NULL DEFAULT '',
-                 created_at TEXT NOT NULL DEFAULT '',
-                 PRIMARY KEY(session_id, provider),
-                 UNIQUE(provider, native_id)
-             ) WITHOUT ROWID;
-             INSERT INTO sessions (provider, session_id, source_path)
-                 VALUES ('claude', 's1', 'memory://claude-s1');
-             INSERT INTO sessions (provider, session_id, source_path)
-                 VALUES ('codex', 's1', 'memory://codex-s1');
-             INSERT INTO native_links (session_id, provider, native_id, path, content_hash)
-                 VALUES ('s1', 'claude', 'native-1', '/tmp/native-1', 'hash');
-             UPDATE archive_meta SET value = '24' WHERE key = 'schema_version';",
-        )
-        .unwrap();
-        init_schema(&conn).unwrap();
-        let rows: Vec<(String, String)> = {
-            let mut stmt = conn
-                .prepare("SELECT s.provider, n.native_id FROM native_links n JOIN sessions s ON s.id = n.session_row")
-                .unwrap();
-            let mapped = stmt
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-                .unwrap();
-            mapped.collect::<rusqlite::Result<Vec<_>>>().unwrap()
-        };
-        assert_eq!(
-            rows,
-            vec![
-                ("claude".to_string(), "native-1".to_string()),
-                ("codex".to_string(), "s1".to_string()),
-            ]
-        );
-    }
-
-    fn downgrade_events_to_v27(conn: &Connection) {
-        conn.execute_batch(
-            "DROP TABLE session_captured_records;
-             ALTER TABLE sessions DROP COLUMN body_kind;
-             UPDATE archive_meta SET value = '27' WHERE key = 'schema_version';",
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn v27_unreadable_native_event_does_not_block_the_upgrade() {
-        let conn = Connection::open_in_memory().unwrap();
-        init_schema(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO sessions (provider, session_id, source_path)
-             VALUES ('claude', 'native-corrupt', '/repo/native.jsonl')",
-            [],
-        )
-        .unwrap();
-        let row = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO session_events (session_row, seq, event_version, payload)
-             VALUES (?1, 1, 1, X'00')",
-            [row],
-        )
-        .unwrap();
-        downgrade_events_to_v27(&conn);
-
-        init_schema(&conn).expect("a corrupt native log must not block the upgrade");
-        let kind: String = conn
-            .query_row(
-                "SELECT body_kind FROM sessions WHERE id = ?1",
-                [row],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(kind, "events");
-        let events: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM session_events WHERE session_row = ?1",
-                [row],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(events, 1, "the unreadable payload stays where it was");
-    }
-
-    #[test]
-    fn v27_mixed_native_then_captured_log_is_rejected() {
-        let conn = Connection::open_in_memory().unwrap();
-        init_schema(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO sessions (provider, session_id, source_path)
-             VALUES ('claude', 'mixed', '/repo/mixed.jsonl')",
-            [],
-        )
-        .unwrap();
-        let row = conn.last_insert_rowid();
-        let message = serde_json::json!({
-            "kind": "message",
-            "role": "user",
-            "text": "hello",
-            "at": null
-        });
-        let record = crate::test_fixtures::terminal_record("mixed", 1, "captured", "body");
-        let mut record_value = serde_json::to_value(record).unwrap();
-        record_value
-            .as_object_mut()
-            .unwrap()
-            .insert("kind".into(), serde_json::Value::from("record"));
-        conn.execute(
-            "INSERT INTO session_events (session_row, seq, event_version, payload)
-             VALUES (?1, 1, 1, ?2), (?1, 2, 1, ?3)",
-            params![
-                row,
-                serde_json::to_vec(&message).unwrap(),
-                serde_json::to_vec(&record_value).unwrap()
-            ],
-        )
-        .unwrap();
-        downgrade_events_to_v27(&conn);
-
-        let error = init_schema(&conn).expect_err("mixed logs must be rejected");
-        assert!(
-            format!("{error:#}").contains("mixes"),
-            "unexpected: {error:#}"
-        );
-    }
-
-    #[test]
-    fn v27_captured_events_move_to_captured_records() {
-        let conn = Connection::open_in_memory().unwrap();
-        init_schema(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO sessions (provider, session_id, source_path)
-             VALUES ('terminal', 'capture-1', 'capture://capture-1.jsonl')",
-            [],
-        )
-        .unwrap();
-        let row = conn.last_insert_rowid();
-        let first = crate::test_fixtures::terminal_record("capture", 1, "first", "one");
-        let second = crate::test_fixtures::terminal_record("capture", 2, "second", "two");
-        let mut insert = conn
-            .prepare(
-                "INSERT INTO session_events (session_row, seq, event_version, payload)
-                 VALUES (?1, ?2, 1, ?3)",
-            )
-            .unwrap();
-        for (index, record) in [&first, &second].into_iter().enumerate() {
-            let mut value = serde_json::to_value(record).unwrap();
-            value
-                .as_object_mut()
-                .unwrap()
-                .insert("kind".into(), serde_json::Value::from("record"));
-            insert
-                .execute(params![
-                    row,
-                    index as i64 + 1,
-                    serde_json::to_vec(&value).unwrap()
-                ])
-                .unwrap();
-        }
-        drop(insert);
-
-        // Shape the archive like a v27 database: no captured table, no body
-        // kind column.
-        conn.execute_batch(
-            "DROP TABLE session_captured_records;
-             ALTER TABLE sessions DROP COLUMN body_kind;
-             UPDATE archive_meta SET value = '27' WHERE key = 'schema_version';",
-        )
-        .unwrap();
-
-        init_schema(&conn).unwrap();
-
-        let kind: String = conn
-            .query_row(
-                "SELECT body_kind FROM sessions WHERE id = ?1",
-                [row],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(kind, "captured");
-        let events: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM session_events WHERE session_row = ?1",
-                [row],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(events, 0, "captured records must not remain as events");
-        let stored: Vec<crate::record::WorkRecord> = {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT payload FROM session_captured_records
-                     WHERE session_row = ?1 ORDER BY seq",
-                )
-                .unwrap();
-            let rows = stmt
-                .query_map([row], |row| row.get::<_, Vec<u8>>(0))
-                .unwrap();
-            rows.map(|payload| serde_json::from_slice(&payload.unwrap()).unwrap())
-                .collect()
-        };
-        assert_eq!(stored, vec![first, second]);
-        let version: String = conn
-            .query_row(
-                "SELECT value FROM archive_meta WHERE key = 'schema_version'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(version, "30");
-    }
-
-    #[test]
-    fn v28_classifies_legacy_origin_paths() {
-        let conn = Connection::open_in_memory().unwrap();
-        init_schema(&conn).unwrap();
-        conn.execute_batch(
-            "INSERT INTO sessions (provider, session_id, source_path)
-                 VALUES ('terminal', 'cap', 'capture://cap.jsonl');
-             INSERT INTO sessions (provider, session_id, source_path)
-                 VALUES ('claude', 'fork', 'archive://fork');
-             INSERT INTO sessions (provider, session_id, source_path)
-                 VALUES ('acp', 'imported', 'archive://imported');
-             INSERT INTO sessions (provider, session_id, source_path)
-                 VALUES ('claude', 'native', '/repo/native.jsonl');",
-        )
-        .unwrap();
-
-        // Shape the archive like v28: unconditional path index, no origin.
-        conn.execute_batch(
-            "DROP INDEX idx_sessions_source_path;
-             CREATE UNIQUE INDEX idx_sessions_source_path
-                 ON sessions(provider, source_path);
-             ALTER TABLE sessions DROP COLUMN origin;
-             UPDATE archive_meta SET value = '28' WHERE key = 'schema_version';",
-        )
-        .unwrap();
-
-        init_schema(&conn).unwrap();
-
-        let rows: Vec<(String, String, String)> = {
-            let mut stmt = conn
-                .prepare("SELECT session_id, origin, source_path FROM sessions ORDER BY id")
-                .unwrap();
-            let mapped = stmt
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-                .unwrap();
-            mapped.collect::<rusqlite::Result<Vec<_>>>().unwrap()
-        };
-        assert_eq!(
-            rows,
-            vec![
-                ("cap".into(), "capture".into(), "capture://cap.jsonl".into()),
-                ("fork".into(), "archive_fork".into(), "".into()),
-                ("imported".into(), "import".into(), "".into()),
-                (
-                    "native".into(),
-                    "native".into(),
-                    "/repo/native.jsonl".into()
-                ),
-            ]
-        );
-        let index_sql: String = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_sessions_source_path'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(index_sql.contains("WHERE origin"), "{index_sql}");
-        let version: String = conn
-            .query_row(
-                "SELECT value FROM archive_meta WHERE key = 'schema_version'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(version, "30");
-    }
-
-    #[test]
-    fn v29_backfills_canonical_ids_and_native_links() {
-        let conn = Connection::open_in_memory().unwrap();
-        init_schema(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO sessions (provider, session_id, source_path, global_id)
-             VALUES ('claude', 'legacy-1', '/repo/legacy.jsonl', NULL)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE archive_meta SET value = '29' WHERE key = 'schema_version'",
-            [],
-        )
-        .unwrap();
-
-        init_schema(&conn).unwrap();
-
-        let (global, linked): (Option<String>, String) = conn
-            .query_row(
-                "SELECT s.global_id,
-                        (SELECT n.native_id FROM native_links n
-                          WHERE n.session_row = s.id AND n.provider = s.provider)
-                 FROM sessions s WHERE s.session_id = 'legacy-1'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(
-            global.as_deref(),
-            Some(
-                crate::record::global_session_id(
-                    Some(&crate::agents::AgentProvider::Claude),
-                    "legacy-1"
-                )
-                .as_str()
-            )
-        );
-        assert_eq!(linked, "legacy-1");
-        let version: String = conn
-            .query_row(
-                "SELECT value FROM archive_meta WHERE key = 'schema_version'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(version, "30");
     }
 }

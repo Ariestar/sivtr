@@ -558,7 +558,7 @@ fn sync_provider(conn: &Connection, provider: &AgentProvider, full: bool) -> Sou
         let source_path = session.path.to_string_lossy().into_owned();
         let archive_id: String = match conn
             .query_row(
-                "SELECT session_id FROM sessions
+                "SELECT session_id FROM sessions_native
                  WHERE provider = ?1 AND (session_id = ?2 OR source_path = ?3) LIMIT 1",
                 rusqlite::params![provider_name, session.key, source_path],
                 |row| row.get(0),
@@ -1503,7 +1503,7 @@ mod tests {
         assert_eq!(first.sources[0].counts.added, 1);
         let (row, session_id, first_count): (i64, String, i64) = conn
             .query_row(
-                "SELECT id, session_id, record_count FROM sessions WHERE provider = 'acp'",
+                "SELECT id, session_id, record_count FROM sessions_native WHERE provider = 'acp'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
@@ -1534,8 +1534,8 @@ mod tests {
         sync_sources(&conn, false, &[AgentProvider::Acp], false, 15).expect("second acp sync");
         let (second_count, second_cursor): (i64, i64) = conn
             .query_row(
-                "SELECT record_count, (SELECT cursor FROM session_cursors WHERE provider='acp' AND session_id=sessions.session_id)
-                 FROM sessions WHERE provider = 'acp'",
+                "SELECT record_count, (SELECT cursor FROM session_cursors WHERE provider='acp' AND session_id=sessions_native.session_id)
+                 FROM sessions_native WHERE provider = 'acp'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -1611,7 +1611,7 @@ mod tests {
         sync_sources(&conn, false, &[AgentProvider::Acp], false, 15).expect("user-only sync");
         let sessions: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sessions WHERE provider='acp'",
+                "SELECT COUNT(*) FROM sessions_native WHERE provider='acp'",
                 [],
                 |row| row.get(0),
             )
@@ -1631,9 +1631,11 @@ mod tests {
         sync_sources(&conn, false, &[AgentProvider::Acp], false, 15).expect("completed-turn sync");
 
         let records: Vec<crate::record::WorkRecord> = conn
-            .query_row("SELECT id FROM sessions WHERE provider='acp'", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT id FROM sessions_native WHERE provider='acp'",
+                [],
+                |row| row.get(0),
+            )
             .map(|row: i64| store::load_records_by_row(&conn, row, store::BlobMode::Full).unwrap())
             .unwrap();
         assert_eq!(records.len(), 1);
@@ -1703,7 +1705,7 @@ mod tests {
         assert_eq!(marker_cursor.0, first_cursor.0);
         let count: i64 = conn
             .query_row(
-                "SELECT record_count FROM sessions WHERE provider='acp'",
+                "SELECT record_count FROM sessions_native WHERE provider='acp'",
                 [],
                 |row| row.get(0),
             )
@@ -1727,7 +1729,7 @@ mod tests {
         sync_sources(&conn, false, &[AgentProvider::Acp], false, 15).expect("next turn sync");
         let count: i64 = conn
             .query_row(
-                "SELECT record_count FROM sessions WHERE provider='acp'",
+                "SELECT record_count FROM sessions_native WHERE provider='acp'",
                 [],
                 |row| row.get(0),
             )
@@ -1766,7 +1768,7 @@ mod tests {
         sync_sources(&conn, false, &[AgentProvider::Acp], false, 15).expect("first acp sync");
         let before: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sessions WHERE provider='acp'",
+                "SELECT COUNT(*) FROM sessions_native WHERE provider='acp'",
                 [],
                 |row| row.get(0),
             )
@@ -1779,7 +1781,7 @@ mod tests {
         assert_eq!(report.sources[0].counts.removed, 0);
         let after: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sessions WHERE provider='acp'",
+                "SELECT COUNT(*) FROM sessions_native WHERE provider='acp'",
                 [],
                 |row| row.get(0),
             )
@@ -1814,7 +1816,7 @@ mod tests {
         assert_eq!(report.sources[0].counts.unchanged, 1);
         let count: i64 = conn
             .query_row(
-                "SELECT record_count FROM sessions WHERE provider='acp'",
+                "SELECT record_count FROM sessions_native WHERE provider='acp'",
                 [],
                 |row| row.get(0),
             )
@@ -1822,7 +1824,7 @@ mod tests {
         assert_eq!(count, 1, "an empty rebuild keeps the archived records");
         let records: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM records WHERE session_row = (SELECT id FROM sessions WHERE provider='acp')",
+                "SELECT COUNT(*) FROM records WHERE session_row = (SELECT id FROM sessions_native WHERE provider='acp')",
                 [],
                 |row| row.get(0),
             )
@@ -1859,7 +1861,7 @@ mod tests {
         assert_eq!(report.sources[0].counts.removed, 1);
         let remaining: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sessions WHERE provider='acp'",
+                "SELECT COUNT(*) FROM sessions_native WHERE provider='acp'",
                 [],
                 |row| row.get(0),
             )

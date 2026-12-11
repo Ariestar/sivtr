@@ -14,8 +14,8 @@ pub fn upsert(conn: &Connection, link: &NativeLink) -> Result<()> {
     let rows: Vec<i64> = {
         let mut stmt = conn
             .prepare(
-                "SELECT id FROM sessions
-                 WHERE session_id = ?1 OR global_id = ?1 LIMIT 2",
+                "SELECT id FROM sessions_native
+                 WHERE global_id = ?1 OR session_id = ?1 LIMIT 2",
             )
             .context("failed to prepare the native session link owner")?;
         let rows = stmt
@@ -45,6 +45,22 @@ pub(crate) fn upsert_in_tx(
     write_link(tx, session_row, link)
 }
 
+/// Create the link only when the row has no link for that provider yet.
+pub(crate) fn insert_ignore_in_tx(
+    tx: &Transaction<'_>,
+    session_row: i64,
+    link: &NativeLink,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO native_links (session_row, provider, native_id, path, updated_at)
+         VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+         ON CONFLICT DO NOTHING",
+        params![session_row, link.provider, link.native_id, link.path],
+    )
+    .context("failed to create the native session link")?;
+    Ok(())
+}
+
 fn write_link(conn: &Connection, session_row: i64, link: &NativeLink) -> Result<()> {
     conn.execute(
         "INSERT INTO native_links (session_row, provider, native_id, path, updated_at)
@@ -70,9 +86,9 @@ pub fn for_session(
     provider: &str,
 ) -> Result<Option<NativeLink>> {
     conn.query_row(
-        "SELECT s.session_id, n.provider, n.native_id, n.path
-         FROM native_links n JOIN sessions s ON s.id = n.session_row
-         WHERE s.session_id = ?1 AND n.provider = ?2",
+        "SELECT s.global_id, n.provider, n.native_id, n.path
+         FROM native_links n JOIN sessions_native s ON s.id = n.session_row
+         WHERE (s.global_id = ?1 OR s.session_id = ?1) AND n.provider = ?2",
         params![session_id.as_str(), provider],
         row,
     )
@@ -92,7 +108,7 @@ pub fn session_for_native(
 ) -> Result<Option<SessionId>> {
     let row: Option<String> = conn
         .query_row(
-            "SELECT s.session_id FROM native_links n JOIN sessions s ON s.id = n.session_row
+            "SELECT s.global_id FROM native_links n JOIN sessions_native s ON s.id = n.session_row
              WHERE n.provider = ?1 AND n.native_id = ?2",
             params![provider, native_id],
             |row| row.get(0),
@@ -125,16 +141,9 @@ mod tests {
         let other = SessionId::new("0190f000-0000-7000-8000-000000000002").unwrap();
         for id in [&session, &other] {
             conn.execute(
-                "INSERT INTO sessions (provider, session_id, source_path, global_id)
-                 VALUES ('claude', ?1, ?3, ?2)",
-                params![
-                    id.as_str(),
-                    crate::record::global_session_id(
-                        Some(&crate::agents::AgentProvider::Claude),
-                        id.as_str()
-                    ),
-                    format!("<{}>", id.as_str()),
-                ],
+                "INSERT INTO sessions (provider, global_id, source_path)
+                 VALUES ('claude', ?1, ?2)",
+                params![id.as_str(), format!("<{}>", id.as_str())],
             )
             .unwrap();
         }

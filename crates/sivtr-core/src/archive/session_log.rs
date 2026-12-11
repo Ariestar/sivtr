@@ -23,7 +23,7 @@ pub fn replay(conn: &Connection, session_row: i64) -> Result<SessionBody> {
     let body = (|| {
         let kind: Option<String> = conn
             .query_row(
-                "SELECT body_kind FROM sessions WHERE id = ?1",
+                "SELECT body_kind FROM sessions_native WHERE id = ?1",
                 [session_row],
                 |row| row.get(0),
             )
@@ -212,7 +212,7 @@ fn load_inner(
     conn: &Connection,
     session_id: &SessionId,
 ) -> Result<Option<crate::session::Session>> {
-    let columns = "id, provider, session_id, cwd, title, source_path FROM sessions";
+    let columns = "id, provider, session_id, cwd, title, source_path FROM sessions_native";
     // Public identity is the canonical global id; the provider id is a
     // compatibility fallback only.
     let mut rows = read_meta_rows(
@@ -262,7 +262,7 @@ fn load_for_inner(
     provider: &str,
     session_id: &SessionId,
 ) -> Result<Option<crate::session::Session>> {
-    let columns = "id, provider, session_id, cwd, title, source_path FROM sessions";
+    let columns = "id, provider, session_id, cwd, title, source_path FROM sessions_native";
     let rows = read_provider_rows(
         conn,
         &format!("SELECT {columns} WHERE provider = ?2 AND session_id = ?1 LIMIT 2"),
@@ -349,9 +349,15 @@ mod tests {
         let canonical = SessionId::new("0190f000-0000-7000-8000-0000000000aa").unwrap();
         // A claude session whose canonical id is the value we look up.
         conn.execute(
-            "INSERT INTO sessions (provider, session_id, source_path, global_id)
-             VALUES ('claude', 'native-a', '<a>', ?1)",
+            "INSERT INTO sessions (provider, global_id, source_path)
+             VALUES ('claude', ?1, '<a>')",
             [canonical.as_str()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO native_links (session_row, provider, native_id, path)
+             VALUES (?1, 'claude', 'native-a', '<a>')",
+            [conn.last_insert_rowid()],
         )
         .unwrap();
         // A codex session whose provider id happens to equal that canonical id.
@@ -362,19 +368,25 @@ mod tests {
 
     fn seed_session(conn: &Connection, provider: &str, id: &SessionId) -> i64 {
         conn.execute(
-            "INSERT INTO sessions (provider, session_id, source_path, global_id)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO sessions (provider, global_id, source_path)
+             VALUES (?1, ?2, ?3)",
             params![
                 provider,
-                id.as_str(),
-                format!("<{}>", id.as_str()),
                 crate::record::global_session_id(
                     crate::agents::AgentProvider::parse(provider).as_ref(),
                     id.as_str()
                 ),
+                format!("<{}>", id.as_str()),
             ],
         )
         .unwrap();
-        conn.last_insert_rowid()
+        let row = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO native_links (session_row, provider, native_id, path)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![row, provider, id.as_str(), format!("<{}>", id.as_str())],
+        )
+        .unwrap();
+        row
     }
 }

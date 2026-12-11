@@ -148,7 +148,7 @@ impl Corpus {
             "SELECT p.term, r.id, p.passage_id, p.kind, p.tf, p.len
              FROM postings p
              JOIN records r ON r.id = p.record_id
-             JOIN sessions s ON s.id = r.session_row
+             JOIN sessions_native s ON s.id = r.session_row
              WHERE p.term IN ({placeholders}) {filter}"
         );
         let mut values = base_values;
@@ -250,7 +250,7 @@ fn load_corpus(
     let n: f64 = conn
         .query_row(
             &format!(
-                "SELECT COALESCE(SUM(s.record_count), 0) FROM sessions s
+                "SELECT COALESCE(SUM(s.record_count), 0) FROM sessions_native s
                  WHERE 1 = 1 {filter}"
             ),
             rusqlite::params_from_iter(values.iter()),
@@ -265,7 +265,7 @@ fn load_corpus(
             .prepare(&format!(
                 "SELECT k.kind, SUM(k.tokens), SUM(k.passages)
                  FROM session_kind_stats k
-                 JOIN sessions s ON s.id = k.session_row
+                 JOIN sessions_native s ON s.id = k.session_row
                  WHERE 1 = 1 {filter}
                  GROUP BY k.kind"
             ))
@@ -301,7 +301,7 @@ fn load_corpus(
         "SELECT p.term, COUNT(DISTINCT p.record_id)
          FROM postings p
          JOIN records r ON r.id = p.record_id
-         JOIN sessions s ON s.id = r.session_row
+         JOIN sessions_native s ON s.id = r.session_row
          WHERE p.term IN ({placeholders}) {filter}
          GROUP BY p.term"
     );
@@ -416,7 +416,7 @@ fn load_refs(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, (String, Str
             "SELECT r.id, s.provider,
                     s.session_id,
                     r.idx, COALESCE(r.ended_at, r.started_at, '')
-             FROM records r JOIN sessions s ON s.id = r.session_row
+             FROM records r JOIN sessions_native s ON s.id = r.session_row
              WHERE r.id IN ({placeholders})"
         );
         let mut stmt = conn
