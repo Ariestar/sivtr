@@ -229,7 +229,7 @@ pub fn resolve_reference(raw: &str) -> Result<Option<String>> {
     let row: Option<(String, String)> = conn
         .query_row(
             "SELECT provider, session_id FROM sessions
-             WHERE global_id = ?1 OR session_id = ?1
+             WHERE global_id = ?1
              LIMIT 1",
             [session_id],
             |row| Ok((row.get(0)?, row.get(1)?)),

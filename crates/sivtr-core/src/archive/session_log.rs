@@ -213,15 +213,17 @@ fn load_inner(
     session_id: &SessionId,
 ) -> Result<Option<crate::session::Session>> {
     let columns = "id, provider, session_id, cwd, title, source_path FROM sessions";
+    // Public identity is the canonical global id; the provider id is a
+    // compatibility fallback only.
     let mut rows = read_meta_rows(
         conn,
-        &format!("SELECT {columns} WHERE session_id = ?1 LIMIT 2"),
+        &format!("SELECT {columns} WHERE global_id = ?1 LIMIT 2"),
         session_id.as_str(),
     )?;
     if rows.is_empty() {
         rows = read_meta_rows(
             conn,
-            &format!("SELECT {columns} WHERE global_id = ?1 LIMIT 2"),
+            &format!("SELECT {columns} WHERE session_id = ?1 LIMIT 2"),
             session_id.as_str(),
         )?;
     }
@@ -338,6 +340,24 @@ mod tests {
             replay(&conn, codex_row).unwrap(),
             SessionBody::events(vec![codex])
         );
+    }
+
+    #[test]
+    fn load_prefers_the_canonical_id_over_a_colliding_native_id() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::archive::schema::init_schema(&conn).unwrap();
+        let canonical = SessionId::new("0190f000-0000-7000-8000-0000000000aa").unwrap();
+        // A claude session whose canonical id is the value we look up.
+        conn.execute(
+            "INSERT INTO sessions (provider, session_id, source_path, global_id)
+             VALUES ('claude', 'native-a', '<a>', ?1)",
+            [canonical.as_str()],
+        )
+        .unwrap();
+        // A codex session whose provider id happens to equal that canonical id.
+        seed_session(&conn, "codex", &canonical);
+        let session = load(&conn, &canonical).unwrap().expect("canonical session");
+        assert_eq!(session.provider, "claude");
     }
 
     fn seed_session(conn: &Connection, provider: &str, id: &SessionId) -> i64 {

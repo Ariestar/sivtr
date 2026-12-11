@@ -10,7 +10,7 @@ use crate::record::WorkRecord;
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 29;
+pub const SCHEMA_VERSION: i64 = 30;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -208,6 +208,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v26_to_v27(conn)?;
             migrate_v27_to_v28(conn)?;
             migrate_v28_to_v29(conn)?;
+            migrate_v29_to_v30(conn)?;
         }
         Some(19) => {
             migrate_v19_to_v20(conn)?;
@@ -220,6 +221,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v26_to_v27(conn)?;
             migrate_v27_to_v28(conn)?;
             migrate_v28_to_v29(conn)?;
+            migrate_v29_to_v30(conn)?;
         }
         Some(20) => {
             migrate_v20_to_v21(conn)?;
@@ -231,6 +233,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v26_to_v27(conn)?;
             migrate_v27_to_v28(conn)?;
             migrate_v28_to_v29(conn)?;
+            migrate_v29_to_v30(conn)?;
         }
         Some(21) => {
             migrate_v21_to_v22(conn)?;
@@ -241,6 +244,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v26_to_v27(conn)?;
             migrate_v27_to_v28(conn)?;
             migrate_v28_to_v29(conn)?;
+            migrate_v29_to_v30(conn)?;
         }
         Some(22) => {
             migrate_v22_to_v23(conn)?;
@@ -250,6 +254,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v26_to_v27(conn)?;
             migrate_v27_to_v28(conn)?;
             migrate_v28_to_v29(conn)?;
+            migrate_v29_to_v30(conn)?;
         }
         Some(23) => {
             migrate_v23_to_v24(conn)?;
@@ -258,6 +263,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v26_to_v27(conn)?;
             migrate_v27_to_v28(conn)?;
             migrate_v28_to_v29(conn)?;
+            migrate_v29_to_v30(conn)?;
         }
         Some(24) => {
             migrate_v24_to_v25(conn)?;
@@ -265,23 +271,31 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             migrate_v26_to_v27(conn)?;
             migrate_v27_to_v28(conn)?;
             migrate_v28_to_v29(conn)?;
+            migrate_v29_to_v30(conn)?;
         }
         Some(25) => {
             migrate_v25_to_v26(conn)?;
             migrate_v26_to_v27(conn)?;
             migrate_v27_to_v28(conn)?;
             migrate_v28_to_v29(conn)?;
+            migrate_v29_to_v30(conn)?;
         }
         Some(26) => {
             migrate_v26_to_v27(conn)?;
             migrate_v27_to_v28(conn)?;
             migrate_v28_to_v29(conn)?;
+            migrate_v29_to_v30(conn)?;
         }
         Some(27) => {
             migrate_v27_to_v28(conn)?;
             migrate_v28_to_v29(conn)?;
+            migrate_v29_to_v30(conn)?;
         }
-        Some(28) => migrate_v28_to_v29(conn)?,
+        Some(28) => {
+            migrate_v28_to_v29(conn)?;
+            migrate_v29_to_v30(conn)?;
+        }
+        Some(29) => migrate_v29_to_v30(conn)?,
         Some(_) => {}
     }
     // Additive migrations run only after a possible rebuild, so they never
@@ -574,6 +588,59 @@ fn migrate_v28_to_v29(conn: &Connection) -> Result<()> {
     .context("Failed to stamp the v29 schema version")?;
     tx.commit()
         .context("Failed to commit the session origin migration")?;
+    Ok(())
+}
+
+/// v30 completes the identity backfill: every session row gets a canonical
+/// global id and a native link. The public address is the global id; the
+/// provider id is readable only through the link table.
+fn migrate_v29_to_v30(conn: &Connection) -> Result<()> {
+    let tx = conn
+        .unchecked_transaction()
+        .context("Failed to start the identity backfill")?;
+    let rows: Vec<(i64, String, String, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT id, provider, session_id, source_path FROM sessions")
+            .context("Failed to read legacy session identity")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .context("Failed to read legacy session identity")?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to read legacy session identity")?
+    };
+    for (row, provider, native_id, source_path) in rows {
+        tx.execute(
+            "UPDATE sessions SET global_id = ?2 WHERE id = ?1 AND global_id IS NULL",
+            params![
+                row,
+                crate::record::global_session_id(
+                    crate::agents::AgentProvider::parse(&provider).as_ref(),
+                    &native_id
+                )
+            ],
+        )
+        .context("Failed to backfill a canonical session id")?;
+        let path = if source_path.is_empty() {
+            None
+        } else {
+            Some(source_path)
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO native_links (session_row, provider, native_id, path)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![row, provider, native_id, path],
+        )
+        .context("Failed to backfill a native session link")?;
+    }
+    tx.execute(
+        "UPDATE archive_meta SET value = '30' WHERE key = 'schema_version'",
+        [],
+    )
+    .context("Failed to stamp the v30 schema version")?;
+    tx.commit()
+        .context("Failed to commit the identity backfill")?;
     Ok(())
 }
 
@@ -1379,7 +1446,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, "29");
+        assert_eq!(version, "30");
         let global: String = conn
             .query_row(
                 "SELECT global_id FROM sessions WHERE session_id = 's1'",
@@ -1437,7 +1504,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, "29");
+        assert_eq!(version, "30");
         let events: i64 = conn
             .query_row("SELECT COUNT(*) FROM session_events", [], |row| row.get(0))
             .unwrap();
@@ -1445,7 +1512,7 @@ mod tests {
         let links: i64 = conn
             .query_row("SELECT COUNT(*) FROM native_links", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(links, 0);
+        assert_eq!(links, 1, "the v30 backfill links every session row");
     }
 
     #[test]
@@ -1483,7 +1550,13 @@ mod tests {
                 .unwrap();
             mapped.collect::<rusqlite::Result<Vec<_>>>().unwrap()
         };
-        assert_eq!(rows, vec![("claude".to_string(), "native-1".to_string())]);
+        assert_eq!(
+            rows,
+            vec![
+                ("claude".to_string(), "native-1".to_string()),
+                ("codex".to_string(), "s1".to_string()),
+            ]
+        );
     }
 
     fn downgrade_events_to_v27(conn: &Connection) {
@@ -1658,7 +1731,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, "29");
+        assert_eq!(version, "30");
     }
 
     #[test]
@@ -1726,6 +1799,55 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, "29");
+        assert_eq!(version, "30");
+    }
+
+    #[test]
+    fn v29_backfills_canonical_ids_and_native_links() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (provider, session_id, source_path, global_id)
+             VALUES ('claude', 'legacy-1', '/repo/legacy.jsonl', NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE archive_meta SET value = '29' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+
+        let (global, linked): (Option<String>, String) = conn
+            .query_row(
+                "SELECT s.global_id,
+                        (SELECT n.native_id FROM native_links n
+                          WHERE n.session_row = s.id AND n.provider = s.provider)
+                 FROM sessions s WHERE s.session_id = 'legacy-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            global.as_deref(),
+            Some(
+                crate::record::global_session_id(
+                    Some(&crate::agents::AgentProvider::Claude),
+                    "legacy-1"
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(linked, "legacy-1");
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM archive_meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, "30");
     }
 }
