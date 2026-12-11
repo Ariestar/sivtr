@@ -85,7 +85,7 @@ jobs:
   fast:
     name: Fast checks
     needs: changes
-    if: github.event_name == 'pull_request' && github.event.pull_request.draft && needs.changes.outputs.rust == 'true'
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft && github.event.action != 'edited' && needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -111,7 +111,10 @@ jobs:
 
   ci:
     needs: changes
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
+    # `edited` only fires for title/body changes: the code is unchanged, so the
+    # previous run's checks still describe this commit. Re-running the matrix
+    # there costs a full 3-OS pass for a metadata edit.
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.action != 'edited')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -176,7 +179,7 @@ jobs:
   msrv:
     name: MSRV
     needs: changes
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.action != 'edited')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
