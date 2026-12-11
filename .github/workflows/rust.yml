@@ -29,6 +29,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # `edited` is a metadata-only pull_request event (title/body): the commit is
+  # unchanged, so the expensive jobs skip their steps but still report their
+  # required per-OS check names.
+  RUN_MATRIX: ${{ github.event.action != 'edited' }}
 
 jobs:
   changes:
@@ -111,10 +115,9 @@ jobs:
 
   ci:
     needs: changes
-    # `edited` only fires for title/body changes: the code is unchanged, so the
-    # previous run's checks still describe this commit. Re-running the matrix
-    # there costs a full 3-OS pass for a metadata edit.
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.action != 'edited')
+    # Keep the job running on `edited` so the required per-OS check names still
+    # report; RUN_MATRIX skips the expensive steps.
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -123,22 +126,22 @@ jobs:
 
     steps:
       - name: Checkout
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust == 'true' && env.RUN_MATRIX == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: No Rust changes
-        if: needs.changes.outputs.rust != 'true'
-        run: echo "No Rust changes; required check satisfied without full matrix."
+        if: needs.changes.outputs.rust != 'true' || env.RUN_MATRIX != 'true'
+        run: echo "No Rust changes or metadata-only edit; required check satisfied without full matrix."
 
       - name: Install Rust toolchain
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust == 'true' && env.RUN_MATRIX == 'true'
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache cargo
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust == 'true' && env.RUN_MATRIX == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # Shared with `warm-cache` on main: GitHub scopes caches to a ref, and
@@ -147,30 +150,30 @@ jobs:
           shared-key: ci
 
       - name: Install cargo-nextest
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust == 'true' && env.RUN_MATRIX == 'true'
         uses: taiki-e/install-action@bb95e69b49e5ba728abc0e6d79646d350c0d9468 # nextest
 
       # Lint and format run once: they are source-level checks, and the Windows
       # leg is the merge-gate critical path. Every OS still builds and runs the
       # full test suite below.
       - name: Format check
-        if: needs.changes.outputs.rust == 'true' && matrix.os == 'ubuntu-latest'
+        if: needs.changes.outputs.rust == 'true' && env.RUN_MATRIX == 'true' && matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        if: needs.changes.outputs.rust == 'true' && matrix.os == 'ubuntu-latest'
+        if: needs.changes.outputs.rust == 'true' && env.RUN_MATRIX == 'true' && matrix.os == 'ubuntu-latest'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust == 'true' && env.RUN_MATRIX == 'true'
         run: cargo nextest run --workspace --locked
 
       - name: Doc tests
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust == 'true' && env.RUN_MATRIX == 'true'
         run: cargo test --workspace --locked --doc
 
       - name: Binary smoke test
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust == 'true' && env.RUN_MATRIX == 'true'
         # Real CLI entry points; catches runtime breakage unit tests miss.
         run: |
           cargo run --quiet -- --version
@@ -179,20 +182,20 @@ jobs:
   msrv:
     name: MSRV
     needs: changes
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.action != 'edited')
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust == 'true' && env.RUN_MATRIX == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: No Rust changes
-        if: needs.changes.outputs.rust != 'true'
-        run: echo "No Rust changes; required check satisfied without MSRV build."
+        if: needs.changes.outputs.rust != 'true' || env.RUN_MATRIX != 'true'
+        run: echo "No Rust changes or metadata-only edit; required check satisfied without MSRV build."
 
       - name: Resolve MSRV from Cargo.toml
         id: msrv
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust == 'true' && env.RUN_MATRIX == 'true'
         run: |
           set -euo pipefail
           ver=$(sed -n 's/^rust-version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
@@ -204,17 +207,17 @@ jobs:
           echo "MSRV $ver" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install Rust MSRV
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust == 'true' && env.RUN_MATRIX == 'true'
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: ${{ steps.msrv.outputs.toolchain }}
 
       - name: Cache cargo
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust == 'true' && env.RUN_MATRIX == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check on MSRV
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust == 'true' && env.RUN_MATRIX == 'true'
         run: cargo check --workspace --locked --all-targets
 
   slow-tests:
