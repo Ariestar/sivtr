@@ -373,11 +373,10 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         crate::archive::schema::init_schema(&conn).unwrap();
         let id = SessionId::new("0190f000-0000-7000-8000-0000000000bb").unwrap();
-        let global = crate::record::global_session_id(Some(&AgentProvider::Claude), id.as_str());
         conn.execute(
-            "INSERT INTO sessions (provider, session_id, source_path, global_id)
-             VALUES ('claude', ?1, '<test>', ?2)",
-            rusqlite::params![id.as_str(), global],
+            "INSERT INTO sessions (provider, global_id, source_path)
+             VALUES ('claude', ?1, '<test>')",
+            rusqlite::params![id.as_str()],
         )
         .unwrap();
         let row = conn.last_insert_rowid();
