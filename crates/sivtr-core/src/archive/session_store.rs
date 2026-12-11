@@ -25,13 +25,13 @@ pub use crate::archive::session_native_link::{
 /// # Errors
 ///
 /// Returns an error when projection, the session row, events, or records fail.
-pub fn ingest(conn: &Connection, session: &Session, link: Option<&NativeLink>) -> Result<()> {
-    let source_path = PathBuf::from(
-        session
-            .source_path
-            .clone()
-            .unwrap_or_else(|| format!("archive://{}", session.id)),
-    );
+pub fn ingest(
+    conn: &Connection,
+    session: &Session,
+    link: Option<&NativeLink>,
+    origin: crate::archive::SessionOrigin,
+) -> Result<()> {
+    let source_path = PathBuf::from(session.source_path.clone().unwrap_or_default());
     let workspace_key = match session
         .cwd
         .as_deref()
@@ -68,7 +68,15 @@ pub fn ingest(conn: &Connection, session: &Session, link: Option<&NativeLink>) -
         records: &records,
         usage_events: &usage_events,
     };
-    store::write_session(conn, &upsert, false, false, Some(&session.body), link)?;
+    store::write_session(
+        conn,
+        &upsert,
+        false,
+        false,
+        origin,
+        Some(&session.body),
+        link,
+    )?;
     Ok(())
 }
 
@@ -93,7 +101,7 @@ mod tests {
         );
         session.cwd = Some("/repo".into());
         session.title = Some("title".into());
-        ingest(&conn, &session, None).unwrap();
+        ingest(&conn, &session, None, crate::archive::SessionOrigin::Native).unwrap();
 
         let title: String = conn
             .query_row(
@@ -110,7 +118,7 @@ mod tests {
                 .body,
             session.body
         );
-        ingest(&conn, &session, None).unwrap();
+        ingest(&conn, &session, None, crate::archive::SessionOrigin::Native).unwrap();
         assert_eq!(
             crate::archive::session_log::load(&conn, &session.id)
                 .unwrap()

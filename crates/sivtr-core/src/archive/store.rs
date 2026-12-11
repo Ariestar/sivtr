@@ -109,21 +109,46 @@ pub fn upsert_session_versioned(
     conn: &Connection,
     up: &SessionUpsert,
 ) -> Result<(bool, SessionRow)> {
-    write_session(conn, up, false, false, None, None)
+    write_session(
+        conn,
+        up,
+        false,
+        false,
+        crate::archive::SessionOrigin::Native,
+        None,
+        None,
+    )
 }
 
 /// Import commits the replacement records and drops the source cursor in one
 /// transaction: an imported prefix must not be combined with the native
 /// source offset that produced the previous, longer record set.
 pub fn upsert_imported(conn: &Connection, up: &SessionUpsert) -> Result<bool> {
-    Ok(write_session(conn, up, false, true, None, None)?.0)
+    Ok(write_session(
+        conn,
+        up,
+        false,
+        true,
+        crate::archive::SessionOrigin::Import,
+        None,
+        None,
+    )?
+    .0)
 }
 
 /// Cloud materialization commits the session and its cloud-backed marker in
 /// one transaction so a failed marker write cannot expose a row to source
 /// reconciliation.
 pub fn upsert_cloud_backed(conn: &Connection, up: &SessionUpsert) -> Result<(bool, SessionRow)> {
-    write_session(conn, up, true, false, None, None)
+    write_session(
+        conn,
+        up,
+        true,
+        false,
+        crate::archive::SessionOrigin::Native,
+        None,
+        None,
+    )
 }
 
 /// The single transactional session write entry.
@@ -136,6 +161,7 @@ pub fn write_session(
     up: &SessionUpsert,
     cloud_backed: bool,
     clear_cursor: bool,
+    origin: crate::archive::SessionOrigin,
     body: Option<&crate::session::SessionBody>,
     link: Option<&crate::session::NativeLink>,
 ) -> Result<(bool, SessionRow)> {
@@ -170,23 +196,30 @@ pub fn write_session(
         )
         .optional()
         .context("Failed to look up archived session by id")?;
-    let path_row: Option<(i64, String, i64, i64, i64)> = tx
-        .query_row(
-            "SELECT id, session_id, content_revision, starred, cloud_backed
-             FROM sessions WHERE provider = ?1 AND source_path = ?2",
-            params![up.provider, up.source_path.to_string_lossy()],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
-        )
-        .optional()
-        .context("Failed to look up archived session by path")?;
+    // Only a native source has a path identity; managed rows store an empty
+    // path and are matched by session id alone.
+    let path_row: Option<(i64, String, i64, i64, i64)> =
+        if origin.is_native() && !up.source_path.as_os_str().is_empty() {
+            tx.query_row(
+                "SELECT id, session_id, content_revision, starred, cloud_backed
+                 FROM sessions WHERE provider = ?1 AND source_path = ?2
+                   AND origin = 'native'",
+                params![up.provider, up.source_path.to_string_lossy()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .context("Failed to look up archived session by path")?
+        } else {
+            None
+        };
 
     // The same file re-parsed under a changed id keeps its row (path match,
     // id adopted); a genuine new session inserts. A session id that now
@@ -221,7 +254,7 @@ pub fn write_session(
                  cwd = ?4, cwd_norm = ?5, workspace_key = ?6, title = ?7, started_at = ?8,
                  ended_at = ?9, record_count = ?10, project = ?11, mtime_secs = ?12,
                  mtime_nanos = ?13, size = ?14, files_fingerprint = ?15,
-                 content_revision = ?16, global_id = ?17,
+                 content_revision = ?16, global_id = ?17, origin = ?18,
                  synced_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
                  WHERE id = ?1",
                 params![
@@ -242,6 +275,7 @@ pub fn write_session(
                     up.fingerprint as i64,
                     next_revision,
                     global_id,
+                    origin.as_str(),
                 ],
             )
             .with_context(|| format!("Failed to update archived session {}", up.session_id))?;
@@ -252,8 +286,8 @@ pub fn write_session(
                 "INSERT INTO sessions (provider, session_id, global_id, source_path, cwd,
                  cwd_norm, workspace_key, title, started_at, ended_at, record_count, project,
                  mtime_secs, mtime_nanos, size, files_fingerprint, content_revision,
-                 synced_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1,
+                 origin, synced_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?,
                  strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
                 params![
                     up.provider,
@@ -272,6 +306,7 @@ pub fn write_session(
                     up.stamp.1 as i64,
                     up.stamp.2 as i64,
                     up.fingerprint as i64,
+                    origin.as_str(),
                 ],
             )
             .with_context(|| format!("Failed to insert archived session {}", up.session_id))?;
@@ -397,7 +432,7 @@ pub fn insert_terminal_capture(
     let stamp = capture_stamp(output.len())?;
     let conn = super::schema::open()?;
     let usage_events = [];
-    upsert_session(
+    write_session(
         &conn,
         &SessionUpsert {
             provider: super::sync::TERMINAL_NAMESPACE,
@@ -411,6 +446,11 @@ pub fn insert_terminal_capture(
             records: std::slice::from_ref(&record),
             usage_events: &usage_events,
         },
+        false,
+        false,
+        crate::archive::SessionOrigin::Capture,
+        None,
+        None,
     )?;
     Ok(session_id)
 }
@@ -2049,10 +2089,8 @@ pub fn remove_missing_sessions(
     if source_paths.is_empty() {
         return Ok(conn.execute(
             "DELETE FROM sessions
-             WHERE provider = ?1 AND source_path NOT LIKE ?2
-               AND source_path NOT LIKE 'archive://%'
-               AND cloud_backed = 0",
-            params![provider, format!("{CAPTURE_SOURCE_PREFIX}%")],
+             WHERE provider = ?1 AND origin = 'native' AND cloud_backed = 0",
+            [provider],
         )?);
     }
     let placeholders = std::iter::repeat_n("?", source_paths.len())
@@ -2060,15 +2098,12 @@ pub fn remove_missing_sessions(
         .join(", ");
     let sql = format!(
         "DELETE FROM sessions
-         WHERE provider = ?1 AND source_path NOT LIKE ?2
+         WHERE provider = ?1 AND origin = 'native'
            AND source_path NOT IN ({placeholders})
-           AND source_path NOT LIKE 'archive://%'
            AND cloud_backed = 0"
     );
-    let capture_prefix = format!("{CAPTURE_SOURCE_PREFIX}%");
-    let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(source_paths.len() + 2);
+    let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(source_paths.len() + 1);
     values.push(&provider);
-    values.push(&capture_prefix);
     for path in source_paths {
         values.push(path);
     }
@@ -2963,6 +2998,7 @@ pub fn meta_set(conn: &Connection, key: &str, value: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::archive::SessionOrigin;
     use crate::record::{WorkSessionRef, WorkStatus, WorkTime, RECORD_SCHEMA_VERSION};
     use crate::test_fixtures::shell_part;
 
@@ -3591,7 +3627,16 @@ mod tests {
         .unwrap();
         assert!(load_records_by_row(&conn, row, BlobMode::Full).is_err());
         let body = crate::session::SessionBody::captured(records.clone());
-        write_session(&conn, &up, false, false, Some(&body), None).unwrap();
+        write_session(
+            &conn,
+            &up,
+            false,
+            false,
+            crate::archive::SessionOrigin::Capture,
+            Some(&body),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             load_records_by_row(&conn, row, BlobMode::Full)
                 .unwrap()
@@ -3925,5 +3970,85 @@ mod tests {
         assert_eq!(health.record_count_mismatches, 0);
         assert_eq!(health.stale_cursors, 0);
         assert_eq!(health.orphan_embeddings, 0);
+    }
+
+    fn managed_session(id: &str, provider: &str) -> crate::session::Session {
+        crate::session::Session::from_records(
+            crate::session::SessionId::new(id).unwrap(),
+            provider,
+            vec![terminal_record(id, 1, "kept")],
+        )
+    }
+
+    fn session_exists(conn: &Connection, id: &str) -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id = ?1)",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn source_cleanup_keys_off_origin_not_path() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::archive::schema::init_schema(&conn).unwrap();
+        let native = vec![terminal_record("session_1", 1, "native")];
+        upsert_session(&conn, &sample_upsert(&native)).unwrap();
+        for (id, origin) in [
+            ("capture_1", SessionOrigin::Capture),
+            ("fork_1", SessionOrigin::ArchiveFork),
+            ("import_1", SessionOrigin::Import),
+        ] {
+            crate::archive::session_store::ingest(
+                &conn,
+                &managed_session(id, "terminal"),
+                None,
+                origin,
+            )
+            .unwrap();
+        }
+
+        // A present source keeps the native row.
+        assert_eq!(
+            remove_missing_sessions(
+                &conn,
+                "terminal",
+                &[Path::new("/repo/terminals/session_1.jsonl")
+                    .to_string_lossy()
+                    .into_owned()]
+            )
+            .unwrap(),
+            0
+        );
+        // No sources left: only the native row is removed; capture, fork, and
+        // import rows have no re-importable file and survive.
+        assert_eq!(remove_missing_sessions(&conn, "terminal", &[]).unwrap(), 1);
+        assert!(!session_exists(&conn, "session_1"));
+        for id in ["capture_1", "fork_1", "import_1"] {
+            assert!(session_exists(&conn, id), "{id} must survive cleanup");
+        }
+    }
+
+    #[test]
+    fn managed_sessions_keep_their_records_without_a_source_file() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::archive::schema::init_schema(&conn).unwrap();
+        let forked = managed_session("fork_1", "terminal");
+        crate::archive::session_store::ingest(&conn, &forked, None, SessionOrigin::ArchiveFork)
+            .unwrap();
+
+        let records = load_records_by_key(&conn, "terminal", "fork_1", BlobMode::Full).unwrap();
+        let records = records.expect("forked session records");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].title, "record 1");
+        let origin: String = conn
+            .query_row(
+                "SELECT origin FROM sessions WHERE session_id = 'fork_1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(origin, "archive_fork");
     }
 }

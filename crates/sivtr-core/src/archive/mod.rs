@@ -10,6 +10,7 @@
 //! incremental re-syncs.
 
 pub mod ops;
+pub mod origin;
 pub mod schema;
 pub mod semantic;
 pub mod session_crud;
@@ -22,4 +23,5 @@ pub mod store;
 pub mod sync;
 pub mod web;
 
+pub use origin::SessionOrigin;
 pub use schema::{db_path, open, open_at, open_for_inspection};
