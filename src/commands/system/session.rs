@@ -88,6 +88,12 @@ pub fn execute(command: &SessionCommand) -> Result<()> {
             key_file,
             json,
         } => delete(source, *yes, remote.as_deref(), key_file.as_deref(), *json),
+        SessionAction::Export {
+            session_id,
+            provider,
+            root,
+            json,
+        } => export_native(session_id, provider, root, *json),
         SessionAction::Resolve {
             source,
             policy,
@@ -102,6 +108,25 @@ pub fn execute(command: &SessionCommand) -> Result<()> {
             *json,
         ),
     }
+}
+
+fn export_native(session_id: &str, provider: &str, root: &Path, json: bool) -> Result<()> {
+    let provider = sivtr_core::agents::AgentProvider::parse(provider)
+        .with_context(|| format!("unknown agent provider `{provider}`"))?;
+    let conn = sivtr_core::archive::open()?;
+    let id = sivtr_core::session::SessionId::new(session_id)?;
+    let path = sivtr_core::session::export_native(&conn, &id, provider, root)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "path": path.display().to_string(),
+            }))?
+        );
+    } else {
+        output::success(format!("exported {}", path.display()));
+    }
+    Ok(())
 }
 
 fn cloud_runtime(
