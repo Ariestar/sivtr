@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 20;
+pub const SCHEMA_VERSION: i64 = 21;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -194,9 +194,14 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         Some(18) => {
             migrate_v18_to_v19(conn)?;
             migrate_v19_to_v20(conn)?;
+            migrate_v20_to_v21(conn)?;
         }
         Some(19) => {
             migrate_v19_to_v20(conn)?;
+            migrate_v20_to_v21(conn)?;
+        }
+        Some(20) => {
+            migrate_v20_to_v21(conn)?;
         }
         Some(_) => {}
     }
@@ -281,6 +286,29 @@ fn migrate_v19_to_v20(conn: &Connection) -> Result<()> {
         [],
     )
     .context("Failed to stamp the v20 schema version")?;
+    Ok(())
+}
+
+/// v20 left parent/fork/merge columns that no code reads; drop them.
+fn migrate_v20_to_v21(conn: &Connection) -> Result<()> {
+    for column in ["parent_id", "fork_seq", "merge_parents", "head_seq"] {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = ?1)",
+                [column],
+                |row| row.get(0),
+            )
+            .context("Failed to inspect unused session columns")?;
+        if exists {
+            conn.execute(&format!("ALTER TABLE sessions DROP COLUMN {column}"), [])
+                .with_context(|| format!("Failed to drop unused session column {column}"))?;
+        }
+    }
+    conn.execute(
+        "UPDATE archive_meta SET value = '21' WHERE key = 'schema_version'",
+        [],
+    )
+    .context("Failed to stamp the v21 schema version")?;
     Ok(())
 }
 
