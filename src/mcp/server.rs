@@ -15,9 +15,9 @@ use rmcp::{
 use serde::Serialize;
 
 use super::types::{
-    ProviderStatus, SearchParams, SessionDeleteParams, SessionExportParams, SessionForkParams,
-    SessionImportParams, SessionResumeParams, ShowParams, StatsParams, StatusParams, StatusResult,
-    UsageParams, VarStatus, ZoomParams,
+    ProviderStatus, SearchParams, SessionDeleteParams, SessionExportParams, SessionForkAtParams,
+    SessionForkParams, SessionImportParams, SessionResumeParams, ShowParams, StatsParams,
+    StatusParams, StatusResult, UsageParams, VarStatus, ZoomParams,
 };
 
 #[derive(Clone)]
@@ -52,7 +52,7 @@ impl SivtrMcp {
     }
 
     #[tool(
-        description = "Delete a canonical session's event log, native links, and archive row. Native provider files are never touched."
+        description = "Delete a canonical session's archive row, events, and native links. Set scope=archive-and-native to remove linked native files too."
     )]
     fn sivtr_session_delete(
         &self,
@@ -79,6 +79,16 @@ impl SivtrMcp {
         Parameters(params): Parameters<SessionForkParams>,
     ) -> Result<CallToolResult, McpError> {
         ok_json(run_tool("session_fork", &params)?)
+    }
+
+    #[tool(
+        description = "Fork a session at an event boundary into a new canonical session. The prefix is copied; the source timeline is never truncated."
+    )]
+    fn sivtr_session_fork_at(
+        &self,
+        Parameters(params): Parameters<SessionForkAtParams>,
+    ) -> Result<CallToolResult, McpError> {
+        ok_json(run_tool("session_fork_at", &params)?)
     }
 
     #[tool(

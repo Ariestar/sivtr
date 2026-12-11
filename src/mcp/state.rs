@@ -73,13 +73,30 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
             let params: SessionDeleteParams = serde_json::from_value(params)?;
             let conn = sivtr_core::archive::open()?;
             let id = sivtr_core::session::SessionId::new(params.session_id)?;
-            let report =
-                sivtr_core::session::delete(&conn, &id, sivtr_core::session::DeleteScope::Archive)?;
+            let scope = match params.scope.as_deref().unwrap_or("archive") {
+                "archive" => sivtr_core::session::DeleteScope::Archive,
+                "archive-and-native" => sivtr_core::session::DeleteScope::ArchiveAndNative,
+                other => anyhow::bail!(
+                    "unknown delete scope `{other}`; expected archive or archive-and-native"
+                ),
+            };
+            let report = sivtr_core::session::delete(&conn, &id, scope)?;
             Ok(serde_json::json!({
                 "deleted": report.sessions > 0,
                 "sessions": report.sessions,
                 "native_files": report.native_files,
             }))
+        }
+        "session_fork_at" => {
+            let params: SessionForkAtParams = serde_json::from_value(params)?;
+            let conn = sivtr_core::archive::open()?;
+            let id = sivtr_core::session::SessionId::new(params.session_id)?;
+            let forked = sivtr_core::session::fork_at(
+                &conn,
+                &id,
+                sivtr_core::session::EventSeq::new(params.at),
+            )?;
+            Ok(serde_json::json!({ "session_id": forked.as_str(), "at": params.at }))
         }
         "session_export" => {
             let params: SessionExportParams = serde_json::from_value(params)?;

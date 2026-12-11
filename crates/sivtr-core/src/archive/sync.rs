@@ -740,6 +740,27 @@ fn sync_terminals(conn: &Connection, full: bool) -> SourceSyncReport {
     }
 }
 
+fn refresh_native_link(
+    conn: &Connection,
+    provider: &str,
+    session_id: &str,
+    path: &Path,
+) -> Result<()> {
+    let Some(link) =
+        crate::session::native_link(conn, &crate::session::SessionId::new(session_id)?, provider)?
+    else {
+        return Ok(());
+    };
+    let hash = crate::session::content_hash(path)?;
+    if link.content_hash != hash || link.path.as_deref() != Some(path.to_string_lossy().as_ref()) {
+        let mut refreshed = link;
+        refreshed.content_hash = hash;
+        refreshed.path = Some(path.display().to_string());
+        crate::session::upsert_native_link(conn, &refreshed)?;
+    }
+    Ok(())
+}
+
 /// Store one engine-assembled session. Returns `true` when a new row was
 /// created.
 fn sync_engine_session(
@@ -780,6 +801,7 @@ fn sync_engine_session(
         },
         &document.events,
     )?;
+    refresh_native_link(conn, provider.command_name(), &session_id, &session.path)?;
     let cursor = if session.path.extension().and_then(|value| value.to_str()) == Some("jsonl")
         && session.path.file_name().and_then(|value| value.to_str()) == Some("updates.jsonl")
     {
@@ -1000,6 +1022,7 @@ pub fn sync_session(
         },
         &events,
     )?;
+    refresh_native_link(conn, provider, &session_id, path)?;
     Ok(inserted)
 }
 
