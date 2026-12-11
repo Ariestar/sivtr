@@ -969,7 +969,11 @@ pub fn sync_session(
         Some(document) => document.id.as_str().to_string(),
         None => derive_session_id(&records, listing_id)?,
     };
-    if let Some(document) = &document {
+    let events = match &document {
+        Some(document) => document.events.clone(),
+        None => crate::session::events_from_records(&records),
+    };
+    if !events.is_empty() {
         let document_id = crate::session::SessionId::new(&session_id)?;
         let exists: bool = conn
             .query_row(
@@ -979,7 +983,7 @@ pub fn sync_session(
             )
             .context("Failed to check the session event log")?;
         if !exists {
-            crate::session::append(conn, &document_id, &document.events)?;
+            crate::session::append(conn, &document_id, &events)?;
         }
     }
     let usage_events = crate::usage::extract::extract(provider, path)?;
