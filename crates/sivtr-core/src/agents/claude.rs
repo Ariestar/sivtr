@@ -450,20 +450,27 @@ pub fn write_transcript(
                 media_type,
                 name,
                 at,
-                data,
+                hash,
                 ..
-            } => serde_json::json!({
-                "type": "user",
-                "sessionId": session.id.as_str(),
-                "cwd": cwd,
-                "timestamp": at,
-                "uuid": uuid,
-                "message": { "role": "user", "content": [{
-                    "type": "image",
-                    "source": { "type": "base64", "media_type": media_type, "data": data },
-                    "name": name,
-                }] },
-            }),
+            } => {
+                use base64::Engine as _;
+                let bytes = session.attachments.get(hash).ok_or_else(|| {
+                    anyhow::anyhow!("attachment {hash} was not loaded for native export")
+                })?;
+                let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+                serde_json::json!({
+                    "type": "user",
+                    "sessionId": session.id.as_str(),
+                    "cwd": cwd,
+                    "timestamp": at,
+                    "uuid": uuid,
+                    "message": { "role": "user", "content": [{
+                        "type": "image",
+                        "source": { "type": "base64", "media_type": media_type, "data": data },
+                        "name": name,
+                    }] },
+                })
+            }
             SessionEvent::Plan { .. }
             | SessionEvent::Permission { .. }
             | SessionEvent::Usage { .. }
@@ -530,8 +537,12 @@ mod writer_tests {
 
     #[test]
     fn images_round_trip_through_the_native_writer() {
+        use base64::Engine as _;
         let dir = tempfile::tempdir().unwrap();
-        let data = "aGVsbG8=";
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode("aGVsbG8=")
+            .unwrap();
+        let hash = crate::session::attachment_hash(&bytes);
         let mut session = Session::from_events(
             SessionId::new("writer-image").unwrap(),
             "claude",
@@ -539,10 +550,11 @@ mod writer_tests {
                 media_type: "image/png".into(),
                 name: Some("shot.png".into()),
                 at: Some("2026-01-01T00:00:00Z".into()),
-                data: data.into(),
+                hash: hash.clone(),
                 bytes: 5,
             }],
         );
+        session.attachments.insert(hash.clone(), bytes);
         session.cwd = Some("/repo".into());
         let path = write_transcript(
             &session,
@@ -556,8 +568,8 @@ mod writer_tests {
         assert!(matches!(
             events.first(),
             Some(SessionEvent::Attachment {
-                media_type, data: read_data, bytes, ..
-            }) if media_type == "image/png" && read_data == data && *bytes == 5
+                media_type, hash: read_hash, bytes, ..
+            }) if media_type == "image/png" && read_hash == &hash && *bytes == 5
         ));
     }
 
