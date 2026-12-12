@@ -65,11 +65,14 @@ pub fn upsert_session(conn: &Connection, up: &SessionUpsert) -> Result<bool> {
     write_session(
         conn,
         up,
-        false,
-        false,
-        crate::archive::SessionOrigin::Native,
-        None,
-        None,
+        SessionWrite {
+            cloud_backed: false,
+            clear_cursor: false,
+            origin: crate::archive::SessionOrigin::Native,
+            body: None,
+            attachments: &std::collections::BTreeMap::new(),
+            link: None,
+        },
     )
     .map(|(inserted, _)| inserted)
 }
@@ -118,11 +121,14 @@ pub fn upsert_imported(conn: &Connection, up: &SessionUpsert) -> Result<bool> {
     Ok(write_session(
         conn,
         up,
-        false,
-        true,
-        crate::archive::SessionOrigin::Import,
-        None,
-        None,
+        SessionWrite {
+            cloud_backed: false,
+            clear_cursor: true,
+            origin: crate::archive::SessionOrigin::Import,
+            body: None,
+            attachments: &std::collections::BTreeMap::new(),
+            link: None,
+        },
     )?
     .0)
 }
@@ -134,28 +140,45 @@ pub fn upsert_cloud_backed(conn: &Connection, up: &SessionUpsert) -> Result<(boo
     write_session(
         conn,
         up,
-        true,
-        false,
-        crate::archive::SessionOrigin::Native,
-        None,
-        None,
+        SessionWrite {
+            cloud_backed: true,
+            clear_cursor: false,
+            origin: crate::archive::SessionOrigin::Native,
+            body: None,
+            attachments: &std::collections::BTreeMap::new(),
+            link: None,
+        },
     )
+}
+
+/// Policy knobs for one transactional session write.
+pub struct SessionWrite<'a> {
+    pub cloud_backed: bool,
+    pub clear_cursor: bool,
+    pub origin: crate::archive::SessionOrigin,
+    pub body: Option<&'a crate::session::SessionBody>,
+    pub attachments: &'a std::collections::BTreeMap<String, Vec<u8>>,
+    pub link: Option<&'a crate::session::NativeLink>,
 }
 
 /// The single transactional session write entry.
 ///
-/// `events` replaces the event log when present; `link` is written in the same
+/// `body` replaces the event log when present; `link` is written in the same
 /// transaction. `cloud_backed` and `clear_cursor` are write policies, not
 /// separate write paths.
 pub fn write_session(
     conn: &Connection,
     up: &SessionUpsert,
-    cloud_backed: bool,
-    clear_cursor: bool,
-    origin: crate::archive::SessionOrigin,
-    body: Option<&crate::session::SessionBody>,
-    link: Option<&crate::session::NativeLink>,
+    write: SessionWrite<'_>,
 ) -> Result<(bool, SessionRow)> {
+    let SessionWrite {
+        cloud_backed,
+        clear_cursor,
+        origin,
+        body,
+        attachments,
+        link,
+    } = write;
     let (started_at, ended_at) = session_time_bounds(up.records);
     let cwd_norm = up
         .cwd
@@ -367,7 +390,7 @@ pub fn write_session(
     let prior_unreadable = projected_session_records(&tx, session_row).is_err();
     replace_records(&tx, session_row, &records, prior_unreadable)?;
     if let Some(body) = body {
-        super::session_log::replace_body(&tx, session_row, body)?;
+        super::session_log::replace_body(&tx, session_row, body, attachments)?;
     } else {
         // Callers that upsert records without a body (legacy capture paths)
         // still get their records stored as the captured truth; a native event
@@ -405,6 +428,7 @@ pub fn write_session(
                 &tx,
                 session_row,
                 &crate::session::SessionBody::captured(records.to_vec()),
+                attachments,
             )?;
         }
     }
@@ -521,11 +545,14 @@ pub fn insert_terminal_capture(
             records: std::slice::from_ref(&record),
             usage_events: &usage_events,
         },
-        false,
-        false,
-        crate::archive::SessionOrigin::Capture,
-        None,
-        None,
+        SessionWrite {
+            cloud_backed: false,
+            clear_cursor: false,
+            origin: crate::archive::SessionOrigin::Capture,
+            body: None,
+            attachments: &std::collections::BTreeMap::new(),
+            link: None,
+        },
     )?;
     Ok(session_id)
 }
@@ -3538,8 +3565,19 @@ mod tests {
 
         // A local source upsert preserves cloud backing; only reclaiming the
         // session from the cloud removes the cache row.
-        let (inserted, row) =
-            write_session(&conn, &up, false, false, SessionOrigin::Native, None, None).unwrap();
+        let (inserted, row) = write_session(
+            &conn,
+            &up,
+            SessionWrite {
+                cloud_backed: false,
+                clear_cursor: false,
+                origin: SessionOrigin::Native,
+                body: None,
+                attachments: &std::collections::BTreeMap::new(),
+                link: None,
+            },
+        )
+        .unwrap();
         assert!(!inserted);
         assert!(row.cloud_backed, "upsert reports the persisted cloud flag");
         assert_eq!(remove_missing_sessions(&conn, "terminal", &[]).unwrap(), 0);
@@ -3569,11 +3607,14 @@ mod tests {
         let (_, row) = write_session(
             &conn,
             &named_upsert("session_1", Path::new("/repo/b.jsonl"), &incoming),
-            false,
-            false,
-            SessionOrigin::Native,
-            None,
-            None,
+            SessionWrite {
+                cloud_backed: false,
+                clear_cursor: false,
+                origin: SessionOrigin::Native,
+                body: None,
+                attachments: &std::collections::BTreeMap::new(),
+                link: None,
+            },
         )
         .unwrap();
         assert!(row.cloud_backed);
@@ -3601,11 +3642,14 @@ mod tests {
         let (_, row) = write_session(
             &conn,
             &named_upsert("session_2", Path::new("/repo/a.jsonl"), &reparsed),
-            false,
-            false,
-            SessionOrigin::Native,
-            None,
-            None,
+            SessionWrite {
+                cloud_backed: false,
+                clear_cursor: false,
+                origin: SessionOrigin::Native,
+                body: None,
+                attachments: &std::collections::BTreeMap::new(),
+                link: None,
+            },
         )
         .unwrap();
         assert!(!row.cloud_backed);
@@ -3897,11 +3941,14 @@ mod tests {
         write_session(
             &conn,
             &up,
-            false,
-            false,
-            crate::archive::SessionOrigin::Capture,
-            Some(&body),
-            None,
+            SessionWrite {
+                cloud_backed: false,
+                clear_cursor: false,
+                origin: crate::archive::SessionOrigin::Capture,
+                body: Some(&body),
+                attachments: &std::collections::BTreeMap::new(),
+                link: None,
+            },
         )
         .unwrap();
         assert_eq!(

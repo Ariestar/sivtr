@@ -42,18 +42,24 @@ fn from_agent_session(provider: AgentProvider, native: AgentSession) -> Result<S
                 .filter(|value| !value.is_empty())
         })
         .with_context(|| format!("{} session has no id", provider.command_name()))?;
-    let mut session = Session::from_events(
-        SessionId::new(id)?,
-        provider.command_name(),
-        native.blocks.iter().map(event_from_block).collect(),
-    );
+    let mut attachments = std::collections::BTreeMap::new();
+    let events = native
+        .blocks
+        .iter()
+        .map(|block| event_from_block(block, &mut attachments))
+        .collect();
+    let mut session = Session::from_events(SessionId::new(id)?, provider.command_name(), events);
+    session.attachments = attachments;
     session.cwd = native.cwd;
     session.title = native.title;
     session.source_path = Some(native.path.display().to_string());
     Ok(session)
 }
 
-fn event_from_block(block: &AgentBlock) -> SessionEvent {
+fn event_from_block(
+    block: &AgentBlock,
+    attachments: &mut std::collections::BTreeMap<String, Vec<u8>>,
+) -> SessionEvent {
     match block.kind {
         AgentBlockKind::User => SessionEvent::Message {
             role: crate::record::MessageRole::User,
@@ -93,16 +99,33 @@ fn event_from_block(block: &AgentBlock) -> SessionEvent {
             event_kind: "skill".into(),
             payload: json!({ "label": block.label, "text": block.text }),
         },
-        AgentBlockKind::Image => SessionEvent::Attachment {
-            media_type: block
+        AgentBlockKind::Image => {
+            use base64::Engine as _;
+            let media_type = block
                 .label
                 .clone()
-                .unwrap_or_else(|| "application/octet-stream".to_string()),
-            name: None,
-            at: block.timestamp.clone(),
-            bytes: crate::agents::model::decoded_base64_len(&block.text),
-            data: block.text.clone(),
-        },
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+            match base64::engine::general_purpose::STANDARD.decode(block.text.as_bytes()) {
+                Ok(bytes) => {
+                    let hash = crate::session::attachment_hash(&bytes);
+                    attachments.insert(hash.clone(), bytes.clone());
+                    SessionEvent::Attachment {
+                        media_type,
+                        name: None,
+                        at: block.timestamp.clone(),
+                        hash,
+                        bytes: bytes.len() as u64,
+                    }
+                }
+                Err(error) => {
+                    crate::diagnostics::warn(format!("skipped an invalid base64 image: {error}"));
+                    SessionEvent::Unknown {
+                        event_kind: "image".into(),
+                        payload: json!({ "media_type": media_type, "error": error.to_string() }),
+                    }
+                }
+            }
+        }
     }
 }
 

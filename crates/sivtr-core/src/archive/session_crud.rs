@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::writer::writer_for;
 use crate::agents::AgentProvider;
-use crate::archive::session_log::{load, load_for};
+use crate::archive::session_log::{load, load_for, load_with_attachments};
 use crate::archive::session_native_link::upsert as upsert_native_link;
 use crate::record::WorkRef;
 use crate::session::{EventSeq, NativeLink, Session, SessionBody, SessionId};
@@ -74,6 +74,23 @@ impl SessionQuery {
                 provider,
                 native_id,
             } => load_for(conn, provider, native_id),
+        }
+    }
+
+    /// Load the session with its attachment payloads for native export.
+    pub fn load_with_attachments(&self, conn: &Connection) -> Result<Option<Session>> {
+        match self {
+            Self::Canonical(id) => load_with_attachments(conn, id),
+            Self::Provider {
+                provider,
+                native_id,
+            } => {
+                let Some(mut session) = load_for(conn, provider, native_id)? else {
+                    return Ok(None);
+                };
+                crate::archive::session_log::hydrate_attachments(conn, &mut session)?;
+                Ok(Some(session))
+            }
         }
     }
 
@@ -159,7 +176,7 @@ pub fn delete_session(conn: &Connection, request: &DeleteRequest) -> Result<Dele
 pub fn export_session(conn: &Connection, request: &ExportRequest) -> Result<PathBuf> {
     let session = request
         .query
-        .load(conn)?
+        .load_with_attachments(conn)?
         .context("session has no archived body")?;
     export_native(conn, &session.id, request.provider.clone(), &request.root)
 }
@@ -255,7 +272,7 @@ pub fn export_native(
     provider: AgentProvider,
     root: &Path,
 ) -> Result<PathBuf> {
-    let session = load(conn, session_id)?
+    let session = load_with_attachments(conn, session_id)?
         .with_context(|| format!("session `{}` has no event log", session_id.as_str()))?;
     let writer = writer_for(provider.clone())
         .with_context(|| format!("{} has no native writer", provider.command_name()))?;
@@ -468,6 +485,7 @@ mod tests {
                 text: "hi".into(),
                 at: None,
             }]),
+            &std::collections::BTreeMap::new(),
         )
         .unwrap();
         tx.commit().unwrap();
@@ -516,6 +534,7 @@ mod tests {
                 text: "hi".into(),
                 at: None,
             }]),
+            &std::collections::BTreeMap::new(),
         )
         .unwrap();
         tx.commit().unwrap();
@@ -723,6 +742,63 @@ mod tests {
         assert_eq!(report.native_files, 1);
         assert!(!source.exists(), "the native file is removed");
         assert!(load(&conn, &canonical).unwrap().is_none());
+    }
+
+    #[test]
+    fn export_hydrates_attachment_payloads() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::archive::schema::init_schema(&conn).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("original.jsonl");
+        std::fs::write(&source, "{}\n").unwrap();
+        let bytes = b"hello";
+        let hash = crate::session::attachment_hash(bytes);
+        let id = SessionId::new("attachment-export").unwrap();
+        let mut session = crate::session::Session::from_events(
+            id.clone(),
+            "claude",
+            vec![SessionEvent::Attachment {
+                media_type: "image/png".into(),
+                name: None,
+                at: None,
+                hash: hash.clone(),
+                bytes: bytes.len() as u64,
+            }],
+        );
+        session.cwd = Some("/repo".into());
+        session.attachments.insert(hash.clone(), bytes.to_vec());
+        let canonical = crate::archive::session_store::ingest(
+            &conn,
+            &session,
+            Some(&NativeLink {
+                session_id: id.clone(),
+                provider: "claude".into(),
+                native_id: "attachment-export".into(),
+                path: Some(source.display().to_string()),
+            }),
+            crate::archive::SessionOrigin::Native,
+        )
+        .unwrap();
+
+        let path = export_session(
+            &conn,
+            &ExportRequest {
+                query: SessionQuery::Canonical(canonical),
+                provider: AgentProvider::Claude,
+                root: dir.path().join("projects"),
+            },
+        )
+        .unwrap();
+        let read =
+            crate::agents::session_reader::read_session(AgentProvider::Claude, &path).unwrap();
+        assert_eq!(
+            read.attachments.get(&hash).map(Vec::as_slice),
+            Some(bytes.as_slice())
+        );
+        assert!(matches!(
+            read.body.as_events().and_then(|events| events.first()),
+            Some(SessionEvent::Attachment { hash: stored, .. }) if stored == &hash
+        ));
     }
 
     #[test]

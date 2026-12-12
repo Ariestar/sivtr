@@ -97,7 +97,12 @@ fn read_captured(conn: &Connection, session_row: i64) -> Result<Vec<WorkRecord>>
 /// # Errors
 ///
 /// Returns an error when the delete or insert fails.
-pub fn replace_body(tx: &Transaction<'_>, session_row: i64, body: &SessionBody) -> Result<()> {
+pub fn replace_body(
+    tx: &Transaction<'_>,
+    session_row: i64,
+    body: &SessionBody,
+    attachments: &std::collections::BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
     tx.execute(
         "DELETE FROM session_events WHERE session_row = ?1",
         [session_row],
@@ -108,6 +113,11 @@ pub fn replace_body(tx: &Transaction<'_>, session_row: i64, body: &SessionBody) 
         [session_row],
     )
     .context("failed to clear the captured records")?;
+    tx.execute(
+        "DELETE FROM session_attachments WHERE session_row = ?1",
+        [session_row],
+    )
+    .context("failed to clear the session attachments")?;
     let kind = match body {
         SessionBody::Events { events } => {
             let mut insert = tx
@@ -117,6 +127,45 @@ pub fn replace_body(tx: &Transaction<'_>, session_row: i64, body: &SessionBody) 
                 )
                 .context("failed to prepare the session event insert")?;
             for (index, event) in events.iter().enumerate() {
+                if let crate::session::SessionEvent::Attachment {
+                    media_type,
+                    hash,
+                    bytes,
+                    ..
+                } = event
+                {
+                    match attachments.get(hash) {
+                        Some(data) => {
+                            tx.execute(
+                                "INSERT INTO attachment_blobs (hash, media_type, bytes, data)
+                                 VALUES (?1, ?2, ?3, ?4)
+                                 ON CONFLICT(hash) DO NOTHING",
+                                params![hash, media_type, *bytes as i64, data],
+                            )
+                            .context("failed to store an attachment blob")?;
+                        }
+                        None => {
+                            let exists: bool = tx
+                                .query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM attachment_blobs WHERE hash = ?1)",
+                                    [hash],
+                                    |row| row.get(0),
+                                )
+                                .context("failed to check the attachment blob")?;
+                            anyhow::ensure!(
+                                exists,
+                                "attachment {hash} has no payload and no stored blob"
+                            );
+                        }
+                    }
+                    tx.execute(
+                        "INSERT INTO session_attachments (session_row, hash, seq)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT DO NOTHING",
+                        params![session_row, hash, index as i64 + 1],
+                    )
+                    .context("failed to link a session attachment")?;
+                }
                 let payload =
                     serde_json::to_vec(event).context("failed to encode a session event")?;
                 insert
@@ -256,6 +305,57 @@ fn load_inner(
     session_from_row(conn, row).map(Some)
 }
 
+/// Load one session and the attachment bytes it references.
+///
+/// Record/search loads stay lazy; only native export needs the payloads.
+pub fn load_with_attachments(
+    conn: &Connection,
+    session_id: &SessionId,
+) -> Result<Option<crate::session::Session>> {
+    let tx = conn
+        .unchecked_transaction()
+        .context("failed to start the session load snapshot")?;
+    let mut session = load_inner(&tx, session_id)?;
+    if let Some(session) = &mut session {
+        hydrate_attachments(&tx, session)?;
+    }
+    tx.commit()
+        .context("failed to close the session load snapshot")?;
+    Ok(session)
+}
+
+/// Fill `session.attachments` from the content-addressed blob table.
+pub fn hydrate_attachments(conn: &Connection, session: &mut crate::session::Session) -> Result<()> {
+    let row: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM sessions_native WHERE global_id = ?1 LIMIT 1",
+            [session.id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("failed to resolve the session attachment row")?;
+    let Some(row) = row else {
+        return Ok(());
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.hash, b.data FROM session_attachments a
+             JOIN attachment_blobs b ON b.hash = a.hash
+             WHERE a.session_row = ?1",
+        )
+        .context("failed to prepare the session attachment load")?;
+    let rows = stmt
+        .query_map([row], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .context("failed to read the session attachments")?;
+    for row in rows {
+        let (hash, data) = row.context("failed to read a session attachment")?;
+        session.attachments.insert(hash, data);
+    }
+    Ok(())
+}
+
 /// Load one archived session inside a known provider namespace.
 ///
 /// # Errors
@@ -320,7 +420,7 @@ mod tests {
         let row = seed_session(&conn, "terminal", &id);
         let body = SessionBody::events(vec![first, second]);
         let tx = conn.unchecked_transaction().unwrap();
-        replace_body(&tx, row, &body).unwrap();
+        replace_body(&tx, row, &body, &std::collections::BTreeMap::new()).unwrap();
         tx.commit().unwrap();
         assert_eq!(replay(&conn, row).unwrap(), body);
     }
@@ -347,9 +447,16 @@ mod tests {
             &tx,
             terminal_row,
             &SessionBody::events(vec![terminal.clone()]),
+            &std::collections::BTreeMap::new(),
         )
         .unwrap();
-        replace_body(&tx, codex_row, &SessionBody::events(vec![codex.clone()])).unwrap();
+        replace_body(
+            &tx,
+            codex_row,
+            &SessionBody::events(vec![codex.clone()]),
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
         tx.commit().unwrap();
         assert_eq!(
             replay(&conn, terminal_row).unwrap(),

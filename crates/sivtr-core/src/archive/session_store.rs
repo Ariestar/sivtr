@@ -13,7 +13,7 @@ pub use crate::archive::session_crud::{
     delete, delete_session, export_native, export_session, fork_at, resolve_reference,
     DeleteReport, DeleteRequest, DeleteScope, ExportRequest, SessionQuery,
 };
-pub use crate::archive::session_log::{load, load_for, replay};
+pub use crate::archive::session_log::{load, load_for, load_with_attachments, replay};
 pub use crate::archive::session_native_link::{
     for_session as native_link, session_for_native, upsert as upsert_native_link,
 };
@@ -83,11 +83,14 @@ pub fn ingest(
     let (_, row) = store::write_session(
         conn,
         &upsert,
-        false,
-        false,
-        origin,
-        Some(&session.body),
-        link,
+        store::SessionWrite {
+            cloud_backed: false,
+            clear_cursor: false,
+            origin,
+            body: Some(&session.body),
+            attachments: &session.attachments,
+            link,
+        },
     )?;
     crate::session::SessionId::new(row.global_id)
 }
