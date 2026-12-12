@@ -342,11 +342,14 @@ fn stale_revision_cannot_store_a_cloud_hash() {
             records: &records,
             usage_events: &[],
         },
-        false,
-        false,
-        crate::archive::SessionOrigin::Native,
-        None,
-        None,
+        store::SessionWrite {
+            cloud_backed: false,
+            clear_cursor: false,
+            origin: crate::archive::SessionOrigin::Native,
+            body: None,
+            attachments: &std::collections::BTreeMap::new(),
+            link: None,
+        },
     )
     .expect("first insert");
     let changed = vec![terminal_record("revision", 1, "revision", "other")];
@@ -364,11 +367,14 @@ fn stale_revision_cannot_store_a_cloud_hash() {
             records: &changed,
             usage_events: &[],
         },
-        false,
-        false,
-        crate::archive::SessionOrigin::Native,
-        None,
-        None,
+        store::SessionWrite {
+            cloud_backed: false,
+            clear_cursor: false,
+            origin: crate::archive::SessionOrigin::Native,
+            body: None,
+            attachments: &std::collections::BTreeMap::new(),
+            link: None,
+        },
     )
     .expect("second insert");
     assert!(first.content_revision < second.content_revision);

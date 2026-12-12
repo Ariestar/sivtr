@@ -217,6 +217,8 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
                  DROP TABLE IF EXISTS session_tags;
                  DROP TABLE IF EXISTS session_captured_records;
                  DROP TABLE IF EXISTS session_events;
+                 DROP TABLE IF EXISTS session_attachments;
+                 DROP TABLE IF EXISTS attachment_blobs;
                  DROP TABLE IF EXISTS session_exports;
                  DROP TABLE IF EXISTS native_links;
                  DROP TABLE IF EXISTS records;
@@ -445,6 +447,24 @@ CREATE TABLE IF NOT EXISTS session_exports (
     provider    TEXT NOT NULL,
     path        TEXT NOT NULL,
     PRIMARY KEY (session_row, provider)
+) WITHOUT ROWID;
+
+-- Binary attachments are content-addressed. Events reference a hash, so a
+-- session body stays small and identical images are stored once.
+CREATE TABLE IF NOT EXISTS attachment_blobs (
+    hash       TEXT PRIMARY KEY,
+    media_type TEXT NOT NULL,
+    bytes      INTEGER NOT NULL,
+    data       BLOB NOT NULL
+) WITHOUT ROWID;
+
+-- Which attachments one session body references, in event order. The link
+-- (not the blob) is owned by the session row and cascades with it.
+CREATE TABLE IF NOT EXISTS session_attachments (
+    session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    hash        TEXT NOT NULL,
+    seq         INTEGER NOT NULL,
+    PRIMARY KEY (session_row, hash)
 ) WITHOUT ROWID;
 
 -- Append-only decoders persist how far they have consumed a source. The

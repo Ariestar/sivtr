@@ -1095,7 +1095,16 @@ pub fn agent_parts(blocks: &[AgentBlock]) -> Vec<WorkPart> {
             ),
             AgentBlockKind::Image => {
                 let media_type = block.label.as_deref().unwrap_or("image");
-                let bytes = crate::agents::model::decoded_base64_len(text);
+                let marker = if text.starts_with("[image ") {
+                    text.to_string()
+                } else {
+                    // Parsed source blocks still carry base64; archived events
+                    // project an already-sized marker.
+                    format!(
+                        "[image {media_type}, {} bytes]",
+                        crate::agents::model::decoded_base64_len(text)
+                    )
+                };
                 push_agent_part(
                     &mut parts,
                     block.timestamp.clone(),
@@ -1103,7 +1112,7 @@ pub fn agent_parts(blocks: &[AgentBlock]) -> Vec<WorkPart> {
                         role: MessageRole::User,
                         label: Some("image".to_string()),
                         content: WorkContent::Text {
-                            content: format!("[image {media_type}, {bytes} bytes]"),
+                            content: marker,
                             ansi: None,
                         },
                     },

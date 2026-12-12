@@ -800,14 +800,22 @@ fn upsert_snapshot(
     up: &SessionUpsert,
     origin: crate::archive::SessionOrigin,
     body: &crate::session::SessionBody,
+    attachments: &std::collections::BTreeMap<String, Vec<u8>>,
     link: Option<&crate::session::NativeLink>,
 ) -> Result<bool> {
-    match link {
-        Some(link) => store::write_session(conn, up, false, false, origin, Some(body), Some(link))
-            .map(|(inserted, _)| inserted),
-        None => store::write_session(conn, up, false, false, origin, Some(body), None)
-            .map(|(inserted, _)| inserted),
-    }
+    store::write_session(
+        conn,
+        up,
+        store::SessionWrite {
+            cloud_backed: false,
+            clear_cursor: false,
+            origin,
+            body: Some(body),
+            attachments,
+            link,
+        },
+    )
+    .map(|(inserted, _)| inserted)
 }
 
 /// Store one engine-assembled session. Returns `true` when a new row was
@@ -854,6 +862,7 @@ fn sync_engine_session(
         },
         crate::archive::SessionOrigin::Native,
         &document.body,
+        &document.attachments,
         refreshed.as_ref(),
     )?;
     let cursor = if session.path.extension().and_then(|value| value.to_str()) == Some("jsonl")
@@ -1031,7 +1040,7 @@ pub fn sync_session(
         .as_ref()
         .map(|provider| crate::agents::session_reader::read_session(provider.clone(), path))
         .transpose()?;
-    let (records, body, origin, session_id) = match document.take() {
+    let (records, body, attachments, origin, session_id) = match document.take() {
         Some(mut document) => {
             let native_session_id = document.id.as_str().to_string();
             let session_id =
@@ -1043,6 +1052,7 @@ pub fn sync_session(
             (
                 records,
                 document.body,
+                document.attachments,
                 crate::archive::SessionOrigin::Native,
                 session_id,
             )
@@ -1054,6 +1064,7 @@ pub fn sync_session(
             (
                 records,
                 body,
+                std::collections::BTreeMap::new(),
                 crate::archive::SessionOrigin::Capture,
                 session_id,
             )
@@ -1087,6 +1098,7 @@ pub fn sync_session(
         },
         origin,
         &body,
+        &attachments,
         refreshed.as_ref(),
     )?;
     Ok(inserted)
