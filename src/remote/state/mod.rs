@@ -48,6 +48,7 @@ impl ShareInfo {
         };
         sivtr_core::share::ShareSummary {
             id: self.id.clone(),
+            direction: sivtr_core::share::ShareDirection::Outgoing,
             transport: sivtr_core::share::ShareTransport::Peer,
             name: Some(self.name.clone()),
             scope: Some(scope),

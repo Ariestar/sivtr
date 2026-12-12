@@ -87,7 +87,6 @@ pub(crate) fn list_workspace_choices() -> Result<Vec<WorkspaceChoice>> {
 pub(crate) fn ensure_share(
     path: Option<PathBuf>,
     share_name: Option<String>,
-    redact: bool,
     selection: Option<&str>,
 ) -> Result<(ShareInfo, PathBuf)> {
     let path = match path {
@@ -102,12 +101,6 @@ pub(crate) fn ensure_share(
     }
     let share = match find_share_for_workspace(&paths.key) {
         Ok(existing) => {
-            anyhow::ensure!(
-                existing.redact == redact,
-                "workspace is already shared as `{}` with redaction {}; remove the share before changing redaction",
-                existing.name,
-                if existing.redact { "enabled" } else { "disabled" }
-            );
             anyhow::ensure!(
                 existing.selection.as_deref() == selection,
                 "workspace is already shared as `{}` with a different selection; remove the share before changing it",
@@ -131,7 +124,7 @@ pub(crate) fn ensure_share(
             workspace_key: paths.key,
             root: paths.root.display().to_string(),
             name,
-            redact,
+            redact: true,
             selection: selection.map(str::to_string),
         })? {
             LocalResponse::Share(share) => share,
@@ -203,7 +196,7 @@ pub(crate) fn invite_peer(
 ) -> Result<()> {
     let valid_for_seconds = parse_duration(expires)?;
     let selection = resolve_selection(refs)?;
-    let (share, root) = ensure_share(None, share_name, true, selection.as_deref())?;
+    let (share, root) = ensure_share(None, share_name, selection.as_deref())?;
     match ipc::call(LocalRequest::ShareInvite {
         share: share.id,
         valid_for_seconds,

@@ -24,4 +24,6 @@ pub mod sync;
 pub mod web;
 
 pub use origin::SessionOrigin;
-pub use schema::{db_path, open, open_at, open_for_inspection};
+pub use schema::{
+    db_path, db_path_in, open, open_at, open_for_inspection, open_read_only, open_read_only_at,
+};

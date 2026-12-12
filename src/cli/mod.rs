@@ -1023,7 +1023,7 @@ pub enum StorageAction {
     /// Compact the archive database and reclaim free pages
     Vacuum(StorageVacuumArgs),
 
-    /// Report or delete legacy and optional BM25 caches
+    /// Report or delete listing caches and optional BM25 indexes
     PruneCache(StoragePruneCacheArgs),
 }
 

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
@@ -12,9 +12,12 @@ pub const SCHEMA_VERSION: i64 = 30;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
-    crate::workspace::home_dir()
-        .join("cache")
-        .join("archive.db")
+    db_path_in(&crate::workspace::home_dir())
+}
+
+/// Path of the archive database under an explicit home.
+pub fn db_path_in(home: &std::path::Path) -> PathBuf {
+    home.join("cache").join("archive.db")
 }
 
 /// Open (creating if needed) the archive database with WAL, foreign keys,
@@ -137,12 +140,24 @@ fn connect(path: &std::path::Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Create tables when missing and verify the schema version. A stored version
-/// newer than this build means the archive was written by a newer sivtr —
-/// fail with an explicit message instead of misreading unknown columns.
-pub fn init_schema(conn: &Connection) -> Result<()> {
-    conn.pragma_update(None, "foreign_keys", "ON")
-        .context("Failed to enable foreign keys on the archive")?;
+/// Open the archive read-only. Read models must not create, migrate, or
+/// rebuild the schema; an archive this build cannot read is an error.
+pub fn open_read_only() -> Result<Connection> {
+    open_read_only_at(&db_path())
+}
+
+/// Open an explicit archive path read-only.
+pub fn open_read_only_at(path: &std::path::Path) -> Result<Connection> {
+    assert_not_real_archive(path);
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("Failed to open archive {} read-only", path.display()))?;
+    conn.busy_timeout(std::time::Duration::from_millis(5_000))
+        .context("Failed to set archive busy timeout")?;
+    register_functions(&conn)?;
+    Ok(conn)
+}
+
+fn register_functions(conn: &Connection) -> Result<()> {
     // SQLite's built-in lower() is ASCII-only; route metadata search through
     // Rust's Unicode lowercase so `--query École` matches a stored `École`.
     conn.create_scalar_function(
@@ -156,6 +171,16 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         },
     )
     .context("Failed to register the Unicode lowercase function")?;
+    Ok(())
+}
+
+/// Create tables when missing and verify the schema version. A stored version
+/// newer than this build means the archive was written by a newer sivtr —
+/// fail with an explicit message instead of misreading unknown columns.
+pub fn init_schema(conn: &Connection) -> Result<()> {
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .context("Failed to enable foreign keys on the archive")?;
+    register_functions(conn)?;
     conn.execute_batch(SCHEMA_SQL)
         .context("Failed to initialize archive schema")?;
     ensure_column(conn, "project", "TEXT NOT NULL DEFAULT ''")?;
@@ -182,6 +207,8 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     ensure_column(conn, "origin", "TEXT NOT NULL DEFAULT 'native'")?;
     ensure_column(conn, "parent_global_id", "TEXT")?;
     ensure_column(conn, "relation", "TEXT")?;
+    ensure_table_column(conn, "session_attachments", "name", "TEXT")?;
+    ensure_table_column(conn, "session_attachments", "at", "TEXT")?;
     let stored = stored_schema_version(conn)?;
     match stored {
         None => {
@@ -473,6 +500,8 @@ CREATE TABLE IF NOT EXISTS session_attachments (
     session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     hash        TEXT NOT NULL,
     seq         INTEGER NOT NULL,
+    name        TEXT,
+    at          TEXT,
     PRIMARY KEY (session_row, hash)
 ) WITHOUT ROWID;
 

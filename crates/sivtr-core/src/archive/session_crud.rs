@@ -178,7 +178,7 @@ pub fn export_session(conn: &Connection, request: &ExportRequest) -> Result<Path
         .query
         .load_with_attachments(conn)?
         .context("session has no archived body")?;
-    export_native(conn, &session.id, request.provider.clone(), &request.root)
+    export_native_loaded(conn, &session, request.provider.clone(), &request.root)
 }
 
 /// Delete a session and, optionally, its provider-native files.
@@ -278,6 +278,15 @@ pub fn export_native(
 ) -> Result<PathBuf> {
     let session = load_with_attachments(conn, session_id)?
         .with_context(|| format!("session `{}` has no event log", session_id.as_str()))?;
+    export_native_loaded(conn, &session, provider, root)
+}
+
+fn export_native_loaded(
+    conn: &Connection,
+    session: &Session,
+    provider: AgentProvider,
+    root: &Path,
+) -> Result<PathBuf> {
     let writer = writer_for(provider.clone())
         .with_context(|| format!("{} has no native writer", provider.command_name()))?;
     let resolved_id = session.id.clone();
@@ -295,7 +304,7 @@ pub fn export_native(
         .optional()
         .context("failed to read the previous export")?;
     let written = writer.write(
-        &session,
+        session,
         root,
         crate::agents::writer::ExportMode::Replace {
             allowed: previous.as_deref().map(Path::new),

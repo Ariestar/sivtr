@@ -128,9 +128,9 @@ export function ShareActions({ session }: { session: Session }) {
           <div key={capability.id} className="flex items-center justify-between gap-2 border-b border-rule/60 py-2 text-[10px]">
             <span className="min-w-0">
               <span className="block truncate font-mono">{capability.id}</span>
-              <span className="block truncate text-muted">{capability.mode === "hosted" ? capability.url : `${capability.scope}, ${capability.recipient}`}</span>
+              <span className="block truncate text-muted">{capability.transport === "hosted" ? capability.target : `${capability.scope ?? "—"}, ${capability.direction}`}</span>
             </span>
-            <Button size="sm" variant="outline" disabled={capability.status === "revoked"} onClick={() => revoke.mutate(capability.id)}>{capability.status === "expired" ? "Clear" : capability.status === "revoked" ? "Revoked" : "Revoke"}</Button>
+            <Button size="sm" variant="outline" disabled={capability.transport === "peer"} onClick={() => revoke.mutate(capability.id)}>{capability.transport === "peer" ? "Peer" : capability.direction === "incoming" ? "Detach" : capability.status === "expired" ? "Clear" : "Revoke"}</Button>
           </div>
         ))}
         {!isError && relevant.length === 0 && <div className="flex items-center gap-2 py-3 text-xs text-muted"><Share2 className="h-3.5 w-3.5" /> 0</div>}

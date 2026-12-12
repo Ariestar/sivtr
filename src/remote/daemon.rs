@@ -268,23 +268,15 @@ fn capture_once() -> Result<CaptureOutcome> {
                         let mut push_completed = false;
                         let sync_result = (|| -> anyhow::Result<()> {
                             if config.capture.cloud_push {
-                                match sivtr_core::cloud::ensure_write_format(&settings) {
-                                    Ok(()) => {
-                                        let attached =
-                                            sivtr_core::share::attached::load_sessions()?;
-                                        sivtr_core::cloud::sync_push_excluding(
-                                            &conn,
-                                            opened.as_ref(),
-                                            library_key,
-                                            &sivtr_core::cloud::device_id()?,
-                                            &attached,
-                                        )?;
-                                        push_completed = true;
-                                    }
-                                    Err(error) => {
-                                        warnings.push(format!("cloud push skipped: {error:#}"))
-                                    }
-                                }
+                                let attached = sivtr_core::share::attached::load_sessions()?;
+                                sivtr_core::cloud::sync_push_excluding(
+                                    &conn,
+                                    opened.as_ref(),
+                                    library_key,
+                                    &sivtr_core::cloud::device_id()?,
+                                    &attached,
+                                )?;
+                                push_completed = true;
                             }
                             if config.capture.cloud_pull {
                                 let pull = sivtr_core::cloud::sync_pull(
@@ -446,9 +438,15 @@ async fn process_local(
         }),
         LocalRequest::Shutdown => return Ok((LocalResponse::Ok, true)),
         LocalRequest::WebStats => LocalResponse::WebStats(blocking(web_data::stats).await?),
-        LocalRequest::WebSessions => {
-            LocalResponse::WebSessions(blocking(web_data::sessions).await?)
+        LocalRequest::WebSessions(query) => {
+            LocalResponse::WebSessions(blocking(move || web_data::sessions(&query)).await?)
         }
+        LocalRequest::WebSession {
+            provider,
+            session_id,
+        } => LocalResponse::WebSession(
+            blocking(move || web_data::session(&provider, &session_id)).await?,
+        ),
         LocalRequest::WebSessionRecords {
             provider,
             session_id,
@@ -849,7 +847,6 @@ async fn process_remote(
                     std::path::Path::new(&share.root),
                     &source,
                     filter,
-                    share.redact,
                     selection.as_deref(),
                 )?;
                 Ok::<_, anyhow::Error>(QueryResponse { records, anchors })

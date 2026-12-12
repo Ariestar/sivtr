@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::workspace;
 
+use super::registry::{ShareDirection, ShareSummary, ShareTransport};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttachedCapability {
     pub remote: String,
@@ -65,12 +67,39 @@ pub fn list() -> Result<Vec<(String, AttachedCapability)>> {
     Ok(attached)
 }
 
+/// Incoming capabilities in the same display model as outgoing shares.
+pub fn summaries() -> Result<Vec<ShareSummary>> {
+    Ok(list()?
+        .into_iter()
+        .map(|(id, capability)| ShareSummary {
+            id,
+            direction: ShareDirection::Incoming,
+            transport: ShareTransport::Device,
+            name: None,
+            scope: Some(capability.scope),
+            target: Some(capability.remote),
+            status: "active".to_string(),
+            expires_at: None,
+            created_at: String::new(),
+            size_bytes: None,
+            revision: 0,
+            updated_at: None,
+            live: false,
+        })
+        .collect())
+}
+
 pub fn attached_remote(id: &str) -> Result<Option<String>> {
-    if state_path(id)?.exists() {
+    if is_attached(id) {
         Ok(Some(load(id)?.remote))
     } else {
         Ok(None)
     }
+}
+
+/// Whether this home has an incoming attachment for `id`.
+pub fn is_attached(id: &str) -> bool {
+    state_path(id).is_ok_and(|path| path.exists())
 }
 
 pub fn forget(id: &str) {

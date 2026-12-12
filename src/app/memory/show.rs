@@ -120,10 +120,12 @@ pub fn print_workset(set: &mut workset::WorkSet, format: WorkSetOutputFormat) ->
 }
 
 fn anchor_items(set: &workset::WorkSet) -> Result<Vec<AnchorItem<'_>>> {
+    let index = sivtr_core::record::RecordIndex::new(set.records());
     set.anchors()
         .iter()
         .map(|anchor| {
-            let record = workset::find_record([set.records()], anchor)
+            let record = index
+                .resolve(anchor)
                 .with_context(|| format!("No record found for anchor `{anchor}`"))?;
             Ok(AnchorItem {
                 anchor: anchor.clone(),

@@ -43,6 +43,7 @@ impl ShareKind {
 /// Transport a share is delivered through. The domain view is shared; the
 /// stores and revocation mechanics stay transport-specific.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ShareTransport {
     Hosted,
     Device,
@@ -59,10 +60,28 @@ impl ShareTransport {
     }
 }
 
-/// One transport-neutral row for `share list`.
+/// Whether a share is owned by this home or attached from another device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareDirection {
+    Outgoing,
+    Incoming,
+}
+
+impl ShareDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Outgoing => "outgoing",
+            Self::Incoming => "incoming",
+        }
+    }
+}
+
+/// One transport-neutral row for `share list` and the web console.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShareSummary {
     pub id: String,
+    pub direction: ShareDirection,
     pub transport: ShareTransport,
     pub name: Option<String>,
     pub scope: Option<String>,
@@ -132,7 +151,8 @@ impl ShareRecord {
     pub fn refreshable(&self) -> bool {
         self.source.is_some()
     }
-    /// `expired` once the recorded expiry has passed; `active` otherwise.
+    /// `expired` once the recorded expiry has passed, `expiring` inside the
+    /// final day, `active` otherwise.
     pub fn status(&self) -> &'static str {
         match self
             .expires_at
@@ -140,6 +160,11 @@ impl ShareRecord {
             .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
         {
             Some(expires_at) if expires_at.with_timezone(&Utc) <= Utc::now() => "expired",
+            Some(expires_at)
+                if expires_at.with_timezone(&Utc) <= Utc::now() + chrono::Duration::hours(24) =>
+            {
+                "expiring"
+            }
             _ => "active",
         }
     }
@@ -147,6 +172,7 @@ impl ShareRecord {
     pub fn summary(&self) -> ShareSummary {
         ShareSummary {
             id: self.id.clone(),
+            direction: ShareDirection::Outgoing,
             transport: match self.kind {
                 ShareKind::Hosted => ShareTransport::Hosted,
                 ShareKind::Device => ShareTransport::Device,

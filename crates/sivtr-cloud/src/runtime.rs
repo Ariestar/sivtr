@@ -104,7 +104,6 @@ impl CloudRuntime {
     }
 
     pub fn sync_now(&self, prune: bool) -> Result<SyncNowReport> {
-        cloud::ensure_write_format(&self.settings)?;
         let key = self.library_key()?;
         let mut conn = sivtr_core::archive::open()?;
         let attached = sivtr_core::share::attached::load_sessions()?;
@@ -153,7 +152,6 @@ impl CloudRuntime {
     }
 
     pub fn delete_session(&self, provider: &str, session_id: &str) -> Result<bool> {
-        cloud::ensure_write_format(&self.settings)?;
         let key = self.library_key()?;
         let conn = sivtr_core::archive::open()?;
         let removed =

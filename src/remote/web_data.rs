@@ -3,24 +3,22 @@
 //! The queries live in `sivtr-core::archive::web`; this module only opens the
 //! archive read-only and adapts the results to the local wire protocol.
 
-use std::time::Duration;
-
-use anyhow::{Context, Result};
+use anyhow::Result;
 use base64::Engine;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use sivtr_core::archive::schema::db_path;
 
-use super::protocol::{WebLibraryStats, WebRecordBlob, WebSessionRecords, WebSessionRow};
+use super::protocol::{
+    WebLibraryStats, WebRecordBlob, WebSessionPage, WebSessionQuery, WebSessionRecords,
+    WebSessionRow,
+};
 
 fn open_read_only() -> Result<Option<Connection>> {
     let path = db_path();
     if !path.exists() {
         return Ok(None);
     }
-    let connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("Failed to open archive {}", path.display()))?;
-    connection.busy_timeout(Duration::from_secs(5))?;
-    Ok(Some(connection))
+    Ok(Some(sivtr_core::archive::open_read_only_at(&path)?))
 }
 
 pub fn stats() -> Result<WebLibraryStats> {
@@ -30,11 +28,24 @@ pub fn stats() -> Result<WebLibraryStats> {
     sivtr_core::archive::web::stats(&connection)
 }
 
-pub fn sessions() -> Result<Vec<WebSessionRow>> {
+pub fn sessions(query: &WebSessionQuery) -> Result<WebSessionPage> {
     let Some(connection) = open_read_only()? else {
-        return Ok(Vec::new());
+        return Ok(WebSessionPage {
+            total: 0,
+            rows: Vec::new(),
+            workspaces: Vec::new(),
+            providers: Vec::new(),
+        });
     };
-    sivtr_core::archive::web::sessions(&connection)
+    sivtr_core::archive::web::sessions(&connection, query)
+}
+
+/// One session by provider-native address.
+pub fn session(provider: &str, session_id: &str) -> Result<Option<WebSessionRow>> {
+    let Some(connection) = open_read_only()? else {
+        return Ok(None);
+    };
+    sivtr_core::archive::web::session(&connection, provider, session_id)
 }
 
 /// Inline attachments for one session, served separately from record pages.

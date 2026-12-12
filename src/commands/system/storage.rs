@@ -51,11 +51,6 @@ fn print_report(report: &StorageReport) {
     println!();
 
     println!("cache");
-    print_size(
-        "legacy",
-        report.cache.legacy_bytes,
-        Some(&format!("{} files, reclaimable", report.cache.legacy_files)),
-    );
     print_size("bm25 indexes", report.cache.bm25_bytes, Some("rebuildable"));
     print_size("listing", report.cache.listing_bytes, Some("rebuildable"));
     print_size("unclassified", report.cache.other_bytes, None);
@@ -84,7 +79,7 @@ fn print_report(report: &StorageReport) {
     if report.archive.reclaimable_bytes > 0 {
         println!("  sivtr storage vacuum");
     }
-    if report.cache.legacy_bytes > 0 {
+    if report.cache.listing_bytes > 0 {
         println!("  sivtr storage prune-cache --apply");
     }
     if report.cache.bm25_bytes > 0 {

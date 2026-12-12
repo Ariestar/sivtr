@@ -187,10 +187,6 @@ impl SessionBody {
         }
     }
 
-    pub fn is_captured(&self) -> bool {
-        matches!(self, Self::Captured { .. })
-    }
-
     pub fn len(&self) -> usize {
         match self {
             Self::Events { events } => events.len(),

@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::agents::AgentProvider;
 use crate::record::{
-    output_blocks_text, WorkAt, WorkOutcome, WorkPart, WorkPartBody, WorkRecord, WorkRef,
-    WorkTarget,
+    output_blocks_text, RecordIndex, WorkAt, WorkOutcome, WorkPart, WorkPartBody, WorkRecord,
+    WorkRef, WorkTarget,
 };
 use crate::time::parse_timestamp;
 
@@ -496,33 +496,6 @@ fn compile_regex(value: Option<&str>) -> Result<Option<Regex>> {
 /// The previous implementation linear-scanned `records` for every anchor,
 /// making the pipeline O(anchors × records); with thousands of records that
 /// dominated the whole search cost.
-struct RecordIndex<'a> {
-    records: &'a [WorkRecord],
-    by_ref: HashMap<WorkRef, usize>,
-}
-
-impl<'a> RecordIndex<'a> {
-    fn new(records: &'a [WorkRecord]) -> Self {
-        let mut by_ref = HashMap::with_capacity(records.len());
-        for (index, record) in records.iter().enumerate() {
-            // First occurrence wins, matching the previous linear `find`.
-            by_ref.entry(record.work_ref.clone()).or_insert(index);
-        }
-        Self { records, by_ref }
-    }
-
-    fn resolve(&self, anchor: &WorkRef) -> Option<&'a WorkRecord> {
-        let key = if anchor.at == WorkAt::Whole {
-            anchor
-        } else {
-            // Part anchors resolve through their whole form (same as the old
-            // `anchor.whole()` lookup); avoid the clone for the common case.
-            &anchor.whole()
-        };
-        self.by_ref.get(key).map(|&index| &self.records[index])
-    }
-}
-
 fn providers_for_records(records: &[WorkRecord]) -> Vec<AgentProvider> {
     let mut providers = Vec::new();
     for record in records {

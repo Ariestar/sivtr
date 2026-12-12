@@ -431,7 +431,7 @@ fn resolve(
 }
 
 fn offloaded(json: bool) -> Result<()> {
-    let conn = sivtr_core::archive::open()?;
+    let conn = sivtr_core::archive::open_read_only()?;
     let sessions = store::list_offloaded(&conn).context("list offloaded sessions")?;
     if json {
         println!("{}", serde_json::to_string_pretty(&sessions)?);

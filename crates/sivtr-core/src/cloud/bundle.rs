@@ -252,6 +252,15 @@ pub(crate) fn load_row_records(
     )
 }
 
+/// Share payloads are read by recipients and, for hosted links, by the share
+/// service. Redact detected secrets before anything leaves this archive.
+fn redact_records(records: &mut [WorkRecord]) -> Result<()> {
+    for record in records {
+        *record = crate::privacy::redact_record(record)?;
+    }
+    Ok(())
+}
+
 pub(crate) struct MaterializedSession {
     pub entry: SessionEntry,
     pub session_key: [u8; 32],
@@ -270,6 +279,15 @@ pub(crate) fn materialize_records(
     library_key: &[u8; 32],
     codec: ChunkCodec,
 ) -> Result<MaterializedSession> {
+    let mut row = row.clone();
+    row.title = row
+        .title
+        .as_deref()
+        .map(crate::privacy::redact_text)
+        .transpose()?;
+    let mut records = records.to_vec();
+    redact_records(&mut records)?;
+    let records = records.as_slice();
     let canonical = canonical_jsonl_ordered(records)?;
     let key = session_key(library_key, &row.provider, session_id);
     let mut refs = Vec::new();
@@ -284,7 +302,7 @@ pub(crate) fn materialize_records(
     }
     Ok(MaterializedSession {
         entry: session_entry(
-            row,
+            &row,
             SessionTarget {
                 session_id,
                 source_path,
@@ -449,4 +467,22 @@ pub fn open_hosted_share(
         sessions.push(shared_session_view(entry, records));
     }
     Ok(sessions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_records;
+
+    #[test]
+    fn share_materialization_redacts_detected_secrets() {
+        let mut records = vec![crate::test_fixtures::terminal_record(
+            "share-session",
+            1,
+            "command",
+            "export OPENAI_API_KEY=sk-abcdefghijklmnop",
+        )];
+        redact_records(&mut records).expect("redact");
+        assert!(!records[0].combined_text().contains("sk-abcdefghijklmnop"));
+        assert!(records[0].combined_text().contains("[REDACTED]"));
+    }
 }

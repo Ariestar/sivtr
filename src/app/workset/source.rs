@@ -598,8 +598,10 @@ pub fn load_context_records(
 ) -> Result<Vec<WorkRecord>> {
     let mut sources = Vec::new();
     let mut seen_sources = HashSet::new();
+    let index = sivtr_core::record::RecordIndex::new(source_records);
     for anchor in source_anchors {
-        let record = super::find_record([source_records], anchor)
+        let record = index
+            .resolve(anchor)
             .with_context(|| format!("No record found for ref `{anchor}`"))?;
         let path = record.work_ref.path.stream_path();
         let source = match anchor.scope_name() {
@@ -877,33 +879,24 @@ mod tests {
         store::mark_all_sources_synced(&conn, 3600).unwrap();
 
         for source in ["cursor", "agent"] {
-            for redact in [false, true] {
-                let (records, anchors) =
-                    sivtr_core::query::run_on_share(&shared, source, Filter::none(), redact, None)
-                        .unwrap();
-                assert_eq!(records.len(), 1, "only sessions in the shared workspace");
-                assert_eq!(anchors.len(), 1);
-                assert_eq!(
-                    records[0].session.canonical_id.as_deref(),
-                    Some("shared-root")
-                );
-            }
+            let (records, anchors) =
+                sivtr_core::query::run_on_share(&shared, source, Filter::none(), None).unwrap();
+            assert_eq!(records.len(), 1, "only sessions in the shared workspace");
+            assert_eq!(anchors.len(), 1);
+            assert_eq!(
+                records[0].session.canonical_id.as_deref(),
+                Some("shared-root")
+            );
         }
         for source in ["cursor/private", "cursor/unbound"] {
             let (records, anchors) =
-                sivtr_core::query::run_on_share(&shared, source, Filter::none(), false, None)
-                    .unwrap();
+                sivtr_core::query::run_on_share(&shared, source, Filter::none(), None).unwrap();
             assert!(records.is_empty() && anchors.is_empty());
         }
         for reference in private_refs {
-            assert!(sivtr_core::query::run_on_share(
-                &shared,
-                &reference,
-                Filter::none(),
-                false,
-                None
-            )
-            .is_err());
+            assert!(
+                sivtr_core::query::run_on_share(&shared, &reference, Filter::none(), None).is_err()
+            );
         }
         // Scope is applied before LIMIT, so a newer unbound session cannot crowd out
         // the shared records. Global listings still retain every archived session.

@@ -19,7 +19,7 @@ use crate::cli::{
     SyncAction, SyncCommand, SyncCredentialsAction, SyncCredentialsCommand,
     SyncCredentialsDeleteArgs, SyncCredentialsSetArgs, SyncCredentialsStatusArgs, SyncGcArgs,
     SyncInitArgs, SyncKeyAction, SyncKeyCommand, SyncKeyExportArgs, SyncKeyImportArgs,
-    SyncRekeyArgs, SyncRemoteArgs, SyncRetentionArgs, SyncUpgradeArgs,
+    SyncRekeyArgs, SyncRemoteArgs, SyncRetentionArgs,
 };
 
 pub fn execute_sync(command: &SyncCommand) -> Result<()> {
@@ -31,7 +31,6 @@ pub fn execute_sync(command: &SyncCommand) -> Result<()> {
         SyncAction::Retention(args) => sync_retention(args),
         SyncAction::Key(command) => sync_key(command),
         SyncAction::Rekey(args) => sync_rekey(args),
-        SyncAction::Upgrade(args) => sync_upgrade(args),
         SyncAction::Gc(args) => sync_gc(args),
         SyncAction::Credentials(command) => sync_credentials(command),
     }
@@ -164,7 +163,6 @@ fn sync_rekey(args: &SyncRekeyArgs) -> Result<()> {
         settings.key_file = path.clone();
     }
     let runtime = CloudRuntime::new(settings)?;
-    cloud::ensure_write_format(&runtime.settings)?;
     let settings = &runtime.settings;
     let old_key = cloud::load_library_key(&settings.key_file)?;
     let next_path = settings.key_file.with_extension("key.next");
@@ -217,23 +215,6 @@ fn sync_rekey(args: &SyncRekeyArgs) -> Result<()> {
         println!("new key: {}", settings.key_file.display());
         println!("old key backup: {}", backup_path.display());
         println!("run `sivtr sync gc` after verifying the new key works");
-        Ok(())
-    }
-}
-
-fn sync_upgrade(args: &SyncUpgradeArgs) -> Result<()> {
-    ensure!(
-        args.yes,
-        "cloud format upgrade makes the remote unreadable by older releases; pass --yes after upgrading every device"
-    );
-    let settings = cloud::upgrade_format()?;
-    if args.json {
-        print_json(&settings)
-    } else {
-        println!(
-            "cloud format {} enabled for {}",
-            settings.format_version, settings.remote
-        );
         Ok(())
     }
 }
@@ -839,7 +820,8 @@ fn share_list(args: &ShareListArgs) -> Result<()> {
         .iter()
         .map(share::ShareRecord::summary)
         .collect();
-    let incoming = share::attached::list()?;
+    let mut incoming = share::attached::summaries()?;
+    shares.append(&mut incoming);
     if crate::remote::ipc::running() {
         match crate::remote::ipc::call(crate::remote::protocol::LocalRequest::ShareList) {
             Ok(crate::remote::protocol::LocalResponse::Shares(peers)) => {
@@ -865,21 +847,10 @@ fn share_list(args: &ShareListArgs) -> Result<()> {
                     "service": record.service,
                 }))
                 .collect::<Vec<_>>(),
-            "incoming": incoming
-                .iter()
-                .map(|(id, attached)| serde_json::json!({
-                    "id": id,
-                    "scope": attached.scope.clone(),
-                    "remote": attached.remote.clone(),
-                    "sessions": attached.sessions.len(),
-                    "direction": "incoming",
-                    "status": "attached",
-                }))
-                .collect::<Vec<_>>(),
         }))?;
         return Ok(());
     }
-    if shares.is_empty() && incoming.is_empty() {
+    if shares.is_empty() {
         println!("no shares on this device");
     }
     for share in shares {
@@ -893,8 +864,9 @@ fn share_list(args: &ShareListArgs) -> Result<()> {
             .map(|bytes| format!("{} bytes", bytes))
             .unwrap_or_else(|| "-".to_string());
         println!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             share.id,
+            share.direction.as_str(),
             share.transport.as_str(),
             share.scope.as_deref().unwrap_or("-"),
             target,
@@ -909,14 +881,6 @@ fn share_list(args: &ShareListArgs) -> Result<()> {
             record.id,
             record.service.as_deref().unwrap_or("-"),
             path.display()
-        );
-    }
-    for (id, attached) in &incoming {
-        println!(
-            "{id}\tincoming\t{}\t{}\tattached\t-\t{} sessions",
-            attached.scope,
-            attached.remote,
-            attached.sessions.len()
         );
     }
     Ok(())
@@ -934,6 +898,13 @@ fn share_revoke(args: &ShareRevokeArgs) -> Result<()> {
         .capability_id
         .as_deref()
         .context("provide a capability id or --peer")?;
+    if crate::remote::state::StateStore::open_default()
+        .is_ok_and(|store| store.share(capability_id).is_ok())
+    {
+        anyhow::bail!(
+            "`{capability_id}` is a peer workspace share; use `sivtr share grants` / `sivtr share revoke --peer`"
+        );
+    }
     if let Some(token) = args.token.as_deref() {
         let service = args.service.clone().unwrap_or_else(share::service_url);
         let report = share::revoke_hosted_with_token(&service, capability_id, token)?;
@@ -952,11 +923,12 @@ fn share_revoke(args: &ShareRevokeArgs) -> Result<()> {
         }
         return Ok(());
     }
-    let runtime = if capability_id.starts_with("cap-web-") {
-        None
-    } else {
-        Some(CloudRuntime::with_overrides(args.remote.as_deref(), None)?)
-    };
+    let runtime =
+        if capability_id.starts_with("cap-web-") || share::attached::is_attached(capability_id) {
+            None
+        } else {
+            Some(CloudRuntime::with_overrides(args.remote.as_deref(), None)?)
+        };
     let report = share::revoke_share(capability_id, runtime.as_ref().map(CloudRuntime::backend))?;
     if args.json {
         print_json(&serde_json::json!({

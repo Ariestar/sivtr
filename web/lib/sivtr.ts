@@ -139,43 +139,86 @@ export async function getLibraryStats(): Promise<LibraryStats> {
   return daemonRequest<LibraryStats>("WebStats");
 }
 
-export async function getSessions(): Promise<Session[]> {
-  const rows = await daemonRequest<RawSession[]>("WebSessions");
-  return rows.map((row) => {
-    const provider = row.provider || "unknown";
-    const sessionId = row.session_id || "";
-    const id = `${provider}/${sessionId}`;
-    const state: Session["state"] = "unavailable";
-    return {
-      id,
-      callNumber: callNumber(sessionId),
-      title: row.title || row.project || `Untitled ${provider} session`,
-      provider,
-      workspace: row.cwd || "—",
-      project: row.project || "—",
-      sourcePath: row.source_path || "—",
-      records: row.record_count ?? 0,
-      duration: durationBetween(row.started_at, row.ended_at),
-      state,
-      revision: null,
-      source: "local archive",
-      cloudGeneration: null,
-      updatedAt: displayWhen(row.ended_at || row.started_at),
-      startedAt: row.started_at ?? null,
-      endedAt: row.ended_at ?? null,
-      starred: row.starred ?? false,
-      sizeBytes: row.size ?? 0,
-      inputTokens: row.input_tokens ?? 0,
-      outputTokens: row.output_tokens ?? 0,
-      cacheReadTokens: row.cache_read_tokens ?? 0,
-      models: row.models ? row.models.split(",") : [],
-      preview: row.project || row.cwd || "No preview available",
-      parentSessionId: row.parent_session_id ?? null,
-      relation: row.relation ?? null,
-      turns: [],
-      recordEntries: [],
-    };
+function sessionFromRow(row: RawSession): Session {
+  const provider = row.provider || "unknown";
+  const sessionId = row.session_id || "";
+  const id = `${provider}/${sessionId}`;
+  const state: Session["state"] = "unavailable";
+  return {
+    id,
+    callNumber: callNumber(sessionId),
+    title: row.title || row.project || `Untitled ${provider} session`,
+    provider,
+    workspace: row.cwd || "—",
+    project: row.project || "—",
+    sourcePath: row.source_path || "—",
+    records: row.record_count ?? 0,
+    duration: durationBetween(row.started_at, row.ended_at),
+    state,
+    revision: null,
+    source: "local archive",
+    cloudGeneration: null,
+    updatedAt: displayWhen(row.ended_at || row.started_at),
+    startedAt: row.started_at ?? null,
+    endedAt: row.ended_at ?? null,
+    starred: row.starred ?? false,
+    sizeBytes: row.size ?? 0,
+    inputTokens: row.input_tokens ?? 0,
+    outputTokens: row.output_tokens ?? 0,
+    cacheReadTokens: row.cache_read_tokens ?? 0,
+    models: row.models ? row.models.split(",") : [],
+    preview: row.project || row.cwd || "No preview available",
+    parentSessionId: row.parent_session_id ?? null,
+    relation: row.relation ?? null,
+    turns: [],
+    recordEntries: [],
+  };
+}
+
+export type SessionFacet = {
+  key: string;
+  sessions: number;
+  records: number;
+};
+
+export type SessionQuery = {
+  query?: string;
+  workspace?: string;
+  provider?: string;
+  sort?: "recent" | "title" | "records" | "tokens";
+  offset?: number;
+  limit?: number;
+};
+
+export type SessionPage = {
+  sessions: Session[];
+  total: number;
+  workspaces: SessionFacet[];
+  providers: SessionFacet[];
+};
+
+export async function getSessionPage(query: SessionQuery = {}): Promise<SessionPage> {
+  const page = await daemonRequest<{
+    total: number;
+    rows: RawSession[];
+    workspaces: SessionFacet[];
+    providers: SessionFacet[];
+  }>({
+    WebSessions: {
+      query: query.query?.trim() || null,
+      workspace: query.workspace && query.workspace !== "all" ? query.workspace : null,
+      provider: query.provider && query.provider !== "all" ? query.provider : null,
+      sort: query.sort ?? "recent",
+      offset: query.offset ?? 0,
+      limit: query.limit ?? 0,
+    },
   });
+  return {
+    sessions: page.rows.map(sessionFromRow),
+    total: page.total,
+    workspaces: page.workspaces,
+    providers: page.providers,
+  };
 }
 
 function decodeSessionRecord(
@@ -239,24 +282,20 @@ export async function getSessionRecordPage(
 }
 
 export async function getSession(id: string): Promise<Session | null> {
-  const sessions = await getSessions();
-  const session = sessions.find((item) => item.id === id);
-  if (!session) return null;
-  session.recordEntries = [];
-  session.turns = [];
-  return session;
+  const separator = id.indexOf("/");
+  if (separator <= 0 || separator === id.length - 1) return null;
+  const provider = id.slice(0, separator);
+  const sessionId = id.slice(separator + 1);
+  const row = await daemonRequest<RawSession | null>({
+    WebSession: { provider, session_id: sessionId },
+  });
+  return row ? sessionFromRow(row) : null;
 }
 
 export async function searchSessions(query: string): Promise<Session[]> {
-  const needle = query.trim().toLowerCase();
+  const needle = query.trim();
   if (!needle) return [];
-  const sessions = await getSessions();
-  return sessions
-    .filter((session) =>
-      [session.title, session.workspace, session.project, session.provider, session.callNumber, session.id]
-        .some((value) => value.toLowerCase().includes(needle)),
-    )
-    .slice(0, 100);
+  return (await getSessionPage({ query: needle, limit: 100 })).sessions;
 }
 
 export async function getCapabilities(): Promise<Capability[]> {

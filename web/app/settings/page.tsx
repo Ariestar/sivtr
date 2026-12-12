@@ -48,7 +48,7 @@ type StorageInfo = {
     total_bytes: number;
     reclaimable_bytes: number;
     archive: { database_bytes: number; reclaimable_bytes: number };
-    cache: { legacy_bytes: number; bm25_bytes: number; listing_bytes: number };
+    cache: { bm25_bytes: number; listing_bytes: number };
     offloaded_sessions?: OffloadedSession[];
   };
 };
@@ -333,7 +333,7 @@ export default function SettingsPage() {
         )}
         <div className="flex flex-wrap gap-2 border-t border-rule p-3">
           <Button size="sm" variant="outline" disabled={storageAction.isPending} onClick={() => { if (window.confirm("Vacuum the archive database?")) storageAction.mutate("vacuum"); }}>Vacuum archive</Button>
-          <Button size="sm" variant="outline" disabled={storageAction.isPending} onClick={() => { if (window.confirm("Delete legacy and BM25 cache files?")) storageAction.mutate("prune-cache"); }}><Trash2 className="h-3.5 w-3.5" /> Prune caches</Button>
+          <Button size="sm" variant="outline" disabled={storageAction.isPending} onClick={() => { if (window.confirm("Delete listing and BM25 cache files?")) storageAction.mutate("prune-cache"); }}><Trash2 className="h-3.5 w-3.5" /> Prune caches</Button>
           <span className="self-center font-mono text-[10px] text-muted">{system.data?.home ?? ""}</span>
         </div>
       </section>

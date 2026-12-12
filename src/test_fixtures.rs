@@ -1,10 +1,46 @@
 //! Shared in-memory record fixtures for tests that build WorkRecords.
 //! `pub` so sibling module trees (commands, tui) can reach it in tests.
 
+use std::sync::{Mutex, MutexGuard};
+
 use sivtr_core::record::{
     MessageRole, WorkActionStatus, WorkActor, WorkContent, WorkContentBlock, WorkPart,
     WorkPartBody, WorkRecord, WorkRef, WorkSessionRef, WorkTarget, WorkTime, RECORD_SCHEMA_VERSION,
 };
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+/// Restore environment variables when the test ends, including on panic.
+pub struct EnvGuard {
+    previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl EnvGuard {
+    pub fn capture(keys: &[&'static str]) -> Self {
+        let lock = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self {
+            previous: keys
+                .iter()
+                .map(|&key| (key, std::env::var_os(key)))
+                .collect(),
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (key, previous) in &self.previous {
+            match previous {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
 
 /// A message part of the given role — the shape every record test speaks in.
 pub fn message_part(seq: usize, role: MessageRole, content: &str) -> WorkPart {
