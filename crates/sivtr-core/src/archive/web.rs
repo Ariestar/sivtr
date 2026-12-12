@@ -488,7 +488,7 @@ mod tests {
         crate::archive::schema::init_schema(&conn).unwrap();
         for (provider, native) in [("claude", "s1"), ("codex", "s2")] {
             let id = SessionId::new(native).unwrap();
-            let session = Session::from_events(
+            let mut session = Session::from_events(
                 id.clone(),
                 provider,
                 vec![SessionEvent::Message {
@@ -497,6 +497,9 @@ mod tests {
                     at: None,
                 }],
             );
+            if provider == "claude" {
+                session.cwd = Some("D:\\Repo".into());
+            }
             crate::archive::session_store::ingest(
                 &conn,
                 &session,
@@ -513,8 +516,18 @@ mod tests {
         let all = sessions(&conn, &WebSessionQuery::default()).unwrap();
         assert_eq!(all.total, 2);
         assert_eq!(all.rows.len(), 2);
-        assert_eq!(all.workspaces.len(), 1);
+        assert_eq!(all.workspaces.len(), 2);
         assert_eq!(all.providers.len(), 2);
+        let by_workspace = sessions(
+            &conn,
+            &WebSessionQuery {
+                workspace: Some("d:/repo".into()),
+                ..WebSessionQuery::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(by_workspace.total, 1);
+        assert_eq!(by_workspace.rows[0].provider, "claude");
         let first = sessions(
             &conn,
             &WebSessionQuery {
