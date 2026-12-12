@@ -12,8 +12,8 @@ export async function GET(request: Request) {
       workspace: url.searchParams.get("workspace") ?? undefined,
       provider: url.searchParams.get("provider") ?? undefined,
       sort: SORTS.has(sort) ? (sort as SessionQuery["sort"]) : "recent",
-      offset: Number.parseInt(url.searchParams.get("offset") ?? "0", 10) || 0,
-      limit: Number.parseInt(url.searchParams.get("limit") ?? "0", 10) || 0,
+      offset: Math.max(0, Number.parseInt(url.searchParams.get("offset") ?? "0", 10) || 0),
+      limit: Math.max(0, Number.parseInt(url.searchParams.get("limit") ?? "0", 10) || 0),
     };
     return NextResponse.json(await getSessionPage(query));
   } catch (error) {

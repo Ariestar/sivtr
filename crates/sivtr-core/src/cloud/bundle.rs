@@ -97,8 +97,7 @@ impl ShareSelection {
         }
         let mut sessions = Vec::with_capacity(rows.len());
         for row in rows {
-            let mut records = load_row_records(conn, &row)?;
-            redact_records(&mut records)?;
+            let records = load_row_records(conn, &row)?;
             sessions.push(ShareSessionSelection { row, records });
         }
         Ok(Some(Self {
@@ -164,7 +163,6 @@ impl ShareSelection {
                         record.parts.len()
                     );
                 }
-                record = crate::privacy::redact_record(&record)?;
                 selected_records.push(record);
             }
             scope_ids.push(format!("{}/{}", row.provider, row.session_id));
