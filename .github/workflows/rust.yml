@@ -166,6 +166,10 @@ jobs:
         if: needs.changes.outputs.rust == 'true' && env.RUN_MATRIX == 'true' && matrix.os == 'ubuntu-latest'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Install fish
+        if: needs.changes.outputs.rust == 'true' && env.RUN_MATRIX == 'true' && matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y fish
+
       - name: Test
         if: needs.changes.outputs.rust == 'true' && env.RUN_MATRIX == 'true'
         run: cargo nextest run --workspace --locked
