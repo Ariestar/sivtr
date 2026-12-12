@@ -224,30 +224,30 @@ pub fn attachments(
     let Some(session_row) = session_row else {
         return Ok(None);
     };
-    let body = crate::archive::session_log::replay(connection, session_row)?;
-    let crate::session::SessionBody::Events { events } = body else {
-        return Ok(Some(Vec::new()));
-    };
-    Ok(Some(
-        events
-            .into_iter()
-            .filter_map(|event| match event {
-                crate::session::SessionEvent::Attachment {
-                    media_type,
-                    name,
-                    at,
-                    data,
-                    ..
-                } => Some(WebAttachment {
-                    media_type,
-                    name,
-                    at,
-                    data,
-                }),
-                _ => None,
-            })
-            .collect(),
-    ))
+    use base64::Engine as _;
+    let mut stmt = connection
+        .prepare(
+            "SELECT b.media_type, b.data
+             FROM session_attachments a JOIN attachment_blobs b ON b.hash = a.hash
+             WHERE a.session_row = ?1 ORDER BY a.seq",
+        )
+        .context("failed to prepare the session attachment query")?;
+    let rows = stmt
+        .query_map([session_row], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .context("failed to read the session attachments")?;
+    let mut attachments = Vec::new();
+    for row in rows {
+        let (media_type, data) = row.context("failed to read a session attachment")?;
+        attachments.push(WebAttachment {
+            media_type,
+            name: None,
+            at: None,
+            data: base64::engine::general_purpose::STANDARD.encode(data),
+        });
+    }
+    Ok(Some(attachments))
 }
 
 pub fn session_records(
@@ -324,17 +324,20 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         crate::archive::schema::init_schema(&conn).unwrap();
         let id = SessionId::new("image-session").unwrap();
-        let session = Session::from_events(
+        let bytes = b"hello";
+        let hash = crate::session::attachment_hash(bytes);
+        let mut session = Session::from_events(
             id.clone(),
             "claude",
             vec![SessionEvent::Attachment {
                 media_type: "image/png".into(),
                 name: None,
                 at: None,
-                data: "aGVsbG8=".into(),
+                hash: hash.clone(),
                 bytes: 5,
             }],
         );
+        session.attachments.insert(hash, bytes.to_vec());
         crate::archive::session_store::ingest(
             &conn,
             &session,

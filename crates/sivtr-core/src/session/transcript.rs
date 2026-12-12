@@ -10,6 +10,18 @@ use std::fmt;
 
 use crate::record::{MessageRole, WorkRecord};
 
+/// Content hash of one attachment payload.
+pub fn attachment_hash(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
 /// Stable identity of one conversation timeline.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionId(String);
@@ -120,21 +132,16 @@ pub enum SessionEvent {
         output_tokens: u64,
         model: Option<String>,
     },
-    /// An inline image or other binary attachment. `data` is base64 and is
-    /// deliberately excluded from search projection: the record carries only
-    /// a marker, while native export and the session body keep the bytes.
-    ///
-    /// shortcut: the payload lives inline in the event JSON, so the archive
-    /// duplicates what the provider already stored. Record-based share and
-    /// export carry the marker only. Move to content-addressed blobs before
-    /// image-heavy archives become common.
+    /// An image or other binary attachment. The bytes live in
+    /// `attachment_blobs`, keyed by content hash; the event only carries the
+    /// reference, so record pages and search never see the payload.
     Attachment {
         media_type: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<String>,
-        data: String,
+        hash: String,
         bytes: u64,
     },
     Unknown {
@@ -205,6 +212,10 @@ pub struct Session {
     pub cwd: Option<String>,
     pub title: Option<String>,
     pub body: SessionBody,
+    /// Attachment bytes by content hash. Filled while parsing and only
+    /// hydrated for native export; search and record loads leave it empty.
+    #[serde(skip)]
+    pub attachments: std::collections::BTreeMap<String, Vec<u8>>,
 }
 
 impl Session {
@@ -216,6 +227,7 @@ impl Session {
             cwd: None,
             title: None,
             body,
+            attachments: std::collections::BTreeMap::new(),
         }
     }
 

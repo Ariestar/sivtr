@@ -15,7 +15,8 @@ pub use entry::{
 pub use native_link::NativeLink;
 pub use project::project;
 pub use transcript::{
-    EventSeq, PermissionDecision, Session, SessionBody, SessionEvent, SessionId, ToolStatus,
+    attachment_hash, EventSeq, PermissionDecision, Session, SessionBody, SessionEvent, SessionId,
+    ToolStatus,
 };
 
 /// Session log for the terminal running this process, when it is inside a repo.

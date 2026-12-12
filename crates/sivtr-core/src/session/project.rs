@@ -94,16 +94,16 @@ fn block_from_event(event: &SessionEvent) -> Option<AgentBlock> {
             text: format!("permission {request}: {decision:?}"),
         },
         SessionEvent::Attachment {
-            media_type, data, ..
+            media_type, bytes, ..
         } => AgentBlock {
             kind: AgentBlockKind::Image,
             timestamp: None,
             label: Some(media_type.clone()),
             call_id: None,
             start_line: None,
-            // The part projection turns this payload into a size marker; the
-            // base64 itself never reaches the record or the search index.
-            text: data.clone(),
+            // The part projection turns this marker into the record text;
+            // the payload never reaches the record or the search index.
+            text: format!("[image {media_type}, {bytes} bytes]"),
         },
         SessionEvent::Usage { .. } => AgentBlock {
             kind: AgentBlockKind::Assistant,
@@ -166,7 +166,7 @@ mod tests {
                 media_type: "image/png".into(),
                 name: None,
                 at: None,
-                data: "aGVsbG8=".into(),
+                hash: crate::session::attachment_hash(b"hello"),
                 bytes: 5,
             }],
         );
@@ -178,7 +178,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("[image image/png, 5 bytes]"), "{text}");
-        assert!(!text.contains("aGVsbG8="), "records must not index base64");
+        assert!(
+            !text.contains("hello"),
+            "records must not index the payload"
+        );
     }
 
     #[test]
