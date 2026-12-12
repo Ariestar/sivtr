@@ -37,7 +37,9 @@ pub fn replay_into_agent(
         turn.updates.iter().map(event_from_update).collect(),
     );
     target.cwd = Some(cwd.display().to_string());
-    ingest(conn, &target, None, crate::archive::SessionOrigin::Import)
+    let child = ingest(conn, &target, None, crate::archive::SessionOrigin::Import)?;
+    super::session_crud::set_lineage(conn, &child, &source.id, "resume")?;
+    Ok(child)
 }
 
 /// Flatten a session into a compact context block.

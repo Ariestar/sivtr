@@ -24,6 +24,8 @@ pub struct WebSessionRow {
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
     pub models: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub relation: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,7 +163,8 @@ pub fn sessions(connection: &Connection) -> Result<Vec<WebSessionRow>> {
                     COALESCE(SUM(u.input_tokens), 0),
                     COALESCE(SUM(u.output_tokens), 0),
                     COALESCE(SUM(u.cache_read_tokens), 0),
-                    GROUP_CONCAT(DISTINCT u.model)
+                    GROUP_CONCAT(DISTINCT u.model),
+                    s.parent_global_id, s.relation
              FROM sessions_native s
              LEFT JOIN usage_events u ON u.session_row = s.id
              GROUP BY s.id
@@ -184,6 +187,8 @@ pub fn sessions(connection: &Connection) -> Result<Vec<WebSessionRow>> {
                 output_tokens: row.get(12)?,
                 cache_read_tokens: row.get(13)?,
                 models: row.get(14)?,
+                parent_session_id: row.get(15)?,
+                relation: row.get(16)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

@@ -427,6 +427,13 @@ pub fn write_session(
             }
         }
     }
+    let (parent_session_id, relation): (Option<String>, Option<String>) = tx
+        .query_row(
+            "SELECT parent_global_id, relation FROM sessions WHERE id = ?1",
+            [session_row],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .context("Failed to read the session lineage")?;
     tx.commit().context("Failed to commit archived session")?;
 
     Ok((
@@ -451,6 +458,8 @@ pub fn write_session(
             content_revision,
             cloud_backed,
             global_id: canonical_id,
+            parent_session_id,
+            relation,
         },
     ))
 }
@@ -1687,12 +1696,14 @@ pub struct SessionRow {
     pub files_fingerprint: i64,
     pub content_revision: i64,
     pub cloud_backed: bool,
+    pub parent_session_id: Option<String>,
+    pub relation: Option<String>,
 }
 
 const SESSION_ROW_COLUMNS: &str =
     "id, provider, session_id, global_id, source_path, cwd, workspace_key,
     title, project, starred, started_at, ended_at, record_count, mtime_secs, mtime_nanos,
-    size, files_fingerprint, content_revision, cloud_backed";
+    size, files_fingerprint, content_revision, cloud_backed, parent_global_id, relation";
 
 fn session_row_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
     Ok(SessionRow {
@@ -1715,6 +1726,8 @@ fn session_row_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         files_fingerprint: row.get(16)?,
         content_revision: row.get(17)?,
         cloud_backed: row.get::<_, i64>(18)? != 0,
+        parent_session_id: row.get(19)?,
+        relation: row.get(20)?,
     })
 }
 

@@ -19,6 +19,8 @@ type RawSession = {
   output_tokens?: number;
   cache_read_tokens?: number;
   models?: string | null;
+  parent_session_id?: string | null;
+  relation?: string | null;
 };
 
 function leafId(sessionId: string) {
@@ -168,6 +170,8 @@ export async function getSessions(): Promise<Session[]> {
       cacheReadTokens: row.cache_read_tokens ?? 0,
       models: row.models ? row.models.split(",") : [],
       preview: row.project || row.cwd || "No preview available",
+      parentSessionId: row.parent_session_id ?? null,
+      relation: row.relation ?? null,
       turns: [],
       recordEntries: [],
     };
