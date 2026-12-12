@@ -1,18 +1,23 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ArrowLeft, Database, HardDrive, KeyRound } from "lucide-react";
+import { ArrowLeft, Database, HardDrive, Image as ImageIcon, KeyRound } from "lucide-react";
 import { SessionConversation } from "@/components/session-conversation";
 import { SessionFacts } from "@/components/session-facts";
 import { SessionStorageActions } from "@/components/session-storage-actions";
 import { ShareActions } from "@/components/share-actions";
 import { SessionStatus } from "@/components/session-status";
 import { Button } from "@/components/ui/button";
-import { getSession } from "@/lib/sivtr";
+import { getSession, getSessionAttachments } from "@/lib/sivtr";
 
 export default async function SessionPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   const session = await getSession(decodeURIComponent(id));
   if (!session) notFound();
+  const nativeId = session.id.startsWith(`${session.provider}/`)
+    ? session.id.slice(session.provider.length + 1)
+    : session.id;
+  const attachments = (await getSessionAttachments(session.provider, nativeId)).slice(0, 24);
+  const images = attachments.filter((attachment) => attachment.media_type.startsWith("image/"));
 
   return (
     <div className="grid grid-cols-1 gap-3 xl:grid-cols-[minmax(0,1.3fr)_minmax(300px,.7fr)]">
@@ -26,6 +31,21 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
           <SessionStatus id={session.id} state={session.state} />
         </div>
         <SessionFacts session={session} />
+        {images.length > 0 && (
+          <div className="border-t border-rule p-3">
+            <div className="mb-2 flex items-center gap-2 text-xs font-semibold"><ImageIcon className="h-3.5 w-3.5 text-muted" /> Images ({images.length})</div>
+            <div className="grid grid-cols-2 gap-2">
+              {images.map((image, index) => (
+                <img
+                  key={`${image.at ?? ""}-${index}`}
+                  src={`data:${image.media_type};base64,${image.data}`}
+                  alt={image.name ?? `Session image ${index + 1}`}
+                  className="max-h-56 w-full border border-rule bg-raised object-contain"
+                />
+              ))}
+            </div>
+          </div>
+        )}
         <div className="p-3">
           <div className="mb-2 flex items-center gap-2 text-xs font-semibold"><Database className="h-3.5 w-3.5 text-muted" /> Conversation</div>
           <SessionConversation id={session.id} />

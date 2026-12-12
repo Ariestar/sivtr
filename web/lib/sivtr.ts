@@ -195,6 +195,27 @@ function decodeSessionRecord(
   }
 }
 
+export type SessionAttachment = {
+  media_type: string;
+  name: string | null;
+  at: string | null;
+  data: string;
+};
+
+export async function getSessionAttachments(
+  provider: string,
+  sessionId: string,
+): Promise<SessionAttachment[]> {
+  try {
+    return await daemonRequest<SessionAttachment[]>({
+      WebSessionAttachments: { provider, session_id: sessionId },
+    });
+  } catch {
+    // An older daemon without this request must not break the session page.
+    return [];
+  }
+}
+
 export async function getSessionRecordPage(
   provider: string,
   sessionId: string,
