@@ -7,9 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::agents::writer::writer_for;
 use crate::agents::AgentProvider;
 use crate::archive::session_log::{load, load_for};
-use crate::archive::session_native_link::{
-    for_session as native_link, upsert as upsert_native_link,
-};
+use crate::archive::session_native_link::upsert as upsert_native_link;
 use crate::record::WorkRef;
 use crate::session::{EventSeq, NativeLink, Session, SessionBody, SessionId};
 
@@ -193,7 +191,11 @@ pub fn delete(
 fn delete_row(conn: &Connection, row: i64, scope: DeleteScope) -> Result<DeleteReport> {
     let native_paths: Vec<PathBuf> = {
         let mut stmt = conn
-            .prepare("SELECT path FROM native_links WHERE session_row = ?1")
+            .prepare(
+                "SELECT path FROM native_links WHERE session_row = ?1
+                 UNION
+                 SELECT path FROM session_exports WHERE session_row = ?1",
+            )
             .context("failed to prepare native session paths")?;
         let rows = stmt
             .query_map([row], |row| row.get::<_, Option<String>>(0))
@@ -258,41 +260,59 @@ pub fn export_native(
     let writer = writer_for(provider.clone())
         .with_context(|| format!("{} has no native writer", provider.command_name()))?;
     let resolved_id = session.id.clone();
-    let previous = native_link(conn, &resolved_id, provider.command_name())?
-        .and_then(|link| link.path.map(PathBuf::from));
-    let path = writer.write(
+    let provider_name = provider.command_name();
+    // Export ownership is tracked separately from the native link: sync can
+    // re-point the link at a provider source, while only a file this archive
+    // wrote may be deleted on re-export.
+    let previous: Option<String> = conn
+        .query_row(
+            "SELECT e.path FROM session_exports e JOIN sessions s ON s.id = e.session_row
+             WHERE s.global_id = ?1 AND e.provider = ?2",
+            rusqlite::params![resolved_id.as_str(), provider_name],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("failed to read the previous export")?;
+    let written = writer.write(
         &session,
         root,
         crate::agents::writer::ExportMode::Replace {
-            allowed: previous.as_deref(),
+            allowed: previous.as_deref().map(Path::new),
         },
     )?;
-    // Only a file this session previously exported is ours to remove. The
-    // provider's own transcript (linked by sync) must never be deleted: it is
-    // the source of truth for that session.
     if let Some(old) = previous {
-        let ours = old
-            .file_stem()
-            .is_some_and(|stem| stem == std::ffi::OsStr::new(resolved_id.as_str()));
-        if ours && old != path {
-            std::fs::remove_file(&old).with_context(|| {
-                format!("failed to remove old native session {}", old.display())
-            })?;
+        if Path::new(&old) != written.path {
+            match std::fs::remove_file(&old) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("failed to remove the previous export {}", old));
+                }
+            }
         }
     }
+    conn.execute(
+        "INSERT INTO session_exports (session_row, provider, path)
+         SELECT id, ?2, ?3 FROM sessions WHERE global_id = ?1
+         ON CONFLICT(session_row, provider) DO UPDATE SET path = excluded.path",
+        rusqlite::params![
+            resolved_id.as_str(),
+            provider_name,
+            written.path.to_string_lossy()
+        ],
+    )
+    .context("failed to record the export path")?;
     upsert_native_link(
         conn,
         &NativeLink {
             session_id: resolved_id,
-            provider: provider.command_name().to_string(),
-            native_id: path
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_else(|| session_id.as_str().to_string()),
-            path: Some(path.display().to_string()),
+            provider: provider_name.to_string(),
+            native_id: written.native_id,
+            path: Some(written.path.display().to_string()),
         },
     )?;
-    Ok(path)
+    Ok(written.path)
 }
 
 /// Fork a session at an event boundary.
@@ -556,6 +576,70 @@ mod tests {
         let copy = load(&conn, &forked).unwrap().expect("fork");
         assert_eq!(original.body.len(), 2);
         assert_eq!(copy.body.len(), 1);
+    }
+
+    #[test]
+    fn codex_reexport_removes_only_the_previous_export() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::archive::schema::init_schema(&conn).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("rollout-source.jsonl");
+        std::fs::write(&source, "{}\n").unwrap();
+        let id = SessionId::new("codex-export-source").unwrap();
+        let mut session = crate::session::Session::from_events(
+            id.clone(),
+            "codex",
+            vec![SessionEvent::Message {
+                role: MessageRole::User,
+                text: "hi".into(),
+                at: None,
+            }],
+        );
+        session.cwd = Some("/repo".into());
+        let canonical = crate::archive::session_store::ingest(
+            &conn,
+            &session,
+            Some(&NativeLink {
+                session_id: id.clone(),
+                provider: "codex".into(),
+                native_id: "codex-export-source".into(),
+                path: Some(source.display().to_string()),
+            }),
+            crate::archive::SessionOrigin::Native,
+        )
+        .unwrap();
+
+        let first = export_session(
+            &conn,
+            &ExportRequest {
+                query: SessionQuery::Canonical(canonical.clone()),
+                provider: AgentProvider::Codex,
+                root: dir.path().join("out-1"),
+            },
+        )
+        .unwrap();
+        let link = crate::archive::session_native_link::for_session(&conn, &canonical, "codex")
+            .unwrap()
+            .expect("codex link");
+        assert!(
+            first
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(&link.native_id)),
+            "the rollout filename carries the payload id"
+        );
+
+        let second = export_session(
+            &conn,
+            &ExportRequest {
+                query: SessionQuery::Canonical(canonical),
+                provider: AgentProvider::Codex,
+                root: dir.path().join("out-2"),
+            },
+        )
+        .unwrap();
+        assert!(!first.exists(), "the superseded export is removed");
+        assert!(second.exists());
+        assert!(source.exists(), "the provider source transcript is kept");
     }
 
     #[test]

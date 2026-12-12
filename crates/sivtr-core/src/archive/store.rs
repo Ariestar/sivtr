@@ -1125,46 +1125,60 @@ pub fn load_captured_records_page(
     limit: usize,
     mode: BlobMode,
 ) -> Result<Option<Vec<WorkRecord>>> {
-    let kind: Option<String> = conn
-        .query_row(
-            "SELECT body_kind FROM sessions_native WHERE id = ?1",
-            [session_row],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("failed to read the session body kind")?;
-    if kind.as_deref() != Some("captured") {
-        return Ok(None);
-    }
-    let global: String = conn
-        .query_row(
-            "SELECT global_id FROM sessions_native WHERE id = ?1",
-            [session_row],
-            |row| row.get(0),
-        )
-        .context("failed to read the session identity")?;
-    let offset = i64::try_from(offset).context("record offset exceeds SQLite range")?;
-    let limit = i64::try_from(limit).context("record limit exceeds SQLite range")?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT payload FROM session_captured_records
+    // One snapshot for the kind, identity, and page reads: a concurrent body
+    // replacement must not turn a captured page into an empty result.
+    static SAVEPOINT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let savepoint = format!(
+        "sivtr_captured_page_{}",
+        SAVEPOINT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    conn.execute_batch(&format!("SAVEPOINT {savepoint}"))
+        .context("failed to open the captured page snapshot")?;
+    let result = (|| {
+        let kind: Option<String> = conn
+            .query_row(
+                "SELECT body_kind FROM sessions_native WHERE id = ?1",
+                [session_row],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("failed to read the session body kind")?;
+        if kind.as_deref() != Some("captured") {
+            return Ok(None);
+        }
+        let global: String = conn
+            .query_row(
+                "SELECT global_id FROM sessions_native WHERE id = ?1",
+                [session_row],
+                |row| row.get(0),
+            )
+            .context("failed to read the session identity")?;
+        let offset = i64::try_from(offset).context("record offset exceeds SQLite range")?;
+        let limit = i64::try_from(limit).context("record limit exceeds SQLite range")?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload FROM session_captured_records
              WHERE session_row = ?1 ORDER BY seq ASC LIMIT ?2 OFFSET ?3",
-        )
-        .context("failed to prepare the captured record page")?;
-    let rows = stmt
-        .query_map(params![session_row, limit, offset], |row| {
-            row.get::<_, Vec<u8>>(0)
-        })
-        .context("failed to read the captured record page")?;
-    let mut records = Vec::new();
-    for payload in rows {
-        let payload = payload.context("failed to read a captured record")?;
-        let mut record: WorkRecord =
-            serde_json::from_slice(&payload).context("failed to decode a captured record")?;
-        record.work_ref.path.session = global.clone();
-        records.push(strip_record(record, mode));
-    }
-    Ok(Some(records))
+            )
+            .context("failed to prepare the captured record page")?;
+        let rows = stmt
+            .query_map(params![session_row, limit, offset], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .context("failed to read the captured record page")?;
+        let mut records = Vec::new();
+        for payload in rows {
+            let payload = payload.context("failed to read a captured record")?;
+            let mut record: WorkRecord =
+                serde_json::from_slice(&payload).context("failed to decode a captured record")?;
+            record.work_ref.path.session = global.clone();
+            records.push(strip_record(record, mode));
+        }
+        Ok(Some(records))
+    })();
+    conn.execute_batch(&format!("RELEASE {savepoint}"))
+        .context("failed to close the captured page snapshot")?;
+    result
 }
 
 /// A session row listed for query loading: identity plus its records loaded
@@ -1516,28 +1530,19 @@ pub fn session_ids_matching_in_workspace(
 pub fn record_ids_for_refs(conn: &Connection, refs: &[String]) -> Result<HashMap<String, i64>> {
     let mut by_global = HashMap::new();
     {
+        // The stored canonical id is authoritative: re-deriving it from the
+        // provider's (mutable) id breaks after an export re-points the link.
         let mut stmt = conn
-            .prepare("SELECT id, provider, session_id FROM sessions_native")
+            .prepare("SELECT id, global_id FROM sessions_native")
             .context("Failed to read sessions for ref resolution")?;
         let rows = stmt
             .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })
             .context("Failed to read sessions for ref resolution")?;
         for row in rows {
-            let (id, provider, session_id) =
-                row.context("Failed to read sessions for ref resolution")?;
-            by_global.insert(
-                crate::record::global_session_id(
-                    crate::agents::AgentProvider::parse(&provider).as_ref(),
-                    &session_id,
-                ),
-                id,
-            );
+            let (id, global) = row.context("Failed to read sessions for ref resolution")?;
+            by_global.insert(global, id);
         }
     }
     let records: HashMap<(i64, i64), i64> = {
@@ -4009,6 +4014,58 @@ mod tests {
             .primary_at()
             .is_some_and(|time| time.starts_with("2026-01")));
         assert_eq!(failed.len(), 1, "the corrupt session is reported");
+    }
+
+    #[test]
+    fn embedding_refs_resolve_after_an_export() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        crate::archive::schema::init_schema(&conn).expect("init schema");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = dir.path().join("original.jsonl");
+        std::fs::write(&source, "{}\n").expect("source");
+        let id = crate::session::SessionId::new("embedding-export").expect("id");
+        let mut session = crate::session::Session::from_events(
+            id.clone(),
+            "claude",
+            vec![crate::session::SessionEvent::Message {
+                role: crate::record::MessageRole::User,
+                text: "hello".into(),
+                at: None,
+            }],
+        );
+        session.cwd = Some("/repo".into());
+        let canonical = crate::archive::session_store::ingest(
+            &conn,
+            &session,
+            Some(&crate::session::NativeLink {
+                session_id: id.clone(),
+                provider: "claude".into(),
+                native_id: "embedding-export".into(),
+                path: Some(source.display().to_string()),
+            }),
+            SessionOrigin::Native,
+        )
+        .expect("ingest");
+        crate::archive::session_store::export_session(
+            &conn,
+            &crate::archive::session_store::ExportRequest {
+                query: crate::archive::session_store::SessionQuery::Canonical(canonical.clone()),
+                provider: crate::agents::AgentProvider::Claude,
+                root: dir.path().join("projects"),
+            },
+        )
+        .expect("export");
+
+        let records = load_records_by_key(&conn, "claude", canonical.as_str(), BlobMode::Full)
+            .expect("load records")
+            .expect("records");
+        let reference = records[0].work_ref.to_string();
+        let ids = record_ids_for_refs(&conn, std::slice::from_ref(&reference))
+            .expect("resolve embedding refs");
+        assert!(
+            ids.contains_key(&reference),
+            "embedding refs must use the stored global id"
+        );
     }
 
     #[test]

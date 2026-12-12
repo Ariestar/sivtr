@@ -19,9 +19,16 @@ pub enum ExportMode<'a> {
     Replace { allowed: Option<&'a Path> },
 }
 
+/// One file written into a provider's native store.
+pub struct NativeWrite {
+    pub path: PathBuf,
+    /// The provider's own session id (the payload id, not the file stem).
+    pub native_id: String,
+}
+
 /// Writes one provider-neutral session into a provider's native store.
 pub trait AgentWriter {
-    fn write(&self, session: &Session, root: &Path, mode: ExportMode<'_>) -> Result<PathBuf>;
+    fn write(&self, session: &Session, root: &Path, mode: ExportMode<'_>) -> Result<NativeWrite>;
 }
 
 pub struct ClaudeWriter;
@@ -29,13 +36,16 @@ pub struct CodexWriter;
 pub struct PiWriter;
 
 impl AgentWriter for ClaudeWriter {
-    fn write(&self, session: &Session, root: &Path, mode: ExportMode<'_>) -> Result<PathBuf> {
-        claude::write_transcript(session, root, mode)
+    fn write(&self, session: &Session, root: &Path, mode: ExportMode<'_>) -> Result<NativeWrite> {
+        Ok(NativeWrite {
+            path: claude::write_transcript(session, root, mode)?,
+            native_id: session.id.as_str().to_string(),
+        })
     }
 }
 
 impl AgentWriter for CodexWriter {
-    fn write(&self, session: &Session, root: &Path, mode: ExportMode<'_>) -> Result<PathBuf> {
+    fn write(&self, session: &Session, root: &Path, mode: ExportMode<'_>) -> Result<NativeWrite> {
         // Codex rollouts use a UUIDv7 as the session id. The archived id may be
         // a derived (v5) or imported id, so the exported copy gets its own v7
         // provider-native id; the canonical archive identity is unchanged and
@@ -215,12 +225,15 @@ impl AgentWriter for CodexWriter {
             chrono::Utc::now().format("%Y-%m-%dT%H-%M-%S"),
             export_id
         );
-        write_atomic(&directory, &filename, &lines, mode, session.id.as_str())
+        Ok(NativeWrite {
+            path: write_atomic(&directory, &filename, &lines, mode, session.id.as_str())?,
+            native_id: export_id,
+        })
     }
 }
 
 impl AgentWriter for PiWriter {
-    fn write(&self, session: &Session, root: &Path, mode: ExportMode<'_>) -> Result<PathBuf> {
+    fn write(&self, session: &Session, root: &Path, mode: ExportMode<'_>) -> Result<NativeWrite> {
         let events = session
             .body
             .as_events()
@@ -275,13 +288,16 @@ impl AgentWriter for PiWriter {
                 _ => bail!("Pi writer cannot represent this event without losing data"),
             });
         }
-        write_atomic(
-            root,
-            &format!("{}.jsonl", session.id),
-            &lines,
-            mode,
-            session.id.as_str(),
-        )
+        Ok(NativeWrite {
+            path: write_atomic(
+                root,
+                &format!("{}.jsonl", session.id),
+                &lines,
+                mode,
+                session.id.as_str(),
+            )?,
+            native_id: session.id.as_str().to_string(),
+        })
     }
 }
 
@@ -384,11 +400,12 @@ mod tests {
     #[test]
     fn codex_and_pi_round_trip() {
         let dir = tempfile::tempdir().unwrap();
-        let path = CodexWriter
+        let written = CodexWriter
             .write(&sample(), dir.path(), ExportMode::Create)
             .unwrap();
-        let read =
-            crate::agents::session_reader::read_session(AgentProvider::Codex, &path).unwrap();
+        let read = crate::agents::session_reader::read_session(AgentProvider::Codex, &written.path)
+            .unwrap();
+        assert_eq!(read.id.as_str(), written.native_id.as_str());
         assert!(read
             .body
             .as_events()
@@ -400,10 +417,11 @@ mod tests {
             )));
 
         let pi = tempfile::tempdir().unwrap();
-        let path = PiWriter
+        let written = PiWriter
             .write(&sample(), pi.path(), ExportMode::Create)
             .unwrap();
-        let read = crate::agents::session_reader::read_session(AgentProvider::Pi, &path).unwrap();
+        let read =
+            crate::agents::session_reader::read_session(AgentProvider::Pi, &written.path).unwrap();
         assert!(read
             .body
             .as_events()

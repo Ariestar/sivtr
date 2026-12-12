@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// Archive schema version. Bump when a release changes the table layout in a
 /// way older rows cannot serve; the store then rebuilds from native sources
 /// on the next sync (the archive is derived state, so a rebuild is safe).
-pub const SCHEMA_VERSION: i64 = 30;
+pub const SCHEMA_VERSION: i64 = 31;
 
 /// Path of the archive database (`<home>/cache/archive.db`).
 pub fn db_path() -> PathBuf {
@@ -182,6 +182,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
                  DROP TABLE IF EXISTS session_tags;
                  DROP TABLE IF EXISTS session_captured_records;
                  DROP TABLE IF EXISTS session_events;
+                 DROP TABLE IF EXISTS session_exports;
                  DROP TABLE IF EXISTS native_links;
                  DROP TABLE IF EXISTS records;
                  DROP TABLE IF EXISTS sessions;
@@ -398,6 +399,16 @@ CREATE TABLE IF NOT EXISTS native_links (
     updated_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     PRIMARY KEY(session_row, provider),
     UNIQUE(provider, native_id)
+) WITHOUT ROWID;
+
+-- Files this archive wrote through `session export`. Provider source
+-- transcripts are never recorded here, so replacing or deleting an export
+-- cannot touch a source.
+CREATE TABLE IF NOT EXISTS session_exports (
+    session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    provider    TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    PRIMARY KEY (session_row, provider)
 ) WITHOUT ROWID;
 
 -- Append-only decoders persist how far they have consumed a source. The
