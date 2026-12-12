@@ -136,16 +136,29 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
                 &params.command,
                 std::path::Path::new(&params.cwd),
             )?;
+            let agent_id = sivtr_core::archive::session_store::native_link(&conn, &target, "acp")?
+                .map(|link| link.native_id)
+                .unwrap_or_else(|| target.as_str().to_string());
             Ok(serde_json::json!({
                 "session_id": target.as_str(),
+                "agent_session_id": agent_id,
                 "source_session_id": source.id.as_str(),
             }))
         }
         "session_resume" => {
             let params: SessionResumeParams = serde_json::from_value(params)?;
+            // The ACP agent only knows the id it issued in session/new; the
+            // fork response returns the canonical archive id. Map it back to
+            // the native id before session/load.
+            let conn = sivtr_core::archive::open()?;
+            let requested = sivtr_core::session::SessionId::new(params.session_id.clone())?;
+            let agent_id =
+                sivtr_core::archive::session_store::native_link(&conn, &requested, "acp")?
+                    .map(|link| link.native_id)
+                    .unwrap_or_else(|| params.session_id.clone());
             let turn = sivtr_core::acp::resume(
                 &params.command,
-                &params.session_id,
+                &agent_id,
                 std::path::Path::new(&params.cwd),
                 &params.prompt,
             )?;
@@ -179,14 +192,14 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
                 native_id: native_id.clone(),
                 path: Some(params.path.clone()),
             };
-            sivtr_core::archive::session_store::ingest(
+            let stored = sivtr_core::archive::session_store::ingest(
                 &conn,
                 &session,
                 Some(&link),
                 sivtr_core::archive::SessionOrigin::Import,
             )?;
             Ok(serde_json::json!({
-                "session_id": canonical.as_str(),
+                "session_id": stored.as_str(),
                 "native_id": native_id,
                 "provider": session.provider,
                 "events": session.body.len(),

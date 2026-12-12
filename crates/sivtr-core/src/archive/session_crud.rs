@@ -7,9 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::agents::writer::writer_for;
 use crate::agents::AgentProvider;
 use crate::archive::session_log::{load, load_for};
-use crate::archive::session_native_link::{
-    for_session as native_link, upsert as upsert_native_link,
-};
+use crate::archive::session_native_link::upsert as upsert_native_link;
 use crate::record::WorkRef;
 use crate::session::{EventSeq, NativeLink, Session, SessionBody, SessionId};
 
@@ -55,7 +53,12 @@ impl SessionQuery {
                 provider: provider.to_string(),
                 native_id: SessionId::new(id)?,
             }),
-            _ => Ok(Self::Canonical(SessionId::new(raw)?)),
+            // A slash always means provider/id; `provider/` is a typo, not a
+            // canonical id.
+            Some(_) => {
+                anyhow::bail!("session address `{raw}` must be PROVIDER/SESSION or a canonical id")
+            }
+            None => Ok(Self::Canonical(SessionId::new(raw)?)),
         }
     }
 
@@ -188,7 +191,11 @@ pub fn delete(
 fn delete_row(conn: &Connection, row: i64, scope: DeleteScope) -> Result<DeleteReport> {
     let native_paths: Vec<PathBuf> = {
         let mut stmt = conn
-            .prepare("SELECT path FROM native_links WHERE session_row = ?1")
+            .prepare(
+                "SELECT path FROM native_links WHERE session_row = ?1
+                 UNION
+                 SELECT path FROM session_exports WHERE session_row = ?1",
+            )
             .context("failed to prepare native session paths")?;
         let rows = stmt
             .query_map([row], |row| row.get::<_, Option<String>>(0))
@@ -197,6 +204,17 @@ fn delete_row(conn: &Connection, row: i64, scope: DeleteScope) -> Result<DeleteR
             .map(PathBuf::from)
             .collect()
     };
+    let tx = conn
+        .unchecked_transaction()
+        .context("failed to start the session delete")?;
+    let removed = tx
+        .execute("DELETE FROM sessions WHERE id = ?1", [row])
+        .context("failed to delete the session row")?;
+    tx.commit().context("failed to commit the session delete")?;
+
+    // Files go last: a failed row delete must not leave the archive pointing
+    // at a transcript that is already gone. A failed unlink after the commit
+    // leaves an orphan file, which is recoverable; the row is not.
     let mut native_files = 0;
     if scope == DeleteScope::ArchiveAndNative {
         for path in &native_paths {
@@ -205,19 +223,15 @@ fn delete_row(conn: &Connection, row: i64, scope: DeleteScope) -> Result<DeleteR
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     return Err(error).with_context(|| {
-                        format!("failed to remove native session {}", path.display())
+                        format!(
+                            "deleted the archived session but failed to remove native file {}",
+                            path.display()
+                        )
                     });
                 }
             }
         }
     }
-    let tx = conn
-        .unchecked_transaction()
-        .context("failed to start the session delete")?;
-    let removed = tx
-        .execute("DELETE FROM sessions WHERE id = ?1", [row])
-        .context("failed to delete the session row")?;
-    tx.commit().context("failed to commit the session delete")?;
 
     Ok(DeleteReport {
         sessions: removed,
@@ -227,9 +241,9 @@ fn delete_row(conn: &Connection, row: i64, scope: DeleteScope) -> Result<DeleteR
 
 /// Export a session to a provider-native file and record the link.
 ///
-/// Re-exporting the same (session, provider) writes an atomic replacement and
-/// removes the previously linked native file, so an export cannot accumulate
-/// duplicate provider copies.
+/// Re-exporting the same (session, provider) replaces the file this archive
+/// previously wrote for it. The provider's own source transcript is never
+/// removed: it is the source of truth for a synced session.
 ///
 /// # Errors
 ///
@@ -246,35 +260,73 @@ pub fn export_native(
     let writer = writer_for(provider.clone())
         .with_context(|| format!("{} has no native writer", provider.command_name()))?;
     let resolved_id = session.id.clone();
-    let previous = native_link(conn, &resolved_id, provider.command_name())?
-        .and_then(|link| link.path.map(PathBuf::from));
-    let path = writer.write(
+    let provider_name = provider.command_name();
+    // Export ownership is tracked separately from the native link: sync can
+    // re-point the link at a provider source, while only a file this archive
+    // wrote may be deleted on re-export.
+    let previous: Option<String> = conn
+        .query_row(
+            "SELECT e.path FROM session_exports e JOIN sessions s ON s.id = e.session_row
+             WHERE s.global_id = ?1 AND e.provider = ?2",
+            rusqlite::params![resolved_id.as_str(), provider_name],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("failed to read the previous export")?;
+    let written = writer.write(
         &session,
         root,
         crate::agents::writer::ExportMode::Replace {
-            allowed: previous.as_deref(),
+            allowed: previous.as_deref().map(Path::new),
         },
     )?;
-    if previous.as_deref().is_some_and(|old| old != path) {
-        if let Some(old) = previous {
-            std::fs::remove_file(&old).with_context(|| {
-                format!("failed to remove old native session {}", old.display())
-            })?;
+    if let Some(old) = previous {
+        if !same_file(Path::new(&old), &written.path) {
+            match std::fs::remove_file(&old) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    // Do not leave an untracked rollout behind: roll the new
+                    // file back before reporting the cleanup failure.
+                    let _ = std::fs::remove_file(&written.path);
+                    return Err(error)
+                        .with_context(|| format!("failed to remove the previous export {}", old));
+                }
+            }
         }
     }
+    conn.execute(
+        "INSERT INTO session_exports (session_row, provider, path)
+         SELECT id, ?2, ?3 FROM sessions WHERE global_id = ?1
+         ON CONFLICT(session_row, provider) DO UPDATE SET path = excluded.path",
+        rusqlite::params![
+            resolved_id.as_str(),
+            provider_name,
+            written.path.to_string_lossy()
+        ],
+    )
+    .context("failed to record the export path")?;
     upsert_native_link(
         conn,
         &NativeLink {
             session_id: resolved_id,
-            provider: provider.command_name().to_string(),
-            native_id: path
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_else(|| session_id.as_str().to_string()),
-            path: Some(path.display().to_string()),
+            provider: provider_name.to_string(),
+            native_id: written.native_id,
+            path: Some(written.path.display().to_string()),
         },
     )?;
-    Ok(path)
+    Ok(written.path)
+}
+
+/// Whether two paths name the same file, following symlinked directories.
+fn same_file(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
 }
 
 /// Fork a session at an event boundary.
@@ -326,8 +378,7 @@ pub fn fork_at(conn: &Connection, session_id: &SessionId, at: EventSeq) -> Resul
         &forked,
         None,
         crate::archive::SessionOrigin::ArchiveFork,
-    )?;
-    Ok(id)
+    )
 }
 
 /// Resolve a user-facing `session/<id>[...]` reference to the legacy
@@ -496,13 +547,13 @@ mod tests {
         let forked = fork_at(&conn, &id, crate::session::EventSeq::new(1)).unwrap();
         let copy = load(&conn, &forked).unwrap().expect("fork");
         let record = &copy.body.as_records().expect("captured fork")[0];
+        assert_eq!(record.work_ref.path.session(), forked.as_str());
+        let link = crate::archive::session_native_link::for_session(&conn, &forked, "terminal")
+            .unwrap()
+            .expect("fork link");
         assert_eq!(
             record.session.canonical_id.as_deref(),
-            Some(forked.as_str())
-        );
-        assert_eq!(
-            record.work_ref.path.session(),
-            crate::record::global_session_id(None, forked.as_str())
+            Some(link.native_id.as_str())
         );
     }
 
@@ -539,5 +590,153 @@ mod tests {
         let copy = load(&conn, &forked).unwrap().expect("fork");
         assert_eq!(original.body.len(), 2);
         assert_eq!(copy.body.len(), 1);
+    }
+
+    #[test]
+    fn codex_reexport_removes_only_the_previous_export() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::archive::schema::init_schema(&conn).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("rollout-source.jsonl");
+        std::fs::write(&source, "{}\n").unwrap();
+        let id = SessionId::new("codex-export-source").unwrap();
+        let mut session = crate::session::Session::from_events(
+            id.clone(),
+            "codex",
+            vec![SessionEvent::Message {
+                role: MessageRole::User,
+                text: "hi".into(),
+                at: None,
+            }],
+        );
+        session.cwd = Some("/repo".into());
+        let canonical = crate::archive::session_store::ingest(
+            &conn,
+            &session,
+            Some(&NativeLink {
+                session_id: id.clone(),
+                provider: "codex".into(),
+                native_id: "codex-export-source".into(),
+                path: Some(source.display().to_string()),
+            }),
+            crate::archive::SessionOrigin::Native,
+        )
+        .unwrap();
+
+        let first = export_session(
+            &conn,
+            &ExportRequest {
+                query: SessionQuery::Canonical(canonical.clone()),
+                provider: AgentProvider::Codex,
+                root: dir.path().join("out-1"),
+            },
+        )
+        .unwrap();
+        let link = crate::archive::session_native_link::for_session(&conn, &canonical, "codex")
+            .unwrap()
+            .expect("codex link");
+        assert!(
+            first
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(&link.native_id)),
+            "the rollout filename carries the payload id"
+        );
+
+        let second = export_session(
+            &conn,
+            &ExportRequest {
+                query: SessionQuery::Canonical(canonical),
+                provider: AgentProvider::Codex,
+                root: dir.path().join("out-2"),
+            },
+        )
+        .unwrap();
+        assert!(!first.exists(), "the superseded export is removed");
+        assert!(second.exists());
+        assert!(source.exists(), "the provider source transcript is kept");
+    }
+
+    #[test]
+    fn delete_native_scope_removes_the_file_after_the_row() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::archive::schema::init_schema(&conn).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("native.jsonl");
+        std::fs::write(&source, "{}\n").unwrap();
+        let id = SessionId::new("0190f000-0000-7000-8000-000000000021").unwrap();
+        let session = crate::session::Session::from_events(
+            id.clone(),
+            "claude",
+            vec![SessionEvent::Message {
+                role: MessageRole::User,
+                text: "hi".into(),
+                at: None,
+            }],
+        );
+        let canonical = crate::archive::session_store::ingest(
+            &conn,
+            &session,
+            Some(&NativeLink {
+                session_id: id.clone(),
+                provider: "claude".into(),
+                native_id: "native-1".into(),
+                path: Some(source.display().to_string()),
+            }),
+            crate::archive::SessionOrigin::Native,
+        )
+        .unwrap();
+
+        let report = delete(&conn, &canonical, DeleteScope::ArchiveAndNative).unwrap();
+        assert_eq!(report.sessions, 1);
+        assert_eq!(report.native_files, 1);
+        assert!(!source.exists(), "the native file is removed");
+        assert!(load(&conn, &canonical).unwrap().is_none());
+    }
+
+    #[test]
+    fn export_never_removes_the_provider_source_file() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::archive::schema::init_schema(&conn).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("original.jsonl");
+        std::fs::write(&source, "{}\n").unwrap();
+        let id = SessionId::new("claude-export-source").unwrap();
+        let mut session = crate::session::Session::from_events(
+            id.clone(),
+            "claude",
+            vec![SessionEvent::Message {
+                role: MessageRole::User,
+                text: "hi".into(),
+                at: None,
+            }],
+        );
+        session.cwd = Some("/repo".into());
+        let canonical = crate::archive::session_store::ingest(
+            &conn,
+            &session,
+            Some(&NativeLink {
+                session_id: id.clone(),
+                provider: "claude".into(),
+                native_id: "claude-export-source".into(),
+                path: Some(source.display().to_string()),
+            }),
+            crate::archive::SessionOrigin::Native,
+        )
+        .unwrap();
+        let root = dir.path().join("projects");
+        let request = ExportRequest {
+            query: SessionQuery::Canonical(canonical),
+            provider: AgentProvider::Claude,
+            root: root.clone(),
+        };
+        let first = export_session(&conn, &request).unwrap();
+        assert!(first.exists());
+        assert!(
+            source.exists(),
+            "export must not delete the source transcript"
+        );
+        let second = export_session(&conn, &request).unwrap();
+        assert_eq!(first, second, "re-export replaces its own file");
+        assert!(source.exists());
     }
 }

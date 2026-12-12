@@ -464,9 +464,6 @@ async fn process_local(
         LocalRequest::WebConfigWrite { text } => {
             LocalResponse::WebJson(blocking(move || web_admin::config_write(&text)).await?)
         }
-        LocalRequest::WebConfigCreate { text } => {
-            LocalResponse::WebJson(blocking(move || web_admin::config_create(&text)).await?)
-        }
         LocalRequest::WebSystem => LocalResponse::WebJson(blocking(web_admin::system_info).await?),
         LocalRequest::WebStorage => {
             LocalResponse::WebJson(blocking(web_admin::storage_report).await?)
@@ -495,57 +492,6 @@ async fn process_local(
             blocking(move || web_admin::cloud_sync(remote.as_deref(), key_file.as_deref(), prune))
                 .await?,
         ),
-        LocalRequest::WebCloudGc {
-            remote,
-            key_file,
-            grace_hours,
-            dry_run,
-        } => LocalResponse::WebJson(
-            blocking(move || {
-                web_admin::cloud_gc(remote.as_deref(), key_file.as_deref(), grace_hours, dry_run)
-            })
-            .await?,
-        ),
-        LocalRequest::WebShareRegister {
-            remote,
-            device,
-            key_file,
-        } => LocalResponse::WebJson(
-            blocking(move || {
-                web_admin::share_register(remote.as_deref(), &device, key_file.as_deref())
-            })
-            .await?,
-        ),
-        LocalRequest::WebShareAttach {
-            remote,
-            capability_id,
-            key_file,
-        } => LocalResponse::WebJson(
-            blocking(move || {
-                web_admin::share_attach(remote.as_deref(), &capability_id, key_file.as_deref())
-            })
-            .await?,
-        ),
-        LocalRequest::WebSessionStar {
-            provider,
-            session_id,
-            starred,
-        } => LocalResponse::WebJson(
-            blocking(move || {
-                Ok(serde_json::to_value(
-                    sivtr_core::archive::ops::session_star(&provider, &session_id, starred)?,
-                )?)
-            })
-            .await?,
-        ),
-        LocalRequest::WebSessionList { starred } => LocalResponse::WebJson(
-            blocking(move || {
-                Ok(serde_json::to_value(
-                    sivtr_core::archive::ops::session_list(starred)?,
-                )?)
-            })
-            .await?,
-        ),
         LocalRequest::WebSessionOffload {
             provider,
             session_id,
@@ -559,56 +505,6 @@ async fn process_local(
             blocking(move || web_admin::session_restore(&provider, &session_id)).await?,
         ),
 
-        LocalRequest::WebQualitySecrets => LocalResponse::WebJson(
-            blocking(move || {
-                Ok(serde_json::to_value(
-                    sivtr_core::archive::ops::quality_secrets()?,
-                )?)
-            })
-            .await?,
-        ),
-        LocalRequest::WebExportSessions {
-            provider,
-            session_id,
-            starred,
-        } => LocalResponse::WebJson(
-            blocking(move || {
-                Ok(serde_json::to_value(
-                    sivtr_core::archive::ops::export_sessions(
-                        provider.as_deref(),
-                        session_id.as_deref(),
-                        starred,
-                    )?,
-                )?)
-            })
-            .await?,
-        ),
-        LocalRequest::WebImportSessions { provider, path } => LocalResponse::WebJson(
-            blocking(move || {
-                Ok(serde_json::to_value(
-                    sivtr_core::archive::ops::import_sessions(&provider, &path)?,
-                )?)
-            })
-            .await?,
-        ),
-        LocalRequest::WebSyncInit {
-            remote,
-            key_file,
-            credential_profile,
-            s3_region,
-            s3_endpoint,
-        } => LocalResponse::WebJson(
-            blocking(move || {
-                web_admin::sync_init(
-                    &remote,
-                    key_file.as_deref(),
-                    credential_profile.as_deref(),
-                    s3_region.as_deref(),
-                    s3_endpoint.as_deref(),
-                )
-            })
-            .await?,
-        ),
         LocalRequest::WebCredentialsStatus { profile } => {
             LocalResponse::WebJson(blocking(move || web_admin::credentials_status(&profile)).await?)
         }

@@ -244,6 +244,11 @@ impl WorkRef {
         }
     }
 
+    /// Build a ref for one agent record.
+    ///
+    /// The path is provider-neutral: the provider only namespaces the hash.
+    /// The archive rebinds stored refs to the canonical id, so projection is
+    /// free to pass the provider's own id here.
     pub fn agent(provider: AgentProvider, session: impl Into<String>, index: usize) -> Self {
         let session = session.into();
         Self {

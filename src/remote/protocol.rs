@@ -296,9 +296,6 @@ pub enum LocalRequest {
     WebConfigWrite {
         text: String,
     },
-    WebConfigCreate {
-        text: String,
-    },
     WebSystem,
     WebStorage,
     WebStorageAction {
@@ -320,37 +317,6 @@ pub enum LocalRequest {
         key_file: Option<String>,
         prune: bool,
     },
-    WebCloudGc {
-        remote: Option<String>,
-        key_file: Option<String>,
-        grace_hours: u64,
-        dry_run: bool,
-    },
-    WebSyncInit {
-        remote: String,
-        key_file: Option<String>,
-        credential_profile: Option<String>,
-        s3_region: Option<String>,
-        s3_endpoint: Option<String>,
-    },
-    WebShareRegister {
-        remote: Option<String>,
-        device: String,
-        key_file: Option<String>,
-    },
-    WebShareAttach {
-        remote: Option<String>,
-        capability_id: String,
-        key_file: Option<String>,
-    },
-    WebSessionStar {
-        provider: String,
-        session_id: String,
-        starred: bool,
-    },
-    WebSessionList {
-        starred: bool,
-    },
     WebSessionOffload {
         provider: String,
         session_id: String,
@@ -358,16 +324,6 @@ pub enum LocalRequest {
     WebSessionRestore {
         provider: String,
         session_id: String,
-    },
-    WebQualitySecrets,
-    WebExportSessions {
-        provider: Option<String>,
-        session_id: Option<String>,
-        starred: bool,
-    },
-    WebImportSessions {
-        provider: String,
-        path: String,
     },
     WebCredentialsStatus {
         profile: String,

@@ -580,6 +580,12 @@ sivtr mcp serve --idle-exit 60
 | `sivtr_status` | 版本、hooks、providers、daemon、`ws` 本机 origin、remotes、vars |
 | `sivtr_usage` | Token 用量、模型计价和未定价事件告警 |
 | `sivtr_stats` | Archive 活跃度、项目、结果、隐私和 usage 统计 |
+| `sivtr_session_export` | 把 session 导出到 provider 原生目录 |
+| `sivtr_session_fork_at` | 复制 session 前缀为新 session |
+| `sivtr_session_fork` | 回放到新的 ACP agent 会话 |
+| `sivtr_session_resume` | 恢复 ACP 会话并发送一条 prompt |
+| `sivtr_session_import` | 导入 provider 原生 transcript |
+| `sivtr_session_delete` | 删除 session（可选连原生文件） |
 
 ### install / uninstall
 

@@ -1,10 +1,9 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::{json, Value};
 use sivtr_cloud::{
-    settings_for_init, web_credentials_delete, web_credentials_set, web_credentials_status,
-    CloudRuntime,
+    web_credentials_delete, web_credentials_set, web_credentials_status, CloudRuntime,
 };
 use sivtr_core::archive::db_path;
 use sivtr_core::cloud::CapabilityScope;
@@ -64,10 +63,6 @@ pub fn system_info() -> Result<Value> {
 
 pub fn config_read() -> Result<Value> {
     Ok(serde_json::to_value(sivtr_core::config::read_text()?)?)
-}
-
-pub fn config_create(text: &str) -> Result<Value> {
-    Ok(json!({ "created": sivtr_core::config::create_text(text)? }))
 }
 
 pub fn config_write(text: &str) -> Result<Value> {
@@ -143,55 +138,6 @@ pub fn cloud_sync(
 ) -> Result<Value> {
     let runtime = CloudRuntime::with_overrides(remote_override, key_file)?;
     Ok(serde_json::to_value(runtime.sync_now(prune)?)?)
-}
-
-pub fn cloud_gc(
-    remote_override: Option<&str>,
-    key_file: Option<&str>,
-    grace_hours: u64,
-    dry_run: bool,
-) -> Result<Value> {
-    let runtime = CloudRuntime::with_overrides(remote_override, key_file)?;
-    Ok(serde_json::to_value(runtime.gc(grace_hours, dry_run)?)?)
-}
-
-pub fn share_register(remote: Option<&str>, device: &str, key_file: Option<&str>) -> Result<Value> {
-    let remote = remote.map(sivtr_cloud::normalize_remote).transpose()?;
-    let runtime = CloudRuntime::for_share(remote.as_deref())?;
-    share::register_device_with_key(runtime.backend(), device, key_file.map(Path::new))?;
-    Ok(json!({ "device": device }))
-}
-
-pub fn share_attach(
-    remote: Option<&str>,
-    capability_id: &str,
-    key_file: Option<&str>,
-) -> Result<Value> {
-    let remote = remote.map(sivtr_cloud::normalize_remote).transpose()?;
-    let runtime = CloudRuntime::for_share(remote.as_deref())?;
-    let report = runtime.attach_capability(capability_id, key_file.map(Path::new))?;
-    Ok(serde_json::to_value(report)?)
-}
-
-pub fn sync_init(
-    remote: &str,
-    key_file: Option<&str>,
-    credential_profile: Option<&str>,
-    s3_region: Option<&str>,
-    s3_endpoint: Option<&str>,
-) -> Result<Value> {
-    let settings = settings_for_init(
-        remote,
-        key_file.map(PathBuf::from),
-        credential_profile.map(str::to_string),
-        s3_region.map(str::to_string),
-        s3_endpoint.map(str::to_string),
-    )?;
-    let runtime = CloudRuntime::new(settings)?;
-    sivtr_core::cloud::probe_backend(runtime.backend())
-        .context("cloud target validation failed")?;
-    runtime.init()?;
-    Ok(serde_json::to_value(&runtime.settings)?)
 }
 
 pub fn credentials_status(profile: &str) -> Result<Value> {

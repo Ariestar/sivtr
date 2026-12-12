@@ -6,7 +6,15 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use crate::record::WorkRecord;
 use crate::session::{SessionBody, SessionId};
 
-type SessionMetaRow = (i64, String, String, Option<String>, Option<String>, String);
+type SessionMetaRow = (
+    i64,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+);
 
 /// Replay one session body.
 ///
@@ -161,6 +169,7 @@ fn read_meta_rows(conn: &Connection, sql: &str, value: &str) -> Result<Vec<Sessi
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
+                row.get(6)?,
             ))
         })
         .context("failed to read session metadata")?;
@@ -186,6 +195,7 @@ fn read_provider_rows(
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
+                row.get(6)?,
             ))
         })
         .context("failed to read session metadata")?;
@@ -194,9 +204,11 @@ fn read_provider_rows(
 }
 
 fn session_from_row(conn: &Connection, row: SessionMetaRow) -> Result<crate::session::Session> {
-    let (row, provider, native, cwd, title, source_path) = row;
+    let (row, provider, _native, global, cwd, title, source_path) = row;
     let body = replay(conn, row)?;
-    let mut session = crate::session::Session::new(SessionId::new(native)?, &provider, body);
+    // The canonical id is the session's public identity; the provider-native
+    // id is only an alternate lookup key.
+    let mut session = crate::session::Session::new(SessionId::new(global)?, &provider, body);
     session.cwd = cwd;
     session.title = title;
     session.source_path = Some(source_path);
@@ -217,7 +229,8 @@ fn load_inner(
     conn: &Connection,
     session_id: &SessionId,
 ) -> Result<Option<crate::session::Session>> {
-    let columns = "id, provider, session_id, cwd, title, source_path FROM sessions_native";
+    let columns =
+        "id, provider, session_id, global_id, cwd, title, source_path FROM sessions_native";
     // Public identity is the canonical global id; the provider id is a
     // compatibility fallback only.
     let mut rows = read_meta_rows(
@@ -267,7 +280,8 @@ fn load_for_inner(
     provider: &str,
     session_id: &SessionId,
 ) -> Result<Option<crate::session::Session>> {
-    let columns = "id, provider, session_id, cwd, title, source_path FROM sessions_native";
+    let columns =
+        "id, provider, session_id, global_id, cwd, title, source_path FROM sessions_native";
     let rows = read_provider_rows(
         conn,
         &format!("SELECT {columns} WHERE provider = ?2 AND session_id = ?1 LIMIT 2"),

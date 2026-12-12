@@ -96,6 +96,8 @@ impl std::fmt::Display for WorkOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkSessionRef {
+    /// The provider's own session id. The canonical archive id is the ref
+    /// path (`WorkRef::session()`); selectors accept both.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub canonical_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -783,12 +785,15 @@ pub fn chat_turn_ranges(blocks: &[AgentBlock]) -> Vec<(usize, usize)> {
 }
 
 fn agent_session_ref_id(id: Option<&str>, path: &Path) -> String {
-    id.map(short_id)
+    // The full id, never a prefix: the archive derives the canonical id from
+    // exactly this value, so truncating here would give the ref a different
+    // hash than the session row it belongs to.
+    id.map(str::to_string)
         .filter(|id| !id.is_empty())
         .or_else(|| {
             path.file_stem()
                 .and_then(|name| name.to_str())
-                .map(short_id)
+                .map(str::to_string)
                 .filter(|id| !id.is_empty())
         })
         .unwrap_or_else(|| "unknown".to_string())
@@ -803,10 +808,6 @@ fn agent_session_canonical_id(id: Option<&str>, path: &Path) -> Option<String> {
                 .map(str::to_string)
                 .filter(|id| !id.trim().is_empty())
         })
-}
-
-fn short_id(id: &str) -> String {
-    id.chars().take(8).collect()
 }
 
 fn first_timestamp(blocks: &[AgentBlock]) -> Option<String> {

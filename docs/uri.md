@@ -120,7 +120,7 @@ WorkRecord                    # 实体：title、parts、time、status…
 - `WorkPath`：scope 内的逻辑路径 / 身份，可放进地址、可比较「是不是同一条」。
 - `WorkRecord`：加载后的完整数据。
 
-会话文件路径、canonical id 等只挂在实体上，**不进入** `WorkRef` / `WorkPath` 字符串。
+会话文件路径只挂在实体上；`WorkPath` 的 `session` 段就是 canonical id，跨 provider 唯一。
 
 ### 操作与三层
 
@@ -258,7 +258,7 @@ WorkPath::Agent { provider, session, index }
 - part → **`WorkAt`**
 - `WorkPart.kind` → 命令 flag（如 `--kind`），不写进 URI
 - 范围、通配、标签、`latest` → selector / filter
-- 会话文件 path、canonical id → 仅实体侧元数据
+- 会话文件 path → 仅实体侧元数据；canonical id → `path.session` 段
 
 ---
 

@@ -10,8 +10,9 @@ use crate::session::{Session, SessionBody, SessionEvent, SessionId};
 
 /// Replay `source` as context for a new agent session.
 ///
-/// The source session is never modified; the target gets a new id from the
-/// agent and its own event log.
+/// The source session is never modified. The target gets its own event log;
+/// this returns the canonical archive id, while the id the agent issued is
+/// kept as the target's native link (resume with the canonical id works).
 ///
 /// # Errors
 ///
@@ -36,8 +37,7 @@ pub fn replay_into_agent(
         turn.updates.iter().map(event_from_update).collect(),
     );
     target.cwd = Some(cwd.display().to_string());
-    ingest(conn, &target, None, crate::archive::SessionOrigin::Import)?;
-    Ok(target_id)
+    ingest(conn, &target, None, crate::archive::SessionOrigin::Import)
 }
 
 /// Flatten a session into a compact context block.

@@ -175,7 +175,6 @@ fn run_picker_guarded(
             source_scope,
             cwd,
             initial_focus,
-            &options,
         )
     })) {
         Ok(result) => result,

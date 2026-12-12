@@ -182,6 +182,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
                  DROP TABLE IF EXISTS session_tags;
                  DROP TABLE IF EXISTS session_captured_records;
                  DROP TABLE IF EXISTS session_events;
+                 DROP TABLE IF EXISTS session_exports;
                  DROP TABLE IF EXISTS native_links;
                  DROP TABLE IF EXISTS records;
                  DROP TABLE IF EXISTS sessions;
@@ -400,6 +401,16 @@ CREATE TABLE IF NOT EXISTS native_links (
     UNIQUE(provider, native_id)
 ) WITHOUT ROWID;
 
+-- Files this archive wrote through `session export`. Provider source
+-- transcripts are never recorded here, so replacing or deleting an export
+-- cannot touch a source.
+CREATE TABLE IF NOT EXISTS session_exports (
+    session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    provider    TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    PRIMARY KEY (session_row, provider)
+) WITHOUT ROWID;
+
 -- Append-only decoders persist how far they have consumed a source. The
 -- decoder version invalidates the offset when a format parser changes.
 CREATE TABLE IF NOT EXISTS session_cursors (
@@ -608,10 +619,9 @@ CREATE TABLE IF NOT EXISTS record_embeddings (
     vector       BLOB NOT NULL
 );
 
--- Embedding refs carry the display session id (the short, unique prefix that
--- query normalization assigns), while `sessions.session_id` keeps the
--- canonical id. Parse the ref once so health checks and cleanup resolve
--- ownership without assuming the two ids are equal.
+-- Embedding refs carry the canonical session id as the ref path segment.
+-- Parse the ref once so health checks and cleanup resolve ownership without
+-- re-deriving the id from provider metadata.
 CREATE VIEW IF NOT EXISTS embedding_refs AS
 SELECT
     record_ref,

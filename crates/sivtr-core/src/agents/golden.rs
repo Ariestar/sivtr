@@ -186,7 +186,7 @@ fn parses_one_provider_per_format_family() {
         refs,
         vec![crate::record::WorkRef::agent(
             crate::agents::AgentProvider::parse("claude").unwrap(),
-            "claude-g",
+            "claude-golden",
             1
         )
         .to_string()]
@@ -206,7 +206,7 @@ fn parses_one_provider_per_format_family() {
         record_refs(AgentProvider::Codex, &codex),
         vec![crate::record::WorkRef::agent(
             crate::agents::AgentProvider::parse("codex").unwrap(),
-            "codex-go",
+            "codex-golden",
             1
         )
         .to_string()]
@@ -230,7 +230,7 @@ fn parses_one_provider_per_format_family() {
         record_refs(AgentProvider::OpenCode, &opencode),
         vec![crate::record::WorkRef::agent(
             crate::agents::AgentProvider::parse("opencode").unwrap(),
-            "opencode",
+            "opencode-golden",
             1
         )
         .to_string()]
@@ -253,7 +253,7 @@ fn parses_one_provider_per_format_family() {
     );
     assert_eq!(
         record_refs(AgentProvider::T3Code, &t3),
-        vec![crate::record::WorkRef::agent(AgentProvider::T3Code, "t3-golde", 1).to_string()]
+        vec![crate::record::WorkRef::agent(AgentProvider::T3Code, "t3-golden", 1).to_string()]
     );
     std::env::remove_var("SIVTR_T3_DB");
 
@@ -276,7 +276,7 @@ fn parses_one_provider_per_format_family() {
     );
     assert_eq!(
         record_refs(AgentProvider::Zed, &zed),
-        vec![crate::record::WorkRef::agent(AgentProvider::Zed, "zed-gold", 1).to_string()]
+        vec![crate::record::WorkRef::agent(AgentProvider::Zed, "zed-golden", 1).to_string()]
     );
     std::env::remove_var("ZED_DIR");
 }
@@ -315,7 +315,7 @@ fn acp_store_uses_the_shared_decoder() {
         record_refs(AgentProvider::Acp, &session),
         vec![crate::record::WorkRef::agent(
             crate::agents::AgentProvider::parse("acp").unwrap(),
-            "acp-gold",
+            "acp-golden",
             1
         )
         .to_string()]

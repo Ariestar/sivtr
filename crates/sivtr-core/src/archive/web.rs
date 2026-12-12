@@ -213,25 +213,41 @@ pub fn session_records(
         [session_row],
         |row| row.get::<_, i64>(0),
     )?;
-    let records = crate::archive::store::load_records_by_row(
+    let page = crate::archive::store::load_captured_records_page(
         connection,
         session_row,
+        offset as usize,
+        limit as usize,
         crate::archive::store::BlobMode::Full,
-    )?
-    .into_iter()
-    .skip(offset as usize)
-    .take(limit as usize)
-    .map(|record| {
-        let mut serializer = rmp_serde::encode::Serializer::new(Vec::new()).with_struct_map();
-        record
-            .serialize(&mut serializer)
-            .context("Failed to encode the session record")?;
-        Ok(SessionRecordRow {
-            idx: record.work_ref.index() as i64,
-            blob: serializer.into_inner(),
+    )?;
+    let records = match page {
+        Some(records) => records,
+        None => {
+            // Event bodies have no stored turn boundaries; replay and slice.
+            crate::archive::store::load_records_by_row(
+                connection,
+                session_row,
+                crate::archive::store::BlobMode::Full,
+            )?
+            .into_iter()
+            .skip(offset as usize)
+            .take(limit as usize)
+            .collect()
+        }
+    };
+    let records = records
+        .into_iter()
+        .map(|record| {
+            let mut serializer = rmp_serde::encode::Serializer::new(Vec::new()).with_struct_map();
+            record
+                .serialize(&mut serializer)
+                .context("Failed to encode the session record")?;
+            Ok(SessionRecordRow {
+                idx: record.work_ref.index() as i64,
+                blob: serializer.into_inner(),
+            })
         })
-    })
-    .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>()?;
     Ok(Some(SessionRecordPage {
         total: total as u64,
         records,

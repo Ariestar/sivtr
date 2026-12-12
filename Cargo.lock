@@ -5163,7 +5163,6 @@ checksum = "8ee5873ec9cce0195efcb7a4e9507a04cd49aec9c83d0389df45b1ef7ba2e649"
 name = "sivtr"
 version = "0.13.0"
 dependencies = [
- "aes-gcm 0.11.1",
  "anyhow",
  "arboard",
  "base64 0.23.1",
@@ -5202,7 +5201,6 @@ dependencies = [
  "unicode-width",
  "ureq",
  "winapi",
- "x25519-dalek",
  "zip",
 ]
 

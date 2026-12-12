@@ -86,9 +86,8 @@ impl ShareSelection {
             // decides whether that is acceptable.
             return Ok(None);
         }
-        rows.sort_by_cached_key(|row| {
-            crate::record::global_session_id_for(&row.provider, &row.session_id)
-        });
+        // The stored canonical id is the row's identity; do not re-derive it.
+        rows.sort_by_cached_key(|row| row.global_id.clone());
         if let CapabilityScope::Session(session_id) = scope {
             ensure!(
                 rows.len() == 1,
@@ -187,16 +186,11 @@ pub(crate) struct RecordSelection {
     parts: BTreeSet<usize>,
 }
 
-/// Match a user-facing session id against an archive row. Grok and Claude
-/// archive the source path as the row key while listings show the record's
-/// short session id, so accept the id as a path segment or segment prefix.
+/// Match a user-facing session id against an archive row: the canonical id,
+/// the provider's own id, or an id-shaped path segment (some providers key
+/// sessions by their source path).
 pub(crate) fn session_row_matches(row: &store::SessionRow, session_id: &str) -> bool {
-    if row.session_id == session_id
-        || crate::record::global_session_id(
-            crate::agents::AgentProvider::parse(&row.provider).as_ref(),
-            &row.session_id,
-        ) == session_id
-    {
+    if row.session_id == session_id || row.global_id == session_id {
         return true;
     }
     row.source_path.split(['\\', '/']).any(|segment| {

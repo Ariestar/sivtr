@@ -62,7 +62,16 @@ pub struct SessionUpsert<'a> {
 /// source path) was updated in place. The session, records, findings, and
 /// usage events commit together so a failed write never stamps partial data.
 pub fn upsert_session(conn: &Connection, up: &SessionUpsert) -> Result<bool> {
-    Ok(upsert_session_versioned(conn, up)?.0)
+    write_session(
+        conn,
+        up,
+        false,
+        false,
+        crate::archive::SessionOrigin::Native,
+        None,
+        None,
+    )
+    .map(|(inserted, _)| inserted)
 }
 
 /// Last consumed source position for one session. The decoder version guards
@@ -100,24 +109,6 @@ pub fn set_session_cursor(
         params![provider, session_id, cursor, decoder_version],
     )?;
     Ok(())
-}
-
-/// Upsert one session and return the committed row identity. Cloud restore
-/// uses the returned revision for its hash cache instead of reading the row
-/// again after another connection could have replaced it.
-pub fn upsert_session_versioned(
-    conn: &Connection,
-    up: &SessionUpsert,
-) -> Result<(bool, SessionRow)> {
-    write_session(
-        conn,
-        up,
-        false,
-        false,
-        crate::archive::SessionOrigin::Native,
-        None,
-        None,
-    )
 }
 
 /// Import commits the replacement records and drops the source cursor in one
@@ -171,33 +162,41 @@ pub fn write_session(
         .map(|cwd| crate::agents::normalize_path_for_match(Path::new(cwd)))
         .unwrap_or_default();
     let project = project_from_cwd(up.cwd);
-    let global_id = crate::record::global_session_id_for(up.provider, up.session_id);
+    let computed_id = crate::record::global_session_id_for(up.provider, up.session_id);
 
     let tx = conn
         .unchecked_transaction()
         .context("Failed to begin the archive upsert transaction")?;
-    let id_row: Option<(i64, i64, i64, i64)> = tx
+    let id_row: Option<(i64, i64, i64, i64, String)> = tx
         .query_row(
-            "SELECT id, content_revision, starred, cloud_backed
+            "SELECT id, content_revision, starred, cloud_backed, global_id
              FROM sessions
              WHERE global_id = ?1 OR global_id = ?2
                OR id IN (SELECT session_row FROM native_links
                          WHERE provider = ?3 AND native_id = ?2)
              LIMIT 2",
-            params![global_id, up.session_id, up.provider],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            params![computed_id, up.session_id, up.provider],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()
         .context("Failed to look up archived session by id")?;
     // Only a native source has a path identity; managed rows store an empty
     // path and are matched by canonical id alone.
-    let path_row: Option<(i64, Option<String>, i64, i64, i64)> =
+    let path_row: Option<(i64, Option<String>, i64, i64, i64, String)> =
         if origin.is_native() && !up.source_path.as_os_str().is_empty() {
             tx.query_row(
                 "SELECT s.id,
                         (SELECT n.native_id FROM native_links n
                           WHERE n.session_row = s.id AND n.provider = s.provider),
-                        s.content_revision, s.starred, s.cloud_backed
+                        s.content_revision, s.starred, s.cloud_backed, s.global_id
                  FROM sessions_native s
                  WHERE s.provider = ?1 AND s.source_path = ?2 AND s.origin = 'native'",
                 params![up.provider, up.source_path.to_string_lossy()],
@@ -208,6 +207,7 @@ pub fn write_session(
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get(5)?,
                     ))
                 },
             )
@@ -221,31 +221,65 @@ pub fn write_session(
     // id adopted); a genuine new session inserts. A session id that now
     // belongs to a different file loses that claim: the current file wins
     // the id, keeping one row per source file.
-    let adopted_by_path = path_row
-        .as_ref()
-        .is_some_and(|(path, _, _, _, _)| id_row.as_ref().is_none_or(|(id, _, _, _)| *id != *path));
+    let adopted_by_path = path_row.as_ref().is_some_and(|(path, _, _, _, _, _)| {
+        id_row.as_ref().is_none_or(|(id, _, _, _, _)| *id != *path)
+    });
     let existing_row = match (id_row, path_row) {
         (
-            Some((id, _, _, id_backed)),
-            Some((path, path_native, revision, starred, path_backed)),
+            Some((id, _, _, id_backed, _id_global)),
+            Some((path, path_native, revision, starred, path_backed, path_global)),
         ) if id != path => {
             tx.execute("DELETE FROM sessions WHERE id = ?1", [id])
                 .context("Failed to release a session id claimed by another file")?;
             let backed = id_backed != 0
                 || (path_native.as_deref() == Some(up.session_id) && path_backed != 0);
-            Some((path, revision, starred, backed))
+            Some((path, revision, starred, backed, path_global))
         }
-        (Some((row, revision, starred, backed)), _) => Some((row, revision, starred, backed != 0)),
-        (_, Some((row, native_id, revision, starred, backed))) => Some((
+        (Some((row, revision, starred, backed, global)), _) => {
+            Some((row, revision, starred, backed != 0, global))
+        }
+        (_, Some((row, native_id, revision, starred, backed, global))) => Some((
             row,
             revision,
             starred,
             native_id.as_deref() == Some(up.session_id) && backed != 0,
+            global,
         )),
         (None, None) => None,
     };
+    let canonical_id = existing_row
+        .as_ref()
+        .map(|(_, _, _, _, global)| global.clone())
+        .unwrap_or_else(|| computed_id.clone());
+    // The canonical id is the only session identity in the archive. Rebind
+    // every record to it now, so stored records, search postings, and refs
+    // all agree even when projection ran before the row existed. Projection
+    // usually already hashed the right id, so the common path borrows.
+    let needs_rebind = |records: &[WorkRecord]| {
+        records
+            .iter()
+            .any(|record| record.work_ref.path.session() != canonical_id)
+    };
+    let rebind = needs_rebind(up.records);
+    let records = if rebind {
+        std::borrow::Cow::Owned(rebind_records(up.records, &canonical_id))
+    } else {
+        std::borrow::Cow::Borrowed(up.records)
+    };
+    let captured_body = match body {
+        Some(crate::session::SessionBody::Captured { records: captured })
+            if needs_rebind(captured) =>
+        {
+            Some(crate::session::SessionBody::captured(rebind_records(
+                captured,
+                &canonical_id,
+            )))
+        }
+        _ => None,
+    };
+    let body = captured_body.as_ref().or(body);
     let (session_row, content_revision, starred, persisted_cloud_backed) = match existing_row {
-        Some((row, revision, starred, persisted_cloud_backed)) => {
+        Some((row, revision, starred, persisted_cloud_backed, _)) => {
             let next_revision = revision.saturating_add(1);
             tx.execute(
                 "UPDATE sessions SET source_path = ?2,
@@ -287,7 +321,7 @@ pub fn write_session(
                  strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
                 params![
                     up.provider,
-                    global_id,
+                    canonical_id,
                     up.source_path.to_string_lossy(),
                     up.cwd,
                     cwd_norm,
@@ -311,7 +345,7 @@ pub fn write_session(
     let cloud_backed = cloud_backed || persisted_cloud_backed;
     let inserted = existing_row.is_none();
 
-    replace_secret_findings(&tx, session_row, up.records)?;
+    replace_secret_findings(&tx, session_row, &records)?;
     replace_usage_events(&tx, session_row, up.usage_events)?;
     tx.execute(
         "DELETE FROM cloud_session_cache WHERE session_row = ?1",
@@ -331,7 +365,7 @@ pub fn write_session(
         .context("Failed to invalidate the imported session cursor")?;
     }
     let prior_unreadable = projected_session_records(&tx, session_row).is_err();
-    replace_records(&tx, session_row, up.records, prior_unreadable)?;
+    replace_records(&tx, session_row, &records, prior_unreadable)?;
     if let Some(body) = body {
         super::session_log::replace_body(&tx, session_row, body)?;
     } else {
@@ -366,11 +400,11 @@ pub fn write_session(
                 up.session_id
             );
         }
-        if captured || (!has_body && !up.records.is_empty()) {
+        if captured || (!has_body && !records.is_empty()) {
             super::session_log::replace_body(
                 &tx,
                 session_row,
-                &crate::session::SessionBody::captured(up.records.to_vec()),
+                &crate::session::SessionBody::captured(records.to_vec()),
             )?;
         }
     }
@@ -409,15 +443,32 @@ pub fn write_session(
             starred,
             started_at,
             ended_at,
-            record_count: up.records.len() as i64,
+            record_count: records.len() as i64,
             mtime_secs: up.stamp.0 as i64,
             mtime_nanos: up.stamp.1 as i64,
             size: up.stamp.2 as i64,
             files_fingerprint: up.fingerprint as i64,
             content_revision,
             cloud_backed,
+            global_id: canonical_id,
         },
     ))
+}
+
+/// Rebind records to the archive's canonical session id.
+///
+/// Projection can run before the session row exists, so the refs it produced
+/// carry whatever id the caller had. The archive owns the canonical id; this
+/// is the one place that makes every stored ref agree with it.
+fn rebind_records(records: &[WorkRecord], canonical: &str) -> Vec<WorkRecord> {
+    records
+        .iter()
+        .map(|record| {
+            let mut record = record.clone();
+            record.work_ref.path.session = canonical.to_string();
+            record
+        })
+        .collect()
 }
 
 /// Store output from `sivtr run` or `sivtr pipe` in the terminal archive.
@@ -956,12 +1007,19 @@ pub fn load_records_batch(
     Ok((per_row.into_iter().collect(), failed))
 }
 
-type ProjectionMeta = (String, String, Option<String>, Option<String>, String);
+type ProjectionMeta = (
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+);
 
 fn projected_session_records(conn: &Connection, session_row: i64) -> Result<Vec<WorkRecord>> {
     let meta: Option<ProjectionMeta> = conn
         .query_row(
-            "SELECT provider, COALESCE(session_id, global_id), cwd, title, source_path
+            "SELECT provider, session_id, global_id, cwd, title, source_path
              FROM sessions_native WHERE id = ?1",
             [session_row],
             |row| {
@@ -971,26 +1029,45 @@ fn projected_session_records(conn: &Connection, session_row: i64) -> Result<Vec<
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
         .optional()
         .context("Failed to read session identity for the event load")?;
-    let Some((provider, session_id, cwd, title, source_path)) = meta else {
+    let Some((provider, native_id, global_id, cwd, title, source_path)) = meta else {
         anyhow::bail!("archived session row {session_row} has no identity");
     };
     let body = super::session_log::replay(conn, session_row)?;
-    if let crate::session::SessionBody::Captured { records } = body {
+    let mut records = match body {
         // Capture truth is already the projection; hand it over instead of
         // cloning every record.
-        return Ok(records);
+        crate::session::SessionBody::Captured { records } => records,
+        body => {
+            let mut document = crate::session::Session::new(
+                crate::session::SessionId::new(global_id.clone())?,
+                &provider,
+                body,
+            );
+            document.cwd = cwd;
+            document.title = title;
+            document.source_path = Some(source_path);
+            let mut projected = crate::session::project(&document)?;
+            // Selectors accept the provider's own id, so event-projected
+            // records keep it on the session metadata.
+            for record in &mut projected {
+                record.session.canonical_id = native_id.clone();
+            }
+            projected
+        }
+    };
+    // The row's canonical id is authoritative, not whatever id projection
+    // happened to hash. Older archives stored refs under a truncated id, so
+    // rebinding here keeps reads consistent without a migration.
+    for record in &mut records {
+        record.work_ref.path.session = global_id.clone();
     }
-    let mut document =
-        crate::session::Session::new(crate::session::SessionId::new(session_id)?, &provider, body);
-    document.cwd = cwd;
-    document.title = title;
-    document.source_path = Some(source_path);
-    crate::session::project(&document)
+    Ok(records)
 }
 /// Load one session's records by archive row.
 fn events_records(conn: &Connection, session_row: i64) -> Result<Vec<WorkRecord>> {
@@ -1034,6 +1111,74 @@ fn load_records_by_row_inner(
         .into_iter()
         .map(|record| strip_record(record, mode))
         .collect())
+}
+
+/// Load one page of a captured session without decoding the rest.
+///
+/// Event bodies have no stored turn boundaries, so paging them still replays
+/// the whole event log; captured bodies are stored record-by-record and can
+/// answer a page from SQL. Returns `None` when the session is not captured.
+pub fn load_captured_records_page(
+    conn: &Connection,
+    session_row: i64,
+    offset: usize,
+    limit: usize,
+    mode: BlobMode,
+) -> Result<Option<Vec<WorkRecord>>> {
+    // One snapshot for the kind, identity, and page reads: a concurrent body
+    // replacement must not turn a captured page into an empty result.
+    static SAVEPOINT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let savepoint = format!(
+        "sivtr_captured_page_{}",
+        SAVEPOINT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    conn.execute_batch(&format!("SAVEPOINT {savepoint}"))
+        .context("failed to open the captured page snapshot")?;
+    let result = (|| {
+        let kind: Option<String> = conn
+            .query_row(
+                "SELECT body_kind FROM sessions_native WHERE id = ?1",
+                [session_row],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("failed to read the session body kind")?;
+        if kind.as_deref() != Some("captured") {
+            return Ok(None);
+        }
+        let global: String = conn
+            .query_row(
+                "SELECT global_id FROM sessions_native WHERE id = ?1",
+                [session_row],
+                |row| row.get(0),
+            )
+            .context("failed to read the session identity")?;
+        let offset = i64::try_from(offset).context("record offset exceeds SQLite range")?;
+        let limit = i64::try_from(limit).context("record limit exceeds SQLite range")?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload FROM session_captured_records
+             WHERE session_row = ?1 ORDER BY seq ASC LIMIT ?2 OFFSET ?3",
+            )
+            .context("failed to prepare the captured record page")?;
+        let rows = stmt
+            .query_map(params![session_row, limit, offset], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .context("failed to read the captured record page")?;
+        let mut records = Vec::new();
+        for payload in rows {
+            let payload = payload.context("failed to read a captured record")?;
+            let mut record: WorkRecord =
+                serde_json::from_slice(&payload).context("failed to decode a captured record")?;
+            record.work_ref.path.session = global.clone();
+            records.push(strip_record(record, mode));
+        }
+        Ok(Some(records))
+    })();
+    conn.execute_batch(&format!("RELEASE {savepoint}"))
+        .context("failed to close the captured page snapshot")?;
+    result
 }
 
 /// A session row listed for query loading: identity plus its records loaded
@@ -1385,28 +1530,19 @@ pub fn session_ids_matching_in_workspace(
 pub fn record_ids_for_refs(conn: &Connection, refs: &[String]) -> Result<HashMap<String, i64>> {
     let mut by_global = HashMap::new();
     {
+        // The stored canonical id is authoritative: re-deriving it from the
+        // provider's (mutable) id breaks after an export re-points the link.
         let mut stmt = conn
-            .prepare("SELECT id, provider, session_id FROM sessions_native")
+            .prepare("SELECT id, global_id FROM sessions_native")
             .context("Failed to read sessions for ref resolution")?;
         let rows = stmt
             .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })
             .context("Failed to read sessions for ref resolution")?;
         for row in rows {
-            let (id, provider, session_id) =
-                row.context("Failed to read sessions for ref resolution")?;
-            by_global.insert(
-                crate::record::global_session_id(
-                    crate::agents::AgentProvider::parse(&provider).as_ref(),
-                    &session_id,
-                ),
-                id,
-            );
+            let (id, global) = row.context("Failed to read sessions for ref resolution")?;
+            by_global.insert(global, id);
         }
     }
     let records: HashMap<(i64, i64), i64> = {
@@ -1535,6 +1671,7 @@ pub struct SessionRow {
     pub row_id: i64,
     pub provider: String,
     pub session_id: String,
+    pub global_id: String,
     pub source_path: String,
     pub cwd: Option<String>,
     pub workspace_key: String,
@@ -1552,7 +1689,8 @@ pub struct SessionRow {
     pub cloud_backed: bool,
 }
 
-const SESSION_ROW_COLUMNS: &str = "id, provider, session_id, source_path, cwd, workspace_key,
+const SESSION_ROW_COLUMNS: &str =
+    "id, provider, session_id, global_id, source_path, cwd, workspace_key,
     title, project, starred, started_at, ended_at, record_count, mtime_secs, mtime_nanos,
     size, files_fingerprint, content_revision, cloud_backed";
 
@@ -1561,21 +1699,22 @@ fn session_row_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         row_id: row.get(0)?,
         provider: row.get(1)?,
         session_id: row.get(2)?,
-        source_path: row.get(3)?,
-        cwd: row.get(4)?,
-        workspace_key: row.get(5)?,
-        title: row.get(6)?,
-        project: row.get(7)?,
-        starred: row.get::<_, i64>(8)? != 0,
-        started_at: row.get(9)?,
-        ended_at: row.get(10)?,
-        record_count: row.get(11)?,
-        mtime_secs: row.get(12)?,
-        mtime_nanos: row.get(13)?,
-        size: row.get(14)?,
-        files_fingerprint: row.get(15)?,
-        content_revision: row.get(16)?,
-        cloud_backed: row.get::<_, i64>(17)? != 0,
+        global_id: row.get(3)?,
+        source_path: row.get(4)?,
+        cwd: row.get(5)?,
+        workspace_key: row.get(6)?,
+        title: row.get(7)?,
+        project: row.get(8)?,
+        starred: row.get::<_, i64>(9)? != 0,
+        started_at: row.get(10)?,
+        ended_at: row.get(11)?,
+        record_count: row.get(12)?,
+        mtime_secs: row.get(13)?,
+        mtime_nanos: row.get(14)?,
+        size: row.get(15)?,
+        files_fingerprint: row.get(16)?,
+        content_revision: row.get(17)?,
+        cloud_backed: row.get::<_, i64>(18)? != 0,
     })
 }
 
@@ -2353,6 +2492,49 @@ pub fn remove_session_tag(
         params![provider, resolved, tag],
     )?;
     Ok(removed > 0)
+}
+
+/// Tags for many sessions in one query. Listing paths use this instead of one
+/// resolve+select per row.
+pub fn tags_for_sessions(
+    conn: &Connection,
+    keys: &[(String, String)],
+) -> Result<std::collections::HashMap<(String, String), Vec<String>>> {
+    let mut tags = std::collections::HashMap::new();
+    // Keep each statement well below SQLite's bound-parameter limit.
+    for chunk in keys.chunks(200) {
+        let placeholders = (0..chunk.len())
+            .map(|offset| format!("(?{}, ?{})", offset * 2 + 1, offset * 2 + 2))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT provider, session_id, tag FROM session_tags
+             WHERE (provider, session_id) IN ({placeholders}) ORDER BY tag"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .context("failed to prepare the session tag lookup")?;
+        let values: Vec<&str> = chunk
+            .iter()
+            .flat_map(|(provider, session)| [provider.as_str(), session.as_str()])
+            .collect();
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .context("failed to read session tags")?;
+        for row in rows {
+            let (provider, session, tag) = row.context("failed to read a session tag")?;
+            tags.entry((provider, session))
+                .or_insert_with(Vec::new)
+                .push(tag);
+        }
+    }
+    Ok(tags)
 }
 
 pub fn session_tags(conn: &Connection, provider: &str, session_id: &str) -> Result<Vec<String>> {
@@ -3343,7 +3525,8 @@ mod tests {
 
         // A local source upsert preserves cloud backing; only reclaiming the
         // session from the cloud removes the cache row.
-        let (inserted, row) = upsert_session_versioned(&conn, &up).unwrap();
+        let (inserted, row) =
+            write_session(&conn, &up, false, false, SessionOrigin::Native, None, None).unwrap();
         assert!(!inserted);
         assert!(row.cloud_backed, "upsert reports the persisted cloud flag");
         assert_eq!(remove_missing_sessions(&conn, "terminal", &[]).unwrap(), 0);
@@ -3370,9 +3553,14 @@ mod tests {
         .unwrap();
 
         let incoming = vec![terminal_record("session_1", 1, "incoming")];
-        let (_, row) = upsert_session_versioned(
+        let (_, row) = write_session(
             &conn,
             &named_upsert("session_1", Path::new("/repo/b.jsonl"), &incoming),
+            false,
+            false,
+            SessionOrigin::Native,
+            None,
+            None,
         )
         .unwrap();
         assert!(row.cloud_backed);
@@ -3397,9 +3585,14 @@ mod tests {
         .unwrap();
 
         let reparsed = vec![terminal_record("session_2", 1, "reparsed")];
-        let (_, row) = upsert_session_versioned(
+        let (_, row) = write_session(
             &conn,
             &named_upsert("session_2", Path::new("/repo/a.jsonl"), &reparsed),
+            false,
+            false,
+            SessionOrigin::Native,
+            None,
+            None,
         )
         .unwrap();
         assert!(!row.cloud_backed);
@@ -3821,6 +4014,58 @@ mod tests {
             .primary_at()
             .is_some_and(|time| time.starts_with("2026-01")));
         assert_eq!(failed.len(), 1, "the corrupt session is reported");
+    }
+
+    #[test]
+    fn embedding_refs_resolve_after_an_export() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        crate::archive::schema::init_schema(&conn).expect("init schema");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = dir.path().join("original.jsonl");
+        std::fs::write(&source, "{}\n").expect("source");
+        let id = crate::session::SessionId::new("embedding-export").expect("id");
+        let mut session = crate::session::Session::from_events(
+            id.clone(),
+            "claude",
+            vec![crate::session::SessionEvent::Message {
+                role: crate::record::MessageRole::User,
+                text: "hello".into(),
+                at: None,
+            }],
+        );
+        session.cwd = Some("/repo".into());
+        let canonical = crate::archive::session_store::ingest(
+            &conn,
+            &session,
+            Some(&crate::session::NativeLink {
+                session_id: id.clone(),
+                provider: "claude".into(),
+                native_id: "embedding-export".into(),
+                path: Some(source.display().to_string()),
+            }),
+            SessionOrigin::Native,
+        )
+        .expect("ingest");
+        crate::archive::session_store::export_session(
+            &conn,
+            &crate::archive::session_store::ExportRequest {
+                query: crate::archive::session_store::SessionQuery::Canonical(canonical.clone()),
+                provider: crate::agents::AgentProvider::Claude,
+                root: dir.path().join("projects"),
+            },
+        )
+        .expect("export");
+
+        let records = load_records_by_key(&conn, "claude", canonical.as_str(), BlobMode::Full)
+            .expect("load records")
+            .expect("records");
+        let reference = records[0].work_ref.to_string();
+        let ids = record_ids_for_refs(&conn, std::slice::from_ref(&reference))
+            .expect("resolve embedding refs");
+        assert!(
+            ids.contains_key(&reference),
+            "embedding refs must use the stored global id"
+        );
     }
 
     #[test]

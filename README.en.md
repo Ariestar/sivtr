@@ -144,6 +144,12 @@ This is the main path. After `sivtr mcp install`, agents get structured tools ov
 | `sivtr_status` | Workspace / remote / origin health |
 | `sivtr_usage` | Token usage and model costs |
 | `sivtr_stats` | Archive activity, quality, and usage statistics |
+| `sivtr_session_export` | Export a session to one provider's native store |
+| `sivtr_session_fork_at` | Copy a session prefix into a new session |
+| `sivtr_session_fork` | Replay a session into a new ACP agent session |
+| `sivtr_session_resume` | Resume an ACP session and send one prompt |
+| `sivtr_session_import` | Import a provider-native transcript |
+| `sivtr_session_delete` | Delete a session, optionally with its native files |
 
 Optional skill (teaches the agent when to call those tools):
 
