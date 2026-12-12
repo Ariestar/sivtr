@@ -56,7 +56,16 @@ fn assert_not_real_archive(path: &std::path::Path) {
     if !test_process() {
         return;
     }
-    if real_archive_path().as_deref() == Some(path) {
+    let Some(real) = real_archive_path() else {
+        return;
+    };
+    // A `..` component or a symlinked home can name the same file; compare
+    // resolved paths when both exist and fall back to the literal path.
+    let same_archive = match (std::fs::canonicalize(path), std::fs::canonicalize(&real)) {
+        (Ok(requested), Ok(archive)) => requested == archive,
+        _ => path == real.as_path(),
+    };
+    if same_archive {
         panic!(
             "refusing to open the real archive from a test; set SIVTR_HOME to a temporary directory"
         );
