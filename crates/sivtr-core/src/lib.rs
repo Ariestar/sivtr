@@ -7,6 +7,7 @@ pub mod cloud;
 pub mod config;
 pub mod diagnostics;
 pub mod export;
+pub mod history;
 pub mod origin;
 pub mod privacy;
 pub mod query;

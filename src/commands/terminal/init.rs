@@ -225,6 +225,33 @@ const ZSH_SPEC: HookSpec = HookSpec {
     marker_end: ZSH_MARKER_END,
 };
 
+const FISH_MARKER_START: &str = "# >>> sivtr shell integration >>>";
+const FISH_MARKER_END: &str = "# <<< sivtr shell integration <<<";
+const FISH_HOOK: &str = r#"# >>> sivtr shell integration >>>
+set -gx SIVTR_TERMINAL_ID (set -q SIVTR_TERMINAL_ID; and echo $SIVTR_TERMINAL_ID; or echo $fish_pid)
+function __sivtr_preexec --on-event fish_preexec
+    if set -q SIVTR_PTY_PROXY
+        printf '\033]133;C\033\\'
+    end
+end
+function __sivtr_postexec --on-event fish_postexec
+    set -l __sivtr_status $status
+    if set -q SIVTR_PTY_PROXY
+        sivtr pty-proxy report --command-id (random) --command "$argv[1]" --prompt "" --cwd "$PWD" --exit $__sivtr_status
+    end
+end
+if not set -q SIVTR_PTY_PROXIED; and status is-interactive; and not set -q SIVTR_NO_PTY_PROXY; and type -q sivtr
+    exec sivtr pty-proxy run fish
+end
+# <<< sivtr shell integration <<<
+"#;
+
+const FISH_SPEC: HookSpec = HookSpec {
+    hook: FISH_HOOK,
+    marker_start: FISH_MARKER_START,
+    marker_end: FISH_MARKER_END,
+};
+
 const NUSHELL_SPEC: HookSpec = HookSpec {
     hook: NUSHELL_HOOK,
     marker_start: NUSHELL_MARKER_START,
@@ -273,6 +300,7 @@ pub(crate) fn shell_hook_state(shell: &str, content: &str) -> HookState {
         "powershell" | "pwsh" => &POWERSHELL_SPEC,
         "bash" => &BASH_SPEC,
         "zsh" => &ZSH_SPEC,
+        "fish" => &FISH_SPEC,
         "nu" | "nushell" => &NUSHELL_SPEC,
         _ => return HookState::Missing,
     };
@@ -299,6 +327,7 @@ pub fn execute(shell: &str) -> Result<()> {
         "powershell" | "pwsh" => install_powershell_hook(),
         "bash" => install_single_shell_hook(&bash_profile_path()?, &BASH_SPEC),
         "zsh" => install_single_shell_hook(&zsh_profile_path()?, &ZSH_SPEC),
+        "fish" => install_single_shell_hook(&fish_config_path()?, &FISH_SPEC),
         "nu" | "nushell" => install_single_shell_hook(&nushell_config_path()?, &NUSHELL_SPEC),
         "all" | "-all" | "--all" => install_all_shell_hooks(),
         "tmux" => install_tmux_shortcut(),
@@ -314,10 +343,10 @@ pub fn execute(shell: &str) -> Result<()> {
         }
         _ => {
             eprintln!(
-                "sivtr: supported targets are powershell, bash, zsh, nushell, all, tmux, linux-shortcut, macos-shortcut, show, uninstall"
+                "sivtr: supported targets are powershell, bash, zsh, fish, nushell, all, tmux, linux-shortcut, macos-shortcut, show, uninstall"
             );
             eprintln!(
-                "  usage: sivtr init <powershell|bash|zsh|nushell|all|tmux|linux-shortcut|macos-shortcut|show|uninstall>"
+                "  usage: sivtr init <powershell|bash|zsh|fish|nushell|all|tmux|linux-shortcut|macos-shortcut|show|uninstall>"
             );
             std::process::exit(1);
         }
@@ -352,6 +381,7 @@ fn install_all_shell_hooks() -> Result<()> {
     install_powershell_hook()?;
     install_single_shell_hook(&bash_profile_path()?, &BASH_SPEC)?;
     install_single_shell_hook(&zsh_profile_path()?, &ZSH_SPEC)?;
+    install_single_shell_hook(&fish_config_path()?, &FISH_SPEC)?;
     install_single_shell_hook(&nushell_config_path()?, &NUSHELL_SPEC)?;
     Ok(())
 }
@@ -562,7 +592,7 @@ fn show_status() -> Result<()> {
         eprintln!("  session log dir: {}", session_log_dir().display());
     } else {
         eprintln!("  no shell hooks installed");
-        eprintln!("  run `sivtr init bash` (or zsh/pwsh/nushell) to install");
+        eprintln!("  run `sivtr init bash` (or zsh/fish/pwsh/nushell) to install");
     }
 
     Ok(())
@@ -647,6 +677,11 @@ fn shell_specs() -> Vec<ShellSpecRef<'static>> {
             path_fn: zsh_profile_path,
         },
         ShellSpecRef {
+            name: "fish",
+            spec: &FISH_SPEC,
+            path_fn: fish_config_path,
+        },
+        ShellSpecRef {
             name: "nushell",
             spec: &NUSHELL_SPEC,
             path_fn: nushell_config_path,
@@ -704,6 +739,11 @@ fn bash_profile_path() -> Result<PathBuf> {
 fn zsh_profile_path() -> Result<PathBuf> {
     let home = dirs::home_dir().context("Failed to resolve home directory")?;
     Ok(home.join(".zshrc"))
+}
+
+fn fish_config_path() -> Result<PathBuf> {
+    let config_dir = dirs::config_dir().context("Failed to resolve config directory")?;
+    Ok(config_dir.join("fish").join("config.fish"))
 }
 
 fn nushell_config_path() -> Result<PathBuf> {
@@ -948,8 +988,8 @@ mod tests {
     use super::{
         desktop_exec_quote, render_macos_shortcut_plist, render_macos_shortcut_script,
         shell_hook_state, shell_printed_path, update_existing_hook, xml_escape, HookState,
-        BASH_HOOK, BASH_SPEC, MACOS_SHORTCUT_LABEL, NUSHELL_HOOK, NUSHELL_SPEC, POWERSHELL_HOOK,
-        POWERSHELL_SPEC, ZSH_HOOK, ZSH_SPEC,
+        BASH_HOOK, BASH_SPEC, FISH_HOOK, FISH_SPEC, MACOS_SHORTCUT_LABEL, NUSHELL_HOOK,
+        NUSHELL_SPEC, POWERSHELL_HOOK, POWERSHELL_SPEC, ZSH_HOOK, ZSH_SPEC,
     };
     use std::path::Path;
 
@@ -1104,7 +1144,13 @@ mod tests {
 
     #[test]
     fn every_hook_proxies_the_terminal_and_gates_capture() {
-        for hook in [POWERSHELL_HOOK, BASH_HOOK, ZSH_HOOK, NUSHELL_HOOK] {
+        for hook in [
+            POWERSHELL_HOOK,
+            BASH_HOOK,
+            ZSH_HOOK,
+            FISH_HOOK,
+            NUSHELL_HOOK,
+        ] {
             // One re-exec entry, and it must be guarded or the shell loops.
             assert!(hook.contains("sivtr pty-proxy run"), "{hook}");
             assert!(hook.contains("SIVTR_PTY_PROXIED"), "{hook}");
@@ -1117,14 +1163,26 @@ mod tests {
         }
 
         // Every hook opens the block itself and lets `report` close it.
-        for hook in [POWERSHELL_HOOK, BASH_HOOK, ZSH_HOOK, NUSHELL_HOOK] {
+        for hook in [
+            POWERSHELL_HOOK,
+            BASH_HOOK,
+            ZSH_HOOK,
+            FISH_HOOK,
+            NUSHELL_HOOK,
+        ] {
             assert!(hook.contains("133;C"), "{hook}");
         }
     }
 
     #[test]
     fn shell_hooks_do_not_run_workspace_resolution() {
-        for hook in [POWERSHELL_HOOK, BASH_HOOK, ZSH_HOOK, NUSHELL_HOOK] {
+        for hook in [
+            POWERSHELL_HOOK,
+            BASH_HOOK,
+            ZSH_HOOK,
+            FISH_HOOK,
+            NUSHELL_HOOK,
+        ] {
             assert!(!hook.contains("git rev-parse"));
             assert!(!hook.contains("terminal-log"));
             assert!(!hook.contains("SIVTR_SESSION_LOG"));
@@ -1182,6 +1240,23 @@ mod tests {
         assert!(ZSH_HOOK.contains(r#"export SIVTR_TERMINAL_ID="${SIVTR_TERMINAL_ID:-$$}""#));
         assert!(ZSH_HOOK.contains("preexec_functions=(_sivtr_preexec"));
         assert!(ZSH_HOOK.contains("precmd_functions=(_sivtr_precmd"));
+    }
+
+    #[test]
+    fn replaces_existing_fish_block() {
+        let profile = format!("before\n{FISH_HOOK}\nafter\n");
+        let updated =
+            update_existing_hook(&profile, &FISH_SPEC).expect("fish hook should be detected");
+
+        assert_eq!(updated, profile);
+    }
+
+    #[test]
+    fn fish_hook_uses_fish_events() {
+        assert!(FISH_HOOK.contains("--on-event fish_preexec"));
+        assert!(FISH_HOOK.contains("--on-event fish_postexec"));
+        assert!(FISH_HOOK.contains("exec sivtr pty-proxy run fish"));
+        assert!(FISH_HOOK.contains("status is-interactive"));
     }
 
     #[test]

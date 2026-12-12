@@ -48,10 +48,13 @@ cargo build 2>&1 | sivtr
 sivtr import sessions --provider claude-ai <PATH>
 sivtr import sessions --provider chatgpt <PATH>
 sivtr import archive <PATH>
+sivtr import history --shell bash [PATH]
 ```
 
 The `sessions` subcommand imports a Claude.ai or ChatGPT JSON/ZIP export into
-the unified archive. `archive` restores a JSON export produced by
+the unified archive. `history` imports an existing bash/zsh/fish/PowerShell
+history file as one unbound `history-<shell>` session of commands (no output);
+`--limit` keeps only the most recent commands, and re-importing replaces it. `archive` restores a JSON export produced by
 `sivtr export sessions --format json`, including session metadata, records,
 usage, and starred state; imported sessions use a protected synthetic source
 path so later provider sync does not delete them.
@@ -70,6 +73,7 @@ Supported targets:
 | `pwsh` | Alias for PowerShell integration |
 | `bash` | Install Bash hook |
 | `zsh` | Install Zsh hook |
+| `fish` | Install Fish hook |
 | `nushell` / `nu` | Install Nushell hook |
 | `tmux` | Install tmux picker binding |
 | `linux-shortcut` | Generate Linux desktop/terminal picker launcher |

@@ -1068,6 +1068,35 @@ pub enum ImportAction {
     Sessions(ImportSessionsArgs),
     /// Import a JSON archive produced by `sivtr export sessions`
     Archive(ImportArchiveArgs),
+    /// Import an existing shell history file as terminal memory
+    History(ImportHistoryArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ImportHistoryArgs {
+    /// Shell whose history file to import
+    #[arg(long, value_enum)]
+    pub shell: ImportHistoryShell,
+
+    /// History file; defaults to the shell's standard location
+    #[arg(long, value_name = "PATH")]
+    pub path: Option<PathBuf>,
+
+    /// Import only the most recent N commands
+    #[arg(long, default_value_t = 2000)]
+    pub limit: usize,
+
+    /// Emit JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum ImportHistoryShell {
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
 }
 
 #[derive(Args, Debug)]
