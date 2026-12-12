@@ -50,7 +50,7 @@ pub fn ingest(
             conn.query_row(
                 "SELECT workspace_key FROM sessions
                  WHERE provider = ?1
-                   AND (global_id = ?2
+                   AND (global_id = ?2 OR global_id = ?3
                         OR id IN (SELECT session_row FROM native_links
                                   WHERE provider = ?1 AND native_id = ?3))
                  LIMIT 1",
