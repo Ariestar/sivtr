@@ -250,6 +250,10 @@ fn delete_row(conn: &Connection, row: i64, scope: DeleteScope) -> Result<DeleteR
         }
     }
 
+    if let Err(error) = crate::archive::session_log::prune_orphan_attachments(conn) {
+        crate::diagnostics::warn(format!("failed to prune orphan attachments: {error:#}"));
+    }
+
     Ok(DeleteReport {
         sessions: removed,
         native_files,
@@ -742,6 +746,52 @@ mod tests {
         assert_eq!(report.native_files, 1);
         assert!(!source.exists(), "the native file is removed");
         assert!(load(&conn, &canonical).unwrap().is_none());
+    }
+
+    #[test]
+    fn deleting_sessions_prunes_orphan_attachment_blobs() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::archive::schema::init_schema(&conn).unwrap();
+        let bytes = b"shared image";
+        let hash = crate::session::attachment_hash(bytes);
+        let mut ids = Vec::new();
+        for session_id in ["attachment-one", "attachment-two"] {
+            let id = SessionId::new(session_id).unwrap();
+            let mut session = crate::session::Session::from_events(
+                id.clone(),
+                "claude",
+                vec![SessionEvent::Attachment {
+                    media_type: "image/png".into(),
+                    name: None,
+                    at: None,
+                    hash: hash.clone(),
+                    bytes: bytes.len() as u64,
+                }],
+            );
+            session.attachments.insert(hash.clone(), bytes.to_vec());
+            session.source_path = Some(format!("/tmp/{session_id}.jsonl"));
+            ids.push(
+                crate::archive::session_store::ingest(
+                    &conn,
+                    &session,
+                    None,
+                    crate::archive::SessionOrigin::Native,
+                )
+                .unwrap(),
+            );
+        }
+        let blobs = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM attachment_blobs", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(blobs(&conn), 1, "identical payloads are stored once");
+
+        delete(&conn, &ids[0], DeleteScope::Archive).unwrap();
+        assert_eq!(blobs(&conn), 1, "the shared payload survives one delete");
+        delete(&conn, &ids[1], DeleteScope::Archive).unwrap();
+        assert_eq!(blobs(&conn), 0, "the last reference prunes the blob");
     }
 
     #[test]

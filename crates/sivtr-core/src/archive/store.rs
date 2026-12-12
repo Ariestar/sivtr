@@ -2126,6 +2126,9 @@ pub fn repair_archive(conn: &Connection) -> Result<ArchiveRepair> {
         )
         .context("Failed to recompute session record counts")?;
     tx.commit().context("Failed to commit archive repair")?;
+    if let Err(error) = crate::archive::session_log::prune_orphan_attachments(conn) {
+        crate::diagnostics::warn(format!("failed to prune orphan attachments: {error:#}"));
+    }
     Ok(ArchiveRepair {
         stale_cursors_removed,
         orphan_embeddings_removed,
