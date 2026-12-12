@@ -56,6 +56,19 @@ fn from_agent_session(provider: AgentProvider, native: AgentSession) -> Result<S
     Ok(session)
 }
 
+/// Hard limit for one attachment. Larger payloads are skipped with a
+/// warning instead of failing or bloating the archive.
+const MAX_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Decode and size-check one base64 attachment payload.
+fn decode_attachment(data: &str, max: usize) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data.as_bytes())
+        .ok()?;
+    (bytes.len() <= max).then_some(bytes)
+}
+
 fn event_from_block(
     block: &AgentBlock,
     attachments: &mut std::collections::BTreeMap<String, Vec<u8>>,
@@ -100,13 +113,12 @@ fn event_from_block(
             payload: json!({ "label": block.label, "text": block.text }),
         },
         AgentBlockKind::Image => {
-            use base64::Engine as _;
             let media_type = block
                 .label
                 .clone()
                 .unwrap_or_else(|| "application/octet-stream".to_string());
-            match base64::engine::general_purpose::STANDARD.decode(block.text.as_bytes()) {
-                Ok(bytes) => {
+            match decode_attachment(&block.text, MAX_ATTACHMENT_BYTES) {
+                Some(bytes) => {
                     let hash = crate::session::attachment_hash(&bytes);
                     attachments.insert(hash.clone(), bytes.clone());
                     SessionEvent::Attachment {
@@ -117,11 +129,13 @@ fn event_from_block(
                         bytes: bytes.len() as u64,
                     }
                 }
-                Err(error) => {
-                    crate::diagnostics::warn(format!("skipped an invalid base64 image: {error}"));
+                None => {
+                    crate::diagnostics::warn(format!(
+                        "skipped an invalid or oversized image ({media_type})"
+                    ));
                     SessionEvent::Unknown {
                         event_kind: "image".into(),
-                        payload: json!({ "media_type": media_type, "error": error.to_string() }),
+                        payload: json!({ "media_type": media_type, "reason": "invalid or oversized" }),
                     }
                 }
             }
@@ -134,6 +148,18 @@ mod tests {
     use super::*;
     use crate::record::MessageRole;
     use std::path::PathBuf;
+
+    #[test]
+    fn attachments_over_the_limit_are_rejected() {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(b"hello");
+        assert_eq!(
+            decode_attachment(&encoded, 5).as_deref(),
+            Some(b"hello".as_slice())
+        );
+        assert!(decode_attachment(&encoded, 4).is_none());
+        assert!(decode_attachment("not base64!", 1024).is_none());
+    }
 
     #[test]
     fn blocks_become_provider_neutral_events() {
