@@ -91,6 +91,7 @@ fn pick_shells() -> Result<Vec<String>> {
         "powershell".to_string(),
         "bash".to_string(),
         "zsh".to_string(),
+        "fish".to_string(),
         "nushell".to_string(),
     ];
     let mut defaults = Vec::new();

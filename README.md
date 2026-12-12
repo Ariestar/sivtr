@@ -54,7 +54,7 @@
 ## 特性
 
 - **MCP 优先的 Agent 记忆**：一次 `sivtr mcp install`，Agent 直接调用 search/show/zoom/filter/status/usage/stats 工具，不用你粘贴日志。
-- **保留输出的终端捕获**：记录 Bash、Zsh、PowerShell、Nushell 里的命令、stdout/stderr、退出码、目录和耗时；`pipe` 和 `run` 直接写入同一个 archive。
+- **保留输出的终端捕获**：记录 Bash、Zsh、Fish、PowerShell、Nushell 里的命令、stdout/stderr、退出码、目录和耗时；`pipe` 和 `run` 直接写入同一个 archive。
 - **统一本地 archive**：所有终端和 Agent session 先同步到一个 `archive.db`；provider 只负责发现和解析，搜索、筛选、导出、TUI、MCP、Web API 共用同一份记录模型。
 - **40+ Agent provider**：Codex / Claude Code / Cursor / Dsh / Gemini / Goose / Hermes / OpenCode / OpenClaw / Grok / Pi / Qoder / Qoder-CN / Qwen，以及更多 JSONL、SQLite、目录和容器格式——同一个 registry 和查询面。
 - **精确证据，而不是摘要**：每个命中都落到稳定 ref，可 show / zoom / filter，或交给下一个 Agent。
@@ -101,7 +101,7 @@ sivtr update    # 下载最新 release，SHA256 校验后原地替换
 ```bash
 sivtr setup                  # 采集 + MCP 宿主 + sivtr-memory skill（缺失时安装）
 # 或分步：
-sivtr init all              # 或单个 shell：bash、zsh、nushell、powershell
+sivtr init all              # 或单个 shell：bash、zsh、fish、nushell、powershell
 sivtr mcp install            # 检测已装宿主；或 -p claude,cursor,codex,opencode,openclaw,grok,hermes,pi,qoder,qodercn,gemini,qwen,goose
 npx skills add Ariestar/sivtr --skill sivtr-memory -g -y
 sivtr doctor
@@ -225,6 +225,7 @@ sivtr usage daily --breakdown             # 按天/provider/model 查看 token �
 sivtr usage session codex/<session-id>    # 查看单个 session 的用量
 sivtr export sessions --format markdown   # 导出 archive 中的 session
 sivtr import sessions --provider chatgpt conversations.json
+sivtr import history --shell bash       # 把已有 shell 历史导入为终端记忆
 ```
 
 **远程与协同**
@@ -297,7 +298,7 @@ sivtr s <peer>:terminal --status failure --latest 5 --refs
 
 | Source | 支持内容 |
 | --- | --- |
-| Terminal | Bash、Zsh、PowerShell、Nushell shell hooks；pipe 和 run capture。 |
+| Terminal | Bash、Zsh、Fish、PowerShell、Nushell shell hooks；pipe 和 run capture。 |
 | Codex | 本地 rollout/session JSONL files。 |
 | Claude Code | 本地 transcript/session files。 |
 | Cursor | 本地 Cursor agent transcript JSONL。 |

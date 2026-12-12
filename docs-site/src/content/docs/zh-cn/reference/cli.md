@@ -69,6 +69,7 @@ sivtr init <TARGET>
 | `pwsh` | PowerShell 集成别名 |
 | `bash` | 安装 Bash hook |
 | `zsh` | 安装 Zsh hook |
+| `fish` | 安装 Fish hook |
 | `nushell` / `nu` | 安装 Nushell hook |
 | `tmux` | 安装 tmux picker 绑定 |
 | `linux-shortcut` | 生成 Linux 桌面/终端 picker launcher |

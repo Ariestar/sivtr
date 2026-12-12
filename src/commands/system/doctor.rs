@@ -867,6 +867,14 @@ fn installed_shell_profiles() -> Vec<(String, String)> {
     }
 
     if let Some(config_dir) = dirs::config_dir() {
+        let fish_config = config_dir.join("fish").join("config.fish");
+        if fish_config.exists() {
+            if let Ok(content) = std::fs::read_to_string(&fish_config) {
+                if content.contains(MARKER) {
+                    installed.push(("fish".to_string(), content));
+                }
+            }
+        }
         let nu_config = config_dir.join("nushell").join("config.nu");
         if nu_config.exists() {
             if let Ok(content) = std::fs::read_to_string(&nu_config) {
@@ -950,6 +958,9 @@ pub fn detect_current_shell() -> String {
         }
         if shell.contains("bash") {
             return "bash".to_string();
+        }
+        if shell.contains("fish") {
+            return "fish".to_string();
         }
         if shell.contains("nu") {
             return "nushell".to_string();

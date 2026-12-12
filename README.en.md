@@ -63,7 +63,7 @@ With `sivtr`, you can:
 ## Features
 
 - **MCP-first agent memory**: install once with `sivtr mcp install`, then agents call search/show/zoom/filter/status/usage/stats tools instead of asking you to paste logs.
-- **Terminal capture that keeps the output**: capture commands from Bash, Zsh, PowerShell, and Nushell, including stdout, stderr, exit code, cwd, and timing; `pipe` and `run` write directly to the same archive.
+- **Terminal capture that keeps the output**: capture commands from Bash, Zsh, Fish, PowerShell, and Nushell, including stdout, stderr, exit code, cwd, and timing; `pipe` and `run` write directly to the same archive.
 - **One local archive**: terminal and agent sessions sync into one `archive.db`; providers only discover and parse, while search, filters, exports, the TUI, MCP, and the Web API share the same record model.
 - **40+ agent providers**: Codex, Claude Code, Cursor, Dsh, Gemini, Goose, Hermes, OpenCode, OpenClaw, Grok, Pi, Qoder, Qoder-CN, Qwen, plus JSONL, SQLite, directory, and container formats through one registry and query surface.
 - **Exact evidence, not summaries**: every hit resolves to a stable ref you can show, zoom, filter, or hand to the next agent.
@@ -110,7 +110,7 @@ First-time setup (capture + MCP hosts):
 ```bash
 sivtr setup                  # capture + MCP hosts + sivtr-memory skill (if missing)
 # or step by step:
-sivtr init all              # or a single shell: bash, zsh, nushell, powershell
+sivtr init all              # or a single shell: bash, zsh, fish, nushell, powershell
 sivtr mcp install            # detect installed hosts; or -p claude,cursor,codex,opencode,openclaw,grok,hermes,pi,qoder,qodercn,gemini,qwen,goose
 npx skills add Ariestar/sivtr --skill sivtr-memory -g -y
 sivtr doctor
@@ -234,6 +234,7 @@ sivtr usage daily --breakdown             # token and cost by day/provider/model
 sivtr usage session codex/<session-id>    # usage for one session
 sivtr export sessions --format markdown   # export archived sessions
 sivtr import sessions --provider chatgpt conversations.json
+sivtr import history --shell bash       # import an existing shell history file
 ```
 
 **Remote & collaboration**
@@ -306,7 +307,7 @@ The owner manages the group: `rename` to rename, `remove <group> <peer>` to kick
 
 | Source | Support |
 | --- | --- |
-| Terminal | Bash, Zsh, PowerShell, Nushell shell hooks; pipe and run capture. |
+| Terminal | Bash, Zsh, Fish, PowerShell, Nushell shell hooks; pipe and run capture. |
 | Codex | Local rollout/session JSONL files. |
 | Claude Code | Local transcript/session files. |
 | Cursor | Local Cursor agent transcript JSONL. |

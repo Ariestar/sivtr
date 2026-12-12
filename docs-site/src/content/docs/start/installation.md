@@ -79,7 +79,7 @@ cargo uninstall sivtr # Remove binary
 Optional:
 
 - `nvim`, `vim`, or `vi` for the Vim picker view used by some copy workflows
-- PowerShell, Bash, Zsh, or Nushell shell profile access for session logging
+- PowerShell, Bash, Zsh, Fish, or Nushell shell profile access for session logging
 
 ## Install with cargo-binstall (recommended)
 
