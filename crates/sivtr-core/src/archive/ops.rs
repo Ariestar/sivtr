@@ -416,6 +416,8 @@ pub struct SessionListEntry {
     pub record_count: i64,
     pub starred: bool,
     pub tags: Vec<String>,
+    pub parent_session_id: Option<String>,
+    pub relation: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -493,6 +495,8 @@ pub(crate) fn session_list_filtered_with_conn(
             ended_at: row.ended_at,
             record_count: row.record_count,
             starred: row.starred,
+            parent_session_id: row.parent_session_id,
+            relation: row.relation,
         });
     }
     Ok(entries)

@@ -57,6 +57,8 @@ export type Session = {
   cacheReadTokens: number;
   models: string[];
   preview: string;
+  parentSessionId: string | null;
+  relation: string | null;
   turns: Turn[];
   recordEntries: SessionRecord[];
 };

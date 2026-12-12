@@ -138,6 +138,8 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     ensure_column(conn, "global_id", "TEXT")?;
     ensure_column(conn, "body_kind", "TEXT NOT NULL DEFAULT 'events'")?;
     ensure_column(conn, "origin", "TEXT NOT NULL DEFAULT 'native'")?;
+    ensure_column(conn, "parent_global_id", "TEXT")?;
+    ensure_column(conn, "relation", "TEXT")?;
     let stored = stored_schema_version(conn)?;
     match stored {
         None => {
@@ -233,7 +235,8 @@ fn ensure_sessions_native_view(conn: &Connection) -> Result<()> {
                 s.global_id, s.body_kind, s.origin, s.source_path, s.cwd, s.cwd_norm,
                 s.workspace_key, s.title, s.started_at, s.ended_at, s.record_count,
                 s.project, s.starred, s.files_fingerprint, s.content_revision,
-                s.cloud_backed, s.mtime_secs, s.mtime_nanos, s.size, s.synced_at
+                s.cloud_backed, s.mtime_secs, s.mtime_nanos, s.size, s.synced_at,
+                s.parent_global_id, s.relation
          FROM sessions s;",
     )
     .context("Failed to create the native-id session view")?;
@@ -444,6 +447,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     files_fingerprint INTEGER NOT NULL DEFAULT 0,
     content_revision INTEGER NOT NULL DEFAULT 0,
     cloud_backed  INTEGER NOT NULL DEFAULT 0,
+    -- Archive-owned lineage. `fork` / `resume` relations are created here;
+    -- provider subagent links wait for a provider that exposes a parent id.
+    parent_global_id TEXT,
+    relation      TEXT,
     mtime_secs    INTEGER NOT NULL DEFAULT 0,
     mtime_nanos   INTEGER NOT NULL DEFAULT 0,
     size          INTEGER NOT NULL DEFAULT 0,

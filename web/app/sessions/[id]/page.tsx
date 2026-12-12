@@ -59,6 +59,9 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
             <div><dt className="text-muted">session</dt><dd className="mt-1 break-all font-mono text-ink">{decodeURIComponent(id)}</dd></div>
             <div className="pt-2"><dt className="text-muted">source path</dt><dd className="mt-1 break-all font-mono text-ink">{session.sourcePath}</dd></div>
             <div className="pt-2"><dt className="text-muted">revision</dt><dd className="mt-1 font-mono text-ink">{session.revision ?? "—"}</dd></div>
+            {session.parentSessionId && (
+              <div className="pt-2"><dt className="text-muted">lineage</dt><dd className="mt-1 break-all font-mono text-ink">{session.relation ?? "child"} · {session.parentSessionId}</dd></div>
+            )}
           </dl>
         </section>
         <section className="border border-rule bg-card">

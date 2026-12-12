@@ -329,6 +329,26 @@ fn same_file(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// Record archive-owned lineage for a child session.
+///
+/// Only relations this archive creates are stored; provider subagent links
+/// wait for a provider that exposes a parent id.
+pub(crate) fn set_lineage(
+    conn: &Connection,
+    child: &SessionId,
+    parent: &SessionId,
+    relation: &str,
+) -> Result<()> {
+    let updated = conn
+        .execute(
+            "UPDATE sessions SET parent_global_id = ?2, relation = ?3 WHERE global_id = ?1",
+            rusqlite::params![child.as_str(), parent.as_str(), relation],
+        )
+        .context("failed to record the session lineage")?;
+    anyhow::ensure!(updated == 1, "child session was not archived");
+    Ok(())
+}
+
 /// Fork a session at an event boundary.
 ///
 /// The original timeline is never truncated: the new canonical session owns a
@@ -373,12 +393,14 @@ pub fn fork_at(conn: &Connection, session_id: &SessionId, at: EventSeq) -> Resul
     let mut forked = Session::new(id.clone(), &source.provider, body);
     forked.cwd = source.cwd;
     forked.title = source.title;
-    crate::archive::session_store::ingest(
+    let child = crate::archive::session_store::ingest(
         conn,
         &forked,
         None,
         crate::archive::SessionOrigin::ArchiveFork,
-    )
+    )?;
+    set_lineage(conn, &child, &source.id, "fork")?;
+    Ok(child)
 }
 
 /// Resolve a user-facing `session/<id>[...]` reference to the legacy
@@ -555,6 +577,16 @@ mod tests {
             record.session.canonical_id.as_deref(),
             Some(link.native_id.as_str())
         );
+        let source = load(&conn, &id).unwrap().expect("source");
+        let (parent, relation): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT parent_global_id, relation FROM sessions WHERE global_id = ?1",
+                [forked.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(parent.as_deref(), Some(source.id.as_str()));
+        assert_eq!(relation.as_deref(), Some("fork"));
     }
 
     #[test]
