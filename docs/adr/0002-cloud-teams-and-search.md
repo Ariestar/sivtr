@@ -11,18 +11,25 @@ knowledge.
 
 - **Authority and conflicts.** The catalog is authoritative. Local archives pull
   catalog generations and revisions; a stale local copy is refreshed, not
-  merged. Local-only sessions are uploaded before they participate in a team
-  scope. Conflicts resolve on the catalog side with revision numbers, never by
-  last-writer-wins on the filesystem.
+  merged. A cataloged session with local events the catalog does not have yet is
+  a local-difference conflict: pull records the conflict and skips the copy, so
+  those events survive, and the device uploads them before the next refresh.
+  Refresh never overwrites unuploaded local events. Local-only sessions are
+  uploaded before they participate in a team scope. Conflicts resolve on the
+  catalog side with revision numbers, never by last-writer-wins on the
+  filesystem.
 - **Keys.** One managed library key per account, wrapped by a server-held KEK.
   The server decrypts content objects for indexing and presentation. Device
   identities and transport encryption keep their existing role; they are not the
   data-at-rest boundary. Users can export the library key to leave; leaving
   revokes the server's wrapped copy.
 - **Accounts and devices.** Sign-in is delegated to a hosted OIDC provider; no
-  passwords are stored. A device enrolls through the existing peer-share invite
-  flow and receives a device identity. Removing a device revokes its grants and
-  invalidates its daemon token on the next sync.
+  passwords are stored. The existing peer-share invite grants share access but
+  does not issue a device identity. A device creates its local identity key
+  before redemption; enrollment reuses the invite transport and redemption step,
+  then adds an account-binding step: the server records the device public key
+  under the signed-in account and returns a device grant. Removing a device
+  revokes that grant and invalidates its daemon token on the next sync.
 - **Teams and spaces.** A team is a named share scope over selected workspace
   catalogs. Membership is a capability grant; roles are `owner` and `member`.
   The owner's roster is the source of truth, mirroring the current group model.
