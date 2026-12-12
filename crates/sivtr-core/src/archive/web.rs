@@ -200,6 +200,7 @@ const SESSION_FILTER: &str = "WHERE (?1 IS NULL
             OR instr(sivtr_lower(s.provider), ?1) > 0
             OR instr(sivtr_lower(s.session_id), ?1) > 0)
        AND (?2 IS NULL
+            OR (?2 = '—' AND COALESCE(s.cwd, '') = '')
             OR sivtr_lower(replace(COALESCE(s.cwd, ''), '\\', '/')) = ?2)
        AND (?3 IS NULL OR s.provider = ?3)";
 
