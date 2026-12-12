@@ -26,9 +26,41 @@ pub fn open() -> Result<Connection> {
 
 /// Open the archive at an explicit path.
 pub fn open_at(path: &std::path::Path) -> Result<Connection> {
+    assert_not_real_archive(path);
     let conn = connect(path)?;
     init_schema(&conn)?;
     Ok(conn)
+}
+
+/// Cargo test binaries live beside the crate in `target/*/deps`; the shipped
+/// binary does not. Every test that touches the archive must point
+/// `SIVTR_HOME` at a temporary directory.
+fn test_process() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|parent| parent.ends_with("deps")))
+        .unwrap_or(false)
+}
+
+fn real_archive_path() -> Option<std::path::PathBuf> {
+    dirs::home_dir().map(|home| home.join(".sivtr").join("cache").join("archive.db"))
+}
+
+/// Refuse the developer's real archive from a test binary. A test once
+/// rebuilt the real archive during a suite run; this guard makes that a
+/// failing test instead of silent data loss.
+fn assert_not_real_archive(path: &std::path::Path) {
+    if !test_process() {
+        return;
+    }
+    if real_archive_path().as_deref() == Some(path) {
+        panic!(
+            "refusing to open the real archive from a test; set SIVTR_HOME to a temporary directory"
+        );
+    }
 }
 
 /// Open the archive without a destructive schema upgrade.
@@ -40,6 +72,7 @@ pub fn open_at(path: &std::path::Path) -> Result<Connection> {
 /// still gets the idempotent column migrations.
 pub fn open_for_inspection() -> Result<Connection> {
     let path = db_path();
+    assert_not_real_archive(&path);
     if !path.exists() {
         return open();
     }
@@ -802,5 +835,17 @@ mod tests {
         assert_eq!(surviving, 1, "inspection must not drop archived rows");
         drop(check);
         std::env::remove_var("SIVTR_HOME");
+    }
+
+    #[test]
+    fn test_binaries_refuse_the_real_archive() {
+        assert!(test_process(), "unit tests run in a test binary");
+        if let Some(real) = real_archive_path() {
+            let refused = std::panic::catch_unwind(|| assert_not_real_archive(&real));
+            assert!(
+                refused.is_err(),
+                "the real archive must be refused from tests"
+            );
+        }
     }
 }
