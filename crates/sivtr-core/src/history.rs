@@ -20,6 +20,8 @@ pub enum HistoryShell {
 }
 
 impl HistoryShell {
+    /// PowerShell's `ConsoleHost_history.txt` carries no timestamps, so those
+    /// commands import untimed; bash/zsh/fish provide them when available.
     pub fn parse(value: &str) -> Option<Self> {
         match value.to_ascii_lowercase().as_str() {
             "bash" => Some(Self::Bash),
@@ -113,6 +115,7 @@ pub fn import_history(
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("failed to read shell history {}", path.display()))?;
     let mut entries = parse_history(shell, &text);
+    dedupe_consecutive(&mut entries);
     if limit > 0 && entries.len() > limit {
         entries.drain(0..entries.len() - limit);
     }
@@ -172,18 +175,38 @@ pub fn parse_history(shell: HistoryShell, text: &str) -> Vec<SessionEntry> {
 fn parse_bash(text: &str) -> Vec<SessionEntry> {
     let mut entries = Vec::new();
     let mut timestamp = None;
-    for line in text.lines() {
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
         if let Some(raw) = line.strip_prefix('#') {
             if let Ok(seconds) = raw.trim().parse::<i64>() {
                 timestamp = epoch_rfc3339(seconds);
             }
             continue;
         }
-        if let Some(entry) = entry(line, timestamp.take(), None) {
+        // A trailing backslash means the command continued on the next line;
+        // history stores one logical command across those physical lines.
+        let mut command = line.to_string();
+        while command.ends_with('\\') && !command.ends_with("\\\\") {
+            command.pop();
+            match lines.next() {
+                Some(next) => {
+                    command.push('\n');
+                    command.push_str(next);
+                }
+                None => break,
+            }
+        }
+        if let Some(entry) = entry(&command, timestamp.take(), None) {
             entries.push(entry);
         }
     }
     entries
+}
+
+/// Shell history often repeats the previous command; collapse consecutive
+/// duplicates so the imported session is one entry per action.
+fn dedupe_consecutive(entries: &mut Vec<SessionEntry>) {
+    entries.dedup_by(|left, right| left.command == right.command);
 }
 
 fn parse_zsh(text: &str) -> Vec<SessionEntry> {
@@ -284,6 +307,44 @@ mod tests {
         assert_eq!(entries[0].command, "echo one");
         assert_eq!(epoch(&entries[0]), 1_700_000_000);
         assert_eq!(epoch(&entries[1]), 1_700_000_010);
+    }
+
+    #[test]
+    fn bash_continuation_lines_join_one_command() {
+        let entries = parse_history(
+            HistoryShell::Bash,
+            "echo first \\\necho second\necho third\n",
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].command, "echo first \necho second");
+        assert_eq!(entries[1].command, "echo third");
+    }
+
+    #[test]
+    fn consecutive_duplicates_are_collapsed() {
+        let mut entries = parse_history(
+            HistoryShell::PowerShell,
+            "git status\ngit status\nls\ngit status\n",
+        );
+        dedupe_consecutive(&mut entries);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.command.as_str())
+                .collect::<Vec<_>>(),
+            vec!["git status", "ls", "git status"]
+        );
+    }
+
+    #[test]
+    fn zsh_prefers_the_histfile_override() {
+        let _guard = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let histfile = dir.path().join("zsh_history");
+        std::fs::write(&histfile, "echo one\n").unwrap();
+        std::env::set_var("HISTFILE", &histfile);
+        assert_eq!(HistoryShell::Zsh.default_path().unwrap(), histfile);
+        std::env::remove_var("HISTFILE");
     }
 
     #[test]
