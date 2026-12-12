@@ -436,13 +436,7 @@ pub fn write_transcript(
     }
     let directory = projects_root.join(encode_project_dir(cwd));
     std::fs::create_dir_all(&directory)?;
-    super::writer::write_text_atomic(
-        &directory,
-        &format!("{}.jsonl", session.id),
-        &lines,
-        mode,
-        session.id.as_str(),
-    )
+    super::writer::write_text_atomic(&directory, &format!("{}.jsonl", session.id), &lines, mode)
 }
 
 fn encode_project_dir(cwd: &str) -> String {

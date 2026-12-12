@@ -281,11 +281,14 @@ pub fn export_native(
         },
     )?;
     if let Some(old) = previous {
-        if Path::new(&old) != written.path {
+        if !same_file(Path::new(&old), &written.path) {
             match std::fs::remove_file(&old) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
+                    // Do not leave an untracked rollout behind: roll the new
+                    // file back before reporting the cleanup failure.
+                    let _ = std::fs::remove_file(&written.path);
                     return Err(error)
                         .with_context(|| format!("failed to remove the previous export {}", old));
                 }
@@ -313,6 +316,17 @@ pub fn export_native(
         },
     )?;
     Ok(written.path)
+}
+
+/// Whether two paths name the same file, following symlinked directories.
+fn same_file(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
 }
 
 /// Fork a session at an event boundary.

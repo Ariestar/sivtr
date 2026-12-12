@@ -226,7 +226,7 @@ impl AgentWriter for CodexWriter {
             export_id
         );
         Ok(NativeWrite {
-            path: write_atomic(&directory, &filename, &lines, mode, session.id.as_str())?,
+            path: write_atomic(&directory, &filename, &lines, mode)?,
             native_id: export_id,
         })
     }
@@ -289,13 +289,7 @@ impl AgentWriter for PiWriter {
             });
         }
         Ok(NativeWrite {
-            path: write_atomic(
-                root,
-                &format!("{}.jsonl", session.id),
-                &lines,
-                mode,
-                session.id.as_str(),
-            )?,
+            path: write_atomic(root, &format!("{}.jsonl", session.id), &lines, mode)?,
             native_id: session.id.as_str().to_string(),
         })
     }
@@ -319,13 +313,12 @@ fn write_atomic(
     filename: &str,
     lines: &[Value],
     mode: ExportMode<'_>,
-    owned_id: &str,
 ) -> Result<PathBuf> {
     let encoded = lines
         .iter()
         .map(serde_json::to_string)
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    write_text_atomic(directory, filename, &encoded, mode, owned_id)
+    write_text_atomic(directory, filename, &encoded, mode)
 }
 
 pub(crate) fn write_text_atomic(
@@ -333,20 +326,16 @@ pub(crate) fn write_text_atomic(
     filename: &str,
     lines: &[String],
     mode: ExportMode<'_>,
-    owned_id: &str,
 ) -> Result<PathBuf> {
     fs::create_dir_all(directory)
         .with_context(|| format!("failed to create {}", directory.display()))?;
     let target = directory.join(filename);
     let allowed = match mode {
         ExportMode::Create => false,
-        // A file named after this session's canonical id is ours to replace.
-        // The linked-path check alone would refuse after a sync re-points the
-        // link at the provider's own source transcript.
-        ExportMode::Replace { allowed } => {
-            allowed == Some(target.as_path())
-                || target.file_stem() == Some(std::ffi::OsStr::new(owned_id))
-        }
+        // Only an export path recorded by this archive may be replaced. A
+        // same-named file can belong to another archive or carry newer
+        // provider updates.
+        ExportMode::Replace { allowed } => allowed == Some(target.as_path()),
     };
     if target.exists() && !allowed {
         bail!("refusing to overwrite {}", target.display());
@@ -434,20 +423,26 @@ mod tests {
     }
 
     #[test]
-    fn replacement_uses_the_session_named_target() {
+    fn replacement_requires_a_recorded_export_path() {
         let dir = tempfile::tempdir().unwrap();
         let session = sample();
         let target = dir.path().join(format!("{}.jsonl", session.id));
         std::fs::write(&target, "stale export").unwrap();
-        // A file named after this session is the export's own output, so a
-        // replace may overwrite it even when the link moved elsewhere.
-        PiWriter
+        // A same-named file with no recorded ownership is never overwritten.
+        assert!(PiWriter
             .write(&session, dir.path(), ExportMode::Replace { allowed: None })
+            .is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "stale export");
+        PiWriter
+            .write(
+                &session,
+                dir.path(),
+                ExportMode::Replace {
+                    allowed: Some(&target),
+                },
+            )
             .unwrap();
         assert_ne!(std::fs::read_to_string(&target).unwrap(), "stale export");
-        assert!(PiWriter
-            .write(&session, dir.path(), ExportMode::Create)
-            .is_err());
     }
 
     #[test]
