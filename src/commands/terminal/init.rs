@@ -742,8 +742,22 @@ fn zsh_profile_path() -> Result<PathBuf> {
 }
 
 fn fish_config_path() -> Result<PathBuf> {
-    let config_dir = dirs::config_dir().context("Failed to resolve config directory")?;
-    Ok(config_dir.join("fish").join("config.fish"))
+    let home = dirs::home_dir().context("Failed to resolve home directory")?;
+    Ok(fish_config_in(
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .as_deref(),
+        &home,
+    ))
+}
+
+/// Fish follows the XDG layout on every platform; `dirs::config_dir()` would
+/// put the file under ~/Library on macOS, where fish never reads it.
+fn fish_config_in(xdg_config_home: Option<&Path>, home: &Path) -> PathBuf {
+    match xdg_config_home.filter(|path| !path.as_os_str().is_empty()) {
+        Some(xdg) => xdg.join("fish").join("config.fish"),
+        None => home.join(".config").join("fish").join("config.fish"),
+    }
 }
 
 fn nushell_config_path() -> Result<PathBuf> {
@@ -986,10 +1000,10 @@ mod tests {
         shell_single_quote, TMUX_HOOK, TMUX_SPEC,
     };
     use super::{
-        desktop_exec_quote, render_macos_shortcut_plist, render_macos_shortcut_script,
-        shell_hook_state, shell_printed_path, update_existing_hook, xml_escape, HookState,
-        BASH_HOOK, BASH_SPEC, FISH_HOOK, FISH_SPEC, MACOS_SHORTCUT_LABEL, NUSHELL_HOOK,
-        NUSHELL_SPEC, POWERSHELL_HOOK, POWERSHELL_SPEC, ZSH_HOOK, ZSH_SPEC,
+        desktop_exec_quote, fish_config_in, render_macos_shortcut_plist,
+        render_macos_shortcut_script, shell_hook_state, shell_printed_path, update_existing_hook,
+        xml_escape, HookState, BASH_HOOK, BASH_SPEC, FISH_HOOK, FISH_SPEC, MACOS_SHORTCUT_LABEL,
+        NUSHELL_HOOK, NUSHELL_SPEC, POWERSHELL_HOOK, POWERSHELL_SPEC, ZSH_HOOK, ZSH_SPEC,
     };
     use std::path::Path;
 
@@ -1249,6 +1263,19 @@ mod tests {
             update_existing_hook(&profile, &FISH_SPEC).expect("fish hook should be detected");
 
         assert_eq!(updated, profile);
+    }
+
+    #[test]
+    fn fish_config_follows_xdg() {
+        let home = Path::new("/home/user");
+        assert_eq!(
+            fish_config_in(Some(Path::new("/xdg")), home),
+            Path::new("/xdg/fish/config.fish")
+        );
+        assert_eq!(
+            fish_config_in(None, home),
+            Path::new("/home/user/.config/fish/config.fish")
+        );
     }
 
     #[test]

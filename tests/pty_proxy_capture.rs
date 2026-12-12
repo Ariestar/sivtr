@@ -73,13 +73,18 @@ impl Sandbox {
 
     /// Install the shell block with default capture, as `sivtr setup` would.
     fn install_shell_integration(&self) {
+        self.install_shell_integration_for("bash");
+    }
+
+    fn install_shell_integration_for(&self, shell: &str) {
         let status = Command::new(sivtr())
-            .args(["init", "bash"])
+            .args(["init", shell])
             .env("HOME", self.home())
             .env("SIVTR_HOME", self.sivtr_home())
+            .env("XDG_CONFIG_HOME", self.home().join(".config"))
             .status()
-            .expect("run init bash");
-        assert!(status.success(), "`init bash` failed");
+            .expect("run init shell");
+        assert!(status.success(), "`init {shell}` failed");
     }
 
     /// Environment every shell in the sandbox must run with.
@@ -88,6 +93,7 @@ impl Sandbox {
         command.cwd(self.repo());
         command.env("HOME", self.home());
         command.env("SIVTR_HOME", self.sivtr_home());
+        command.env("XDG_CONFIG_HOME", self.home().join(".config"));
         command.env("TERM", "xterm-256color");
         command.env("PATH", shell_path());
         command
@@ -306,6 +312,29 @@ fn the_profile_block_proxies_the_shell_itself() {
         .recorded("echo through-the-block", DEADLINE)
         .expect("the profile block must start the proxy");
     assert_eq!(entry.output, "through-the-block");
+}
+
+/// Fish reads XDG config; the profile block must catch a real fish session and
+/// the proxy must record it like any other shell.
+#[test]
+fn fish_profile_block_captures_the_shell() {
+    if Command::new("fish").arg("--version").output().is_err() {
+        return;
+    }
+    let sandbox = Sandbox::new("fish");
+    sandbox.install_shell_integration_for("fish");
+
+    let command = sandbox.builder("fish");
+    drive_with(command, "echo fish-through\nexit\n", || {
+        sandbox
+            .recorded("echo fish-through", DEADLINE)
+            .expect("the fish profile block must start the proxy");
+    });
+
+    let entry = sandbox
+        .recorded("echo fish-through", DEADLINE)
+        .expect("the fish profile block must start the proxy");
+    assert_eq!(entry.output, "fish-through");
 }
 
 /// With capture off the block stays inert: the shell still runs, nothing is
