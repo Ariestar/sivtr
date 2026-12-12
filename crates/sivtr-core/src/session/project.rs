@@ -93,6 +93,18 @@ fn block_from_event(event: &SessionEvent) -> Option<AgentBlock> {
             start_line: None,
             text: format!("permission {request}: {decision:?}"),
         },
+        SessionEvent::Attachment {
+            media_type, data, ..
+        } => AgentBlock {
+            kind: AgentBlockKind::Image,
+            timestamp: None,
+            label: Some(media_type.clone()),
+            call_id: None,
+            start_line: None,
+            // The part projection turns this payload into a size marker; the
+            // base64 itself never reaches the record or the search index.
+            text: data.clone(),
+        },
         SessionEvent::Usage { .. } => AgentBlock {
             kind: AgentBlockKind::Assistant,
             timestamp: None,
@@ -143,6 +155,30 @@ mod tests {
             .parts
             .iter()
             .any(|part| part.text().contains("build"))));
+    }
+
+    #[test]
+    fn attachments_project_to_a_marker_not_the_payload() {
+        let session = Session::from_events(
+            SessionId::new("image-session").unwrap(),
+            "claude",
+            vec![SessionEvent::Attachment {
+                media_type: "image/png".into(),
+                name: None,
+                at: None,
+                data: "aGVsbG8=".into(),
+                bytes: 5,
+            }],
+        );
+        let records = project(&session).unwrap();
+        let text = records
+            .iter()
+            .flat_map(|record| record.parts.iter())
+            .map(|part| part.text().into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("[image image/png, 5 bytes]"), "{text}");
+        assert!(!text.contains("aGVsbG8="), "records must not index base64");
     }
 
     #[test]

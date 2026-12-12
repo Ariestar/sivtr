@@ -120,6 +120,23 @@ pub enum SessionEvent {
         output_tokens: u64,
         model: Option<String>,
     },
+    /// An inline image or other binary attachment. `data` is base64 and is
+    /// deliberately excluded from search projection: the record carries only
+    /// a marker, while native export and the session body keep the bytes.
+    ///
+    /// shortcut: the payload lives inline in the event JSON, so the archive
+    /// duplicates what the provider already stored. Record-based share and
+    /// export carry the marker only. Move to content-addressed blobs before
+    /// image-heavy archives become common.
+    Attachment {
+        media_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<String>,
+        data: String,
+        bytes: u64,
+    },
     Unknown {
         event_kind: String,
         payload: Value,

@@ -68,6 +68,11 @@ pub(crate) fn render_context(session: &Session) -> String {
                         lines.push(format!("permission {request}: {decision:?}"));
                     }
                     SessionEvent::Usage { .. } => {}
+                    SessionEvent::Attachment {
+                        media_type, bytes, ..
+                    } => {
+                        lines.push(format!("[image {media_type}, {bytes} bytes]"));
+                    }
                     SessionEvent::Unknown { payload, .. } => {
                         lines.push(format!("event: {payload}"));
                     }

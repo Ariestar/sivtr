@@ -155,7 +155,28 @@ fn push_content_blocks(
                             );
                         }
                     }
-                    Some("image") => {}
+                    Some("image") => {
+                        let source = item.get("source");
+                        let media_type = source
+                            .and_then(|source| source.get("media_type"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("application/octet-stream");
+                        let data = source
+                            .filter(|source| {
+                                source.get("type").and_then(Value::as_str) == Some("base64")
+                            })
+                            .and_then(|source| source.get("data"))
+                            .and_then(Value::as_str);
+                        if let Some(data) = data {
+                            push_block(
+                                session,
+                                AgentBlockKind::Image,
+                                timestamp.clone(),
+                                Some(media_type.to_string()),
+                                data,
+                            );
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -425,6 +446,24 @@ pub fn write_transcript(
                     "content": output.clone().unwrap_or_default()
                 }] },
             }),
+            SessionEvent::Attachment {
+                media_type,
+                name,
+                at,
+                data,
+                ..
+            } => serde_json::json!({
+                "type": "user",
+                "sessionId": session.id.as_str(),
+                "cwd": cwd,
+                "timestamp": at,
+                "uuid": uuid,
+                "message": { "role": "user", "content": [{
+                    "type": "image",
+                    "source": { "type": "base64", "media_type": media_type, "data": data },
+                    "name": name,
+                }] },
+            }),
             SessionEvent::Plan { .. }
             | SessionEvent::Permission { .. }
             | SessionEvent::Usage { .. }
@@ -487,6 +526,39 @@ mod writer_tests {
                 event,
                 SessionEvent::Message { text, .. } if text == "done"
             )));
+    }
+
+    #[test]
+    fn images_round_trip_through_the_native_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = "aGVsbG8=";
+        let mut session = Session::from_events(
+            SessionId::new("writer-image").unwrap(),
+            "claude",
+            vec![SessionEvent::Attachment {
+                media_type: "image/png".into(),
+                name: Some("shot.png".into()),
+                at: Some("2026-01-01T00:00:00Z".into()),
+                data: data.into(),
+                bytes: 5,
+            }],
+        );
+        session.cwd = Some("/repo".into());
+        let path = write_transcript(
+            &session,
+            dir.path(),
+            crate::agents::writer::ExportMode::Create,
+        )
+        .unwrap();
+        let read =
+            crate::agents::session_reader::read_session(AgentProvider::Claude, &path).unwrap();
+        let events = read.body.as_events().expect("events");
+        assert!(matches!(
+            events.first(),
+            Some(SessionEvent::Attachment {
+                media_type, data: read_data, bytes, ..
+            }) if media_type == "image/png" && read_data == data && *bytes == 5
+        ));
     }
 
     #[test]

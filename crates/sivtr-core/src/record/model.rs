@@ -762,7 +762,7 @@ pub fn chat_turn_ranges(blocks: &[AgentBlock]) -> Vec<(usize, usize)> {
     let mut has_assistant = false;
 
     for (idx, block) in blocks.iter().enumerate() {
-        if block.kind == AgentBlockKind::User {
+        if matches!(block.kind, AgentBlockKind::User | AgentBlockKind::Image) {
             if let Some(start) = start {
                 if has_assistant {
                     ranges.push((start, idx));
@@ -824,7 +824,7 @@ fn last_timestamp(blocks: &[AgentBlock]) -> Option<String> {
 fn last_user_is_followed_only_by_tools(blocks: &[AgentBlock]) -> bool {
     let Some(user_idx) = blocks
         .iter()
-        .rposition(|block| block.kind == AgentBlockKind::User)
+        .rposition(|block| matches!(block.kind, AgentBlockKind::User | AgentBlockKind::Image))
     else {
         return false;
     };
@@ -1093,6 +1093,22 @@ pub fn agent_parts(blocks: &[AgentBlock]) -> Vec<WorkPart> {
                     },
                 },
             ),
+            AgentBlockKind::Image => {
+                let media_type = block.label.as_deref().unwrap_or("image");
+                let bytes = crate::agents::model::decoded_base64_len(text);
+                push_agent_part(
+                    &mut parts,
+                    block.timestamp.clone(),
+                    WorkPartBody::Message {
+                        role: MessageRole::User,
+                        label: Some("image".to_string()),
+                        content: WorkContent::Text {
+                            content: format!("[image {media_type}, {bytes} bytes]"),
+                            ansi: None,
+                        },
+                    },
+                );
+            }
         }
     }
     parts

@@ -137,6 +137,9 @@ pub enum AgentBlockKind {
     Skill,
     /// Model reasoning / thinking channel (not dialogue body).
     Thinking,
+    /// Inline image attachment. `label` carries the media type and `text`
+    /// carries the base64 payload; it never enters a search index.
+    Image,
 }
 
 impl AgentBlockKind {
@@ -158,6 +161,8 @@ impl AgentBlockKind {
             Self::ToolOutput => format!("<:tool:{name} result:>"),
             Self::Skill => format!("<:skill:{name}:>"),
             Self::Thinking => "<:thinking:>".to_string(),
+            // An image is not a text channel; it has no content-block marker.
+            Self::Image => return None,
         })
     }
 
@@ -326,6 +331,19 @@ impl AgentDraft {
     }
 }
 
+/// Decoded byte length of a base64 payload without allocating the bytes.
+pub(crate) fn decoded_base64_len(encoded: &str) -> u64 {
+    let padding = encoded
+        .as_bytes()
+        .iter()
+        .rev()
+        .take_while(|byte| **byte == b'=')
+        .count();
+    u64::try_from(encoded.len() / 4 * 3)
+        .unwrap_or(u64::MAX)
+        .saturating_sub(padding as u64)
+}
+
 pub fn push_block(
     session: &mut AgentDraft,
     kind: AgentBlockKind,
@@ -376,6 +394,12 @@ pub fn push_block(
             output: text,
             timestamp,
             start_line: None,
+        },
+        AgentBlockKind::Image => NormalizedEvent::TextBlock {
+            kind,
+            text,
+            label,
+            timestamp,
         },
     };
     session.events.push(event);
