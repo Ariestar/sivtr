@@ -305,6 +305,16 @@ fn load_inner(
     session_from_row(conn, row).map(Some)
 }
 
+/// Delete attachment blobs no session references anymore.
+pub fn prune_orphan_attachments(conn: &Connection) -> Result<usize> {
+    conn.execute(
+        "DELETE FROM attachment_blobs
+         WHERE hash NOT IN (SELECT hash FROM session_attachments)",
+        [],
+    )
+    .context("failed to prune orphan attachments")
+}
+
 /// Load one session and the attachment bytes it references.
 ///
 /// Record/search loads stay lazy; only native export needs the payloads.
