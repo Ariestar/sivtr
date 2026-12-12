@@ -37,6 +37,16 @@ pub fn sessions() -> Result<Vec<WebSessionRow>> {
     sivtr_core::archive::web::sessions(&connection)
 }
 
+/// Inline attachments for one session, served separately from record pages.
+pub fn attachments(provider: &str, session_id: &str) -> Result<serde_json::Value> {
+    let Some(connection) = open_read_only()? else {
+        return Ok(serde_json::json!([]));
+    };
+    let attachments = sivtr_core::archive::web::attachments(&connection, provider, session_id)?
+        .unwrap_or_default();
+    Ok(serde_json::to_value(attachments)?)
+}
+
 pub fn session_records(
     provider: &str,
     session_id: &str,

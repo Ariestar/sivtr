@@ -292,6 +292,10 @@ pub enum LocalRequest {
         offset: u32,
         limit: u32,
     },
+    WebSessionAttachments {
+        provider: String,
+        session_id: String,
+    },
     WebConfigRead,
     WebConfigWrite {
         text: String,

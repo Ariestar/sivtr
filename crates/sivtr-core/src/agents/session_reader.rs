@@ -93,6 +93,16 @@ fn event_from_block(block: &AgentBlock) -> SessionEvent {
             event_kind: "skill".into(),
             payload: json!({ "label": block.label, "text": block.text }),
         },
+        AgentBlockKind::Image => SessionEvent::Attachment {
+            media_type: block
+                .label
+                .clone()
+                .unwrap_or_else(|| "application/octet-stream".to_string()),
+            name: None,
+            at: block.timestamp.clone(),
+            bytes: crate::agents::model::decoded_base64_len(&block.text),
+            data: block.text.clone(),
+        },
     }
 }
 

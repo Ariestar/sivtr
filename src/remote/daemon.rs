@@ -458,6 +458,12 @@ async fn process_local(
             blocking(move || web_data::session_records(&provider, &session_id, offset, limit))
                 .await?,
         ),
+        LocalRequest::WebSessionAttachments {
+            provider,
+            session_id,
+        } => LocalResponse::WebJson(
+            blocking(move || web_data::attachments(&provider, &session_id)).await?,
+        ),
         LocalRequest::WebConfigRead => {
             LocalResponse::WebJson(blocking(web_admin::config_read).await?)
         }

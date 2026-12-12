@@ -190,6 +190,61 @@ pub fn sessions(connection: &Connection) -> Result<Vec<WebSessionRow>> {
     Ok(rows)
 }
 
+/// One inline attachment carried by a session event.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebAttachment {
+    pub media_type: String,
+    pub name: Option<String>,
+    pub at: Option<String>,
+    pub data: String,
+}
+
+/// All inline attachments for one session, in event order.
+///
+/// The bytes are served separately from records: record pages stay small and
+/// search never sees the base64 payload.
+pub fn attachments(
+    connection: &Connection,
+    provider: &str,
+    session_id: &str,
+) -> Result<Option<Vec<WebAttachment>>> {
+    let session_row: Option<i64> = connection
+        .query_row(
+            "SELECT id FROM sessions_native WHERE provider = ?1 AND session_id = ?2",
+            rusqlite::params![provider, session_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("failed to resolve the attachment session")?;
+    let Some(session_row) = session_row else {
+        return Ok(None);
+    };
+    let body = crate::archive::session_log::replay(connection, session_row)?;
+    let crate::session::SessionBody::Events { events } = body else {
+        return Ok(Some(Vec::new()));
+    };
+    Ok(Some(
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                crate::session::SessionEvent::Attachment {
+                    media_type,
+                    name,
+                    at,
+                    data,
+                    ..
+                } => Some(WebAttachment {
+                    media_type,
+                    name,
+                    at,
+                    data,
+                }),
+                _ => None,
+            })
+            .collect(),
+    ))
+}
+
 pub fn session_records(
     connection: &Connection,
     provider: &str,
@@ -252,4 +307,47 @@ pub fn session_records(
         total: total as u64,
         records,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{NativeLink, Session, SessionEvent, SessionId};
+
+    #[test]
+    fn attachments_are_served_separately_from_records() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::archive::schema::init_schema(&conn).unwrap();
+        let id = SessionId::new("image-session").unwrap();
+        let session = Session::from_events(
+            id.clone(),
+            "claude",
+            vec![SessionEvent::Attachment {
+                media_type: "image/png".into(),
+                name: None,
+                at: None,
+                data: "aGVsbG8=".into(),
+                bytes: 5,
+            }],
+        );
+        crate::archive::session_store::ingest(
+            &conn,
+            &session,
+            Some(&NativeLink {
+                session_id: id.clone(),
+                provider: "claude".into(),
+                native_id: "image-session".into(),
+                path: None,
+            }),
+            crate::archive::SessionOrigin::Native,
+        )
+        .unwrap();
+
+        let attachments = attachments(&conn, "claude", "image-session")
+            .unwrap()
+            .expect("session");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].media_type, "image/png");
+        assert_eq!(attachments[0].data, "aGVsbG8=");
+    }
 }
