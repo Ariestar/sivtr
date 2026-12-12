@@ -231,7 +231,7 @@ const FISH_HOOK: &str = r#"# >>> sivtr shell integration >>>
 set -gx SIVTR_TERMINAL_ID (set -q SIVTR_TERMINAL_ID; and echo $SIVTR_TERMINAL_ID; or echo $fish_pid)
 function __sivtr_preexec --on-event fish_preexec
     if set -q SIVTR_PTY_PROXY
-        printf '\033]133;C\033\\'
+        printf '\033]133;C\033\\\\'
     end
 end
 function __sivtr_postexec --on-event fish_postexec
@@ -1280,6 +1280,7 @@ mod tests {
 
     #[test]
     fn fish_hook_uses_fish_events() {
+        assert!(FISH_HOOK.contains(r"printf '\033]133;C\033\\\\'"));
         assert!(FISH_HOOK.contains("--on-event fish_preexec"));
         assert!(FISH_HOOK.contains("--on-event fish_postexec"));
         assert!(FISH_HOOK.contains("exec sivtr pty-proxy run fish"));
