@@ -175,11 +175,50 @@ function sessionFromRow(row: RawSession): Session {
   };
 }
 
-export async function getSessions(offset = 0, limit = 0): Promise<Session[]> {
-  const page = await daemonRequest<{ total: number; rows: RawSession[] }>({
-    WebSessions: { offset, limit },
+export type SessionFacet = {
+  key: string;
+  sessions: number;
+  records: number;
+};
+
+export type SessionQuery = {
+  query?: string;
+  workspace?: string;
+  provider?: string;
+  sort?: "recent" | "title" | "records" | "tokens";
+  offset?: number;
+  limit?: number;
+};
+
+export type SessionPage = {
+  sessions: Session[];
+  total: number;
+  workspaces: SessionFacet[];
+  providers: SessionFacet[];
+};
+
+export async function getSessionPage(query: SessionQuery = {}): Promise<SessionPage> {
+  const page = await daemonRequest<{
+    total: number;
+    rows: RawSession[];
+    workspaces: SessionFacet[];
+    providers: SessionFacet[];
+  }>({
+    WebSessions: {
+      query: query.query?.trim() || null,
+      workspace: query.workspace && query.workspace !== "all" ? query.workspace : null,
+      provider: query.provider && query.provider !== "all" ? query.provider : null,
+      sort: query.sort ?? "recent",
+      offset: query.offset ?? 0,
+      limit: query.limit ?? 0,
+    },
   });
-  return page.rows.map(sessionFromRow);
+  return {
+    sessions: page.rows.map(sessionFromRow),
+    total: page.total,
+    workspaces: page.workspaces,
+    providers: page.providers,
+  };
 }
 
 function decodeSessionRecord(
@@ -254,15 +293,9 @@ export async function getSession(id: string): Promise<Session | null> {
 }
 
 export async function searchSessions(query: string): Promise<Session[]> {
-  const needle = query.trim().toLowerCase();
+  const needle = query.trim();
   if (!needle) return [];
-  const sessions = await getSessions();
-  return sessions
-    .filter((session) =>
-      [session.title, session.workspace, session.project, session.provider, session.callNumber, session.id]
-        .some((value) => value.toLowerCase().includes(needle)),
-    )
-    .slice(0, 100);
+  return (await getSessionPage({ query: needle, limit: 100 })).sessions;
 }
 
 export async function getCapabilities(): Promise<Capability[]> {

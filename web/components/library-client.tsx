@@ -9,8 +9,9 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { SessionTable } from "@/components/session-table";
 import { cloudStateIndex, sessionCloudState } from "@/lib/session-state";
-import { durationLabel, fetchJson, sessionTime, workspaceKey, workspaceLabel } from "@/lib/utils";
-import type { CloudEnrichment, CloudStatus, Session } from "@/lib/types";
+import { fetchJson, workspaceKey, workspaceLabel } from "@/lib/utils";
+import type { CloudEnrichment, CloudStatus } from "@/lib/types";
+import type { SessionPage } from "@/lib/sivtr";
 
 const SESSION_PAGE_SIZE = 50;
 const WORKSPACE_PAGE_SIZE = 20;
@@ -24,17 +25,7 @@ const SORTS: { value: SortKey; label: string }[] = [
   { value: "tokens", label: "Tokens" },
 ];
 
-function tokenTotal(session: Session) {
-  return session.inputTokens + session.outputTokens + session.cacheReadTokens;
-}
-
-export function LibraryClient({
-  initialSessions,
-  initialCloud,
-}: {
-  initialSessions?: Session[];
-  initialCloud?: CloudEnrichment;
-}) {
+export function LibraryClient() {
   const params = useSearchParams();
   const router = useRouter();
   const [draft, setDraft] = useState(params.get("q") ?? "");
@@ -46,64 +37,50 @@ export function LibraryClient({
   const [sort, setSort] = useState<SortKey>("recent");
   const [page, setPage] = useState(0);
 
-  const all = useQuery<{ sessions: Session[] }>({
-    queryKey: ["library-sessions"],
-    queryFn: () => fetchJson<{ sessions: Session[] }>("/api/sessions"),
-    initialData: initialSessions ? { sessions: initialSessions } : undefined,
+  const pageQuery = useQuery<SessionPage>({
+    queryKey: ["library-sessions", query, workspace, provider, sort, page],
+    queryFn: () => {
+      const search = new URLSearchParams();
+      if (query.trim()) search.set("q", query.trim());
+      if (workspace !== "all") search.set("workspace", workspace);
+      if (provider !== "all") search.set("provider", provider);
+      search.set("sort", sort);
+      search.set("offset", String(page * SESSION_PAGE_SIZE));
+      search.set("limit", String(SESSION_PAGE_SIZE));
+      return fetchJson<SessionPage>(`/api/sessions?${search.toString()}`);
+    },
     staleTime: 30_000,
-  });
-  const search = useQuery<{ matches: Session[] }>({
-    queryKey: ["library-search", query],
-    queryFn: () => fetchJson<{ matches: Session[] }>(`/api/search?q=${encodeURIComponent(query)}`),
-    enabled: query.trim().length > 0,
   });
   const cloud = useQuery<{ cloudStatus: CloudStatus | null }>({
     queryKey: ["cloud"],
     queryFn: () => fetchJson<{ cloudStatus: CloudStatus | null }>("/api/cloud"),
-    initialData: initialCloud?.available ? { cloudStatus: initialCloud.status } : undefined,
     staleTime: 60_000,
   });
 
-  const base = useMemo(
-    () => query.trim() ? search.data?.matches ?? [] : all.data?.sessions ?? [],
-    [query, search.data?.matches, all.data?.sessions],
-  );
   const enrichment = useMemo<CloudEnrichment | undefined>(() => {
     if (cloud.data) return { status: cloud.data.cloudStatus, available: true };
     if (cloud.isError) return { status: null, available: false };
-    return initialCloud;
-  }, [cloud.data, cloud.isError, initialCloud]);
+    return undefined;
+  }, [cloud.data, cloud.isError]);
   const stateIndex = useMemo(() => cloudStateIndex(enrichment), [enrichment]);
-  const workspaces = useMemo(() => {
-    const counts = new Map<string, { key: string; label: string; count: number }>();
-    for (const session of all.data?.sessions ?? []) {
-      const key = workspaceKey(session.workspace);
-      const current = counts.get(key);
-      if (current) current.count += 1;
-      else counts.set(key, { key, label: workspaceLabel(session.workspace), count: 1 });
-    }
-    return [...counts.values()].sort((left, right) => right.count - left.count || left.label.localeCompare(right.label));
-  }, [all.data?.sessions]);
-  const providers = useMemo(
-    () => [...new Set((all.data?.sessions ?? []).map((session) => session.provider))].sort(),
-    [all.data?.sessions],
+  const workspaces = useMemo(
+    () =>
+      (pageQuery.data?.workspaces ?? []).map((facet) => ({
+        key: facet.key,
+        label: workspaceLabel(facet.key),
+        count: facet.sessions,
+      })),
+    [pageQuery.data?.workspaces],
   );
-  const sessions = useMemo(() => {
-    const filtered = base
-      .filter((session) =>
-        (workspace === "all" || workspaceKey(session.workspace) === workspace) &&
-        (provider === "all" || session.provider === provider),
-      )
-      .map((session) => ({ ...session, state: sessionCloudState(session.id, stateIndex) }));
-    return filtered.sort((left, right) => {
-      if (sort === "title") return left.title.localeCompare(right.title);
-      if (sort === "records") return right.records - left.records;
-      if (sort === "tokens") return tokenTotal(right) - tokenTotal(left);
-      const leftTime = sessionTime(left.endedAt) || sessionTime(left.startedAt);
-      const rightTime = sessionTime(right.endedAt) || sessionTime(right.startedAt);
-      return rightTime - leftTime;
-    });
-  }, [base, workspace, provider, sort, stateIndex]);
+  const providers = useMemo(
+    () => (pageQuery.data?.providers ?? []).map((facet) => facet.key),
+    [pageQuery.data?.providers],
+  );
+  const sessions = useMemo(
+    () => (pageQuery.data?.sessions ?? []).map((session) => ({ ...session, state: sessionCloudState(session.id, stateIndex) })),
+    [pageQuery.data?.sessions, stateIndex],
+  );
+  const total = pageQuery.data?.total ?? 0;
   const filteredWorkspaces = useMemo(() => {
     const needle = workspaceFilter.trim().toLowerCase();
     return needle
@@ -116,9 +93,8 @@ export function LibraryClient({
     currentWorkspacePage * WORKSPACE_PAGE_SIZE,
     (currentWorkspacePage + 1) * WORKSPACE_PAGE_SIZE,
   );
-  const pageCount = Math.max(1, Math.ceil(sessions.length / SESSION_PAGE_SIZE));
+  const pageCount = Math.max(1, Math.ceil(total / SESSION_PAGE_SIZE));
   const currentPage = Math.min(page, pageCount - 1);
-  const visibleSessions = sessions.slice(currentPage * SESSION_PAGE_SIZE, (currentPage + 1) * SESSION_PAGE_SIZE);
   const selectedWorkspace = workspaces.find((item) => item.key === workspace);
 
   function updateQuery(next: Record<string, string | null>) {
@@ -153,7 +129,7 @@ export function LibraryClient({
         </div>
         <div className="border-b border-rule p-2"><Input name="workspaceFilter" value={workspaceFilter} onChange={(event) => { setWorkspaceFilter(event.target.value); setWorkspacePage(0); }} placeholder="Filter workspaces" aria-label="Filter workspaces" className="h-7 text-[11px]" /></div>
         <div className="scroll-pane min-h-0 flex-1 overflow-y-auto p-2">
-          <button onClick={() => chooseWorkspace("all")} className={`flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[11px] ${workspace === "all" ? "bg-surface text-ink" : "text-muted hover:bg-surface hover:text-ink"}`}><FileStack className="h-3.5 w-3.5" /><span className="truncate">All sessions</span><span className="ml-auto font-mono text-[10px]">{all.data?.sessions.length ?? 0}</span></button>
+          <button onClick={() => chooseWorkspace("all")} className={`flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[11px] ${workspace === "all" ? "bg-surface text-ink" : "text-muted hover:bg-surface hover:text-ink"}`}><FileStack className="h-3.5 w-3.5" /><span className="truncate">All sessions</span><span className="ml-auto font-mono text-[10px]">{total}</span></button>
           {visibleWorkspaces.map((item) => (
             <button key={item.key} title={item.label} onClick={() => chooseWorkspace(item.key)} className={`flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[11px] ${workspace === item.key ? "bg-surface text-ink" : "text-muted hover:bg-surface hover:text-ink"}`}><FolderGit2 className="h-3.5 w-3.5 shrink-0" /><span className="truncate">{item.label}</span><span className="ml-auto font-mono text-[10px]">{item.count}</span></button>
           ))}
@@ -180,7 +156,7 @@ export function LibraryClient({
         </div>
 
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-rule px-3 py-1.5 text-[10px] text-muted">
-          <span><span className="font-mono tabular text-ink">{sessions.length}</span> sessions</span>
+          <span><span className="font-mono tabular text-ink">{total}</span> sessions</span>
           <span><span className="font-mono tabular text-ink">{workspaces.length}</span> workspaces</span>
           <span><span className="font-mono tabular text-ink">{providers.length}</span> sources</span>
           <span className="inline-flex items-center gap-1"><Bot className="h-3 w-3" /><span className="font-mono tabular text-ink">{cloudReady}</span> in cloud</span>
@@ -195,22 +171,22 @@ export function LibraryClient({
           ) : null}
         </div>
 
-        {all.isLoading || (query && search.isLoading) ? <Skeleton className="m-3 h-96" /> : all.isError || search.isError ? (
+        {pageQuery.isLoading ? <Skeleton className="m-3 h-96" /> : pageQuery.isError ? (
           <div className="p-6 text-xs text-muted">Could not load sessions.</div>
         ) : (
           <>
             <div className="scroll-pane min-h-0 flex-1 overflow-y-auto">
-              <SessionTable sessions={visibleSessions} empty={query ? "No matching sessions" : "No sessions"} />
-              {sessions.length === 0 && activeFilters.length > 0 ? (
+              <SessionTable sessions={sessions} empty={query ? "No matching sessions" : "No sessions"} />
+              {total === 0 && activeFilters.length > 0 ? (
                 <div className="flex items-center justify-between border-t border-rule px-3 py-2 text-[11px] text-muted">
                   <span>No sessions match these filters.</span>
                   <Button size="sm" variant="outline" onClick={() => { setWorkspace("all"); setProvider("all"); setDraft(""); setQuery(""); setPage(0); updateQuery({ workspace: null, provider: null, q: null }); }}>Clear filters</Button>
                 </div>
               ) : null}
             </div>
-            {sessions.length > SESSION_PAGE_SIZE ? (
+            {total > SESSION_PAGE_SIZE ? (
               <div className="flex items-center justify-between border-t border-rule px-3 py-2">
-                <span className="font-mono text-[10px] text-muted">{currentPage + 1} / {pageCount} ({sessions.length} sessions, {SESSION_PAGE_SIZE} per page)</span>
+                <span className="font-mono text-[10px] text-muted">{currentPage + 1} / {pageCount} ({total} sessions, {SESSION_PAGE_SIZE} per page)</span>
                 <div className="flex gap-1">
                   <Button size="sm" variant="outline" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>Previous</Button>
                   <Button size="sm" variant="outline" disabled={currentPage >= pageCount - 1} onClick={() => setPage(currentPage + 1)}>Next</Button>

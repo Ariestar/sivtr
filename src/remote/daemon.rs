@@ -438,8 +438,8 @@ async fn process_local(
         }),
         LocalRequest::Shutdown => return Ok((LocalResponse::Ok, true)),
         LocalRequest::WebStats => LocalResponse::WebStats(blocking(web_data::stats).await?),
-        LocalRequest::WebSessions { offset, limit } => {
-            LocalResponse::WebSessions(blocking(move || web_data::sessions(offset, limit)).await?)
+        LocalRequest::WebSessions(query) => {
+            LocalResponse::WebSessions(blocking(move || web_data::sessions(&query)).await?)
         }
         LocalRequest::WebSession {
             provider,

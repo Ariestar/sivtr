@@ -3,7 +3,7 @@ import Link from "next/link";
 import { Activity, ArrowUpRight, Bot, CalendarClock, Database, FileStack, FolderGit2, ShieldAlert, Star, Timer } from "lucide-react";
 import { OverviewSessions } from "@/components/overview-sessions";
 import { SyncPanel, SyncPanelFallback } from "@/components/sync-panel";
-import { getCloudEnrichment, getLibraryStats, getSessions } from "@/lib/sivtr";
+import { getCloudEnrichment, getLibraryStats, getSessionPage } from "@/lib/sivtr";
 import { sessionTime, workspaceKey, workspaceLabel } from "@/lib/utils";
 
 export const dynamic = "force-dynamic";
@@ -24,7 +24,8 @@ function dayKey(date: Date) {
 }
 
 export default async function HomePage() {
-  const [sessions, stats, cloud] = await Promise.all([getSessions(), getLibraryStats(), getCloudEnrichment()]);
+  const [page, stats, cloud] = await Promise.all([getSessionPage(), getLibraryStats(), getCloudEnrichment()]);
+  const sessions = page.sessions;
   const workspaceCounts = new Map<string, { key: string; label: string; sessions: number; records: number }>();
   for (const session of sessions) {
     const key = workspaceKey(session.workspace);

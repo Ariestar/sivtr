@@ -148,49 +148,142 @@ fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebSessionRow> {
     })
 }
 
-/// One page of web session rows plus the unpaged total.
+/// One page of web session rows plus facets for the library filters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebSessionPage {
     pub total: u64,
     pub rows: Vec<WebSessionRow>,
+    pub workspaces: Vec<WebStatBucket>,
+    pub providers: Vec<WebStatBucket>,
 }
 
-/// List sessions. `limit == 0` means every row; otherwise `offset`/`limit`
-/// page the same ordered projection.
-pub fn sessions(connection: &Connection, offset: u32, limit: u32) -> Result<WebSessionPage> {
-    let total: i64 =
-        connection.query_row("SELECT COUNT(*) FROM sessions_native", [], |row| row.get(0))?;
-    let sql = if limit == 0 {
-        format!(
-            "{SESSION_SELECT}
-             GROUP BY s.id
-             ORDER BY COALESCE(s.ended_at, s.started_at, '') DESC, s.id DESC"
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebSessionSort {
+    #[default]
+    Recent,
+    Title,
+    Records,
+    Tokens,
+}
+
+impl WebSessionSort {
+    fn order_by(self) -> &'static str {
+        match self {
+            Self::Recent => "COALESCE(s.ended_at, s.started_at, '') DESC, s.id DESC",
+            Self::Title => {
+                "sivtr_lower(COALESCE(NULLIF(s.title, ''), s.project)) ASC, s.id DESC"
+            }
+            Self::Records => "s.record_count DESC, s.id DESC",
+            Self::Tokens => {
+                "(COALESCE(SUM(u.input_tokens), 0) + COALESCE(SUM(u.output_tokens), 0) + COALESCE(SUM(u.cache_read_tokens), 0)) DESC, s.id DESC"
+            }
+        }
+    }
+}
+
+/// Server-side library filters. `limit == 0` means every matching row.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WebSessionQuery {
+    pub query: Option<String>,
+    pub workspace: Option<String>,
+    pub provider: Option<String>,
+    pub sort: WebSessionSort,
+    pub offset: u32,
+    pub limit: u32,
+}
+
+const SESSION_FILTER: &str = "WHERE (?1 IS NULL
+            OR instr(sivtr_lower(COALESCE(s.title, '')), ?1) > 0
+            OR instr(sivtr_lower(s.project), ?1) > 0
+            OR instr(sivtr_lower(COALESCE(s.cwd, '')), ?1) > 0
+            OR instr(sivtr_lower(s.provider), ?1) > 0
+            OR instr(sivtr_lower(s.session_id), ?1) > 0)
+       AND (?2 IS NULL
+            OR sivtr_lower(replace(COALESCE(s.cwd, ''), '\\', '/')) = ?2)
+       AND (?3 IS NULL OR s.provider = ?3)";
+
+/// List sessions with the library's server-side filters and facets.
+pub fn sessions(connection: &Connection, query: &WebSessionQuery) -> Result<WebSessionPage> {
+    let needle = query.query.as_deref().map(str::to_lowercase);
+    let workspace = query
+        .workspace
+        .as_deref()
+        .map(|value| value.replace('\\', "/").to_lowercase());
+    let provider = query.provider.as_deref();
+    let total: i64 = connection
+        .query_row(
+            &format!("SELECT COUNT(*) FROM sessions_native s {SESSION_FILTER}"),
+            rusqlite::params![needle, workspace, provider],
+            |row| row.get(0),
         )
+        .context("failed to count the web session listing")?;
+    let limit = if query.limit == 0 {
+        -1_i64
     } else {
-        format!(
-            "{SESSION_SELECT}
-             GROUP BY s.id
-             ORDER BY COALESCE(s.ended_at, s.started_at, '') DESC, s.id DESC
-             LIMIT ?1 OFFSET ?2"
-        )
+        i64::from(query.limit.min(500))
     };
+    let sql = format!(
+        "{SESSION_SELECT}
+         {SESSION_FILTER}
+         GROUP BY s.id
+         ORDER BY {}
+         LIMIT ?4 OFFSET ?5",
+        query.sort.order_by()
+    );
     let mut stmt = connection
         .prepare(&sql)
         .context("failed to prepare the web session listing")?;
-    let rows = if limit == 0 {
-        stmt.query_map([], session_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    } else {
-        stmt.query_map(
-            rusqlite::params![i64::from(limit), i64::from(offset)],
+    let rows = stmt
+        .query_map(
+            rusqlite::params![needle, workspace, provider, limit, i64::from(query.offset),],
             session_row,
         )?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-    };
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let (workspaces, providers) = facets(connection)?;
     Ok(WebSessionPage {
         total: u64::try_from(total).unwrap_or_default(),
         rows,
+        workspaces,
+        providers,
     })
+}
+
+fn facets(connection: &Connection) -> Result<(Vec<WebStatBucket>, Vec<WebStatBucket>)> {
+    let workspaces = connection
+        .prepare(
+            "SELECT COALESCE(NULLIF(replace(cwd, '\\', '/'), ''), '—') AS key,
+                    COUNT(*) AS sessions,
+                    COALESCE(SUM(record_count), 0) AS records
+             FROM sessions_native
+             GROUP BY replace(cwd, '\\', '/')
+             ORDER BY sessions DESC, key ASC",
+        )?
+        .query_map([], |row| {
+            Ok(WebStatBucket {
+                key: row.get(0)?,
+                sessions: row.get(1)?,
+                records: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let providers = connection
+        .prepare(
+            "SELECT provider AS key, COUNT(*) AS sessions,
+                    COALESCE(SUM(record_count), 0) AS records
+             FROM sessions_native
+             GROUP BY provider
+             ORDER BY sessions DESC, key ASC",
+        )?
+        .query_map([], |row| {
+            Ok(WebStatBucket {
+                key: row.get(0)?,
+                sessions: row.get(1)?,
+                records: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((workspaces, providers))
 }
 
 /// One session by provider-native address.
@@ -416,12 +509,31 @@ mod tests {
             )
             .unwrap();
         }
-        let all = sessions(&conn, 0, 0).unwrap();
+        let all = sessions(&conn, &WebSessionQuery::default()).unwrap();
         assert_eq!(all.total, 2);
         assert_eq!(all.rows.len(), 2);
-        let first = sessions(&conn, 0, 1).unwrap();
+        assert_eq!(all.workspaces.len(), 1);
+        assert_eq!(all.providers.len(), 2);
+        let first = sessions(
+            &conn,
+            &WebSessionQuery {
+                limit: 1,
+                ..WebSessionQuery::default()
+            },
+        )
+        .unwrap();
         assert_eq!(first.total, 2);
         assert_eq!(first.rows.len(), 1);
+        let filtered = sessions(
+            &conn,
+            &WebSessionQuery {
+                query: Some("codex".into()),
+                ..WebSessionQuery::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(filtered.total, 1);
+        assert_eq!(filtered.rows[0].provider, "codex");
         let one = session(&conn, "codex", "s2").unwrap().expect("session");
         assert_eq!(one.provider, "codex");
         assert_eq!(one.session_id, "s2");

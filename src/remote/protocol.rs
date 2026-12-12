@@ -11,7 +11,8 @@ pub use super::state::{
     GrantInfo, GroupInfo, GroupMemberInfo, GroupShareInfo, MountInfo, PeerInfo,
 };
 pub use sivtr_core::archive::web::{
-    WebLibraryStats, WebSessionPage, WebSessionRow, WebStatBucket, WebUsage,
+    WebLibraryStats, WebSessionPage, WebSessionQuery, WebSessionRow, WebSessionSort, WebStatBucket,
+    WebUsage,
 };
 
 pub const REMOTE_ALPN: &[u8] = b"sivtr/memory/1";
@@ -287,11 +288,7 @@ pub enum LocalRequest {
     Status,
     Shutdown,
     WebStats,
-    WebSessions {
-        /// 0 means every row.
-        offset: u32,
-        limit: u32,
-    },
+    WebSessions(WebSessionQuery),
     WebSession {
         provider: String,
         session_id: String,

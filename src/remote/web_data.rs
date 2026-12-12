@@ -9,7 +9,8 @@ use rusqlite::Connection;
 use sivtr_core::archive::schema::db_path;
 
 use super::protocol::{
-    WebLibraryStats, WebRecordBlob, WebSessionPage, WebSessionRecords, WebSessionRow,
+    WebLibraryStats, WebRecordBlob, WebSessionPage, WebSessionQuery, WebSessionRecords,
+    WebSessionRow,
 };
 
 fn open_read_only() -> Result<Option<Connection>> {
@@ -27,14 +28,16 @@ pub fn stats() -> Result<WebLibraryStats> {
     sivtr_core::archive::web::stats(&connection)
 }
 
-pub fn sessions(offset: u32, limit: u32) -> Result<WebSessionPage> {
+pub fn sessions(query: &WebSessionQuery) -> Result<WebSessionPage> {
     let Some(connection) = open_read_only()? else {
         return Ok(WebSessionPage {
             total: 0,
             rows: Vec::new(),
+            workspaces: Vec::new(),
+            providers: Vec::new(),
         });
     };
-    sivtr_core::archive::web::sessions(&connection, offset, limit)
+    sivtr_core::archive::web::sessions(&connection, query)
 }
 
 /// One session by provider-native address.
