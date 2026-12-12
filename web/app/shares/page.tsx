@@ -36,11 +36,10 @@ export default function SharesPage() {
   const active = capabilities.filter((capability) => capability.status === "active").length;
   const expiring = capabilities.filter((capability) => capability.status === "expiring").length;
   const expired = capabilities.filter((capability) => capability.status === "expired").length;
-  const revoked = capabilities.filter((capability) => capability.status === "revoked").length;
-  const outgoing = capabilities.filter((capability) => capability.direction !== "incoming").length;
+  const outgoing = capabilities.filter((capability) => capability.direction === "outgoing").length;
   const incoming = capabilities.length - outgoing;
   const totalBytes = capabilities.reduce(
-    (sum, capability) => sum + (capability.sizeBytes ?? 0),
+    (sum, capability) => sum + (capability.size_bytes ?? 0),
     0,
   );
 
@@ -54,7 +53,6 @@ export default function SharesPage() {
         <span><span className="font-mono tabular text-ink">{active}</span> active</span>
         <span><span className="font-mono tabular text-ink">{expiring}</span> expiring</span>
         <span><span className="font-mono tabular text-ink">{expired}</span> expired</span>
-        <span><span className="font-mono tabular text-ink">{revoked}</span> revoked</span>
         <span><span className="font-mono tabular text-ink">{outgoing}</span> outgoing</span>
         <span><span className="font-mono tabular text-ink">{incoming}</span> incoming</span>
         {totalBytes > 0 ? (
@@ -82,12 +80,12 @@ export default function SharesPage() {
             <div key={capability.id} className="grid grid-cols-[24px_minmax(0,1fr)_36px] items-center gap-2 border-b border-rule/70 px-3 py-2.5 last:border-b-0 md:grid-cols-[24px_1fr_1.2fr_1fr_.7fr_.7fr_.8fr_36px] md:gap-3">
               <ShieldCheck className={`h-3.5 w-3.5 ${capability.status === "active" ? "text-verified" : capability.status === "expiring" ? "text-warn" : "text-muted"}`} />
               <span className="min-w-0 font-mono text-[10px]"><span className="block truncate">{capability.id}</span><span className="mt-0.5 block truncate text-muted md:hidden">{capability.scope}, {capability.direction === "outgoing" ? "outgoing" : "incoming"}</span></span>
-              <span className="hidden truncate font-mono text-[10px] text-muted md:block">{capability.scope}</span>
-              <span className="hidden truncate text-[11px] md:block">{capability.mode === "hosted" && capability.url ? capability.url : capability.recipient}</span>
-              <span className="hidden text-[11px] md:block">{capability.mode ?? "device"}, {capability.direction === "outgoing" ? "outgoing" : "incoming"}</span>
+              <span className="hidden truncate font-mono text-[10px] text-muted md:block">{capability.scope ?? "—"}</span>
+              <span className="hidden truncate text-[11px] md:block">{capability.target ?? capability.name ?? "—"}</span>
+              <span className="hidden text-[11px] md:block">{capability.transport}, {capability.direction}</span>
               <span className="hidden md:block"><Badge variant={capability.status === "active" ? "verified" : capability.status === "expiring" ? "warning" : "default"}>{capability.status}</Badge></span>
-              <span className="hidden font-mono text-[10px] md:block">{capability.expiresAt ?? "—"}</span>
-              <Button size="icon" variant="outline" aria-label="Revoke" disabled={capability.status === "revoked"} onClick={() => revoke.mutate(capability.id)}><Trash2 className="h-3.5 w-3.5" /></Button>
+              <span className="hidden font-mono text-[10px] md:block">{capability.expires_at ?? "—"}</span>
+              <Button size="icon" variant="outline" aria-label={capability.direction === "incoming" ? "Detach" : "Revoke"} disabled={capability.transport === "peer"} title={capability.transport === "peer" ? "Manage peer shares with sivtr share grants" : undefined} onClick={() => revoke.mutate(capability.id)}><Trash2 className="h-3.5 w-3.5" /></Button>
             </div>
           ))}
         </>

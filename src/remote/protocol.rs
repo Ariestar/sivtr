@@ -10,14 +10,16 @@ pub use super::state::ShareInfo;
 pub use super::state::{
     GrantInfo, GroupInfo, GroupMemberInfo, GroupShareInfo, MountInfo, PeerInfo,
 };
-pub use sivtr_core::archive::web::{WebLibraryStats, WebSessionRow, WebStatBucket, WebUsage};
+pub use sivtr_core::archive::web::{
+    WebLibraryStats, WebSessionPage, WebSessionRow, WebStatBucket, WebUsage,
+};
 
 pub const REMOTE_ALPN: &[u8] = b"sivtr/memory/1";
 pub const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 /// Wire protocol version. Every request and response travels inside a
 /// [`RemoteEnvelope`] carrying this version; a daemon rejects any envelope
 /// whose version it does not speak instead of failing on an unknown variant.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 pub fn env_fingerprint() -> String {
     use std::collections::hash_map::DefaultHasher;
@@ -285,7 +287,15 @@ pub enum LocalRequest {
     Status,
     Shutdown,
     WebStats,
-    WebSessions,
+    WebSessions {
+        /// 0 means every row.
+        offset: u32,
+        limit: u32,
+    },
+    WebSession {
+        provider: String,
+        session_id: String,
+    },
     WebSessionRecords {
         provider: String,
         session_id: String,
@@ -472,7 +482,8 @@ pub enum LocalResponse {
     Ok,
     Status(DaemonStatus),
     WebStats(WebLibraryStats),
-    WebSessions(Vec<WebSessionRow>),
+    WebSessions(WebSessionPage),
+    WebSession(Option<WebSessionRow>),
     WebSessionRecords(Option<WebSessionRecords>),
     WebJson(serde_json::Value),
     Share(ShareInfo),

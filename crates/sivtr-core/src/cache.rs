@@ -17,7 +17,12 @@ use std::time::SystemTime;
 /// Cache root under the single home (`SIVTR_HOME` / `~/.sivtr/cache`).
 /// Safe to delete; search rebuilds BM25 and the archive from native sources.
 pub fn cache_dir() -> PathBuf {
-    crate::workspace::home_dir().join("cache")
+    cache_dir_in(&crate::workspace::home_dir())
+}
+
+/// Cache root under an explicit home.
+pub fn cache_dir_in(home: &Path) -> PathBuf {
+    home.join("cache")
 }
 
 /// `(mtime secs, mtime nanos, size)` fingerprint of a file; `None` when the

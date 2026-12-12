@@ -98,9 +98,6 @@ pub enum GroupAction {
         /// Share name for the contributed workspace; defaults to the directory name
         #[arg(long)]
         share_name: Option<String>,
-        /// Disable secret redaction for the contributed workspace
-        #[arg(long)]
-        no_redact: bool,
     },
     /// List groups this device has joined
     List,

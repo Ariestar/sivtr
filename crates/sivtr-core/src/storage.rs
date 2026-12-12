@@ -26,7 +26,7 @@ pub struct StorageReport {
     /// Archive files still at the home root from the pre-`cache/` layout.
     /// `sivtr doctor --fix` migrates them into `cache/` when the target is free.
     pub legacy_archive_bytes: u64,
-    /// Free archive pages plus legacy cache files, in bytes.
+    /// Free archive pages plus rebuildable listing caches, in bytes.
     pub reclaimable_bytes: u64,
 }
 
@@ -50,8 +50,6 @@ impl ArchiveFootprint {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheFootprint {
-    pub legacy_bytes: u64,
-    pub legacy_files: usize,
     pub bm25_bytes: u64,
     pub listing_bytes: u64,
     pub other_bytes: u64,
@@ -59,7 +57,7 @@ pub struct CacheFootprint {
 
 impl CacheFootprint {
     pub fn total_bytes(&self) -> u64 {
-        self.legacy_bytes + self.bm25_bytes + self.listing_bytes + self.other_bytes
+        self.bm25_bytes + self.listing_bytes + self.other_bytes
     }
 }
 
@@ -100,7 +98,7 @@ pub struct CachePrune {
 
 pub fn report_with_offloaded(home: &Path) -> Result<StorageView> {
     let report = report(home)?;
-    let conn = crate::archive::open_at(&home.join("cache").join("archive.db"))?;
+    let conn = crate::archive::open_read_only_at(&crate::archive::db_path_in(home))?;
     let offloaded_sessions = crate::archive::store::list_offloaded(&conn)?;
     Ok(StorageView {
         report,
@@ -109,7 +107,7 @@ pub fn report_with_offloaded(home: &Path) -> Result<StorageView> {
 }
 
 pub fn prune_cache(home: &Path, include_bm25: bool, apply: bool) -> Result<CachePrune> {
-    let directory = home.join("cache");
+    let directory = crate::cache::cache_dir_in(home);
     let mut entries = prune_cache_files(&directory, include_bm25)?;
     entries.sort_by(|left, right| {
         right
@@ -135,8 +133,8 @@ pub fn prune_cache(home: &Path, include_bm25: bool, apply: bool) -> Result<Cache
 
 /// Measure the sivtr home without mutating it.
 pub fn report(home: &Path) -> Result<StorageReport> {
-    let archive = archive_footprint(&home.join("cache").join("archive.db"))?;
-    let cache = cache_footprint(&home.join("cache"))?;
+    let archive = archive_footprint(&crate::archive::db_path_in(home))?;
+    let cache = cache_footprint(&crate::cache::cache_dir_in(home))?;
     let sets_bytes = path_bytes(&home.join("sets"))?;
     let workspaces_bytes = path_bytes(&home.join("workspaces"))?;
     // Measure the remainder directly instead of subtracting from a second
@@ -152,7 +150,7 @@ pub fn report(home: &Path) -> Result<StorageReport> {
     Ok(StorageReport {
         home: home.display().to_string(),
         total_bytes,
-        reclaimable_bytes: archive.reclaimable_bytes + cache.legacy_bytes,
+        reclaimable_bytes: archive.reclaimable_bytes + cache.listing_bytes,
         archive,
         cache,
         sets_bytes,
@@ -236,10 +234,10 @@ pub fn bm25_cache_files(cache_dir: &Path) -> Result<Vec<CacheEntry>> {
     cache_files_matching(cache_dir, CacheKind::Bm25)
 }
 
-/// Caches selected by `prune-cache`: legacy files always, BM25 indexes only
-/// when the caller opts in explicitly.
+/// Caches selected by `prune-cache`: rebuildable listing caches always, BM25
+/// indexes only when the caller opts in explicitly.
 pub fn prune_cache_files(cache_dir: &Path, include_bm25: bool) -> Result<Vec<CacheEntry>> {
-    let mut files = cache_files_matching(cache_dir, CacheKind::Legacy)?;
+    let mut files = cache_files_matching(cache_dir, CacheKind::Listing)?;
     if include_bm25 {
         files.extend(bm25_cache_files(cache_dir)?);
     }
@@ -344,8 +342,6 @@ fn archive_footprint(path: &Path) -> Result<ArchiveFootprint> {
 
 fn cache_footprint(cache_dir: &Path) -> Result<CacheFootprint> {
     let mut footprint = CacheFootprint {
-        legacy_bytes: 0,
-        legacy_files: 0,
         bm25_bytes: 0,
         listing_bytes: 0,
         other_bytes: 0,
@@ -378,10 +374,6 @@ fn cache_footprint(cache_dir: &Path) -> Result<CacheFootprint> {
             continue;
         }
         match classify_cache_file(&name) {
-            CacheKind::Legacy => {
-                footprint.legacy_bytes += metadata.len();
-                footprint.legacy_files += 1;
-            }
             CacheKind::Bm25 => footprint.bm25_bytes += metadata.len(),
             CacheKind::Listing => footprint.listing_bytes += metadata.len(),
             CacheKind::Other => footprint.other_bytes += metadata.len(),
@@ -392,33 +384,19 @@ fn cache_footprint(cache_dir: &Path) -> Result<CacheFootprint> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CacheKind {
-    Legacy,
     Bm25,
     Listing,
     Other,
 }
 
 fn classify_cache_file(name: &str) -> CacheKind {
-    if is_legacy_cache_name(name) {
-        CacheKind::Legacy
-    } else if is_hex_cache_name(name, "bm25-", ".bin") {
+    if is_hex_cache_name(name, "bm25-", ".bin") {
         CacheKind::Bm25
     } else if is_hex_cache_name(name, "listing-", ".bin") {
         CacheKind::Listing
     } else {
         CacheKind::Other
     }
-}
-
-/// Legacy parsed-session caches: `<prefix>-<16 hex>.bin` and the matching
-/// `.meta.bin` sidecar. Current builds write `bm25-` and `listing-` only.
-fn is_legacy_cache_name(name: &str) -> bool {
-    ["agent-", "sess-"].iter().any(|prefix| {
-        name.strip_prefix(prefix)
-            .and_then(|rest| rest.strip_suffix(".bin"))
-            .map(|middle| middle.strip_suffix(".meta").unwrap_or(middle))
-            .is_some_and(is_hex_16)
-    })
 }
 
 fn is_hex_cache_name(name: &str, prefix: &str, suffix: &str) -> bool {
@@ -505,21 +483,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_cache_names_are_recognized() {
-        assert!(is_legacy_cache_name("agent-000971a2418f9244.bin"));
-        assert!(is_legacy_cache_name("agent-000971a2418f9244.meta.bin"));
-        assert!(is_legacy_cache_name("sess-d63b3cbec24f8996.bin"));
-        assert!(!is_legacy_cache_name("bm25-000971a2418f9244.bin"));
-        assert!(!is_legacy_cache_name("listing-000971a2418f9244.bin"));
-        assert!(!is_legacy_cache_name("agent-bak-20260820021602"));
-        assert!(!is_legacy_cache_name("agent-notes.bin"));
-        assert!(!is_legacy_cache_name("agent-000971A2418F9244.bin"));
-    }
-
-    #[test]
-    fn cache_footprint_separates_legacy_and_current_files() {
+    fn cache_footprint_separates_current_and_unclassified_files() {
         let dir = tempfile::tempdir().expect("temp dir");
-        fs::write(dir.path().join("sess-0123456789abcdef.bin"), b"1234").expect("write legacy");
         fs::write(dir.path().join("bm25-0123456789abcdef.bin"), b"12").expect("write bm25");
         fs::write(dir.path().join("listing-0123456789abcdef.bin"), b"1").expect("write listing");
         fs::create_dir(dir.path().join("agent-bak-20260820021602")).expect("create backup dir");
@@ -530,39 +495,32 @@ mod tests {
         .expect("write backup file");
 
         let footprint = cache_footprint(dir.path()).expect("cache footprint");
-        assert_eq!(footprint.legacy_bytes, 4);
-        assert_eq!(footprint.legacy_files, 1);
         assert_eq!(footprint.bm25_bytes, 2);
         assert_eq!(footprint.listing_bytes, 1);
         assert_eq!(footprint.other_bytes, 3);
-        assert_eq!(footprint.total_bytes(), 10);
+        assert_eq!(footprint.total_bytes(), 6);
     }
 
     #[test]
-    fn prune_lists_without_deleting_and_apply_removes_only_legacy_files() {
+    fn prune_lists_without_deleting_and_apply_removes_only_listing_files() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let legacy = dir.path().join("sess-0123456789abcdef.bin");
-        let legacy_meta = dir.path().join("agent-0123456789abcdef.meta.bin");
         let bm25 = dir.path().join("bm25-0123456789abcdef.bin");
         let listing = dir.path().join("listing-0123456789abcdef.bin");
         let backup_dir = dir.path().join("agent-bak-20260820021602");
-        for path in [&legacy, &legacy_meta, &bm25, &listing] {
+        for path in [&bm25, &listing] {
             fs::write(path, b"x").expect("write cache file");
         }
         fs::create_dir(&backup_dir).expect("create backup dir");
 
-        let entries = prune_cache_files(dir.path(), false).expect("list legacy files");
-        assert_eq!(entries.len(), 2);
-        assert!(legacy.exists());
-        assert!(legacy_meta.exists());
-
-        let (removed, freed) = remove_cache_files(dir.path(), &entries).expect("remove legacy");
-        assert_eq!(removed, 2);
-        assert_eq!(freed, 2);
-        assert!(!legacy.exists());
-        assert!(!legacy_meta.exists());
-        assert!(bm25.exists());
+        let entries = prune_cache_files(dir.path(), false).expect("list listing files");
+        assert_eq!(entries.len(), 1);
         assert!(listing.exists());
+
+        let (removed, freed) = remove_cache_files(dir.path(), &entries).expect("remove listing");
+        assert_eq!(removed, 1);
+        assert_eq!(freed, 1);
+        assert!(!listing.exists());
+        assert!(bm25.exists());
         assert!(backup_dir.exists());
     }
 
@@ -581,12 +539,39 @@ mod tests {
 
         let report = report(dir.path()).expect("storage report");
         assert_eq!(report.total_bytes, 15);
-        assert_eq!(report.cache.legacy_bytes, 4);
+        assert_eq!(report.cache.other_bytes, 4);
         assert_eq!(report.cache.bm25_bytes, 2);
         assert_eq!(report.sets_bytes, 3);
         assert_eq!(report.workspaces_bytes, 5);
         assert_eq!(report.other_bytes, 1);
-        assert_eq!(report.reclaimable_bytes, 4);
+        assert_eq!(report.reclaimable_bytes, 0);
+    }
+
+    #[test]
+    fn report_with_offloaded_never_migrates_the_archive() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cache = dir.path().join("cache");
+        fs::create_dir(&cache).expect("create cache");
+        let path = cache.join("archive.db");
+        {
+            let conn = Connection::open(&path).expect("open database");
+            conn.execute_batch(
+                "CREATE TABLE archive_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO archive_meta VALUES ('schema_version', '1');
+                 CREATE TABLE keep_me (id INTEGER);",
+            )
+            .expect("create old schema");
+        }
+        let _ = report_with_offloaded(dir.path()).expect_err("old schema must be refused");
+        let conn = Connection::open(&path).expect("reopen database");
+        let kept: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'keep_me'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read schema");
+        assert_eq!(kept, 1, "read-only report must not drop tables");
     }
 
     #[test]
@@ -666,15 +651,15 @@ mod tests {
     }
 
     #[test]
-    fn prune_cache_only_selects_bm25_when_requested() {
+    fn prune_cache_selects_listing_and_optional_bm25() {
         let dir = tempfile::tempdir().expect("temp dir");
-        fs::write(dir.path().join("sess-0123456789abcdef.bin"), b"1").expect("write legacy");
+        fs::write(dir.path().join("sess-0123456789abcdef.bin"), b"1").expect("write other");
         fs::write(dir.path().join("bm25-0123456789abcdef.bin"), b"22").expect("write bm25");
         fs::write(dir.path().join("listing-0123456789abcdef.bin"), b"333").expect("write listing");
 
         let default = prune_cache_files(dir.path(), false).expect("default prune list");
         assert_eq!(default.len(), 1);
-        assert_eq!(default[0].name, "sess-0123456789abcdef.bin");
+        assert_eq!(default[0].name, "listing-0123456789abcdef.bin");
 
         let with_bm25 = prune_cache_files(dir.path(), true).expect("bm25 prune list");
         assert_eq!(with_bm25.len(), 2);
@@ -683,6 +668,6 @@ mod tests {
             .any(|entry| entry.name.starts_with("bm25-")));
         assert!(with_bm25
             .iter()
-            .all(|entry| !entry.name.starts_with("listing-")));
+            .any(|entry| entry.name.starts_with("listing-")));
     }
 }

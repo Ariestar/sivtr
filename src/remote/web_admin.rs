@@ -13,7 +13,7 @@ use sivtr_core::workspace::home_dir;
 
 pub fn system_info() -> Result<Value> {
     let home = home_dir();
-    let archive = home.join("cache").join("archive.db");
+    let archive = sivtr_core::archive::db_path();
     let archive_bytes = [
         archive.clone(),
         PathBuf::from(format!("{}-wal", archive.display())),
@@ -163,47 +163,19 @@ pub fn credentials_delete(profile: &str) -> Result<Value> {
 }
 
 pub fn capabilities() -> Result<Value> {
-    let mut values: Vec<Value> = share::list_shares()?.iter().map(share_value).collect();
-    for (id, entry) in attached::list()? {
-        values.push(json!({
-            "id": id,
-            "scope": entry.scope,
-            "recipient": entry.remote,
-            "permission": "read",
-            "createdAt": "—",
-            "expiresAt": null,
-            "status": "active",
-            "direction": "incoming",
-            "mode": "device",
-        }));
-    }
-    Ok(Value::Array(values))
-}
-
-fn share_value(record: &share::ShareRecord) -> Value {
-    let recipient = record.recipient.clone().unwrap_or_else(|| {
-        if record.kind == share::ShareKind::Hosted {
-            "web link".to_string()
-        } else {
-            "—".to_string()
-        }
-    });
-    json!({
-        "id": record.id,
-        "scope": record.scope.clone().unwrap_or_else(|| "—".to_string()),
-        "recipient": recipient,
-        "permission": "read",
-        "createdAt": if record.created_at.is_empty() { "—" } else { record.created_at.as_str() },
-        "expiresAt": record.expires_at,
-        "status": record.status(),
-        "direction": "outgoing",
-        "mode": record.kind.as_str(),
-        "url": record.url,
-        "sizeBytes": record.size_bytes,
-        "revision": record.revision,
-        "updatedAt": record.updated_at,
-        "live": record.refreshable(),
-    })
+    let mut shares: Vec<share::ShareSummary> = share::list_shares()?
+        .iter()
+        .map(share::ShareRecord::summary)
+        .collect();
+    shares.extend(share::attached::summaries()?);
+    shares.extend(
+        crate::remote::state::StateStore::open_default()?
+            .shares()?
+            .iter()
+            .map(crate::remote::state::ShareInfo::summary),
+    );
+    shares.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+    Ok(serde_json::to_value(shares)?)
 }
 
 pub fn capability_create(
@@ -253,16 +225,25 @@ pub fn hosted_share_create(
 }
 
 pub fn capability_revoke(id: &str, remote_override: Option<&str>) -> Result<Value> {
-    let runtime = if id.starts_with("cap-web-") {
-        None
+    if crate::remote::state::StateStore::open_default().is_ok_and(|store| store.share(id).is_ok()) {
+        anyhow::bail!(
+            "`{id}` is a peer workspace share; revoke its grant with `sivtr share grants` / `sivtr share revoke --peer`"
+        );
+    }
+    let report = if attached::is_attached(id) {
+        share::revoke_share(id, None)?
     } else {
-        let remote = match remote_override {
-            Some(remote) => Some(sivtr_cloud::normalize_remote(remote)?),
-            None => attached::attached_remote(id).ok().flatten(),
+        let runtime = if id.starts_with("cap-web-") {
+            None
+        } else {
+            let remote = match remote_override {
+                Some(remote) => Some(sivtr_cloud::normalize_remote(remote)?),
+                None => attached::attached_remote(id).ok().flatten(),
+            };
+            Some(CloudRuntime::for_share(remote.as_deref())?)
         };
-        Some(CloudRuntime::for_share(remote.as_deref())?)
+        share::revoke_share(id, runtime.as_ref().map(CloudRuntime::backend))?
     };
-    let report = share::revoke_share(id, runtime.as_ref().map(CloudRuntime::backend))?;
     Ok(json!({
         "revoked": id,
         "mode": report.mode,

@@ -171,23 +171,17 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
             let params: SessionImportParams = serde_json::from_value(params)?;
             let provider = sivtr_core::agents::AgentProvider::parse(&params.provider)
                 .ok_or_else(|| anyhow::anyhow!("unknown agent provider `{}`", params.provider))?;
-            let mut session = sivtr_core::agents::session_reader::read_session(
+            let session = sivtr_core::agents::session_reader::read_session(
                 provider,
                 std::path::Path::new(&params.path),
             )?;
             let conn = sivtr_core::archive::open()?;
             let native_id = session.id.as_str().to_string();
-            let canonical = match sivtr_core::archive::session_store::session_for_native(
-                &conn,
-                &session.provider,
-                &native_id,
-            )? {
-                Some(id) => id,
-                None => sivtr_core::session::SessionId::now_v7(),
-            };
-            session.id = canonical.clone();
+            // Keep the provider's own id on the session: `ingest` derives the
+            // canonical id from it, so the same native transcript addresses
+            // one session on every device and survives an archive rebuild.
             let link = sivtr_core::session::NativeLink {
-                session_id: canonical.clone(),
+                session_id: session.id.clone(),
                 provider: session.provider.clone(),
                 native_id: native_id.clone(),
                 path: Some(params.path.clone()),
@@ -254,6 +248,48 @@ fn warnings_since(before: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn importing_a_native_transcript_keeps_the_derived_canonical_id() {
+        let _guard = crate::test_fixtures::EnvGuard::capture(&["SIVTR_HOME"]);
+        let home = tempfile::tempdir().expect("temporary home");
+        std::env::set_var("SIVTR_HOME", home.path());
+        let export_root = tempfile::tempdir().expect("temporary export root");
+        let mut session = sivtr_core::session::Session::from_events(
+            sivtr_core::session::SessionId::new("native-import").expect("session id"),
+            "claude",
+            vec![sivtr_core::session::SessionEvent::Message {
+                role: sivtr_core::record::MessageRole::User,
+                text: "hello".into(),
+                at: None,
+            }],
+        );
+        session.cwd = Some("/repo".to_string());
+        let written =
+            sivtr_core::agents::writer::writer_for(sivtr_core::agents::AgentProvider::Claude)
+                .expect("claude writer")
+                .write(
+                    &session,
+                    export_root.path(),
+                    sivtr_core::agents::writer::ExportMode::Create,
+                )
+                .expect("write transcript");
+        let imported = run(
+            "session_import",
+            serde_json::json!({
+                "provider": "claude",
+                "path": written.path.display().to_string(),
+            }),
+        )
+        .expect("import transcript");
+        let expected =
+            sivtr_core::record::global_session_id_for("claude", written.native_id.as_str());
+        assert_eq!(
+            imported["session_id"].as_str(),
+            Some(expected.as_str()),
+            "canonical id must derive from the native id"
+        );
+    }
 
     #[test]
     fn warnings_since_reports_only_new_entries() {

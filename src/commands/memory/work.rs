@@ -11,7 +11,7 @@ use crate::app::memory::filter;
 use crate::app::memory::show;
 use crate::app::workset;
 use crate::cli::{WorkCommand, WorkRecordsArgs, WorkSessionsArgs};
-use crate::commands::memory::records::current_work_record_index;
+use crate::commands::memory::records::current_records;
 use crate::commands::memory::work_json::{session_meta, WorkJsonSessionMeta};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,8 +56,8 @@ fn execute_sessions(args: &WorkSessionsArgs) -> Result<()> {
         (display_cwd, set.into_records())
     } else {
         let providers = args.provider.providers();
-        let records = current_work_record_index(&providers, &cwd, None)?;
-        (cwd.display().to_string(), records.records().to_vec())
+        let records = current_records(&providers, &cwd, None)?;
+        (cwd.display().to_string(), records)
     };
     let items = build_session_items(&records);
 

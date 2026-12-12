@@ -51,12 +51,12 @@ fn expand_around(
 ) -> Result<Vec<WorkRecord>> {
     let mut expanded = Vec::new();
     let mut seen = HashSet::new();
+    let index = sivtr_core::record::RecordIndex::new(source_records);
 
     for anchor in source_anchors {
         let source_ref = anchor.whole();
-        let source = source_records
-            .iter()
-            .find(|record| record.work_ref.whole() == source_ref)
+        let source = index
+            .resolve(anchor)
             .with_context(|| format!("No record found for ref `{source_ref}`"))?;
         let mut session_records = all_records
             .iter()

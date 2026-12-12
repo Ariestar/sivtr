@@ -151,7 +151,6 @@ pub(crate) async fn group_fan_out(
         };
         let query = tokio::task::spawn_blocking({
             let root = share.root.clone();
-            let redact = share.redact;
             let source = source.to_string();
             let filter = bounds.clone();
             move || {
@@ -159,7 +158,6 @@ pub(crate) async fn group_fan_out(
                     std::path::Path::new(&root),
                     &source,
                     filter,
-                    redact,
                     selection.as_deref(),
                 )?;
                 Ok::<_, anyhow::Error>(QueryResponse { records, anchors })

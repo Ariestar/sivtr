@@ -480,6 +480,15 @@ pub fn refresh_live_shares(
 }
 
 pub fn revoke_share(id: &str, backend: Option<&dyn CloudBackend>) -> Result<RevokeReport> {
+    // An incoming attachment is local state. Removing it must never revoke the
+    // owner's capability, which other devices may still be using.
+    if attached::is_attached(id) {
+        attached::forget(id);
+        return Ok(RevokeReport {
+            mode: "detached",
+            local_cleanup_error: None,
+        });
+    }
     if id.starts_with("cap-web-") {
         revoke_hosted(id)?;
         return Ok(RevokeReport {
@@ -726,10 +735,30 @@ fn format_expiry(value: DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        list_devices, parse_duration_secs, parse_share_expiry, register_device_with_key,
-        revoke_device,
+        attached, list_devices, parse_duration_secs, parse_share_expiry, register_device_with_key,
+        revoke_device, revoke_share, AttachedCapability,
     };
     use crate::cloud::LocalDirBackend;
+
+    #[test]
+    fn revoking_an_incoming_capability_only_detaches_it() {
+        let _guard = crate::test_fixtures::EnvGuard::capture(&["SIVTR_HOME"]);
+        let home = tempfile::tempdir().expect("temporary home");
+        std::env::set_var("SIVTR_HOME", home.path());
+        attached::write(
+            "cap-incoming",
+            &AttachedCapability {
+                remote: "file:///remote".to_string(),
+                scope: "all".to_string(),
+                sessions: Vec::new(),
+            },
+        )
+        .expect("write attachment");
+        assert!(attached::is_attached("cap-incoming"));
+        let report = revoke_share("cap-incoming", None).expect("detach");
+        assert_eq!(report.mode, "detached");
+        assert!(!attached::is_attached("cap-incoming"));
+    }
 
     #[test]
     fn devices_can_be_listed_and_revoked() {

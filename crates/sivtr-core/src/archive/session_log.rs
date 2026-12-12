@@ -129,6 +129,8 @@ pub fn replace_body(
             for (index, event) in events.iter().enumerate() {
                 if let crate::session::SessionEvent::Attachment {
                     media_type,
+                    name,
+                    at,
                     hash,
                     bytes,
                     ..
@@ -159,10 +161,10 @@ pub fn replace_body(
                         }
                     }
                     tx.execute(
-                        "INSERT INTO session_attachments (session_row, hash, seq)
-                         VALUES (?1, ?2, ?3)
+                        "INSERT INTO session_attachments (session_row, hash, seq, name, at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)
                          ON CONFLICT DO NOTHING",
-                        params![session_row, hash, index as i64 + 1],
+                        params![session_row, hash, index as i64 + 1, name, at],
                     )
                     .context("failed to link a session attachment")?;
                 }

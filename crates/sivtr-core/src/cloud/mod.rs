@@ -56,10 +56,7 @@ mod lock;
 mod settings;
 
 pub use backend::{CloudBackend, CloudObject, LocalDirBackend};
-pub use settings::{
-    device_id, ensure_write_format, load_settings, save_settings, settings_path, upgrade_format,
-    CloudSettings, CURRENT_FORMAT_VERSION,
-};
+pub use settings::{device_id, load_settings, save_settings, settings_path, CloudSettings};
 
 pub(crate) use lock::*;
 

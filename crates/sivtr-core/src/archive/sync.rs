@@ -120,9 +120,7 @@ pub fn sync_all_with_conn(conn: &Connection, full: bool) -> Result<SyncReport> {
 /// this process; the CLI, MCP server, and daemon each run their own copy, so
 /// the cursor read and the upsert must be protected by a shared file lock.
 fn sync_lock_path() -> PathBuf {
-    workspace::home_dir()
-        .join("cache")
-        .join("archive.sync.lock")
+    crate::cache::cache_dir().join("archive.sync.lock")
 }
 
 fn acquire_sync_file_lock(blocking: bool) -> Result<Option<File>> {

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::agents::AgentProvider;
-use crate::record::{WorkAt, WorkRecord, WorkRecordIndex, WorkRef, WorkRefSelector};
+use crate::record::{WorkAt, WorkRecord, WorkRef, WorkRefSelector};
 #[cfg(test)]
 use crate::session_source::SessionSource;
 
@@ -46,10 +46,10 @@ pub fn warn_skipped(skipped: &[SkippedSession]) {
     }
 }
 
-/// The outcome of building a workspace record index.
+/// The outcome of building a workspace record set.
 #[derive(Debug, Default)]
 pub struct QueryResult {
-    /// Records successfully loaded, ready for `WorkRecordIndex::new`.
+    /// Records successfully loaded.
     pub records: Vec<WorkRecord>,
     /// Session files that failed to parse, with the reason.
     pub skipped: Vec<SkippedSession>,
@@ -68,8 +68,8 @@ pub struct SourceQueryResult {
 }
 
 impl QueryResult {
-    pub fn into_index(self) -> WorkRecordIndex {
-        WorkRecordIndex::new(self.records)
+    pub fn into_records(self) -> Vec<WorkRecord> {
+        self.records
     }
 }
 
@@ -819,7 +819,6 @@ pub fn run_on_share(
     root: &Path,
     source: &str,
     filter: crate::search::Filter,
-    redact: bool,
     selection: Option<&[WorkRef]>,
 ) -> Result<(Vec<WorkRecord>, Vec<WorkRef>)> {
     let result = match load_workspace_source(root, source, LoadMode::Full) {
@@ -843,10 +842,8 @@ pub fn run_on_share(
         filter.for_remote_peer(),
     )?;
     let (mut records, anchors) = set.into_parts();
-    if redact {
-        for record in &mut records {
-            *record = crate::privacy::redact_record(record)?;
-        }
+    for record in &mut records {
+        *record = crate::privacy::redact_record(record)?;
     }
     Ok((records, anchors))
 }

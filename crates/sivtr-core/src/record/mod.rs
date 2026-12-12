@@ -4,7 +4,7 @@ pub mod model;
 pub mod refs;
 
 pub use expand::{expand_source, resolve_scope_token};
-pub use index::WorkRecordIndex;
+pub use index::RecordIndex;
 pub use model::{
     agent_parts, chat_turn_ranges, format_shell_action, format_work_part, output_blocks_text,
     record_identity, MessageRole, Projection, ProjectionSlice, RecordText, RecordTextMode,

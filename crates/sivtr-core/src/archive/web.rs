@@ -72,127 +72,145 @@ pub struct SessionRecordRow {
 }
 
 pub fn stats(connection: &Connection) -> Result<WebLibraryStats> {
-    let summary = connection.query_row(
-        "SELECT COUNT(*),
-                COALESCE(SUM(record_count), 0),
-                COUNT(DISTINCT cwd),
-                COUNT(DISTINCT substr(COALESCE(ended_at, started_at), 1, 10)),
-                COALESCE(SUM(CASE WHEN starred = 1 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM((julianday(COALESCE(ended_at, started_at)) - julianday(started_at)) * 86400000), 0)
-         FROM sessions_native",
+    let summary =
+        crate::archive::stats::compute(connection, &crate::archive::stats::StatsQuery::default())?;
+    let workspaces: i64 = connection.query_row(
+        "SELECT COUNT(DISTINCT cwd) FROM sessions_native WHERE cwd IS NOT NULL AND cwd != ''",
         [],
-        |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, f64>(5)?,
-            ))
-        },
+        |row| row.get(0),
     )?;
-    let secret_findings =
-        connection.query_row("SELECT COUNT(*) FROM secret_findings", [], |row| {
-            row.get::<_, i64>(0)
-        })?;
-    let usage = connection.query_row(
-        "SELECT COALESCE(SUM(input_tokens), 0),
-                COALESCE(SUM(output_tokens), 0),
-                COALESCE(SUM(cache_read_tokens), 0),
-                COUNT(*)
-         FROM usage_events",
-        [],
-        |row| {
-            Ok(WebUsage {
-                input_tokens: row.get(0)?,
-                output_tokens: row.get(1)?,
-                cache_read_tokens: row.get(2)?,
-                requests: row.get(3)?,
-                cost_microdollars: 0,
-            })
-        },
-    )?;
-    let providers = connection
-        .prepare(
-            "SELECT provider AS key, COUNT(*) AS sessions, COALESCE(SUM(record_count), 0) AS records
-             FROM sessions_native GROUP BY provider ORDER BY sessions DESC",
-        )?
-        .query_map([], |row| {
-            Ok(WebStatBucket {
-                key: row.get(0)?,
-                sessions: row.get(1)?,
-                records: row.get(2)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let projects = connection
-        .prepare(
-            "SELECT COALESCE(NULLIF(project, ''), '—') AS key,
-                    COUNT(*) AS sessions,
-                    COALESCE(SUM(record_count), 0) AS records
-             FROM sessions_native GROUP BY project ORDER BY sessions DESC",
-        )?
-        .query_map([], |row| {
-            Ok(WebStatBucket {
-                key: row.get(0)?,
-                sessions: row.get(1)?,
-                records: row.get(2)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let totals = &summary.usage.totals;
     Ok(WebLibraryStats {
-        active_days: summary.3,
-        sessions: summary.0,
-        records: summary.1,
-        workspaces: summary.2,
-        secret_findings,
-        starred_sessions: summary.4,
-        total_duration_ms: summary.5,
-        providers,
-        projects,
-        usage,
+        active_days: i64::try_from(summary.active_days).unwrap_or(i64::MAX),
+        sessions: i64::try_from(summary.sessions).unwrap_or(i64::MAX),
+        records: i64::try_from(summary.records).unwrap_or(i64::MAX),
+        workspaces,
+        secret_findings: i64::try_from(summary.secret_findings).unwrap_or(i64::MAX),
+        starred_sessions: i64::try_from(summary.starred_sessions).unwrap_or(i64::MAX),
+        total_duration_ms: summary.total_duration_ms as f64,
+        providers: summary
+            .providers
+            .into_iter()
+            .map(|bucket| WebStatBucket {
+                key: bucket.key,
+                sessions: i64::try_from(bucket.sessions).unwrap_or(i64::MAX),
+                records: i64::try_from(bucket.records).unwrap_or(i64::MAX),
+            })
+            .collect(),
+        projects: summary
+            .projects
+            .into_iter()
+            .map(|bucket| WebStatBucket {
+                key: bucket.key,
+                sessions: i64::try_from(bucket.sessions).unwrap_or(i64::MAX),
+                records: i64::try_from(bucket.records).unwrap_or(i64::MAX),
+            })
+            .collect(),
+        usage: WebUsage {
+            input_tokens: i64::try_from(totals.input_tokens).unwrap_or(i64::MAX),
+            output_tokens: i64::try_from(totals.output_tokens).unwrap_or(i64::MAX),
+            cache_read_tokens: i64::try_from(totals.cache_read_tokens).unwrap_or(i64::MAX),
+            requests: i64::try_from(totals.requests).unwrap_or(i64::MAX),
+            cost_microdollars: totals.cost.microdollars,
+        },
     })
 }
 
-pub fn sessions(connection: &Connection) -> Result<Vec<WebSessionRow>> {
-    let rows = connection
-        .prepare(
-            "SELECT s.provider, s.session_id, s.source_path, s.title, s.cwd,
-                    s.started_at, s.ended_at, s.record_count, s.project, s.starred, s.size,
-                    COALESCE(SUM(u.input_tokens), 0),
-                    COALESCE(SUM(u.output_tokens), 0),
-                    COALESCE(SUM(u.cache_read_tokens), 0),
-                    GROUP_CONCAT(DISTINCT u.model),
-                    s.parent_global_id, s.relation
-             FROM sessions_native s
-             LEFT JOIN usage_events u ON u.session_row = s.id
+const SESSION_SELECT: &str = "SELECT s.provider, s.session_id, s.source_path, s.title, s.cwd,
+            s.started_at, s.ended_at, s.record_count, s.project, s.starred, s.size,
+            COALESCE(SUM(u.input_tokens), 0),
+            COALESCE(SUM(u.output_tokens), 0),
+            COALESCE(SUM(u.cache_read_tokens), 0),
+            GROUP_CONCAT(DISTINCT u.model),
+            s.parent_global_id, s.relation
+     FROM sessions_native s
+     LEFT JOIN usage_events u ON u.session_row = s.id";
+
+fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebSessionRow> {
+    Ok(WebSessionRow {
+        provider: row.get(0)?,
+        session_id: row.get(1)?,
+        source_path: row.get(2)?,
+        title: row.get(3)?,
+        cwd: row.get(4)?,
+        started_at: row.get(5)?,
+        ended_at: row.get(6)?,
+        record_count: row.get(7)?,
+        project: row.get(8)?,
+        starred: row.get::<_, i64>(9)? != 0,
+        size: row.get(10)?,
+        input_tokens: row.get(11)?,
+        output_tokens: row.get(12)?,
+        cache_read_tokens: row.get(13)?,
+        models: row.get(14)?,
+        parent_session_id: row.get(15)?,
+        relation: row.get(16)?,
+    })
+}
+
+/// One page of web session rows plus the unpaged total.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebSessionPage {
+    pub total: u64,
+    pub rows: Vec<WebSessionRow>,
+}
+
+/// List sessions. `limit == 0` means every row; otherwise `offset`/`limit`
+/// page the same ordered projection.
+pub fn sessions(connection: &Connection, offset: u32, limit: u32) -> Result<WebSessionPage> {
+    let total: i64 =
+        connection.query_row("SELECT COUNT(*) FROM sessions_native", [], |row| row.get(0))?;
+    let sql = if limit == 0 {
+        format!(
+            "{SESSION_SELECT}
              GROUP BY s.id
-             ORDER BY COALESCE(s.ended_at, s.started_at, '') DESC",
+             ORDER BY COALESCE(s.ended_at, s.started_at, '') DESC, s.id DESC"
+        )
+    } else {
+        format!(
+            "{SESSION_SELECT}
+             GROUP BY s.id
+             ORDER BY COALESCE(s.ended_at, s.started_at, '') DESC, s.id DESC
+             LIMIT ?1 OFFSET ?2"
+        )
+    };
+    let mut stmt = connection
+        .prepare(&sql)
+        .context("failed to prepare the web session listing")?;
+    let rows = if limit == 0 {
+        stmt.query_map([], session_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        stmt.query_map(
+            rusqlite::params![i64::from(limit), i64::from(offset)],
+            session_row,
         )?
-        .query_map([], |row| {
-            Ok(WebSessionRow {
-                provider: row.get(0)?,
-                session_id: row.get(1)?,
-                source_path: row.get(2)?,
-                title: row.get(3)?,
-                cwd: row.get(4)?,
-                started_at: row.get(5)?,
-                ended_at: row.get(6)?,
-                record_count: row.get(7)?,
-                project: row.get(8)?,
-                starred: row.get::<_, i64>(9)? != 0,
-                size: row.get(10)?,
-                input_tokens: row.get(11)?,
-                output_tokens: row.get(12)?,
-                cache_read_tokens: row.get(13)?,
-                models: row.get(14)?,
-                parent_session_id: row.get(15)?,
-                relation: row.get(16)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    Ok(WebSessionPage {
+        total: u64::try_from(total).unwrap_or_default(),
+        rows,
+    })
+}
+
+/// One session by provider-native address.
+pub fn session(
+    connection: &Connection,
+    provider: &str,
+    session_id: &str,
+) -> Result<Option<WebSessionRow>> {
+    connection
+        .query_row(
+            &format!(
+                "{SESSION_SELECT}
+                 WHERE s.provider = ?1 AND s.session_id = ?2
+                 GROUP BY s.id"
+            ),
+            rusqlite::params![provider, session_id],
+            session_row,
+        )
+        .optional()
+        .context("failed to read the web session")
 }
 
 /// One inline attachment carried by a session event.
@@ -227,23 +245,28 @@ pub fn attachments(
     use base64::Engine as _;
     let mut stmt = connection
         .prepare(
-            "SELECT b.media_type, b.data
+            "SELECT b.media_type, a.name, a.at, b.data
              FROM session_attachments a JOIN attachment_blobs b ON b.hash = a.hash
              WHERE a.session_row = ?1 ORDER BY a.seq",
         )
         .context("failed to prepare the session attachment query")?;
     let rows = stmt
         .query_map([session_row], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            ))
         })
         .context("failed to read the session attachments")?;
     let mut attachments = Vec::new();
     for row in rows {
-        let (media_type, data) = row.context("failed to read a session attachment")?;
+        let (media_type, name, at, data) = row.context("failed to read a session attachment")?;
         attachments.push(WebAttachment {
             media_type,
-            name: None,
-            at: None,
+            name,
+            at,
             data: base64::engine::general_purpose::STANDARD.encode(data),
         });
     }
@@ -331,8 +354,8 @@ mod tests {
             "claude",
             vec![SessionEvent::Attachment {
                 media_type: "image/png".into(),
-                name: None,
-                at: None,
+                name: Some("shot.png".into()),
+                at: Some("2026-01-01T00:00:00Z".into()),
                 hash: hash.clone(),
                 bytes: 5,
             }],
@@ -356,6 +379,90 @@ mod tests {
             .expect("session");
         assert_eq!(attachments.len(), 1);
         assert_eq!(attachments[0].media_type, "image/png");
-        assert_eq!(attachments[0].data, "aGVsbG8=");
+        assert_eq!(attachments[0].name.as_deref(), Some("shot.png"));
+        assert_eq!(attachments[0].at.as_deref(), Some("2026-01-01T00:00:00Z"));
+        use base64::Engine as _;
+        assert_eq!(
+            attachments[0].data,
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        );
+    }
+
+    #[test]
+    fn session_pages_and_single_lookup_share_one_projection() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::archive::schema::init_schema(&conn).unwrap();
+        for (provider, native) in [("claude", "s1"), ("codex", "s2")] {
+            let id = SessionId::new(native).unwrap();
+            let session = Session::from_events(
+                id.clone(),
+                provider,
+                vec![SessionEvent::Message {
+                    role: crate::record::MessageRole::User,
+                    text: "hi".into(),
+                    at: None,
+                }],
+            );
+            crate::archive::session_store::ingest(
+                &conn,
+                &session,
+                Some(&NativeLink {
+                    session_id: id,
+                    provider: provider.into(),
+                    native_id: native.into(),
+                    path: None,
+                }),
+                crate::archive::SessionOrigin::Native,
+            )
+            .unwrap();
+        }
+        let all = sessions(&conn, 0, 0).unwrap();
+        assert_eq!(all.total, 2);
+        assert_eq!(all.rows.len(), 2);
+        let first = sessions(&conn, 0, 1).unwrap();
+        assert_eq!(first.total, 2);
+        assert_eq!(first.rows.len(), 1);
+        let one = session(&conn, "codex", "s2").unwrap().expect("session");
+        assert_eq!(one.provider, "codex");
+        assert_eq!(one.session_id, "s2");
+        assert!(session(&conn, "codex", "missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn stats_usage_comes_from_the_shared_usage_summary() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::archive::schema::init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (provider, global_id, source_path)
+             VALUES ('claude', 'global-1', '<test>')",
+            [],
+        )
+        .unwrap();
+        let row = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO native_links (session_row, provider, native_id, path)
+             VALUES (?1, 'claude', 'native-1', '<test>')",
+            [row],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO usage_events
+             (session_row, model, input_tokens, output_tokens, cache_read_tokens, occurred_at)
+             VALUES (?1, 'claude-sonnet-4-5-20250929', 1000000, 0, 0, '2026-01-01T00:00:00Z')",
+            [row],
+        )
+        .unwrap();
+
+        let web = stats(&conn).unwrap();
+        assert_eq!(web.usage.input_tokens, 1_000_000);
+        assert_eq!(web.usage.requests, 1);
+        assert!(web.usage.cost_microdollars > 0);
+        let shared =
+            crate::archive::stats::compute(&conn, &crate::archive::stats::StatsQuery::default())
+                .unwrap();
+        assert_eq!(
+            web.usage.cost_microdollars,
+            shared.usage.totals.cost.microdollars
+        );
     }
 }

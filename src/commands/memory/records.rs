@@ -4,22 +4,22 @@ use anyhow::Result;
 use sivtr_core::agents::AgentProvider;
 pub(crate) use sivtr_core::query::warn_skipped;
 use sivtr_core::query::{load_workspace_records, LoadMode};
-use sivtr_core::record::WorkRecordIndex;
+use sivtr_core::record::WorkRecord;
 
-/// Build the record index for the current workspace.
+/// Build the record set for the current workspace.
 ///
 /// Thin wrapper over [`sivtr_core::query::load_workspace_records`] that keeps
 /// the CLI behavior of warning about session files that failed to parse.
 /// Loads metadata only (no part text); full-record callers use
 /// [`crate::app::workset::query`] instead.
-pub(crate) fn current_work_record_index(
+pub(crate) fn current_records(
     providers: &[AgentProvider],
     cwd: &Path,
     recent_sessions: Option<usize>,
-) -> Result<WorkRecordIndex> {
+) -> Result<Vec<WorkRecord>> {
     let result = load_workspace_records(providers, cwd, recent_sessions, LoadMode::Light)?;
     warn_skipped(&result.skipped);
-    Ok(result.into_index())
+    Ok(result.into_records())
 }
 
 #[cfg(test)]

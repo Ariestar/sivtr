@@ -12,32 +12,6 @@ pub struct CloudSettings {
     pub s3_region: Option<String>,
     #[serde(default)]
     pub s3_endpoint: Option<String>,
-    /// Cloud write format. Existing settings default to gzip (1) and must be
-    /// opted into zstd (2) after every device sharing the remote upgrades.
-    #[serde(default = "legacy_format")]
-    pub format_version: u64,
-}
-
-fn legacy_format() -> u64 {
-    1
-}
-
-pub const CURRENT_FORMAT_VERSION: u64 = 2;
-
-pub fn ensure_write_format(settings: &CloudSettings) -> Result<()> {
-    ensure!(
-        settings.format_version >= CURRENT_FORMAT_VERSION,
-        "cloud format {} cannot write zstd; upgrade every device sharing this remote, then run `sivtr sync upgrade --yes`",
-        settings.format_version
-    );
-    Ok(())
-}
-
-pub fn upgrade_format() -> Result<CloudSettings> {
-    let mut settings = load_settings()?.context("cloud sync is not configured")?;
-    settings.format_version = CURRENT_FORMAT_VERSION;
-    save_settings(&settings)?;
-    Ok(settings)
 }
 
 pub fn settings_path() -> PathBuf {
@@ -89,18 +63,14 @@ pub fn device_id() -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_write_format, CloudSettings, CURRENT_FORMAT_VERSION};
+    use super::CloudSettings;
 
     #[test]
-    fn existing_settings_need_an_explicit_format_upgrade() {
+    fn settings_parse_remote_and_key_file() {
         let settings: CloudSettings =
             toml::from_str("remote = \"file:///tmp/library\"\nkey_file = \"/tmp/cloud.key\"\n")
-                .expect("parse legacy settings");
-        assert_eq!(settings.format_version, 1);
-        assert!(ensure_write_format(&settings).is_err());
-
-        let mut upgraded = settings;
-        upgraded.format_version = CURRENT_FORMAT_VERSION;
-        assert!(ensure_write_format(&upgraded).is_ok());
+                .expect("parse settings");
+        assert_eq!(settings.remote, "file:///tmp/library");
+        assert_eq!(settings.key_file, std::path::Path::new("/tmp/cloud.key"));
     }
 }

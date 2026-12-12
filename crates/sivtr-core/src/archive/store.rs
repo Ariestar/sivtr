@@ -2943,37 +2943,6 @@ pub fn load_records_by_ids(
     Ok(records)
 }
 
-/// One record by archive key and ref index. Exact-ref reads must not decode
-/// every record of a large session.
-pub fn load_record_at(
-    conn: &Connection,
-    provider: &str,
-    session_id: &str,
-    index: usize,
-    mode: BlobMode,
-) -> Result<Option<WorkRecord>> {
-    let meta: Option<(i64, i64)> = conn
-        .query_row(
-            "SELECT r.session_row, r.id FROM records r
-             JOIN sessions_native s ON s.id = r.session_row
-             WHERE s.provider = ?1 AND s.session_id = ?2 AND r.idx = ?3",
-            params![provider, session_id, index as i64],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .context("Failed to read the archived record identity")?;
-    if let Some((session_row, _id)) = meta {
-        let projected = events_records(conn, session_row)?;
-        if let Some(record) = projected
-            .into_iter()
-            .find(|record| record.work_ref.index() == index)
-        {
-            return Ok(Some(strip_record(record, mode)));
-        }
-    }
-    Ok(None)
-}
-
 pub fn session_meta_by_key(
     conn: &Connection,
     provider: &str,

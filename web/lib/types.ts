@@ -63,19 +63,23 @@ export type Session = {
   recordEntries: SessionRecord[];
 };
 
-export type Capability = {
+export type ShareSummary = {
   id: string;
-  scope: string;
-  recipient: string;
-  permission: "read" | "copy";
-  createdAt: string;
-  expiresAt: string | null;
-  status: "active" | "expiring" | "revoked" | "expired";
-  direction?: "incoming" | "outgoing";
-  mode?: "device" | "hosted";
-  url?: string | null;
-  sizeBytes?: number | null;
+  direction: "outgoing" | "incoming";
+  transport: "hosted" | "device" | "peer";
+  name: string | null;
+  scope: string | null;
+  target: string | null;
+  status: "active" | "expiring" | "expired";
+  expires_at: string | null;
+  created_at: string;
+  size_bytes: number | null;
+  revision: number;
+  updated_at: string | null;
+  live: boolean;
 };
+
+export type Capability = ShareSummary;
 
 export type ProviderStat = {
   key: string;
