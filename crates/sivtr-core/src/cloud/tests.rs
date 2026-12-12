@@ -328,7 +328,7 @@ fn stale_revision_cannot_store_a_cloud_hash() {
     let conn = Connection::open_in_memory().expect("in-memory archive");
     init_schema(&conn).expect("archive schema");
     let records = vec![terminal_record("revision", 1, "revision", "first")];
-    let (_, first) = store::upsert_session_versioned(
+    let (_, first) = store::write_session(
         &conn,
         &SessionUpsert {
             provider: "terminal",
@@ -342,10 +342,15 @@ fn stale_revision_cannot_store_a_cloud_hash() {
             records: &records,
             usage_events: &[],
         },
+        false,
+        false,
+        crate::archive::SessionOrigin::Native,
+        None,
+        None,
     )
     .expect("first insert");
     let changed = vec![terminal_record("revision", 1, "revision", "other")];
-    let (_, second) = store::upsert_session_versioned(
+    let (_, second) = store::write_session(
         &conn,
         &SessionUpsert {
             provider: "terminal",
@@ -359,6 +364,11 @@ fn stale_revision_cannot_store_a_cloud_hash() {
             records: &changed,
             usage_events: &[],
         },
+        false,
+        false,
+        crate::archive::SessionOrigin::Native,
+        None,
+        None,
     )
     .expect("second insert");
     assert!(first.content_revision < second.content_revision);
@@ -1035,7 +1045,7 @@ fn reclaim_cache_removes_sessions_outside_scope() {
 }
 
 #[test]
-fn identical_chunks_use_session_scoped_object_keys() {
+fn chunks_and_object_keys_are_session_scoped() {
     let conn = Connection::open_in_memory().expect("in-memory archive");
     init_schema(&conn).expect("archive schema");
     for session_id in ["first", "second"] {
@@ -1063,7 +1073,9 @@ fn identical_chunks_use_session_scoped_object_keys() {
     let catalog = read_catalog(&backend, &library_key).expect("catalog");
     let first = &catalog.sessions[0];
     let second = &catalog.sessions[1];
-    assert_eq!(first.chunks[0].hash, second.chunks[0].hash);
+    // Records are rebound to each session's canonical id, so two sessions
+    // never share a payload chunk; object keys stay scoped regardless.
+    assert_ne!(first.chunks[0].hash, second.chunks[0].hash);
 
     let first_key = session_key(&library_key, &first.provider, &first.session_id);
     let second_key = session_key(&library_key, &second.provider, &second.session_id);

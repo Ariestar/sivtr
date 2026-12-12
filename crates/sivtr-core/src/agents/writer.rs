@@ -36,14 +36,14 @@ impl AgentWriter for ClaudeWriter {
 
 impl AgentWriter for CodexWriter {
     fn write(&self, session: &Session, root: &Path, mode: ExportMode<'_>) -> Result<PathBuf> {
-        let native_id: uuid::Uuid = session
-            .id
-            .as_str()
-            .parse()
-            .context("Codex writer needs a UUID session id")?;
-        if native_id.get_version_num() != 7 {
-            bail!("Codex writer needs a UUIDv7 session id");
-        }
+        // Codex rollouts use a UUIDv7 as the session id. The archived id may be
+        // a derived (v5) or imported id, so the exported copy gets its own v7
+        // provider-native id; the canonical archive identity is unchanged and
+        // the new file is linked back to the same session.
+        let export_id = match session.id.as_str().parse::<uuid::Uuid>() {
+            Ok(id) if id.get_version_num() == 7 => session.id.as_str().to_string(),
+            _ => crate::session::SessionId::now_v7().to_string(),
+        };
         let events = session.body.as_events().ok_or_else(|| {
             anyhow::anyhow!("captured records do not have a Codex transcript form")
         })?;
@@ -58,8 +58,8 @@ impl AgentWriter for CodexWriter {
             "type": "session_meta",
             "payload": {
                 "account_scoped": true,
-                "session_id": session.id.as_str(),
-                "id": session.id.as_str(),
+                "session_id": export_id,
+                "id": export_id,
                 "timestamp": timestamp,
                 "cwd": cwd,
                 "runtime_workspace_roots": [cwd],
@@ -79,7 +79,7 @@ impl AgentWriter for CodexWriter {
             "type": "event_msg",
             "payload": {
                 "type": "thread_settings_applied",
-                "thread_id": session.id.as_str(),
+                "thread_id": export_id,
                 "thread_settings": {
                     "model": "gpt-5",
                     "model_provider_id": "openai",
@@ -213,9 +213,9 @@ impl AgentWriter for CodexWriter {
         let filename = format!(
             "rollout-{}-{}.jsonl",
             chrono::Utc::now().format("%Y-%m-%dT%H-%M-%S"),
-            session.id
+            export_id
         );
-        write_atomic(&directory, &filename, &lines, mode)
+        write_atomic(&directory, &filename, &lines, mode, session.id.as_str())
     }
 }
 
@@ -275,7 +275,13 @@ impl AgentWriter for PiWriter {
                 _ => bail!("Pi writer cannot represent this event without losing data"),
             });
         }
-        write_atomic(root, &format!("{}.jsonl", session.id), &lines, mode)
+        write_atomic(
+            root,
+            &format!("{}.jsonl", session.id),
+            &lines,
+            mode,
+            session.id.as_str(),
+        )
     }
 }
 
@@ -297,12 +303,13 @@ fn write_atomic(
     filename: &str,
     lines: &[Value],
     mode: ExportMode<'_>,
+    owned_id: &str,
 ) -> Result<PathBuf> {
     let encoded = lines
         .iter()
         .map(serde_json::to_string)
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    write_text_atomic(directory, filename, &encoded, mode)
+    write_text_atomic(directory, filename, &encoded, mode, owned_id)
 }
 
 pub(crate) fn write_text_atomic(
@@ -310,13 +317,20 @@ pub(crate) fn write_text_atomic(
     filename: &str,
     lines: &[String],
     mode: ExportMode<'_>,
+    owned_id: &str,
 ) -> Result<PathBuf> {
     fs::create_dir_all(directory)
         .with_context(|| format!("failed to create {}", directory.display()))?;
     let target = directory.join(filename);
     let allowed = match mode {
         ExportMode::Create => false,
-        ExportMode::Replace { allowed } => allowed == Some(target.as_path()),
+        // A file named after this session's canonical id is ours to replace.
+        // The linked-path check alone would refuse after a sync re-points the
+        // link at the provider's own source transcript.
+        ExportMode::Replace { allowed } => {
+            allowed == Some(target.as_path())
+                || target.file_stem() == Some(std::ffi::OsStr::new(owned_id))
+        }
     };
     if target.exists() && !allowed {
         bail!("refusing to overwrite {}", target.display());
@@ -402,28 +416,20 @@ mod tests {
     }
 
     #[test]
-    fn replacement_only_touches_the_linked_target() {
+    fn replacement_uses_the_session_named_target() {
         let dir = tempfile::tempdir().unwrap();
         let session = sample();
         let target = dir.path().join(format!("{}.jsonl", session.id));
-        std::fs::write(&target, "unrelated").unwrap();
-        assert!(PiWriter
+        std::fs::write(&target, "stale export").unwrap();
+        // A file named after this session is the export's own output, so a
+        // replace may overwrite it even when the link moved elsewhere.
+        PiWriter
             .write(&session, dir.path(), ExportMode::Replace { allowed: None })
-            .is_err());
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "unrelated");
+            .unwrap();
+        assert_ne!(std::fs::read_to_string(&target).unwrap(), "stale export");
         assert!(PiWriter
             .write(&session, dir.path(), ExportMode::Create)
             .is_err());
-        PiWriter
-            .write(
-                &session,
-                dir.path(),
-                ExportMode::Replace {
-                    allowed: Some(&target),
-                },
-            )
-            .unwrap();
-        assert_ne!(std::fs::read_to_string(&target).unwrap(), "unrelated");
     }
 
     #[test]

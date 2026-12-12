@@ -23,6 +23,10 @@ pub use crate::archive::session_native_link::{
 /// This replaces the existing event log; callers must pass the full snapshot,
 /// not a delta. Projection can fail before anything is written.
 ///
+/// Returns the canonical id the archive stored. The archive derives it from
+/// `(provider, session.id)`; callers must use the returned value rather than
+/// assuming their input became the session key.
+///
 /// # Errors
 ///
 /// Returns an error when projection, the session row, events, or records fail.
@@ -31,7 +35,7 @@ pub fn ingest(
     session: &Session,
     link: Option<&NativeLink>,
     origin: crate::archive::SessionOrigin,
-) -> Result<()> {
+) -> Result<crate::session::SessionId> {
     let source_path = PathBuf::from(session.source_path.clone().unwrap_or_default());
     let workspace_key = match session
         .cwd
@@ -76,7 +80,7 @@ pub fn ingest(
         records: &records,
         usage_events: &usage_events,
     };
-    store::write_session(
+    let (_, row) = store::write_session(
         conn,
         &upsert,
         false,
@@ -85,7 +89,7 @@ pub fn ingest(
         Some(&session.body),
         link,
     )?;
-    Ok(())
+    crate::session::SessionId::new(row.global_id)
 }
 
 #[cfg(test)]

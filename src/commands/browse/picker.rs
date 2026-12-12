@@ -63,7 +63,6 @@ pub(crate) fn run(
     source_scope: Vec<bool>,
     cwd: PathBuf,
     initial_focus: WorkspaceFocus,
-    _options: &super::PickerOptions,
 ) -> Result<PickerResult> {
     debug_assert_eq!(sources.len(), source_scope.len());
     debug_assert_eq!(sources.len(), source_states.len());

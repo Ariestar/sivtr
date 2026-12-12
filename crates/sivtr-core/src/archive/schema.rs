@@ -608,10 +608,9 @@ CREATE TABLE IF NOT EXISTS record_embeddings (
     vector       BLOB NOT NULL
 );
 
--- Embedding refs carry the display session id (the short, unique prefix that
--- query normalization assigns), while `sessions.session_id` keeps the
--- canonical id. Parse the ref once so health checks and cleanup resolve
--- ownership without assuming the two ids are equal.
+-- Embedding refs carry the canonical session id as the ref path segment.
+-- Parse the ref once so health checks and cleanup resolve ownership without
+-- re-deriving the id from provider metadata.
 CREATE VIEW IF NOT EXISTS embedding_refs AS
 SELECT
     record_ref,

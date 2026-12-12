@@ -36,8 +36,7 @@ pub fn replay_into_agent(
         turn.updates.iter().map(event_from_update).collect(),
     );
     target.cwd = Some(cwd.display().to_string());
-    ingest(conn, &target, None, crate::archive::SessionOrigin::Import)?;
-    Ok(target_id)
+    ingest(conn, &target, None, crate::archive::SessionOrigin::Import)
 }
 
 /// Flatten a session into a compact context block.

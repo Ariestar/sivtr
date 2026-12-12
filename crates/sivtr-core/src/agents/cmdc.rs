@@ -642,7 +642,7 @@ mod tests {
             records[0].work_ref.to_string(),
             crate::record::WorkRef::agent(
                 crate::agents::AgentProvider::parse("cmdc").unwrap(),
-                "7f3c1a2e",
+                "7f3c1a2e-0d5b-4a91-9c88-2b6f4d1e5a30",
                 1
             )
             .to_string()

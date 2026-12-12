@@ -135,6 +135,12 @@ sivtr storage status
 | `sivtr_status` | workspace / remote / origin 状态 |
 | `sivtr_usage` | token 用量与模型成本 |
 | `sivtr_stats` | archive 活动、质量与用量统计 |
+| `sivtr_session_export` | 把一个 session 导出到 provider 原生目录 |
+| `sivtr_session_fork_at` | 在指定事件处 fork 出新 session，原时间线不变 |
+| `sivtr_session_fork` | 把 session 回放到新的 ACP agent 会话 |
+| `sivtr_session_resume` | 恢复 ACP 会话并发送一条 prompt |
+| `sivtr_session_import` | 导入一个 provider 原生 transcript |
+| `sivtr_session_delete` | 删除 session（可选连原生文件） |
 
 可选 skill（教 Agent 何时调用这些工具）：
 

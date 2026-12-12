@@ -403,19 +403,6 @@ fn records_equal(left: &WorkRecord, right: &WorkRecord) -> bool {
         && left.combined_text() == right.combined_text()
 }
 
-pub fn session_list(starred: bool) -> Result<Vec<SessionMeta>> {
-    let conn = crate::archive::open()?;
-    ensure_fresh_with_conn(&conn)?;
-    let rows = store::list_session_rows(&conn, None, None, starred.then_some(true))?;
-    let mut sessions = Vec::new();
-    for row in rows {
-        if let Some(session) = store::session_meta_by_key(&conn, &row.provider, &row.session_id)? {
-            sessions.push(session);
-        }
-    }
-    Ok(sessions)
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionListEntry {
     pub provider: String,
@@ -484,10 +471,18 @@ pub(crate) fn session_list_filtered_with_conn(
             limit: filter.limit,
         },
     )?;
+    let keys: Vec<(String, String)> = rows
+        .iter()
+        .map(|row| (row.provider.clone(), row.session_id.clone()))
+        .collect();
+    let mut tags = store::tags_for_sessions(conn, &keys)?;
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
+        let row_tags = tags
+            .remove(&(row.provider.clone(), row.session_id.clone()))
+            .unwrap_or_default();
         entries.push(SessionListEntry {
-            tags: store::session_tags(conn, &row.provider, &row.session_id)?,
+            tags: row_tags,
             provider: row.provider,
             session_id: row.session_id,
             title: row.title,
