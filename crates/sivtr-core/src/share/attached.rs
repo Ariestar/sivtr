@@ -19,6 +19,8 @@ pub struct AttachedCapability {
     pub remote: String,
     pub scope: String,
     pub sessions: Vec<(String, String)>,
+    #[serde(default = "crate::cloud::default_include_attachments")]
+    pub include_attachments: bool,
 }
 
 fn state_path(id: &str) -> Result<PathBuf> {
@@ -85,7 +87,7 @@ pub fn summaries() -> Result<Vec<ShareSummary>> {
             revision: 0,
             updated_at: None,
             live: false,
-            include_attachments: true,
+            include_attachments: capability.include_attachments,
         })
         .collect())
 }

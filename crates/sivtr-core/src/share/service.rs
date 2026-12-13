@@ -620,6 +620,10 @@ pub fn attach_capability(
             )
         })
         .collect();
+    let include_attachments = payload
+        .sessions
+        .iter()
+        .any(|session| !session.entry.attachments.is_empty());
     attached::record_sessions(&sessions)?;
     let report = cloud::sync_pull_capability(conn, backend, capability_id, &payload)?;
     cloud::audit::record_best_effort("share.attach", capability_id, Some(remote.to_string()));
@@ -629,6 +633,7 @@ pub fn attach_capability(
             remote: remote.to_string(),
             scope: capability.scope.label(),
             sessions,
+            include_attachments,
         },
     )?;
     Ok(report)
@@ -763,6 +768,7 @@ mod tests {
                 remote: "file:///remote".to_string(),
                 scope: "all".to_string(),
                 sessions: Vec::new(),
+                include_attachments: true,
             },
         )
         .expect("write attachment");

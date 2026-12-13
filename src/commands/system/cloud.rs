@@ -709,13 +709,16 @@ fn print_hosted_share(args: &ShareCreateArgs, share: &share::HostedShare) -> Res
 
 /// Create a hosted read-only web link for one archived session using the
 /// configured TUI default lifetime.
-pub(crate) fn share_session_to_web(session_id: &str) -> Result<(String, String, String)> {
+pub(crate) fn share_session_to_web_with(
+    session_id: &str,
+    include_attachments: bool,
+) -> Result<(String, String, String)> {
     ensure!(!session_id.is_empty(), "session id is required");
     let (expires_at, label) = share_expiry()?;
     let created = crate::app::share::create(
         SelectionInput::Scope(CapabilityScope::Session(session_id.to_string())),
         Delivery::Hosted,
-        true,
+        include_attachments,
         Some(expires_at),
         None,
     )?;
@@ -726,15 +729,16 @@ pub(crate) fn share_session_to_web(session_id: &str) -> Result<(String, String, 
 }
 
 /// Create a hosted read-only web link for an explicit record/part selection.
-pub(crate) fn share_selection_to_web(
+pub(crate) fn share_selection_to_web_with(
     anchors: &[sivtr_core::record::WorkRef],
+    include_attachments: bool,
 ) -> Result<(String, String, String)> {
     ensure!(!anchors.is_empty(), "share selection is empty");
     let (expires_at, label) = share_expiry()?;
     let created = crate::app::share::create(
         SelectionInput::Anchors(anchors.to_vec()),
         Delivery::Hosted,
-        true,
+        include_attachments,
         Some(expires_at),
         None,
     )?;

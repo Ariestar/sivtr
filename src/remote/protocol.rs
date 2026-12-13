@@ -22,10 +22,6 @@ pub const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 /// whose version it does not speak instead of failing on an unknown variant.
 pub const PROTOCOL_VERSION: u32 = 6;
 
-fn default_include_attachments() -> bool {
-    true
-}
-
 pub fn env_fingerprint() -> String {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -358,14 +354,14 @@ pub enum LocalRequest {
         recipient: String,
         id: Option<String>,
         expires_at: Option<String>,
-        #[serde(default = "default_include_attachments")]
+        #[serde(default = "sivtr_core::cloud::default_include_attachments")]
         include_attachments: bool,
     },
     WebHostedShareCreate {
         scope: String,
         id: Option<String>,
         expires_at: Option<String>,
-        #[serde(default = "default_include_attachments")]
+        #[serde(default = "sivtr_core::cloud::default_include_attachments")]
         include_attachments: bool,
     },
     WebCapabilityRevoke {

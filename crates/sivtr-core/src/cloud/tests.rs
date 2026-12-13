@@ -1417,6 +1417,66 @@ fn hosted_bundle_carries_attachments_only_when_requested() {
 }
 
 #[test]
+#[ignore = "regenerates the cross-language hosted bundle fixture"]
+fn write_hosted_attachment_fixture() {
+    let Some(path) = std::env::var_os("SIVTR_HOSTED_FIXTURE") else {
+        return;
+    };
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let session_id = crate::session::SessionId::new("fixture-image").expect("session id");
+    let bytes = b"fixture image bytes";
+    let hash = crate::session::attachment_hash(bytes);
+    let mut session = crate::session::Session::from_events(
+        session_id.clone(),
+        "claude",
+        vec![
+            crate::session::SessionEvent::Message {
+                role: MessageRole::User,
+                text: "fixture".into(),
+                at: None,
+            },
+            crate::session::SessionEvent::Attachment {
+                media_type: "image/png".into(),
+                name: Some("fixture.png".into()),
+                at: None,
+                hash: hash.clone(),
+                bytes: bytes.len() as u64,
+            },
+        ],
+    );
+    session.attachments.insert(hash, bytes.to_vec());
+    crate::archive::session_store::ingest(
+        &conn,
+        &session,
+        Some(&crate::session::NativeLink {
+            session_id,
+            provider: "claude".into(),
+            native_id: "fixture-image".into(),
+            path: None,
+        }),
+        crate::archive::SessionOrigin::Native,
+    )
+    .expect("seed fixture session");
+    let scope = CapabilityScope::Session("fixture-image".into());
+    let selection = ShareSelection::from_scope_with(&conn, &scope, true).expect("selection");
+    let service_secret = [66_u8; 32];
+    let bundle = prepare_hosted_share(
+        &selection,
+        &recipient_public_key(&service_secret),
+        "cap-fixture",
+        None,
+        1,
+    )
+    .expect("prepare fixture bundle");
+    std::fs::write(
+        path,
+        serde_json::to_vec(&bundle).expect("serialize fixture"),
+    )
+    .expect("write fixture");
+}
+
+#[test]
 fn cloud_sync_carries_attachments_when_enabled() {
     let source = Connection::open_in_memory().expect("in-memory archive");
     init_schema(&source).expect("archive schema");
@@ -1933,6 +1993,138 @@ fn explicit_delete_tombstone_blocks_resurrection() {
     let catalog = read_catalog(&backend, &key).expect("catalog");
     assert_eq!(catalog.sessions.len(), 1);
     assert!(catalog.tombstones.is_empty());
+}
+
+#[test]
+fn device_capability_restores_attachments() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let session_id = crate::session::SessionId::new("device-image").expect("session id");
+    let bytes = b"device image bytes";
+    let hash = crate::session::attachment_hash(bytes);
+    let mut session = crate::session::Session::from_events(
+        session_id.clone(),
+        "claude",
+        vec![
+            crate::session::SessionEvent::Message {
+                role: MessageRole::User,
+                text: "look".into(),
+                at: None,
+            },
+            crate::session::SessionEvent::Attachment {
+                media_type: "image/png".into(),
+                name: Some("device.png".into()),
+                at: None,
+                hash: hash.clone(),
+                bytes: bytes.len() as u64,
+            },
+        ],
+    );
+    session.attachments.insert(hash, bytes.to_vec());
+    crate::archive::session_store::ingest(
+        &conn,
+        &session,
+        Some(&crate::session::NativeLink {
+            session_id,
+            provider: "claude".into(),
+            native_id: "device-image".into(),
+            path: None,
+        }),
+        crate::archive::SessionOrigin::Native,
+    )
+    .expect("seed image session");
+
+    let scope = CapabilityScope::Session("device-image".into());
+    let selection = ShareSelection::from_scope_with(&conn, &scope, true).expect("selection");
+    let backend = MemoryBackend::new();
+    let library_key = [74_u8; 32];
+    let recipient_secret = [75_u8; 32];
+    let recipient_public = recipient_public_key(&recipient_secret);
+    create_scope_capability_from_selection(
+        &backend,
+        &library_key,
+        &recipient_public,
+        &selection,
+        "cap-dev-image",
+        None,
+    )
+    .expect("create device capability");
+    let capability = read_capability(&backend, "cap-dev-image")
+        .expect("read capability")
+        .expect("capability exists");
+    let payload = unwrap_capability(&capability, &recipient_secret).expect("unwrap");
+
+    let target = Connection::open_in_memory().expect("target archive");
+    init_schema(&target).expect("archive schema");
+    sync_pull_capability(&target, &backend, "cap-dev-image", &payload).expect("attach");
+    let row = store::session_row_by_key(&target, "claude", "device-image")
+        .expect("session row")
+        .expect("restored session");
+    let attachments = crate::archive::session_log::load_session_attachments(&target, row.row_id)
+        .expect("restored attachments");
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0].data, bytes);
+}
+
+#[test]
+fn rekey_keeps_attachment_payloads_readable() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    seed_terminal_session_with_attachment(&conn, "rekey-image", b"rekey image bytes");
+    let backend = MemoryBackend::new();
+    let old_key = [76_u8; 32];
+    let new_key = [77_u8; 32];
+    sync_push_excluding_with(&conn, &backend, &old_key, "device", &BTreeSet::new(), true)
+        .expect("push attachments");
+    rekey(&backend, &old_key, &new_key).expect("rekey");
+    verify_remote(&backend, &new_key).expect("verify new key");
+
+    let target = Connection::open_in_memory().expect("target archive");
+    init_schema(&target).expect("target schema");
+    sync_pull(&target, &backend, &new_key).expect("pull rekeyed");
+    let row = store::session_row_by_key(&target, "claude", "rekey-image")
+        .expect("session row")
+        .expect("restored session");
+    let attachments = crate::archive::session_log::load_session_attachments(&target, row.row_id)
+        .expect("restored attachments");
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0].data, b"rekey image bytes");
+}
+
+fn seed_terminal_session_with_attachment(conn: &Connection, session_id: &str, bytes: &[u8]) {
+    let id = crate::session::SessionId::new(session_id).expect("session id");
+    let hash = crate::session::attachment_hash(bytes);
+    let mut session = crate::session::Session::from_events(
+        id.clone(),
+        "claude",
+        vec![
+            crate::session::SessionEvent::Message {
+                role: MessageRole::User,
+                text: "attachment".into(),
+                at: None,
+            },
+            crate::session::SessionEvent::Attachment {
+                media_type: "image/png".into(),
+                name: Some("rekey.png".into()),
+                at: None,
+                hash: hash.clone(),
+                bytes: bytes.len() as u64,
+            },
+        ],
+    );
+    session.attachments.insert(hash, bytes.to_vec());
+    crate::archive::session_store::ingest(
+        conn,
+        &session,
+        Some(&crate::session::NativeLink {
+            session_id: id,
+            provider: "claude".into(),
+            native_id: session_id.into(),
+            path: None,
+        }),
+        crate::archive::SessionOrigin::Native,
+    )
+    .expect("seed attachment session");
 }
 
 #[test]

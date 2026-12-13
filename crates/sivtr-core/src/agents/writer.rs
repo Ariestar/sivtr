@@ -295,6 +295,15 @@ impl AgentWriter for PiWriter {
     }
 }
 
+/// Providers with a native transcript writer.
+pub fn native_writer_providers() -> [AgentProvider; 3] {
+    [
+        AgentProvider::Claude,
+        AgentProvider::Codex,
+        AgentProvider::Pi,
+    ]
+}
+
 /// Resolve a native writer. `None` means the provider is read-only.
 pub fn writer_for(provider: AgentProvider) -> Option<Box<dyn AgentWriter>> {
     if provider == AgentProvider::Claude {

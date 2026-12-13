@@ -19,6 +19,22 @@ pub struct AttachmentEntry {
     pub chunks: Vec<ChunkRef>,
 }
 
+impl AttachmentEntry {
+    pub(crate) fn from_stored(
+        attachment: &crate::archive::session_log::StoredAttachment,
+        chunks: Vec<ChunkRef>,
+    ) -> Self {
+        Self {
+            hash: attachment.hash.clone(),
+            media_type: attachment.media_type.clone(),
+            name: attachment.name.clone(),
+            at: attachment.at.clone(),
+            bytes: attachment.data.len() as u64,
+            chunks,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionEntry {
     pub provider: String,
@@ -98,43 +114,50 @@ pub(crate) fn session_hash_with(
     hex_digest(&hasher.finalize())
 }
 
+#[derive(Serialize)]
+struct AttachmentManifestItem<'a> {
+    hash: &'a str,
+    media_type: &'a str,
+    name: Option<&'a str>,
+    at: Option<&'a str>,
+}
+
+fn encode_manifest(items: Vec<AttachmentManifestItem<'_>>) -> Result<Vec<u8>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::to_vec(&items).context("failed to encode the attachment manifest")
+}
+
 pub(crate) fn attachment_manifest(
     attachments: &[crate::archive::session_log::StoredAttachment],
 ) -> Result<Vec<u8>> {
-    if attachments.is_empty() {
-        return Ok(Vec::new());
-    }
-    let manifest: Vec<_> = attachments
-        .iter()
-        .map(|attachment| {
-            serde_json::json!({
-                "hash": attachment.hash,
-                "media_type": attachment.media_type,
-                "name": attachment.name,
-                "at": attachment.at,
+    encode_manifest(
+        attachments
+            .iter()
+            .map(|attachment| AttachmentManifestItem {
+                hash: &attachment.hash,
+                media_type: &attachment.media_type,
+                name: attachment.name.as_deref(),
+                at: attachment.at.as_deref(),
             })
-        })
-        .collect();
-    serde_json::to_vec(&manifest).context("failed to encode the attachment manifest")
+            .collect(),
+    )
 }
 
 pub(crate) fn attachment_manifest_for_entry(entry: &SessionEntry) -> Result<Vec<u8>> {
-    if entry.attachments.is_empty() {
-        return Ok(Vec::new());
-    }
-    let manifest: Vec<_> = entry
-        .attachments
-        .iter()
-        .map(|attachment| {
-            serde_json::json!({
-                "hash": attachment.hash,
-                "media_type": attachment.media_type,
-                "name": attachment.name,
-                "at": attachment.at,
+    encode_manifest(
+        entry
+            .attachments
+            .iter()
+            .map(|attachment| AttachmentManifestItem {
+                hash: &attachment.hash,
+                media_type: &attachment.media_type,
+                name: attachment.name.as_deref(),
+                at: attachment.at.as_deref(),
             })
-        })
-        .collect();
-    serde_json::to_vec(&manifest).context("failed to encode the attachment manifest")
+            .collect(),
+    )
 }
 
 pub(crate) fn session_preview(records: &[WorkRecord]) -> String {

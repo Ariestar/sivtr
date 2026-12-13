@@ -67,13 +67,14 @@ pub struct SyncStatus {
     pub unique_chunks: usize,
 }
 
+#[cfg(test)]
 pub fn sync_push(
     conn: &Connection,
     backend: &dyn CloudBackend,
     key: &[u8; 32],
     device_id: &str,
 ) -> Result<SyncPushReport> {
-    sync_push_excluding(conn, backend, key, device_id, &BTreeSet::new())
+    sync_push_excluding_with(conn, backend, key, device_id, &BTreeSet::new(), false)
 }
 
 pub(crate) fn cache_cloud_hashes(conn: &Connection, updates: &[(store::SessionRow, String)]) {
@@ -113,7 +114,10 @@ pub(crate) fn load_session_parts(
         })?;
     let canonical = canonical_jsonl(&records)?;
     let (usage_events, usage_json) = load_session_usage(conn, &row.provider, &row.session_id)?;
-    let attachments = if include_attachments {
+    let attachments = if include_attachments
+        && crate::archive::session_log::session_attachment_bytes(conn, row.row_id)?
+            <= crate::cloud::MAX_ATTACHMENT_BUNDLE_BYTES
+    {
         crate::archive::session_log::load_session_attachments(conn, row.row_id)?
     } else {
         Vec::new()
@@ -274,6 +278,7 @@ pub(crate) fn reconcile_paths(
     stale
 }
 
+#[cfg(test)]
 pub fn sync_push_excluding(
     conn: &Connection,
     backend: &dyn CloudBackend,
@@ -358,6 +363,20 @@ pub fn sync_push_excluding_with(
         let map_key = (row.provider.clone(), row.session_id.clone());
         if excluded.contains(&map_key) {
             continue;
+        }
+        if include_attachments {
+            let attachment_bytes =
+                crate::archive::session_log::session_attachment_bytes(conn, row.row_id)?;
+            if attachment_bytes > crate::cloud::MAX_ATTACHMENT_BUNDLE_BYTES {
+                crate::diagnostics::warn(format!(
+                    "skipping {}/{}: attachments are {} MiB, over the {} MiB cloud limit",
+                    row.provider,
+                    row.session_id,
+                    attachment_bytes / (1024 * 1024),
+                    crate::cloud::MAX_ATTACHMENT_BUNDLE_BYTES / (1024 * 1024)
+                ));
+                continue;
+            }
         }
         let old = sessions_by_key.get(&map_key).cloned();
         let cached = store::cached_cloud_hash(&cache, &row)
@@ -1000,29 +1019,21 @@ pub fn rekey(
             &mut chunks_reused,
             &mut bytes_uploaded,
         )?;
+        let session_id = entry.session_id.clone();
+        let old_scope = chunk_scope(&old_session_key, &session_id);
         for attachment in &mut entry.attachments {
-            let mut data = Vec::new();
-            for chunk in &attachment.chunks {
-                let object_key = chunk_key(
-                    &chunk.hash,
-                    &chunk_scope(&old_session_key, &entry.session_id),
-                )?;
-                let envelope = backend
-                    .get(&object_key)?
-                    .with_context(|| format!("cloud attachment chunk {} is missing", chunk.hash))?;
-                data.extend_from_slice(&decode_chunk(
-                    &envelope,
-                    &old_session_key,
-                    &entry.session_id,
-                    &chunk.hash,
-                    ChunkCodec::Zstd,
-                )?);
-            }
+            let stored = decode_attachment_payload(
+                &old_session_key,
+                &session_id,
+                attachment,
+                ChunkCodec::Zstd,
+                |hash| backend.get(&chunk_key(hash, &old_scope)?),
+            )?;
             attachment.chunks = upload_chunks(
                 backend,
                 &new_session_key,
-                &entry.session_id,
-                &data,
+                &session_id,
+                &stored.data,
                 &mut chunks_uploaded,
                 &mut chunks_reused,
                 &mut bytes_uploaded,
@@ -1187,28 +1198,18 @@ pub fn verify_remote(backend: &dyn CloudBackend, key: &[u8; 32]) -> Result<Verif
             entry.session_id
         );
         for attachment in &entry.attachments {
-            let mut data = Vec::new();
-            for chunk in &attachment.chunks {
-                let object_key = chunk_key(&chunk.hash, &scope)?;
-                let envelope = backend
-                    .get(&object_key)?
-                    .with_context(|| format!("cloud attachment chunk {} is missing", chunk.hash))?;
-                let bytes = decode_chunk(
-                    &envelope,
-                    &session_key,
-                    &entry.session_id,
-                    &chunk.hash,
-                    ChunkCodec::Zstd,
-                )?;
-                data.extend_from_slice(&bytes);
-                chunks_checked += 1;
-                bytes_verified += bytes.len() as u64;
-            }
-            ensure!(
-                data.len() as u64 == attachment.bytes,
-                "cloud attachment {} size mismatch",
-                attachment.hash
-            );
+            let stored = decode_attachment_payload(
+                &session_key,
+                &entry.session_id,
+                attachment,
+                ChunkCodec::Zstd,
+                |hash| {
+                    let object_key = chunk_key(hash, &scope)?;
+                    backend.get(&object_key)
+                },
+            )?;
+            chunks_checked += attachment.chunks.len();
+            bytes_verified += stored.data.len() as u64;
         }
     }
     Ok(VerifyReport {
@@ -1219,6 +1220,7 @@ pub fn verify_remote(backend: &dyn CloudBackend, key: &[u8; 32]) -> Result<Verif
     })
 }
 
+#[cfg(test)]
 pub fn sync_status(
     conn: &Connection,
     backend: &dyn CloudBackend,
@@ -1485,24 +1487,21 @@ fn upload_attachments(
     bytes_uploaded: &mut u64,
 ) -> Result<Vec<AttachmentEntry>> {
     let mut entries = Vec::with_capacity(attachments.len());
+    let scope = chunk_scope(key, session_id);
     for attachment in attachments {
-        let chunks = upload_chunks(
-            backend,
-            key,
-            session_id,
-            &attachment.data,
-            uploaded,
-            reused,
-            bytes_uploaded,
-        )?;
-        entries.push(AttachmentEntry {
-            hash: attachment.hash.clone(),
-            media_type: attachment.media_type.clone(),
-            name: attachment.name.clone(),
-            at: attachment.at.clone(),
-            bytes: attachment.data.len() as u64,
-            chunks,
-        });
+        let (entry, envelopes) = crate::cloud::pack_attachment(attachment, |piece| {
+            prepare_chunk(key, session_id, piece, ChunkCodec::Zstd)
+        })?;
+        for (hash, envelope) in envelopes {
+            let object_key = chunk_key(&hash, &scope)?;
+            if backend.put_if_absent(&object_key, &envelope)? {
+                *uploaded += 1;
+                *bytes_uploaded += envelope.len() as u64;
+            } else {
+                *reused += 1;
+            }
+        }
+        entries.push(entry);
     }
     Ok(entries)
 }
@@ -1530,6 +1529,46 @@ pub(crate) fn download_session(
     Ok(output)
 }
 
+pub(crate) fn decode_attachment_payload(
+    key: &[u8; 32],
+    session_id: &str,
+    attachment: &AttachmentEntry,
+    codec: ChunkCodec,
+    mut load: impl FnMut(&str) -> Result<Option<Vec<u8>>>,
+) -> Result<crate::archive::session_log::StoredAttachment> {
+    let mut data = Vec::new();
+    for chunk in &attachment.chunks {
+        let envelope = load(&chunk.hash)?
+            .with_context(|| format!("attachment chunk {} is missing", chunk.hash))?;
+        data.extend_from_slice(&decode_chunk(
+            &envelope,
+            key,
+            session_id,
+            &chunk.hash,
+            codec,
+        )?);
+    }
+    ensure!(
+        data.len() as u64 == attachment.bytes,
+        "attachment {} declares {} bytes but contains {}",
+        attachment.hash,
+        attachment.bytes,
+        data.len()
+    );
+    ensure!(
+        sha256_hex(&data) == attachment.hash,
+        "attachment {} hash mismatch",
+        attachment.hash
+    );
+    Ok(crate::archive::session_log::StoredAttachment {
+        hash: attachment.hash.clone(),
+        media_type: attachment.media_type.clone(),
+        name: attachment.name.clone(),
+        at: attachment.at.clone(),
+        data,
+    })
+}
+
 pub(crate) fn download_attachments(
     backend: &dyn CloudBackend,
     key: &[u8; 32],
@@ -1538,39 +1577,16 @@ pub(crate) fn download_attachments(
     let scope = chunk_scope(key, &entry.session_id);
     let mut attachments = Vec::with_capacity(entry.attachments.len());
     for attachment in &entry.attachments {
-        let mut data = Vec::new();
-        for chunk in &attachment.chunks {
-            let object_key = chunk_key(&chunk.hash, &scope)?;
-            let envelope = backend
-                .get(&object_key)?
-                .with_context(|| format!("cloud attachment chunk {} is missing", chunk.hash))?;
-            data.extend_from_slice(&decode_chunk(
-                &envelope,
-                key,
-                &entry.session_id,
-                &chunk.hash,
-                ChunkCodec::Zstd,
-            )?);
-        }
-        ensure!(
-            data.len() as u64 == attachment.bytes,
-            "attachment {} declares {} bytes but contains {}",
-            attachment.hash,
-            attachment.bytes,
-            data.len()
-        );
-        ensure!(
-            sha256_hex(&data) == attachment.hash,
-            "attachment {} hash mismatch",
-            attachment.hash
-        );
-        attachments.push(crate::archive::session_log::StoredAttachment {
-            hash: attachment.hash.clone(),
-            media_type: attachment.media_type.clone(),
-            name: attachment.name.clone(),
-            at: attachment.at.clone(),
-            data,
-        });
+        attachments.push(decode_attachment_payload(
+            key,
+            &entry.session_id,
+            attachment,
+            ChunkCodec::Zstd,
+            |hash| {
+                let object_key = chunk_key(hash, &scope)?;
+                backend.get(&object_key)
+            },
+        )?);
     }
     Ok(attachments)
 }

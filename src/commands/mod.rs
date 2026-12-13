@@ -34,13 +34,15 @@ pub(crate) fn finish_picker(
             memory::copy::export_picked(&picked, print_full, regex, lines, ansi)
         }
         browse::PickerResult::Share(request) => {
-            let (id, url, expires) = match request {
-                browse::ShareRequest::Session(session_id) => {
-                    system::cloud::share_session_to_web(&session_id)?
+            let (id, url, expires) = match share_request_to_web(&request, true) {
+                Ok(shared) => shared,
+                Err(error) if error.to_string().contains("share payload is") => {
+                    output::warning(
+                        "share exceeds the attachment limit; retrying without attachments",
+                    );
+                    share_request_to_web(&request, false)?
                 }
-                browse::ShareRequest::Selection(anchors) => {
-                    system::cloud::share_selection_to_web(&anchors)?
-                }
+                Err(error) => return Err(error),
             };
             if let Err(error) = sivtr_core::export::clipboard::copy_to_clipboard(&url) {
                 output::warning(format!("shared, but the link was not copied: {error}"));
@@ -55,11 +57,30 @@ pub(crate) fn finish_picker(
     }
 }
 
+fn share_request_to_web(
+    request: &browse::ShareRequest,
+    include_attachments: bool,
+) -> Result<(String, String, String)> {
+    match request {
+        browse::ShareRequest::Session(session_id) => {
+            system::cloud::share_session_to_web_with(session_id, include_attachments)
+        }
+        browse::ShareRequest::Selection(anchors) => {
+            system::cloud::share_selection_to_web_with(anchors, include_attachments)
+        }
+    }
+}
+
 fn run_lifecycle(request: browse::LifecycleRequest) -> Result<()> {
     let conn = sivtr_core::archive::open()?;
     match request {
         browse::LifecycleRequest::Export(session_id) => {
-            let provider = prompt("Provider (claude, codex, pi)", "claude")?;
+            let providers = sivtr_core::agents::writer::native_writer_providers()
+                .iter()
+                .map(|provider| provider.command_name())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let provider = prompt(&format!("Provider ({providers})"), "claude")?;
             let provider = sivtr_core::agents::AgentProvider::parse(provider.trim())
                 .with_context(|| format!("unknown agent provider `{}`", provider.trim()))?;
             let default_root = std::env::current_dir()
@@ -81,10 +102,7 @@ fn run_lifecycle(request: browse::LifecycleRequest) -> Result<()> {
             Ok(())
         }
         browse::LifecycleRequest::Fork(session_id) => {
-            let command = prompt(
-                "ACP agent command",
-                "npx -y @zed-industries/claude-code-acp",
-            )?;
+            let command = prompt("ACP agent command", "")?;
             let argv: Vec<String> = command.split_whitespace().map(str::to_string).collect();
             anyhow::ensure!(!argv.is_empty(), "ACP agent command is empty");
             let cwd = std::env::current_dir().context("failed to resolve the current directory")?;

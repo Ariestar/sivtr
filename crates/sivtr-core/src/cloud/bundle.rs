@@ -81,21 +81,23 @@ pub fn selection_digest(selection: &ShareSelection) -> Result<String> {
     Ok(hex_digest(hasher.finalize().as_slice()))
 }
 
-/// Hosted bundles are rejected above this decoded size by the share worker;
-/// stop before uploading a link that cannot render.
-const MAX_SHARE_ATTACHMENT_BYTES: u64 = 48 * 1024 * 1024;
-
 fn ensure_attachment_budget(sessions: &[ShareSessionSelection]) -> Result<()> {
-    let total = sessions
-        .iter()
-        .flat_map(|session| session.attachments.iter())
-        .map(|attachment| attachment.data.len() as u64)
-        .sum::<u64>();
+    let mut total = 0u64;
+    for session in sessions {
+        total = total.saturating_add(canonical_jsonl_ordered(&session.records)?.len() as u64);
+        total = total.saturating_add(
+            session
+                .attachments
+                .iter()
+                .map(|attachment| attachment.data.len() as u64)
+                .sum::<u64>(),
+        );
+    }
     ensure!(
-        total <= MAX_SHARE_ATTACHMENT_BYTES,
-        "attachments total {} MiB, over the {} MiB share limit; pass --no-attachments or narrow the selection",
+        total <= crate::cloud::MAX_ATTACHMENT_BUNDLE_BYTES,
+        "share payload is {} MiB, over the {} MiB limit; pass --no-attachments or narrow the selection",
         total / (1024 * 1024),
-        MAX_SHARE_ATTACHMENT_BYTES / (1024 * 1024)
+        crate::cloud::MAX_ATTACHMENT_BUNDLE_BYTES / (1024 * 1024)
     );
     Ok(())
 }
@@ -375,38 +377,14 @@ pub(crate) fn materialize_records(
         chunks.push((prepared.hash, prepared.envelope));
     }
     let mut attachment_entries = Vec::with_capacity(attachments.len());
-    let mut attachment_manifest = Vec::with_capacity(attachments.len());
     for attachment in attachments {
-        let mut attachment_refs = Vec::new();
-        for piece in split_chunks(&attachment.data) {
-            let prepared = prepare_chunk(&key, session_id, piece, codec)?;
-            attachment_refs.push(ChunkRef {
-                hash: prepared.hash.clone(),
-                bytes: prepared.bytes,
-            });
-            chunks.push((prepared.hash, prepared.envelope));
-        }
-        attachment_manifest.push(serde_json::json!({
-            "hash": attachment.hash,
-            "media_type": attachment.media_type,
-            "name": attachment.name,
-            "at": attachment.at,
-        }));
-        attachment_entries.push(crate::cloud::AttachmentEntry {
-            hash: attachment.hash.clone(),
-            media_type: attachment.media_type.clone(),
-            name: attachment.name.clone(),
-            at: attachment.at.clone(),
-            bytes: attachment.data.len() as u64,
-            chunks: attachment_refs,
-        });
+        let (entry, envelopes) = crate::cloud::pack_attachment(attachment, |piece| {
+            prepare_chunk(&key, session_id, piece, codec)
+        })?;
+        chunks.extend(envelopes);
+        attachment_entries.push(entry);
     }
-    let manifest = if attachment_manifest.is_empty() {
-        Vec::new()
-    } else {
-        serde_json::to_vec(&attachment_manifest)
-            .context("failed to encode the attachment manifest")?
-    };
+    let manifest = crate::cloud::attachment_manifest(attachments)?;
     Ok(MaterializedSession {
         entry: session_entry(
             &row,
@@ -588,42 +566,22 @@ pub fn open_hosted_share(
         );
         let mut attachments = Vec::with_capacity(entry.attachments.len());
         for attachment in &entry.attachments {
-            let mut data = Vec::new();
-            for chunk in &attachment.chunks {
-                let envelope = chunks
-                    .get(&(
-                        entry.provider.as_str(),
-                        entry.session_id.as_str(),
-                        chunk.hash.as_str(),
-                    ))
-                    .with_context(|| {
-                        format!("hosted attachment chunk {} is missing", chunk.hash)
-                    })?;
-                data.extend_from_slice(&decode_chunk(
-                    envelope,
-                    &scoped.session_key,
-                    &entry.session_id,
-                    &chunk.hash,
-                    ChunkCodec::Gzip,
-                )?);
-            }
-            ensure!(
-                data.len() as u64 == attachment.bytes,
-                "hosted attachment {} declares {} bytes but contains {}",
-                attachment.hash,
-                attachment.bytes,
-                data.len()
-            );
-            ensure!(
-                crate::cloud::sha256_hex(&data) == attachment.hash,
-                "hosted attachment {} hash mismatch",
-                attachment.hash
-            );
+            let stored = crate::cloud::decode_attachment_payload(
+                &scoped.session_key,
+                &entry.session_id,
+                attachment,
+                ChunkCodec::Gzip,
+                |hash| {
+                    Ok(chunks
+                        .get(&(entry.provider.as_str(), entry.session_id.as_str(), hash))
+                        .map(|bytes| bytes.to_vec()))
+                },
+            )?;
             attachments.push(SharedAttachmentView {
-                media_type: attachment.media_type.clone(),
-                name: attachment.name.clone(),
-                at: attachment.at.clone(),
-                data,
+                media_type: stored.media_type,
+                name: stored.name,
+                at: stored.at,
+                data: stored.data,
             });
         }
         sessions.push(shared_session_view(entry, records, attachments));

@@ -13,13 +13,8 @@ pub struct CloudSettings {
     #[serde(default)]
     pub s3_endpoint: Option<String>,
     /// Include image/attachment payloads in the encrypted cloud copy.
-    #[serde(default = "default_include_attachments")]
+    #[serde(default = "crate::cloud::default_include_attachments")]
     pub include_attachments: bool,
-}
-
-/// Attachments are on unless the settings file opts out.
-fn default_include_attachments() -> bool {
-    true
 }
 
 pub fn settings_path() -> PathBuf {
