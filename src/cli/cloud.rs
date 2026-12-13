@@ -279,9 +279,9 @@ pub struct SyncInitArgs {
     #[arg(long)]
     pub s3_endpoint: Option<String>,
 
-    /// Include image/attachment payloads in the encrypted cloud copy
-    #[arg(long)]
-    pub include_attachments: bool,
+    /// Exclude image/attachment payloads from the encrypted cloud copy
+    #[arg(long = "no-attachments")]
+    pub no_attachments: bool,
 
     /// Emit the complete machine-readable report
     #[arg(long)]
@@ -375,9 +375,9 @@ pub struct ShareCreateArgs {
     #[arg(long)]
     pub expires: Option<String>,
 
-    /// Include image/attachment bytes (off by default)
-    #[arg(long)]
-    pub include_attachments: bool,
+    /// Exclude image/attachment bytes (included by default)
+    #[arg(long = "no-attachments")]
+    pub no_attachments: bool,
 
     /// Emit the complete machine-readable report
     #[arg(long)]

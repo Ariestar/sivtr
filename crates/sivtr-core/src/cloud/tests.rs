@@ -1395,7 +1395,8 @@ fn hosted_bundle_carries_attachments_only_when_requested() {
     .expect("seed image session");
 
     let scope = CapabilityScope::Session("with-image".into());
-    let omitted = ShareSelection::from_scope(&conn, &scope).expect("selection without attachments");
+    let omitted = ShareSelection::from_scope_with(&conn, &scope, false)
+        .expect("selection without attachments");
     assert!(omitted.sessions[0].attachments.is_empty());
 
     let selection =
@@ -1857,7 +1858,7 @@ fn catalog_view_and_pull_work_without_a_local_session() {
         credential_profile: None,
         s3_region: None,
         s3_endpoint: None,
-        include_attachments: false,
+        include_attachments: true,
     };
     std::fs::write(&settings.key_file, key).expect("write library key");
     let sessions = catalog_sessions(&settings, &backend, Some("catalog"), 10).expect("catalog");

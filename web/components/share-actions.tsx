@@ -21,7 +21,7 @@ export function ShareActions({ session }: { session: Session }) {
   const [mode, setMode] = useState<"hosted" | "device">("hosted");
   const [recipient, setRecipient] = useState("");
   const [expiresIn, setExpiresIn] = useState("7d");
-  const [includeAttachments, setIncludeAttachments] = useState(false);
+  const [includeAttachments, setIncludeAttachments] = useState(true);
   const { data, isError } = useQuery<{ capabilities: Capability[] }>({
     queryKey: ["shares"],
     queryFn: () => fetchJson<{ capabilities: Capability[] }>("/api/shares"),

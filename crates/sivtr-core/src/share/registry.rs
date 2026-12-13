@@ -96,6 +96,11 @@ pub struct ShareSummary {
     pub include_attachments: bool,
 }
 
+/// Attachments are on unless a share explicitly opted out.
+fn default_include_attachments() -> bool {
+    true
+}
+
 /// One share owned by this home.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareRecord {
@@ -129,7 +134,7 @@ pub struct ShareRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<ShareSource>,
     /// Whether the published payload carries image/attachment bytes.
-    #[serde(default)]
+    #[serde(default = "default_include_attachments")]
     pub include_attachments: bool,
     #[serde(default)]
     pub revision: u64,
@@ -539,7 +544,7 @@ mod tests {
             pending_revision: None,
             pending_content_hash: None,
             content_hash: None,
-            include_attachments: false,
+            include_attachments: true,
         }
     }
 

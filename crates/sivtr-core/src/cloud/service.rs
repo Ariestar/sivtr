@@ -119,7 +119,7 @@ pub fn settings_for_share(remote_override: Option<&str>) -> Result<CloudSettings
         credential_profile: None,
         s3_region: None,
         s3_endpoint: None,
-        include_attachments: false,
+        include_attachments: true,
     });
     if let Some(remote) = remote_override {
         settings.remote = remote.to_string();
