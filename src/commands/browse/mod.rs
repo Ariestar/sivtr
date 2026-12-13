@@ -38,6 +38,14 @@ pub(crate) enum PickerResult {
     Picked(PickedContent),
     /// Share the focused session, or the current record/part selection.
     Share(ShareRequest),
+    /// Export, fork, or resume the focused archived session.
+    Lifecycle(LifecycleRequest),
+}
+
+pub(crate) enum LifecycleRequest {
+    Export(String),
+    Fork(String),
+    Resume(String),
 }
 
 pub(crate) enum ShareRequest {

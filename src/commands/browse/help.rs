@@ -33,6 +33,8 @@ pub(super) enum HelpDispatch {
     Picked(PickedContent),
     /// Share the focused session or the current selection.
     Share(super::ShareRequest),
+    /// Export/fork/resume the focused archived session.
+    Lifecycle(super::LifecycleRequest),
     /// Caller must refresh session/dialogue load (needs SessionColumn).
     Refresh,
 }
@@ -220,6 +222,27 @@ pub(super) fn apply_workspace_help_action(
                 return Ok(HelpDispatch::Share(request));
             }
         }
+        WorkspaceHelpAction::ExportNative => {
+            if let Some(session_id) = lifecycle_session(rows, *focus, sessions)? {
+                return Ok(HelpDispatch::Lifecycle(super::LifecycleRequest::Export(
+                    session_id,
+                )));
+            }
+        }
+        WorkspaceHelpAction::ForkAcp => {
+            if let Some(session_id) = lifecycle_session(rows, *focus, sessions)? {
+                return Ok(HelpDispatch::Lifecycle(super::LifecycleRequest::Fork(
+                    session_id,
+                )));
+            }
+        }
+        WorkspaceHelpAction::ResumeAcp => {
+            if let Some(session_id) = lifecycle_session(rows, *focus, sessions)? {
+                return Ok(HelpDispatch::Lifecycle(super::LifecycleRequest::Resume(
+                    session_id,
+                )));
+            }
+        }
         WorkspaceHelpAction::Copy => match *focus {
             WorkspaceFocus::Source => set_focus(focus, fullscreen, rows, WorkspaceFocus::Sessions),
             WorkspaceFocus::Sessions if dialogue_count > 0 => {
@@ -376,6 +399,29 @@ pub(super) fn share_request(
     Ok(Some(super::ShareRequest::Session(
         session.session_id.clone(),
     )))
+}
+
+/// Resolve the focused session for export/fork/resume. Remote mounts stay
+/// read-only and must run the action on the owning device.
+fn lifecycle_session(
+    rows: &Rows,
+    focus: WorkspaceFocus,
+    sessions: &[WorkspaceSession],
+) -> Result<Option<String>> {
+    if !matches!(
+        focus,
+        WorkspaceFocus::Sessions | WorkspaceFocus::Dialogues | WorkspaceFocus::Content
+    ) {
+        return Ok(None);
+    }
+    let session = sessions
+        .get(rows.sessions.cursor())
+        .context("no session selected")?;
+    anyhow::ensure!(
+        !session.source.is_remote(),
+        "mounted remote sessions cannot run lifecycle actions; run it on the owning device"
+    );
+    Ok(Some(session.session_id.clone()))
 }
 
 pub(super) fn toggle_fullscreen(

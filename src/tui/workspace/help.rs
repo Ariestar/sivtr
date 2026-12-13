@@ -43,6 +43,12 @@ pub(crate) enum WorkspaceHelpAction {
     Refresh,
     /// Create a hosted read-only web link for the focused session.
     Share,
+    /// Export the focused session to a provider-native store.
+    ExportNative,
+    /// Fork the focused session into a new ACP agent session.
+    ForkAcp,
+    /// Resume the focused session through ACP.
+    ResumeAcp,
     /// Content half: jump scroll to top / bottom.
     ScrollContentTop,
     ScrollContentBottom,
@@ -67,6 +73,7 @@ pub(crate) fn workspace_help_entries() -> &'static [WorkspaceHelpEntry] {
     const CNT: &[WorkspaceFocus] = &[Content];
     const NAV: &[WorkspaceFocus] = &[Source, Sessions, Dialogues, Content];
     const SD: &[WorkspaceFocus] = &[Sessions, Dialogues];
+    const SDC: &[WorkspaceFocus] = &[Sessions, Dialogues, Content];
     const DC: &[WorkspaceFocus] = &[Dialogues, Content];
 
     &[
@@ -160,6 +167,27 @@ pub(crate) fn workspace_help_entries() -> &'static [WorkspaceHelpEntry] {
             action: WorkspaceHelpAction::Share,
             footer_label: Some("share"),
             footer_panes: &[Sessions, Dialogues, Content],
+        },
+        WorkspaceHelpEntry {
+            key: "E",
+            description: "export session to a provider store",
+            action: WorkspaceHelpAction::ExportNative,
+            footer_label: Some("export"),
+            footer_panes: SDC,
+        },
+        WorkspaceHelpEntry {
+            key: "F",
+            description: "fork session into an ACP agent",
+            action: WorkspaceHelpAction::ForkAcp,
+            footer_label: Some("fork"),
+            footer_panes: SDC,
+        },
+        WorkspaceHelpEntry {
+            key: "X",
+            description: "resume session through an ACP agent",
+            action: WorkspaceHelpAction::ResumeAcp,
+            footer_label: Some("resume"),
+            footer_panes: SDC,
         },
         WorkspaceHelpEntry {
             key: "v",
