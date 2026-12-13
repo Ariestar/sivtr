@@ -616,6 +616,10 @@ fn device_revoke(args: &ShareDeviceRevokeArgs) -> Result<()> {
 
 fn share_create(args: &ShareCreateArgs) -> Result<()> {
     if args.to.as_deref() == Some("peer") {
+        ensure!(
+            !args.include_attachments,
+            "peer workspace shares do not carry attachments; use a hosted link or device capability"
+        );
         return crate::commands::remote::share::invite_peer(
             args.expires.as_deref().unwrap_or("1d"),
             args.share_name.clone(),
