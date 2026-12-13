@@ -67,6 +67,7 @@ pub struct SyncStatus {
     pub unique_chunks: usize,
 }
 
+#[cfg(test)]
 pub fn sync_push(
     conn: &Connection,
     backend: &dyn CloudBackend,

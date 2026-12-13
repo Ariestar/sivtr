@@ -4,6 +4,7 @@
 //! `SIVTR_TEST_S3_REGION` / `SIVTR_TEST_S3_ENDPOINT` when needed) to run
 //! against a real S3-compatible bucket. Without it the test is a no-op.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use sivtr_cloud::backend_for_remote;
@@ -59,13 +60,29 @@ fn s3_two_device_push_and_pull() {
     let device_a = tempfile::tempdir().expect("device a home");
     let conn_a = open_home(device_a.path(), &key);
     seed(&conn_a, "device-a-session", "from device a");
-    cloud::sync_push(&conn_a, backend.as_ref(), &key, "device-a").expect("push a");
+    cloud::sync_push_excluding_with(
+        &conn_a,
+        backend.as_ref(),
+        &key,
+        "device-a",
+        &BTreeSet::new(),
+        false,
+    )
+    .expect("push a");
     drop(conn_a);
 
     let device_b = tempfile::tempdir().expect("device b home");
     let conn_b = open_home(device_b.path(), &key);
     seed(&conn_b, "device-b-session", "from device b");
-    cloud::sync_push(&conn_b, backend.as_ref(), &key, "device-b").expect("push b");
+    cloud::sync_push_excluding_with(
+        &conn_b,
+        backend.as_ref(),
+        &key,
+        "device-b",
+        &BTreeSet::new(),
+        false,
+    )
+    .expect("push b");
     drop(conn_b);
 
     let restored = tempfile::tempdir().expect("restore home");
