@@ -81,6 +81,25 @@ pub fn selection_digest(selection: &ShareSelection) -> Result<String> {
     Ok(hex_digest(hasher.finalize().as_slice()))
 }
 
+/// Hosted bundles are rejected above this decoded size by the share worker;
+/// stop before uploading a link that cannot render.
+const MAX_SHARE_ATTACHMENT_BYTES: u64 = 48 * 1024 * 1024;
+
+fn ensure_attachment_budget(sessions: &[ShareSessionSelection]) -> Result<()> {
+    let total = sessions
+        .iter()
+        .flat_map(|session| session.attachments.iter())
+        .map(|attachment| attachment.data.len() as u64)
+        .sum::<u64>();
+    ensure!(
+        total <= MAX_SHARE_ATTACHMENT_BYTES,
+        "attachments total {} MiB, over the {} MiB share limit; pass --no-attachments or narrow the selection",
+        total / (1024 * 1024),
+        MAX_SHARE_ATTACHMENT_BYTES / (1024 * 1024)
+    );
+    Ok(())
+}
+
 impl ShareSelection {
     /// Normalize `all` / `session:<id>` / `provider:<name>` into the same
     /// record-level selection the TUI produces.
@@ -126,6 +145,7 @@ impl ShareSelection {
                 attachments,
             });
         }
+        ensure_attachment_budget(&sessions)?;
         Ok(Some(Self {
             scope: scope.clone(),
             source: ShareSource::Scope(scope.clone()),
@@ -223,6 +243,7 @@ impl ShareSelection {
             });
         }
 
+        ensure_attachment_budget(&sessions)?;
         Ok(Self {
             scope: CapabilityScope::Selection(scope_ids),
             source: ShareSource::Refs(anchors.to_vec()),
