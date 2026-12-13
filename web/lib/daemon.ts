@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { cliBinary } from "./sivtr-cli";
 
 const execFileAsync = promisify(execFile);
-const PROTOCOL_VERSION = 5;
+const PROTOCOL_VERSION = 6;
 const CALL_TIMEOUT_MS = 30_000;
 
 type DaemonInfo = {
@@ -88,9 +88,10 @@ export async function daemonRequest<T>(request: unknown): Promise<T> {
 
 async function requestOnce<T>(home: string, request: unknown, restart = false): Promise<T> {
   const info = await ensureDaemon(home, restart);
-  const socket = info.transport === "unix" && info.socket
-    ? connect({ path: info.socket })
-    : connect({ host: "127.0.0.1", port: info.port });
+  const socket =
+    (info.transport === "unix" || info.transport === "pipe") && info.socket
+      ? connect({ path: info.socket })
+      : connect({ host: "127.0.0.1", port: info.port });
   return new Promise<T>((resolve, reject) => {
     let buffer = "";
     let settled = false;
