@@ -106,7 +106,7 @@ fn chunk_hash_is_content_addressed() {
 }
 
 #[test]
-fn zstd_chunks_round_trip_and_gzip_chunks_stay_readable() {
+fn chunks_round_trip_in_their_declared_codec() {
     let data = b"cloud chunk payload ".repeat(4096);
     let compressed = compress(&data, ChunkCodec::Zstd).expect("compress");
     assert!(
@@ -125,10 +125,6 @@ fn zstd_chunks_round_trip_and_gzip_chunks_stay_readable() {
     assert!(gzip.starts_with(&[0x1f, 0x8b]));
     assert_eq!(
         decompress(&gzip, ChunkCodec::Gzip).expect("decompress hosted gzip"),
-        data
-    );
-    assert_eq!(
-        decompress(&gzip, ChunkCodec::Zstd).expect("decompress legacy cloud gzip"),
         data
     );
 }

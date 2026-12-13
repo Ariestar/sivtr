@@ -198,12 +198,6 @@ pub(crate) fn decompress(bytes: &[u8], codec: ChunkCodec) -> Result<Vec<u8>> {
     match codec {
         ChunkCodec::Gzip => decompress_gzip(bytes),
         ChunkCodec::Zstd => {
-            // Existing remote chunks were written with gzip; keep that read
-            // path so a remote does not need a full re-upload. New zstd writes
-            // carry the zstd frame magic.
-            if bytes.starts_with(&[0x1f, 0x8b]) {
-                return decompress_gzip(bytes);
-            }
             let mut decoder = ruzstd::decoding::StreamingDecoder::new(bytes)
                 .context("Failed to initialize the zstd decoder")?;
             let mut output = Vec::new();
