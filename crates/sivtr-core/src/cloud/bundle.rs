@@ -88,7 +88,7 @@ impl ShareSelection {
     /// Returns `None` when the scope legitimately matches no archived
     /// sessions; archive and read failures are propagated.
     pub fn try_from_scope(conn: &Connection, scope: &CapabilityScope) -> Result<Option<Self>> {
-        Self::try_from_scope_with(conn, scope, false)
+        Self::try_from_scope_with(conn, scope, true)
     }
 
     /// Like [`Self::try_from_scope`] with an explicit attachment policy.
@@ -152,7 +152,7 @@ impl ShareSelection {
     /// Normalize a TUI WorkSet anchor list (whole records or part subsets)
     /// into the same record-level selection.
     pub fn from_anchors(conn: &Connection, anchors: &[WorkRef]) -> Result<Self> {
-        Self::from_anchors_with(conn, anchors, false)
+        Self::from_anchors_with(conn, anchors, true)
     }
 
     /// Like [`Self::from_anchors`] with an explicit attachment policy.

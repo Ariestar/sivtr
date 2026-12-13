@@ -26,7 +26,7 @@ export async function POST(request: Request) {
   }
   const mode = rawMode === undefined ? (recipient ? "device" : "hosted") : rawMode.trim();
   const expiresIn = stringField(body, "expiresIn");
-  const includeAttachments = body?.includeAttachments === true;
+  const includeAttachments = body?.includeAttachments !== false;
   if (!scope) {
     return NextResponse.json({ error: "A valid scope is required" }, { status: 400 });
   }

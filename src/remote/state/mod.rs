@@ -60,7 +60,7 @@ impl ShareInfo {
             revision: 0,
             updated_at: None,
             live: false,
-            include_attachments: false,
+            include_attachments: true,
         }
     }
 }
