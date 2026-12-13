@@ -325,9 +325,12 @@ fn fish_profile_block_captures_the_shell() {
     sandbox.install_shell_integration_for("fish");
 
     let command = sandbox.builder("fish");
-    drive_with(command, "echo fish-through\nexit\n", || {
+    // Fish installs the block and re-execs the proxy while the first line is
+    // already in the pty buffer. Run a warm-up command first so the asserted
+    // command runs after the hook and proxy have settled.
+    drive_with(command, "true\necho fish-through\nexit\n", || {
         sandbox
-            .recorded("echo fish-through", DEADLINE)
+            .recorded("true", DEADLINE)
             .expect("the fish profile block must start the proxy");
     });
 

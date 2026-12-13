@@ -183,12 +183,14 @@ pub fn capability_create(
     recipient: &str,
     id: Option<&str>,
     expires_at: Option<&str>,
+    include_attachments: bool,
 ) -> Result<Value> {
     let parsed_scope = CapabilityScope::parse(scope)?;
     let expires = expires_at.map(share::parse_share_expiry).transpose()?;
     let created = crate::app::share::create(
         crate::app::share::SelectionInput::Scope(parsed_scope),
         crate::app::share::Delivery::Device(recipient.to_string()),
+        include_attachments,
         expires,
         id.map(str::to_string),
     )?;
@@ -204,12 +206,14 @@ pub fn hosted_share_create(
     scope: &str,
     id: Option<&str>,
     expires_at: Option<&str>,
+    include_attachments: bool,
 ) -> Result<Value> {
     let parsed_scope = CapabilityScope::parse(scope)?;
     let expires = expires_at.map(share::parse_share_expiry).transpose()?;
     let created = crate::app::share::create(
         crate::app::share::SelectionInput::Scope(parsed_scope),
         crate::app::share::Delivery::Hosted,
+        include_attachments,
         expires,
         id.map(str::to_string),
     )?;

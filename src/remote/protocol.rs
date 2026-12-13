@@ -354,11 +354,15 @@ pub enum LocalRequest {
         recipient: String,
         id: Option<String>,
         expires_at: Option<String>,
+        #[serde(default)]
+        include_attachments: bool,
     },
     WebHostedShareCreate {
         scope: String,
         id: Option<String>,
         expires_at: Option<String>,
+        #[serde(default)]
+        include_attachments: bool,
     },
     WebCapabilityRevoke {
         id: String,

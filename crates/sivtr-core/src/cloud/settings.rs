@@ -12,6 +12,9 @@ pub struct CloudSettings {
     pub s3_region: Option<String>,
     #[serde(default)]
     pub s3_endpoint: Option<String>,
+    /// Include image/attachment payloads in the encrypted cloud copy.
+    #[serde(default)]
+    pub include_attachments: bool,
 }
 
 pub fn settings_path() -> PathBuf {

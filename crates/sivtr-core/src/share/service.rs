@@ -74,6 +74,7 @@ pub fn create_hosted_share(
         pending_revision: None,
         pending_content_hash: None,
         content_hash: Some(cloud::selection_digest(selection)?),
+        include_attachments: selection.include_attachments,
     };
     ShareStore::open().persist_hosted(&record)?;
     cloud::audit::record_best_effort(
@@ -97,6 +98,7 @@ struct DeviceShareDraft<'a> {
     capability_created_at: String,
     content_hash: Option<String>,
     audit_detail: String,
+    include_attachments: bool,
 }
 
 fn persist_device_share(backend: &dyn CloudBackend, draft: DeviceShareDraft<'_>) -> Result<()> {
@@ -110,6 +112,7 @@ fn persist_device_share(backend: &dyn CloudBackend, draft: DeviceShareDraft<'_>)
         capability_created_at,
         content_hash,
         audit_detail,
+        include_attachments,
     } = draft;
     let record = ShareRecord {
         id: id.to_string(),
@@ -129,6 +132,7 @@ fn persist_device_share(backend: &dyn CloudBackend, draft: DeviceShareDraft<'_>)
         pending_revision: None,
         pending_content_hash: None,
         content_hash,
+        include_attachments,
     };
     if let Err(error) = ShareStore::open().upsert(record) {
         return match cloud::revoke_capability(backend, id) {
@@ -149,6 +153,7 @@ pub fn create_device_share(
     library_key: &[u8; 32],
     recipient: &str,
     scope: CapabilityScope,
+    include_attachments: bool,
     id: Option<&str>,
     expires_at: Option<DateTime<Utc>>,
 ) -> Result<String> {
@@ -160,7 +165,7 @@ pub fn create_device_share(
     );
     let local_selection = crate::archive::open()
         .context("failed to open the archive for the share selection")
-        .and_then(|conn| ShareSelection::try_from_scope(&conn, &scope))
+        .and_then(|conn| ShareSelection::try_from_scope_with(&conn, &scope, include_attachments))
         .context("failed to build the share selection")?;
     let (capability, content_hash) = match &local_selection {
         Some(selection) => (
@@ -198,6 +203,7 @@ pub fn create_device_share(
             capability_created_at: capability.created_at.clone(),
             content_hash,
             audit_detail: format!("device {recipient}"),
+            include_attachments,
         },
     )?;
     Ok(id)
@@ -256,6 +262,7 @@ pub fn create_device_selection_share(
     backend: &dyn CloudBackend,
     recipient: &str,
     anchors: &[WorkRef],
+    include_attachments: bool,
     id: Option<&str>,
     expires_at: Option<DateTime<Utc>>,
 ) -> Result<String> {
@@ -268,7 +275,7 @@ pub fn create_device_selection_share(
         "the `cap-web-` prefix is reserved for hosted links"
     );
     let conn = crate::archive::open()?;
-    let selection = ShareSelection::from_anchors(&conn, anchors)?;
+    let selection = ShareSelection::from_anchors_with(&conn, anchors, include_attachments)?;
     let capability = cloud::create_selection_capability(
         backend,
         &library_key,
@@ -289,6 +296,7 @@ pub fn create_device_selection_share(
             capability_created_at: capability.created_at.clone(),
             content_hash: Some(cloud::selection_digest(&selection)?),
             audit_detail: format!("device selection {recipient}"),
+            include_attachments,
         },
     )?;
     Ok(id)
@@ -340,8 +348,12 @@ pub fn refresh_share(
     let expires_at = refresh_expiry(record)?;
     let conn = crate::archive::open()?;
     let selection = match &source {
-        ShareSource::Scope(scope) => ShareSelection::from_scope(&conn, scope)?,
-        ShareSource::Refs(refs) => ShareSelection::from_anchors(&conn, refs)?,
+        ShareSource::Scope(scope) => {
+            ShareSelection::from_scope_with(&conn, scope, record.include_attachments)?
+        }
+        ShareSource::Refs(refs) => {
+            ShareSelection::from_anchors_with(&conn, refs, record.include_attachments)?
+        }
     };
     let digest = cloud::selection_digest(&selection)?;
     if record.pending_content_hash.is_none()

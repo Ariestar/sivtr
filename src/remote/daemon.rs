@@ -269,12 +269,13 @@ fn capture_once() -> Result<CaptureOutcome> {
                         let sync_result = (|| -> anyhow::Result<()> {
                             if config.capture.cloud_push {
                                 let attached = sivtr_core::share::attached::load_sessions()?;
-                                sivtr_core::cloud::sync_push_excluding(
+                                sivtr_core::cloud::sync_push_excluding_with(
                                     &conn,
                                     opened.as_ref(),
                                     library_key,
                                     &sivtr_core::cloud::device_id()?,
                                     &attached,
+                                    settings.include_attachments,
                                 )?;
                                 push_completed = true;
                             }
@@ -539,6 +540,7 @@ async fn process_local(
             recipient,
             id,
             expires_at,
+            include_attachments,
         } => LocalResponse::WebJson(
             blocking(move || {
                 web_admin::capability_create(
@@ -546,6 +548,7 @@ async fn process_local(
                     &recipient,
                     id.as_deref(),
                     expires_at.as_deref(),
+                    include_attachments,
                 )
             })
             .await?,
@@ -554,9 +557,15 @@ async fn process_local(
             scope,
             id,
             expires_at,
+            include_attachments,
         } => LocalResponse::WebJson(
             blocking(move || {
-                web_admin::hosted_share_create(&scope, id.as_deref(), expires_at.as_deref())
+                web_admin::hosted_share_create(
+                    &scope,
+                    id.as_deref(),
+                    expires_at.as_deref(),
+                    include_attachments,
+                )
             })
             .await?,
         ),

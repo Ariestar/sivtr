@@ -302,15 +302,15 @@ export async function getCapabilities(): Promise<Capability[]> {
   return daemonRequest<Capability[]>("WebCapabilities");
 }
 
-export async function createCapability(scope: string, recipient: string, expiresAt?: string) {
+export async function createCapability(scope: string, recipient: string, expiresAt?: string, includeAttachments = false) {
   return daemonRequest<{ capability_id?: string; expires_at?: string | null }>({
-    WebCapabilityCreate: { scope, recipient, id: null, expires_at: expiresAt ?? null },
+    WebCapabilityCreate: { scope, recipient, id: null, expires_at: expiresAt ?? null, include_attachments: includeAttachments },
   });
 }
 
-export async function createHostedShare(scope: string, expiresAt?: string) {
+export async function createHostedShare(scope: string, expiresAt?: string, includeAttachments = false) {
   return daemonRequest<{ capability_id?: string; url?: string; expires_at?: string | null }>({
-    WebHostedShareCreate: { scope, id: null, expires_at: expiresAt ?? null },
+    WebHostedShareCreate: { scope, id: null, expires_at: expiresAt ?? null, include_attachments: includeAttachments },
   });
 }
 

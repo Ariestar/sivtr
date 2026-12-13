@@ -279,6 +279,10 @@ pub struct SyncInitArgs {
     #[arg(long)]
     pub s3_endpoint: Option<String>,
 
+    /// Include image/attachment payloads in the encrypted cloud copy
+    #[arg(long)]
+    pub include_attachments: bool,
+
     /// Emit the complete machine-readable report
     #[arg(long)]
     pub json: bool,
@@ -370,6 +374,10 @@ pub struct ShareCreateArgs {
     /// Read-only web link lifetime: 2h, 1d, 3d, 7d, or 30d
     #[arg(long)]
     pub expires: Option<String>,
+
+    /// Include image/attachment bytes (off by default)
+    #[arg(long)]
+    pub include_attachments: bool,
 
     /// Emit the complete machine-readable report
     #[arg(long)]

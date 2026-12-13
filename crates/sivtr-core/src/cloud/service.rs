@@ -11,7 +11,7 @@ use serde::Serialize;
 use super::{
     create_library_key, garbage_collect, load_library_key, load_settings, now_rfc3339,
     read_catalog, recipient_public_key, reclaim_cache, register_public_key, save_settings,
-    settings_path, sync_pull, sync_push_excluding, verify_remote_session, CapabilityScope,
+    settings_path, sync_pull, sync_push_excluding_with, verify_remote_session, CapabilityScope,
     CloudBackend, CloudSettings, GcReport, SyncPullReport, SyncPushReport, SyncStatus, CATALOG_KEY,
 };
 use crate::share::service::{load_or_create_recipient_key, recipient_key_path};
@@ -119,6 +119,7 @@ pub fn settings_for_share(remote_override: Option<&str>) -> Result<CloudSettings
         credential_profile: None,
         s3_region: None,
         s3_endpoint: None,
+        include_attachments: false,
     });
     if let Some(remote) = remote_override {
         settings.remote = remote.to_string();
@@ -157,9 +158,11 @@ pub fn sync_now(
     key: &[u8; 32],
     device_id: &str,
     attached: &BTreeSet<(String, String)>,
+    include_attachments: bool,
     prune: bool,
 ) -> Result<SyncNowReport> {
-    let pushed = sync_push_excluding(conn, backend, key, device_id, attached)?;
+    let pushed =
+        sync_push_excluding_with(conn, backend, key, device_id, attached, include_attachments)?;
     let pulled = sync_pull(conn, backend, key)?;
     let reclaimed = if prune {
         Some(reclaim_cache(conn, backend, key, &CapabilityScope::All)?)

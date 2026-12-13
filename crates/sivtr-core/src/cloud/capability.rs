@@ -525,6 +525,7 @@ fn scope_selection_payload(
             &row.session_id,
             &row.source_path,
             &selected.records,
+            &selected.attachments,
             library_key,
             ChunkCodec::Zstd,
         )?;
@@ -624,6 +625,7 @@ fn selection_payload(
             &session_id,
             "",
             &records,
+            &selected.attachments,
             library_key,
             ChunkCodec::Zstd,
         )?;

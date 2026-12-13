@@ -21,6 +21,7 @@ export function ShareActions({ session }: { session: Session }) {
   const [mode, setMode] = useState<"hosted" | "device">("hosted");
   const [recipient, setRecipient] = useState("");
   const [expiresIn, setExpiresIn] = useState("7d");
+  const [includeAttachments, setIncludeAttachments] = useState(false);
   const { data, isError } = useQuery<{ capabilities: Capability[] }>({
     queryKey: ["shares"],
     queryFn: () => fetchJson<{ capabilities: Capability[] }>("/api/shares"),
@@ -49,6 +50,7 @@ export function ShareActions({ session }: { session: Session }) {
           mode,
           ...(mode === "device" ? { recipient: recipient.trim() } : {}),
           expiresIn,
+          includeAttachments,
         }),
       }),
     onSuccess: (data) => {
@@ -111,6 +113,10 @@ export function ShareActions({ session }: { session: Session }) {
                   <option value="30d">30 days</option>
                 </select>
               </div>
+              <label className="flex items-center gap-2 text-[11px] text-muted">
+                <input type="checkbox" checked={includeAttachments} onChange={(event) => setIncludeAttachments(event.target.checked)} />
+                Include images and attachments
+              </label>
               <p className="text-[11px] text-muted">{mode === "hosted" ? "The link is served by sivtr and revocable from this page." : "The recipient device must already be registered on the cloud remote."}</p>
               {create.isError ? <p className="text-[11px] text-danger">{create.error instanceof Error ? create.error.message : "Create failed"}</p> : null}
               <div className="flex justify-end gap-2">

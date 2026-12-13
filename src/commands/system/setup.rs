@@ -175,7 +175,7 @@ fn ensure_cloud_backup() -> Result<String> {
     )? {
         return Ok("skipped".to_string());
     }
-    let settings = sivtr_cloud::settings_for_init(&remote, None, None, None, None)?;
+    let settings = sivtr_cloud::settings_for_init(&remote, None, None, None, None, false)?;
     let runtime = sivtr_cloud::CloudRuntime::new(settings)?;
     runtime.init()?;
     Ok(format!("initialized at {}", runtime.settings.remote))

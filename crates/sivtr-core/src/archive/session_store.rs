@@ -13,7 +13,10 @@ pub use crate::archive::session_crud::{
     delete, delete_session, export_native, export_session, fork_at, resolve_reference,
     DeleteReport, DeleteRequest, DeleteScope, ExportRequest, SessionQuery,
 };
-pub use crate::archive::session_log::{load, load_for, load_with_attachments, replay};
+pub use crate::archive::session_log::{
+    load, load_for, load_session_attachments, load_with_attachments, replace_session_attachments,
+    replay,
+};
 pub use crate::archive::session_native_link::{
     for_session as native_link, session_for_native, upsert as upsert_native_link,
 };

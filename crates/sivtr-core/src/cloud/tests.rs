@@ -904,6 +904,7 @@ fn catalog_search_spans_multiple_sessions() {
         record_count: 1,
         preview: "alpha marker".into(),
         chunks: Vec::new(),
+        attachments: Vec::new(),
     });
     catalog.sessions.push(SessionEntry {
         provider: "terminal".into(),
@@ -921,6 +922,7 @@ fn catalog_search_spans_multiple_sessions() {
         record_count: 1,
         preview: "beta marker".into(),
         chunks: Vec::new(),
+        attachments: Vec::new(),
     });
     let matches = cross_session_matches(&catalog, "marker");
     assert_eq!(matches.len(), 2);
@@ -1354,6 +1356,124 @@ fn hosted_bundle_round_trips_and_hides_plaintext() {
 }
 
 #[test]
+fn hosted_bundle_carries_attachments_only_when_requested() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    let session_id = crate::session::SessionId::new("with-image").expect("session id");
+    let bytes = b"fake png bytes";
+    let hash = crate::session::attachment_hash(bytes);
+    let mut session = crate::session::Session::from_events(
+        session_id.clone(),
+        "claude",
+        vec![
+            crate::session::SessionEvent::Message {
+                role: MessageRole::User,
+                text: "look at this".into(),
+                at: None,
+            },
+            crate::session::SessionEvent::Attachment {
+                media_type: "image/png".into(),
+                name: Some("screen.png".into()),
+                at: Some("2026-01-01T00:00:00Z".into()),
+                hash: hash.clone(),
+                bytes: bytes.len() as u64,
+            },
+        ],
+    );
+    session.attachments.insert(hash, bytes.to_vec());
+    crate::archive::session_store::ingest(
+        &conn,
+        &session,
+        Some(&crate::session::NativeLink {
+            session_id: session_id.clone(),
+            provider: "claude".into(),
+            native_id: "with-image".into(),
+            path: None,
+        }),
+        crate::archive::SessionOrigin::Native,
+    )
+    .expect("seed image session");
+
+    let scope = CapabilityScope::Session("with-image".into());
+    let omitted = ShareSelection::from_scope(&conn, &scope).expect("selection without attachments");
+    assert!(omitted.sessions[0].attachments.is_empty());
+
+    let selection =
+        ShareSelection::from_scope_with(&conn, &scope, true).expect("selection with attachments");
+    let service_secret = [57_u8; 32];
+    let service_public = recipient_public_key(&service_secret);
+    let bundle = prepare_hosted_share(&selection, &service_public, "cap-image", None, 1)
+        .expect("prepare hosted bundle");
+    let sessions = open_hosted_share(&bundle, &service_secret).expect("open hosted bundle");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].attachments.len(), 1);
+    assert_eq!(sessions[0].attachments[0].media_type, "image/png");
+    assert_eq!(
+        sessions[0].attachments[0].name.as_deref(),
+        Some("screen.png")
+    );
+    assert_eq!(sessions[0].attachments[0].data, bytes);
+}
+
+#[test]
+fn cloud_sync_carries_attachments_when_enabled() {
+    let source = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&source).expect("archive schema");
+    let session_id = crate::session::SessionId::new("cloud-image").expect("session id");
+    let bytes = b"cloud image bytes";
+    let hash = crate::session::attachment_hash(bytes);
+    let mut session = crate::session::Session::from_events(
+        session_id.clone(),
+        "claude",
+        vec![crate::session::SessionEvent::Attachment {
+            media_type: "image/png".into(),
+            name: Some("cloud.png".into()),
+            at: None,
+            hash: hash.clone(),
+            bytes: bytes.len() as u64,
+        }],
+    );
+    session.attachments.insert(hash, bytes.to_vec());
+    crate::archive::session_store::ingest(
+        &source,
+        &session,
+        Some(&crate::session::NativeLink {
+            session_id,
+            provider: "claude".into(),
+            native_id: "cloud-image".into(),
+            path: None,
+        }),
+        crate::archive::SessionOrigin::Native,
+    )
+    .expect("seed image session");
+
+    let backend = MemoryBackend::new();
+    let key = [58_u8; 32];
+    sync_push_excluding_with(&source, &backend, &key, "device", &BTreeSet::new(), true)
+        .expect("push with attachments");
+    let catalog = read_catalog(&backend, &key).expect("catalog");
+    let entry = catalog
+        .sessions
+        .iter()
+        .find(|entry| entry.session_id == "cloud-image")
+        .expect("cloud image entry");
+    assert_eq!(entry.attachments.len(), 1);
+    assert_eq!(entry.attachments[0].name.as_deref(), Some("cloud.png"));
+
+    let target = Connection::open_in_memory().expect("target archive");
+    init_schema(&target).expect("target schema");
+    sync_pull(&target, &backend, &key).expect("pull");
+    let row = crate::archive::store::session_row_by_key(&target, "claude", "cloud-image")
+        .expect("session row")
+        .expect("restored session");
+    let attachments = crate::archive::session_log::load_session_attachments(&target, row.row_id)
+        .expect("restored attachments");
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0].data, bytes);
+    assert_eq!(attachments[0].name.as_deref(), Some("cloud.png"));
+}
+
+#[test]
 fn scope_and_anchor_selections_produce_the_same_payload() {
     let conn = Connection::open_in_memory().expect("in-memory archive");
     init_schema(&conn).expect("archive schema");
@@ -1737,6 +1857,7 @@ fn catalog_view_and_pull_work_without_a_local_session() {
         credential_profile: None,
         s3_region: None,
         s3_endpoint: None,
+        include_attachments: false,
     };
     std::fs::write(&settings.key_file, key).expect("write library key");
     let sessions = catalog_sessions(&settings, &backend, Some("catalog"), 10).expect("catalog");

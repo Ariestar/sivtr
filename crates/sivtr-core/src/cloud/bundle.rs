@@ -28,6 +28,7 @@ pub struct HostedShareBundle {
 pub struct ShareSessionSelection {
     pub row: store::SessionRow,
     pub records: Vec<WorkRecord>,
+    pub attachments: Vec<crate::archive::session_log::StoredAttachment>,
 }
 
 /// How a share selection was requested. Persisting this lets a live share
@@ -46,6 +47,7 @@ pub struct ShareSelection {
     pub scope: CapabilityScope,
     pub source: ShareSource,
     pub sessions: Vec<ShareSessionSelection>,
+    pub include_attachments: bool,
 }
 
 /// Deterministic digest of the records and metadata a share publishes.
@@ -69,6 +71,12 @@ pub fn selection_digest(selection: &ShareSelection) -> Result<String> {
         text(&mut hasher, row.ended_at.as_deref().unwrap_or_default());
         hasher.update([u8::from(row.starred)]);
         hasher.update(canonical_jsonl_ordered(&selected.records)?);
+        for attachment in &selected.attachments {
+            text(&mut hasher, &attachment.hash);
+            text(&mut hasher, &attachment.media_type);
+            text(&mut hasher, attachment.name.as_deref().unwrap_or_default());
+            text(&mut hasher, attachment.at.as_deref().unwrap_or_default());
+        }
     }
     Ok(hex_digest(hasher.finalize().as_slice()))
 }
@@ -80,6 +88,15 @@ impl ShareSelection {
     /// Returns `None` when the scope legitimately matches no archived
     /// sessions; archive and read failures are propagated.
     pub fn try_from_scope(conn: &Connection, scope: &CapabilityScope) -> Result<Option<Self>> {
+        Self::try_from_scope_with(conn, scope, false)
+    }
+
+    /// Like [`Self::try_from_scope`] with an explicit attachment policy.
+    pub fn try_from_scope_with(
+        conn: &Connection,
+        scope: &CapabilityScope,
+        include_attachments: bool,
+    ) -> Result<Option<Self>> {
         let mut rows = rows_for_scope(conn, scope)?;
         if rows.is_empty() {
             // A locally absent session can still exist remotely; the caller
@@ -98,12 +115,22 @@ impl ShareSelection {
         let mut sessions = Vec::with_capacity(rows.len());
         for row in rows {
             let records = load_row_records(conn, &row)?;
-            sessions.push(ShareSessionSelection { row, records });
+            let attachments = if include_attachments {
+                crate::archive::session_log::load_session_attachments(conn, row.row_id)?
+            } else {
+                Vec::new()
+            };
+            sessions.push(ShareSessionSelection {
+                row,
+                records,
+                attachments,
+            });
         }
         Ok(Some(Self {
             scope: scope.clone(),
             source: ShareSource::Scope(scope.clone()),
             sessions,
+            include_attachments,
         }))
     }
 
@@ -113,9 +140,27 @@ impl ShareSelection {
             .ok_or_else(|| anyhow::anyhow!("share scope matched no archived sessions"))
     }
 
+    pub fn from_scope_with(
+        conn: &Connection,
+        scope: &CapabilityScope,
+        include_attachments: bool,
+    ) -> Result<Self> {
+        Self::try_from_scope_with(conn, scope, include_attachments)?
+            .ok_or_else(|| anyhow::anyhow!("share scope matched no archived sessions"))
+    }
+
     /// Normalize a TUI WorkSet anchor list (whole records or part subsets)
     /// into the same record-level selection.
     pub fn from_anchors(conn: &Connection, anchors: &[WorkRef]) -> Result<Self> {
+        Self::from_anchors_with(conn, anchors, false)
+    }
+
+    /// Like [`Self::from_anchors`] with an explicit attachment policy.
+    pub fn from_anchors_with(
+        conn: &Connection,
+        anchors: &[WorkRef],
+        include_attachments: bool,
+    ) -> Result<Self> {
         ensure!(!anchors.is_empty(), "share selection is empty");
         ensure!(
             anchors.iter().all(|anchor| anchor.scope.is_local()),
@@ -166,9 +211,15 @@ impl ShareSelection {
                 selected_records.push(record);
             }
             scope_ids.push(format!("{}/{}", row.provider, row.session_id));
+            let attachments = if include_attachments {
+                crate::archive::session_log::load_session_attachments(conn, row.row_id)?
+            } else {
+                Vec::new()
+            };
             sessions.push(ShareSessionSelection {
                 row,
                 records: selected_records,
+                attachments,
             });
         }
 
@@ -176,6 +227,7 @@ impl ShareSelection {
             scope: CapabilityScope::Selection(scope_ids),
             source: ShareSource::Refs(anchors.to_vec()),
             sessions,
+            include_attachments,
         })
     }
 }
@@ -276,6 +328,7 @@ pub(crate) fn materialize_records(
     session_id: &str,
     source_path: &str,
     records: &[WorkRecord],
+    attachments: &[crate::archive::session_log::StoredAttachment],
     library_key: &[u8; 32],
     codec: ChunkCodec,
 ) -> Result<MaterializedSession> {
@@ -300,18 +353,54 @@ pub(crate) fn materialize_records(
         });
         chunks.push((prepared.hash, prepared.envelope));
     }
+    let mut attachment_entries = Vec::with_capacity(attachments.len());
+    let mut attachment_manifest = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
+        let mut attachment_refs = Vec::new();
+        for piece in split_chunks(&attachment.data) {
+            let prepared = prepare_chunk(&key, session_id, piece, codec)?;
+            attachment_refs.push(ChunkRef {
+                hash: prepared.hash.clone(),
+                bytes: prepared.bytes,
+            });
+            chunks.push((prepared.hash, prepared.envelope));
+        }
+        attachment_manifest.push(serde_json::json!({
+            "hash": attachment.hash,
+            "media_type": attachment.media_type,
+            "name": attachment.name,
+            "at": attachment.at,
+        }));
+        attachment_entries.push(crate::cloud::AttachmentEntry {
+            hash: attachment.hash.clone(),
+            media_type: attachment.media_type.clone(),
+            name: attachment.name.clone(),
+            at: attachment.at.clone(),
+            bytes: attachment.data.len() as u64,
+            chunks: attachment_refs,
+        });
+    }
+    let manifest = if attachment_manifest.is_empty() {
+        Vec::new()
+    } else {
+        serde_json::to_vec(&attachment_manifest)
+            .context("failed to encode the attachment manifest")?
+    };
     Ok(MaterializedSession {
         entry: session_entry(
             &row,
-            SessionTarget {
-                session_id,
-                source_path,
+            SessionEntryInput {
+                target: SessionTarget {
+                    session_id,
+                    source_path,
+                },
+                content_hash: session_hash_with(&canonical, b"[]", &manifest),
+                usage_events: Vec::new(),
+                preview: session_preview(records),
+                record_count: records.len(),
+                chunks: refs,
+                attachments: attachment_entries,
             },
-            session_hash(&canonical, b"[]"),
-            Vec::new(),
-            session_preview(records),
-            records.len(),
-            refs,
         )?,
         session_key: key,
         chunks,
@@ -339,6 +428,7 @@ pub fn prepare_hosted_share(
             &row.session_id,
             &row.source_path,
             &selected.records,
+            &selected.attachments,
             &library_key,
             ChunkCodec::Gzip,
         )?;
@@ -375,6 +465,14 @@ pub fn prepare_hosted_share(
 /// Read-only browser view of one capability. The caller supplies the
 /// recipient secret held by the share service; the secret never leaves the
 /// server process.
+#[derive(Debug, Clone, Serialize)]
+pub struct SharedAttachmentView {
+    pub media_type: String,
+    pub name: Option<String>,
+    pub at: Option<String>,
+    pub data: Vec<u8>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct SharedSessionView {
     pub provider: String,
@@ -386,11 +484,13 @@ pub struct SharedSessionView {
     pub ended_at: Option<String>,
     pub record_count: usize,
     pub records: Vec<WorkRecord>,
+    pub attachments: Vec<SharedAttachmentView>,
 }
 
 pub(crate) fn shared_session_view(
     entry: &SessionEntry,
     records: Vec<WorkRecord>,
+    attachments: Vec<SharedAttachmentView>,
 ) -> SharedSessionView {
     SharedSessionView {
         provider: entry.provider.clone(),
@@ -406,6 +506,7 @@ pub(crate) fn shared_session_view(
         ended_at: entry.ended_at.clone(),
         record_count: entry.record_count,
         records,
+        attachments,
     }
 }
 
@@ -464,7 +565,47 @@ pub fn open_hosted_share(
             entry.record_count,
             records.len()
         );
-        sessions.push(shared_session_view(entry, records));
+        let mut attachments = Vec::with_capacity(entry.attachments.len());
+        for attachment in &entry.attachments {
+            let mut data = Vec::new();
+            for chunk in &attachment.chunks {
+                let envelope = chunks
+                    .get(&(
+                        entry.provider.as_str(),
+                        entry.session_id.as_str(),
+                        chunk.hash.as_str(),
+                    ))
+                    .with_context(|| {
+                        format!("hosted attachment chunk {} is missing", chunk.hash)
+                    })?;
+                data.extend_from_slice(&decode_chunk(
+                    envelope,
+                    &scoped.session_key,
+                    &entry.session_id,
+                    &chunk.hash,
+                    ChunkCodec::Gzip,
+                )?);
+            }
+            ensure!(
+                data.len() as u64 == attachment.bytes,
+                "hosted attachment {} declares {} bytes but contains {}",
+                attachment.hash,
+                attachment.bytes,
+                data.len()
+            );
+            ensure!(
+                crate::cloud::sha256_hex(&data) == attachment.hash,
+                "hosted attachment {} hash mismatch",
+                attachment.hash
+            );
+            attachments.push(SharedAttachmentView {
+                media_type: attachment.media_type.clone(),
+                name: attachment.name.clone(),
+                at: attachment.at.clone(),
+                data,
+            });
+        }
+        sessions.push(shared_session_view(entry, records, attachments));
     }
     Ok(sessions)
 }

@@ -85,6 +85,7 @@ pub fn summaries() -> Result<Vec<ShareSummary>> {
             revision: 0,
             updated_at: None,
             live: false,
+            include_attachments: false,
         })
         .collect())
 }
