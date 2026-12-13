@@ -1,5 +1,20 @@
 import { describe, expect, test } from "bun:test";
-import worker, { cleanupExpired } from "./index";
+import worker, { cleanupExpired, openBundle } from "./index";
+import hostedFixture from "./fixtures/hosted-bundle.json";
+
+describe("hosted bundle decoding", () => {
+  test("opens the Rust-generated fixture with its attachment", async () => {
+    const sessions = await openBundle(hostedFixture, new Uint8Array(32).fill(66));
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0].session_id).toBe("fixture-image");
+    expect(sessions[0].records.length).toBeGreaterThan(0);
+    expect(sessions[0].attachments).toHaveLength(1);
+    expect(sessions[0].attachments[0].name).toBe("fixture.png");
+    expect(
+      Buffer.from(sessions[0].attachments[0].data, "base64").toString("utf8"),
+    ).toBe("fixture image bytes");
+  });
+});
 
 function fakeBucket(objects: Map<string, string>) {
   return {

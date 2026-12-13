@@ -51,6 +51,38 @@ pub const SCHEMA_VERSION: u32 = 1;
 
 pub const MASTER_KEY_BYTES: usize = 32;
 
+/// Attachments are part of a share or cloud copy unless the caller opts out.
+pub const DEFAULT_INCLUDE_ATTACHMENTS: bool = true;
+
+/// The hosted share worker rejects decoded bundles above this size. Keep the
+/// producer and consumer on one number.
+pub const MAX_ATTACHMENT_BUNDLE_BYTES: u64 = 48 * 1024 * 1024;
+
+pub fn default_include_attachments() -> bool {
+    DEFAULT_INCLUDE_ATTACHMENTS
+}
+
+pub(crate) type PreparedAttachment = (AttachmentEntry, Vec<(String, Vec<u8>)>);
+
+/// Chunk one attachment with a caller-supplied compressor. Hosted shares keep
+/// the encrypted chunk envelopes inline; cloud sync uploads them to a backend.
+pub(crate) fn pack_attachment(
+    attachment: &crate::archive::session_log::StoredAttachment,
+    mut prepare: impl FnMut(&[u8]) -> anyhow::Result<crypto::PreparedChunk>,
+) -> anyhow::Result<PreparedAttachment> {
+    let mut refs = Vec::new();
+    let mut envelopes = Vec::new();
+    for piece in crypto::split_chunks(&attachment.data) {
+        let prepared = prepare(piece)?;
+        refs.push(ChunkRef {
+            hash: prepared.hash.clone(),
+            bytes: prepared.bytes,
+        });
+        envelopes.push((prepared.hash, prepared.envelope));
+    }
+    Ok((AttachmentEntry::from_stored(attachment, refs), envelopes))
+}
+
 mod backend;
 mod lock;
 mod settings;

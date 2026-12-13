@@ -126,6 +126,20 @@ pub fn load_session_attachments(
         .context("failed to read a session attachment")
 }
 
+/// Total attachment bytes linked to one session.
+pub fn session_attachment_bytes(conn: &Connection, session_row: i64) -> Result<u64> {
+    let bytes: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(b.bytes), 0)
+             FROM session_attachments a JOIN attachment_blobs b ON b.hash = a.hash
+             WHERE a.session_row = ?1",
+            [session_row],
+            |row| row.get(0),
+        )
+        .context("failed to measure the session attachments")?;
+    Ok(u64::try_from(bytes).unwrap_or_default())
+}
+
 /// Replace one session's attachment links and store any new blobs.
 ///
 /// The session body is untouched; callers use this after restoring a shared

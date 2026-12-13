@@ -28,6 +28,7 @@ const CAPABILITY_AAD = (id: string) => `sivtr-capability-v1:${id}`;
 const CHUNK_AAD = (sessionId: string, hash: string) => `sivtr-cloud-chunk-v1:${sessionId}:${hash}`;
 const SHARE_PREFIX = "shares/";
 const MAX_CHUNK_BYTES = 8 * 1024 * 1024;
+// Keep in sync with sivtr-core's MAX_ATTACHMENT_BUNDLE_BYTES.
 const MAX_BUNDLE_BYTES = 48 * 1024 * 1024;
 
 function decodeBase64Url(value: string): Uint8Array {
@@ -107,7 +108,7 @@ function capabilityKey(shared: Uint8Array, id: string): Uint8Array {
   return sha256(concat(shared, new TextEncoder().encode("sivtr-capability-v1"), new TextEncoder().encode(id)));
 }
 
-async function openBundle(bundle: any, secret: Uint8Array) {
+export async function openBundle(bundle: any, secret: Uint8Array) {
   const capability = bundle.capability;
   const shared = x25519.getSharedSecret(secret, Uint8Array.from(capability.ephemeral_public));
   const payloadBytes = await decryptEnvelope(
@@ -165,6 +166,10 @@ async function openBundle(bundle: any, secret: Uint8Array) {
       }
       const data = concat(...parts);
       if (data.length !== attachment.bytes) throw new Error("attachment size mismatch");
+      const digest = Array.from(sha256(data))
+        .map((byte) => byte.toString(16).padStart(2, "0"))
+        .join("");
+      if (digest !== attachment.hash) throw new Error("attachment hash mismatch");
       attachments.push({
         media_type: attachment.media_type,
         name: attachment.name ?? null,
