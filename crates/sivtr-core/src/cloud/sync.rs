@@ -360,7 +360,12 @@ pub fn sync_push_excluding_with(
             continue;
         }
         let old = sessions_by_key.get(&map_key).cloned();
-        let cached = store::cached_cloud_hash(&cache, &row).map(str::to_owned);
+        let cached = store::cached_cloud_hash(&cache, &row)
+            .map(str::to_owned)
+            .filter(|_| {
+                old.as_ref()
+                    .is_some_and(|old| old.attachments.is_empty() != include_attachments)
+            });
         let mut content = None;
         let content_hash = match cached {
             Some(hash) if old.as_ref().is_some_and(|old| old.content_hash == hash) => {
