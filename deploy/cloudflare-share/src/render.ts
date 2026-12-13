@@ -11,6 +11,13 @@ import {
 } from "../../../web/lib/conversation-view";
 import { shareTokenCss } from "../../../web/lib/design-tokens";
 
+export type SharedAttachment = {
+  media_type: string;
+  name: string | null;
+  at: string | null;
+  data: string;
+};
+
 export type SharedSession = {
   provider: string;
   session_id: string;
@@ -21,6 +28,7 @@ export type SharedSession = {
   ended_at: string | null;
   record_count: number;
   records: DecodedRecord[];
+  attachments?: SharedAttachment[];
 };
 
 function escapeHtml(value: string): string {
@@ -49,6 +57,19 @@ function renderSession(session: SharedSession, index: number): string {
   const title = session.title || records[0]?.title || session.session_id;
   const project = session.project || session.cwd || "";
   const recordWord = records.length === 1 ? "record" : "records";
+  const images = (session.attachments ?? []).filter((attachment) =>
+    attachment.media_type.startsWith("image/"),
+  );
+  const imageHtml = images.length
+    ? `<div class="attachments">${images
+        .map(
+          (image, imageIndex) =>
+            `<img src="data:${escapeHtml(image.media_type)};base64,${image.data}" alt="${escapeHtml(
+              image.name ?? `Attachment ${imageIndex + 1}`,
+            )}" loading="lazy" />`,
+        )
+        .join("")}</div>`
+    : "";
   return `<section class="session border border-rule bg-card" id="session-${index}" data-session data-search="${escapeHtml(
     [title, session.provider, project, session.session_id].join(" "),
   )}">
@@ -65,6 +86,7 @@ function renderSession(session: SharedSession, index: number): string {
   </header>
   <div class="session-body">
     <div class="conversation-title text-ink">Conversation</div>
+    ${imageHtml}
     ${conversationHtml(records)}
   </div>
 </section>`;
@@ -133,6 +155,8 @@ body{margin:0;background:rgb(var(--paper));color:rgb(var(--ink));font:14px/1.5 I
 .session-meta{display:flex;flex-wrap:wrap;gap:12px;margin-top:4px;font-size:10px}
 .session-body{padding:12px 14px}
 .conversation-title{font-size:12px;font-weight:600;margin-bottom:8px}
+.attachments{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:12px}
+.attachments img{max-width:100%;max-height:420px;object-fit:contain;border:1px solid var(--rule);background:var(--paper)}
 .topbar-actions{display:flex;align-items:center;gap:8px}
 .button{font:inherit;font-size:10px;color:rgb(var(--ink));background:rgb(var(--card));border:1px solid rgb(var(--rule));border-radius:4px;padding:3px 8px;cursor:pointer}
 .button:hover{background:rgb(var(--surface))}

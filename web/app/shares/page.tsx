@@ -82,7 +82,7 @@ export default function SharesPage() {
               <span className="min-w-0 font-mono text-[10px]"><span className="block truncate">{capability.id}</span><span className="mt-0.5 block truncate text-muted md:hidden">{capability.scope}, {capability.direction === "outgoing" ? "outgoing" : "incoming"}</span></span>
               <span className="hidden truncate font-mono text-[10px] text-muted md:block">{capability.scope ?? "—"}</span>
               <span className="hidden truncate text-[11px] md:block">{capability.target ?? capability.name ?? "—"}</span>
-              <span className="hidden text-[11px] md:block">{capability.transport}, {capability.direction}</span>
+              <span className="hidden text-[11px] md:block">{capability.transport}, {capability.direction}{capability.include_attachments ? ", +attachments" : ""}</span>
               <span className="hidden md:block"><Badge variant={capability.status === "active" ? "verified" : capability.status === "expiring" ? "warning" : "default"}>{capability.status}</Badge></span>
               <span className="hidden font-mono text-[10px] md:block">{capability.expires_at ?? "—"}</span>
               <Button size="icon" variant="outline" aria-label={capability.direction === "incoming" ? "Detach" : "Revoke"} disabled={capability.transport === "peer"} title={capability.transport === "peer" ? "Manage peer shares with sivtr share grants" : undefined} onClick={() => revoke.mutate(capability.id)}><Trash2 className="h-3.5 w-3.5" /></Button>

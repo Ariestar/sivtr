@@ -26,6 +26,7 @@ export async function POST(request: Request) {
   }
   const mode = rawMode === undefined ? (recipient ? "device" : "hosted") : rawMode.trim();
   const expiresIn = stringField(body, "expiresIn");
+  const includeAttachments = body?.includeAttachments === true;
   if (!scope) {
     return NextResponse.json({ error: "A valid scope is required" }, { status: 400 });
   }
@@ -38,8 +39,8 @@ export async function POST(request: Request) {
   try {
     return NextResponse.json(
       mode === "hosted"
-        ? await createHostedShare(scope, expiresIn ?? undefined)
-        : await createCapability(scope, recipient!, expiresIn ?? undefined),
+        ? await createHostedShare(scope, expiresIn ?? undefined, includeAttachments)
+        : await createCapability(scope, recipient!, expiresIn ?? undefined, includeAttachments),
     );
   } catch (error) {
     return NextResponse.json({ error: (error as Error).message }, { status: 500 });

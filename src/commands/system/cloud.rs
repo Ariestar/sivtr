@@ -366,6 +366,7 @@ fn sync_init(args: &SyncInitArgs) -> Result<()> {
         args.credential_profile.clone(),
         args.s3_region.clone(),
         args.s3_endpoint.clone(),
+        args.include_attachments,
     )?;
     let runtime = CloudRuntime::new(settings)?;
     cloud::probe_backend(runtime.backend()).context("cloud target validation failed")?;
@@ -646,7 +647,13 @@ fn share_create(args: &ShareCreateArgs) -> Result<()> {
         Some(recipient) => Delivery::Device(recipient.to_string()),
         None => Delivery::Hosted,
     };
-    match crate::app::share::create(selection, delivery, expires_at, args.id.clone())? {
+    match crate::app::share::create(
+        selection,
+        delivery,
+        args.include_attachments,
+        expires_at,
+        args.id.clone(),
+    )? {
         crate::app::share::Created::Hosted(share) => print_hosted_share(args, &share),
         crate::app::share::Created::Device(id) => print_device_share(args, &id, expires_at),
     }
@@ -708,6 +715,7 @@ pub(crate) fn share_session_to_web(session_id: &str) -> Result<(String, String, 
     let created = crate::app::share::create(
         SelectionInput::Scope(CapabilityScope::Session(session_id.to_string())),
         Delivery::Hosted,
+        false,
         Some(expires_at),
         None,
     )?;
@@ -726,6 +734,7 @@ pub(crate) fn share_selection_to_web(
     let created = crate::app::share::create(
         SelectionInput::Anchors(anchors.to_vec()),
         Delivery::Hosted,
+        false,
         Some(expires_at),
         None,
     )?;

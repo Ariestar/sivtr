@@ -77,6 +77,7 @@ export type ShareSummary = {
   revision: number;
   updated_at: string | null;
   live: boolean;
+  include_attachments: boolean;
 };
 
 export type Capability = ShareSummary;

@@ -43,6 +43,12 @@ function encodeBase64Url(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+function encodeBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
 function concat(...parts: Uint8Array[]): Uint8Array {
   const total = parts.reduce((sum, part) => sum + part.length, 0);
   const out = new Uint8Array(total);
@@ -140,7 +146,33 @@ async function openBundle(bundle: any, secret: Uint8Array) {
       .filter((line) => line.trim().length > 0)
       .map((line) => JSON.parse(line));
     if (!Array.isArray(records)) throw new Error("invalid session records");
-    sessions.push({ ...entry, records });
+    const attachments = [] as any[];
+    for (const attachment of entry.attachments ?? []) {
+      const parts: Uint8Array[] = [];
+      for (const chunk of attachment.chunks ?? []) {
+        const envelope = chunkMap.get(`${entry.provider}:${entry.session_id}:${chunk.hash}`);
+        if (!envelope) throw new Error(`attachment chunk ${chunk.hash} missing`);
+        const compressed = await decryptEnvelope(envelope, sessionKey, CHUNK_AAD(entry.session_id, chunk.hash));
+        const remaining = MAX_BUNDLE_BYTES - bundleBytes;
+        if (remaining <= 0) throw new Error("bundle too large");
+        const plain = await gunzip(
+          compressed,
+          Math.min(MAX_CHUNK_BYTES, remaining),
+          remaining < MAX_CHUNK_BYTES ? "bundle too large" : "decompressed attachment too large",
+        );
+        bundleBytes += plain.length;
+        parts.push(plain);
+      }
+      const data = concat(...parts);
+      if (data.length !== attachment.bytes) throw new Error("attachment size mismatch");
+      attachments.push({
+        media_type: attachment.media_type,
+        name: attachment.name ?? null,
+        at: attachment.at ?? null,
+        data: encodeBase64(data),
+      });
+    }
+    sessions.push({ ...entry, records, attachments });
   }
   return sessions;
 }

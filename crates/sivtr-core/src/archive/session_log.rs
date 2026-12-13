@@ -89,6 +89,92 @@ fn read_captured(conn: &Connection, session_row: i64) -> Result<Vec<WorkRecord>>
     .collect()
 }
 
+/// One attachment payload linked to an archived session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredAttachment {
+    pub hash: String,
+    pub media_type: String,
+    pub name: Option<String>,
+    pub at: Option<String>,
+    pub data: Vec<u8>,
+}
+
+/// Load one session's attachment payloads in link order.
+pub fn load_session_attachments(
+    conn: &Connection,
+    session_row: i64,
+) -> Result<Vec<StoredAttachment>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.hash, b.media_type, a.name, a.at, b.data
+             FROM session_attachments a JOIN attachment_blobs b ON b.hash = a.hash
+             WHERE a.session_row = ?1 ORDER BY a.seq",
+        )
+        .context("failed to prepare the session attachment load")?;
+    let rows = stmt
+        .query_map([session_row], |row| {
+            Ok(StoredAttachment {
+                hash: row.get(0)?,
+                media_type: row.get(1)?,
+                name: row.get(2)?,
+                at: row.get(3)?,
+                data: row.get(4)?,
+            })
+        })
+        .context("failed to read the session attachments")?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("failed to read a session attachment")
+}
+
+/// Replace one session's attachment links and store any new blobs.
+///
+/// The session body is untouched; callers use this after restoring a shared
+/// or cloud session whose records do not carry attachment payloads.
+pub fn replace_session_attachments(
+    conn: &Connection,
+    session_row: i64,
+    attachments: &[StoredAttachment],
+) -> Result<()> {
+    let tx = conn
+        .unchecked_transaction()
+        .context("failed to start the attachment replacement")?;
+    tx.execute(
+        "DELETE FROM session_attachments WHERE session_row = ?1",
+        [session_row],
+    )
+    .context("failed to clear the session attachments")?;
+    for (index, attachment) in attachments.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO attachment_blobs (hash, media_type, bytes, data)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(hash) DO NOTHING",
+            params![
+                attachment.hash,
+                attachment.media_type,
+                attachment.data.len() as i64,
+                attachment.data
+            ],
+        )
+        .context("failed to store an attachment blob")?;
+        tx.execute(
+            "INSERT INTO session_attachments (session_row, hash, seq, name, at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT DO NOTHING",
+            params![
+                session_row,
+                attachment.hash,
+                index as i64 + 1,
+                attachment.name,
+                attachment.at
+            ],
+        )
+        .context("failed to link a session attachment")?;
+    }
+    tx.commit()
+        .context("failed to commit the attachment replacement")?;
+    Ok(())
+}
+
 /// Replace a session body inside an existing transaction.
 ///
 /// Writes exactly one table and records the body kind; the other table is

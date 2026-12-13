@@ -93,6 +93,7 @@ pub struct ShareSummary {
     pub revision: u64,
     pub updated_at: Option<String>,
     pub live: bool,
+    pub include_attachments: bool,
 }
 
 /// One share owned by this home.
@@ -127,6 +128,9 @@ pub struct ShareRecord {
     /// live refresh existed; those stay frozen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<ShareSource>,
+    /// Whether the published payload carries image/attachment bytes.
+    #[serde(default)]
+    pub include_attachments: bool,
     #[serde(default)]
     pub revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -187,6 +191,7 @@ impl ShareRecord {
             revision: self.revision,
             updated_at: self.updated_at.clone(),
             live: self.refreshable(),
+            include_attachments: self.include_attachments,
         }
     }
 }
@@ -534,6 +539,7 @@ mod tests {
             pending_revision: None,
             pending_content_hash: None,
             content_hash: None,
+            include_attachments: false,
         }
     }
 

@@ -16,6 +16,7 @@ pub fn settings_for_init(
     credential_profile: Option<String>,
     s3_region: Option<String>,
     s3_endpoint: Option<String>,
+    include_attachments: bool,
 ) -> Result<CloudSettings> {
     Ok(CloudSettings {
         remote: normalize_remote(remote)?,
@@ -23,5 +24,6 @@ pub fn settings_for_init(
         credential_profile,
         s3_region,
         s3_endpoint,
+        include_attachments,
     })
 }

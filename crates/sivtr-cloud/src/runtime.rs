@@ -51,6 +51,7 @@ impl CloudRuntime {
         &self,
         recipient: &str,
         scope: cloud::CapabilityScope,
+        include_attachments: bool,
         id: Option<&str>,
         expires_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<String> {
@@ -60,6 +61,7 @@ impl CloudRuntime {
             &key,
             recipient,
             scope,
+            include_attachments,
             id,
             expires_at,
         )
@@ -69,6 +71,7 @@ impl CloudRuntime {
         &self,
         recipient: &str,
         anchors: &[sivtr_core::record::WorkRef],
+        include_attachments: bool,
         id: Option<&str>,
         expires_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<String> {
@@ -77,6 +80,7 @@ impl CloudRuntime {
             self.backend(),
             recipient,
             anchors,
+            include_attachments,
             id,
             expires_at,
         )
@@ -113,6 +117,7 @@ impl CloudRuntime {
             &key,
             &cloud::device_id()?,
             &attached,
+            self.settings.include_attachments,
             prune,
         )?;
         sivtr_core::cloud::audit::record_best_effort(
@@ -131,7 +136,12 @@ impl CloudRuntime {
         let conn = sivtr_core::archive::open()?;
         Ok(SyncStatusView {
             remote: self.settings.remote.clone(),
-            status: cloud::sync_status(&conn, self.backend(), &key)?,
+            status: cloud::sync_status_with(
+                &conn,
+                self.backend(),
+                &key,
+                self.settings.include_attachments,
+            )?,
             auto_sync: cloud::auto_sync_status(&conn)?,
         })
     }
