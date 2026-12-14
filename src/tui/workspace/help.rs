@@ -43,6 +43,14 @@ pub(crate) enum WorkspaceHelpAction {
     Refresh,
     /// Create a hosted read-only web link for the focused session.
     Share,
+    /// Save the marked selection or focused session as a named work version.
+    SaveWorkVersion,
+    /// Save the marked selection or focused session, then fork it.
+    BranchWorkVersion,
+    /// Drop marks before the focused turn in the shown session.
+    TrimSelectionBefore,
+    /// Drop marks after the focused turn in the shown session.
+    TrimSelectionAfter,
     /// Export the focused session to a provider-native store.
     ExportNative,
     /// Fork the focused session into a new ACP agent session.
@@ -167,6 +175,34 @@ pub(crate) fn workspace_help_entries() -> &'static [WorkspaceHelpEntry] {
             action: WorkspaceHelpAction::Share,
             footer_label: Some("share"),
             footer_panes: &[Sessions, Dialogues, Content],
+        },
+        WorkspaceHelpEntry {
+            key: "S",
+            description: "save selection or session as a work version",
+            action: WorkspaceHelpAction::SaveWorkVersion,
+            footer_label: Some("save"),
+            footer_panes: SDC,
+        },
+        WorkspaceHelpEntry {
+            key: "B",
+            description: "branch a new session from the selection or session",
+            action: WorkspaceHelpAction::BranchWorkVersion,
+            footer_label: Some("branch"),
+            footer_panes: SDC,
+        },
+        WorkspaceHelpEntry {
+            key: "[",
+            description: "trim selection before the focused turn",
+            action: WorkspaceHelpAction::TrimSelectionBefore,
+            footer_label: Some("trim<"),
+            footer_panes: DC,
+        },
+        WorkspaceHelpEntry {
+            key: "]",
+            description: "trim selection after the focused turn",
+            action: WorkspaceHelpAction::TrimSelectionAfter,
+            footer_label: Some("trim>"),
+            footer_panes: DC,
         },
         WorkspaceHelpEntry {
             key: "E",

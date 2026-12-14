@@ -33,8 +33,24 @@ impl Default for SivtrMcp {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct StudioParams {
+    /// Local view request, for example {"op":"views"}.
+    request: serde_json::Value,
+}
+
 #[tool_router]
 impl SivtrMcp {
+    #[tool(
+        description = "Capture and edit immutable local revisions: capture, selection, show, edit, compose, views, history, undo, redo, inspect, diff, checkpoints, checkpoint, mark, marks, pinned. Does not launch providers or publish data."
+    )]
+    fn sivtr_studio(
+        &self,
+        Parameters(params): Parameters<StudioParams>,
+    ) -> Result<CallToolResult, McpError> {
+        ok_json(run_tool("studio", &params)?)
+    }
+
     pub fn new() -> Self {
         Self {
             tool_router: Self::tool_router(),

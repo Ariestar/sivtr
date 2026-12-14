@@ -28,6 +28,7 @@ use anyhow::{anyhow, Context, Result};
 use sivtr_core::agents::AgentProvider;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+use crate::commands::studio_selection::StudioTarget;
 use crate::tui::terminal::{
     finish as finish_tui, init as init_tui, panic_payload_message, restore as restore_tui,
     wait_for_enter,
@@ -40,12 +41,22 @@ pub(crate) enum PickerResult {
     Share(ShareRequest),
     /// Export, fork, or resume the focused archived session.
     Lifecycle(LifecycleRequest),
+    /// Save or branch a named Session Studio work version.
+    Studio(StudioRequest),
 }
 
 pub(crate) enum LifecycleRequest {
     Export(String),
     Fork(String),
     Resume(String),
+}
+
+/// Session Studio action on the current WorkSet selection or focused session.
+pub(crate) enum StudioRequest {
+    /// Freeze the target as a named work version.
+    Save(StudioTarget),
+    /// Save the target, then fork it into a new session.
+    Branch(StudioTarget),
 }
 
 pub(crate) enum ShareRequest {

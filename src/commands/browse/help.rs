@@ -21,11 +21,12 @@ use super::content::{
 use super::nav::{invalidate_panes_below, move_workspace_cursor, ContentBlockCursor};
 use super::panes::ContentPane;
 use super::selection::{
-    apply_selection_action, select_sources, SelectionAction, SelectionContext,
-    WorkspaceSourceSelection,
+    apply_selection_action, select_sources, trim_selection, SelectionAction, SelectionContext,
+    SelectionTrim, WorkspaceSourceSelection,
 };
 use super::vim::open_vim_view;
 use super::PICK_CANCELLED_MESSAGE;
+use crate::commands::studio_selection::StudioTarget;
 
 /// Result of dispatching a help-table action.
 pub(super) enum HelpDispatch {
@@ -35,6 +36,8 @@ pub(super) enum HelpDispatch {
     Share(super::ShareRequest),
     /// Export/fork/resume the focused archived session.
     Lifecycle(super::LifecycleRequest),
+    /// Save or branch a Session Studio work version.
+    Studio(super::StudioRequest),
     /// Caller must refresh session/dialogue load (needs SessionColumn).
     Refresh,
 }
@@ -222,6 +225,22 @@ pub(super) fn apply_workspace_help_action(
                 return Ok(HelpDispatch::Share(request));
             }
         }
+        WorkspaceHelpAction::SaveWorkVersion => {
+            if let Some(target) = studio_target(rows, *focus, sessions)? {
+                return Ok(HelpDispatch::Studio(super::StudioRequest::Save(target)));
+            }
+        }
+        WorkspaceHelpAction::BranchWorkVersion => {
+            if let Some(target) = studio_target(rows, *focus, sessions)? {
+                return Ok(HelpDispatch::Studio(super::StudioRequest::Branch(target)));
+            }
+        }
+        WorkspaceHelpAction::TrimSelectionBefore => {
+            trim_selection(rows, dialogues, SelectionTrim::Before);
+        }
+        WorkspaceHelpAction::TrimSelectionAfter => {
+            trim_selection(rows, dialogues, SelectionTrim::After);
+        }
         WorkspaceHelpAction::ExportNative => {
             if let Some(session_id) = lifecycle_session(rows, *focus, sessions)? {
                 return Ok(HelpDispatch::Lifecycle(super::LifecycleRequest::Export(
@@ -399,6 +418,38 @@ pub(super) fn share_request(
     Ok(Some(super::ShareRequest::Session(
         session.session_id.clone(),
     )))
+}
+
+/// Resolve what a studio save or branch freezes. Marks win; otherwise the
+/// focused session is captured whole. Remote mounts stay read-only and must
+/// run the action on the owning device.
+fn studio_target(
+    rows: &Rows,
+    focus: WorkspaceFocus,
+    sessions: &[WorkspaceSession],
+) -> Result<Option<StudioTarget>> {
+    if !matches!(
+        focus,
+        WorkspaceFocus::Sessions | WorkspaceFocus::Dialogues | WorkspaceFocus::Content
+    ) {
+        return Ok(None);
+    }
+    let anchors = rows.selection.anchors();
+    if !anchors.is_empty() {
+        anyhow::ensure!(
+            anchors.iter().all(|anchor| anchor.is_local()),
+            "mounted remote selections cannot be saved as work versions; run it on the owning device"
+        );
+        return Ok(Some(StudioTarget::Selection(anchors.to_vec())));
+    }
+    let session = sessions
+        .get(rows.sessions.cursor())
+        .context("no session selected")?;
+    anyhow::ensure!(
+        !session.source.is_remote(),
+        "mounted remote sessions cannot be saved as work versions; run it on the owning device"
+    );
+    Ok(Some(StudioTarget::Session(session.session_id.clone())))
 }
 
 /// Resolve the focused session for export/fork/resume. Remote mounts stay

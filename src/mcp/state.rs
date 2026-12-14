@@ -21,6 +21,10 @@ pub fn run(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json::
 
 fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json::Value> {
     match tool {
+        "studio" => sivtr_core::studio::interactive(
+            &sivtr_core::archive::open()?,
+            params["request"].clone(),
+        ),
         "search" => {
             let params: SearchParams = serde_json::from_value(params)?;
             let detail = params.detail.clone();
