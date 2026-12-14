@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ArrowLeft, Database, HardDrive, Image as ImageIcon, KeyRound } from "lucide-react";
+import { ArrowLeft, Clapperboard, Database, HardDrive, Image as ImageIcon, KeyRound } from "lucide-react";
 import { SessionConversation } from "@/components/session-conversation";
 import { SessionFacts } from "@/components/session-facts";
 import { SessionStorageActions } from "@/components/session-storage-actions";
@@ -28,7 +28,18 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
             <span className="truncate text-xs font-semibold">{session.title}</span>
             <span className="hidden shrink-0 font-mono text-[10px] text-muted sm:inline">{session.callNumber}</span>
           </div>
-          <SessionStatus id={session.id} state={session.state} />
+          <div className="flex shrink-0 items-center gap-2">
+            <Button asChild variant="outline" size="sm">
+              <Link
+                href={`/studio?source=${encodeURIComponent(session.id)}`}
+                aria-label="Open session in Studio"
+                title="Open in Studio"
+              >
+                <Clapperboard className="h-3.5 w-3.5" /> Studio
+              </Link>
+            </Button>
+            <SessionStatus id={session.id} state={session.state} />
+          </div>
         </div>
         <SessionFacts session={session} />
         {images.length > 0 && (

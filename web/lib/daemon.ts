@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { cliBinary } from "./sivtr-cli";
 
 const execFileAsync = promisify(execFile);
-const PROTOCOL_VERSION = 6;
+const PROTOCOL_VERSION = 7;
 const CALL_TIMEOUT_MS = 30_000;
 
 type DaemonInfo = {
@@ -70,7 +70,7 @@ function unwrapResponse(response: unknown): unknown {
     const error = value.Error as { message?: string } | undefined;
     throw new Error(error?.message || "sivtr daemon returned an error");
   }
-  for (const key of ["WebStats", "WebSessions", "WebSessionRecords", "WebJson"]) {
+  for (const key of ["WebStats", "WebSessions", "WebSessionRecords", "WebJson", "Studio"]) {
     if (key in value) return value[key];
   }
   return response;
@@ -84,6 +84,16 @@ export async function daemonRequest<T>(request: unknown): Promise<T> {
     if (!isConnectionError(error)) throw error;
     return requestOnce<T>(home, request, true);
   }
+}
+
+/**
+ * Send a Session Studio operation. The daemon request is
+ * `Studio { request: serde_json::Value }`; the response reuses the existing
+ * `WebJson` envelope. Callers must pass an explicitly built, allowlisted
+ * request, never a raw client body.
+ */
+export function studioRequest<T>(request: Record<string, unknown>): Promise<T> {
+  return daemonRequest<T>({ Studio: { request } });
 }
 
 async function requestOnce<T>(home: string, request: unknown, restart = false): Promise<T> {

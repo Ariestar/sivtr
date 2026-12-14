@@ -268,15 +268,18 @@ fn capture_once() -> Result<CaptureOutcome> {
                         let mut push_completed = false;
                         let sync_result = (|| -> anyhow::Result<()> {
                             if config.capture.cloud_push {
-                                let attached = sivtr_core::share::attached::load_sessions()?;
-                                sivtr_core::cloud::sync_push_excluding_with(
+                                let result = sivtr_core::cloud::drive_with_conn(
                                     &conn,
+                                    &settings,
                                     opened.as_ref(),
                                     library_key,
-                                    &sivtr_core::cloud::device_id()?,
-                                    &attached,
-                                    settings.include_attachments,
+                                    serde_json::json!({"op":"drive_push","mode":"auto"}),
                                 )?;
+                                if let Some(errors) = result["version_errors"].as_array() {
+                                    warnings.extend(
+                                        errors.iter().map(|e| format!("cloud version: {e}")),
+                                    );
+                                }
                                 push_completed = true;
                             }
                             if config.capture.cloud_pull {
@@ -439,6 +442,12 @@ async fn process_local(
         }),
         LocalRequest::Shutdown => return Ok((LocalResponse::Ok, true)),
         LocalRequest::WebStats => LocalResponse::WebStats(blocking(web_data::stats).await?),
+        LocalRequest::Studio { request } => LocalResponse::WebJson(
+            blocking(move || {
+                sivtr_core::studio::interactive(&sivtr_core::archive::open()?, request)
+            })
+            .await?,
+        ),
         LocalRequest::WebSessions(query) => {
             LocalResponse::WebSessions(blocking(move || web_data::sessions(&query)).await?)
         }

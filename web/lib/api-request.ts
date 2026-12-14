@@ -22,22 +22,31 @@ export function profileField(body: JsonObject | null, fallback = "default") {
   if (body?.profile === undefined) return fallback;
   return stringField(body, "profile");
 }
-export function mutationRejection(request: Request) {
+export function mutationRejection(
+  request: Request,
+  options: { requireOrigin?: boolean } = {},
+) {
   const mediaType = request.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
   if (mediaType !== "application/json") {
     return NextResponse.json({ error: "Expected application/json" }, { status: 415 });
   }
   const origin = request.headers.get("origin");
-  if (origin) {
-    let sameOrigin = false;
-    try {
-      sameOrigin = new URL(origin).host === request.headers.get("host");
-    } catch {
-      // A malformed Origin cannot be the current page.
+  // Data-changing page routes set requireOrigin: a browser always sends Origin
+  // on a same-origin POST, so a missing header means an untrusted caller.
+  if (!origin) {
+    if (options.requireOrigin) {
+      return NextResponse.json({ error: "Missing Origin header" }, { status: 403 });
     }
-    if (!sameOrigin) {
-      return NextResponse.json({ error: "Cross-origin request rejected" }, { status: 403 });
-    }
+    return null;
+  }
+  let sameOrigin = false;
+  try {
+    sameOrigin = new URL(origin).host === request.headers.get("host");
+  } catch {
+    // A malformed Origin cannot be the current page.
+  }
+  if (!sameOrigin) {
+    return NextResponse.json({ error: "Cross-origin request rejected" }, { status: 403 });
   }
   return null;
 }
