@@ -31,6 +31,11 @@ struct Corpus {
     df: HashMap<String, f64>,
 }
 
+/// Version of the ranked-cache result semantics. Bump when the default scope
+/// changes (for example a new visibility filter), so hits written by an older
+/// binary are ignored instead of served.
+const RANK_CACHE_VERSION: u32 = 1;
+
 /// Rank one query over the postings projection.
 pub fn rank(
     conn: &Connection,
@@ -44,7 +49,7 @@ pub fn rank(
         return Ok(Vec::new());
     }
     let scope = format!(
-        "{}|{}",
+        "v{RANK_CACHE_VERSION}|{}|{}",
         namespaces.join(","),
         cwd.map(|path| path.display().to_string())
             .unwrap_or_default()
@@ -136,7 +141,7 @@ impl Corpus {
         terms: &[(String, f64)],
         title_weight: f64,
     ) -> Result<Vec<(i64, f64)>> {
-        let (filter, base_values) = scope_filter(namespaces, cwd);
+        let (filter, base_values) = scope_filter(conn, namespaces, cwd)?;
         let mut unique: Vec<String> = terms.iter().map(|(term, _)| term.clone()).collect();
         unique.sort_unstable();
         unique.dedup();
@@ -212,14 +217,24 @@ impl Corpus {
     }
 }
 
-fn scope_filter(namespaces: &[&str], cwd: Option<&Path>) -> (String, Vec<rusqlite::types::Value>) {
+fn scope_filter(
+    conn: &Connection,
+    namespaces: &[&str],
+    cwd: Option<&Path>,
+) -> Result<(String, Vec<rusqlite::types::Value>)> {
     let placeholders = (0..namespaces.len())
         .map(|offset| format!("?{}", offset + 4))
         .collect::<Vec<_>>()
         .join(",");
+    let visibility = crate::archive::store::library_visibility_sql(
+        conn,
+        "s",
+        crate::archive::store::LibraryVisibility::Active,
+    )?;
     let filter = format!(
         "AND s.provider IN ({placeholders})
-         AND (?1 = 1 OR s.cwd_norm = ?2 OR (?3 != '' AND s.workspace_key = ?3))"
+         AND (?1 = 1 OR s.cwd_norm = ?2 OR (?3 != '' AND s.workspace_key = ?3))
+         {visibility}"
     );
     let browsing_key = cwd
         .and_then(crate::workspace::repo_identity)
@@ -237,7 +252,7 @@ fn scope_filter(namespaces: &[&str], cwd: Option<&Path>) -> (String, Vec<rusqlit
             .iter()
             .map(|namespace| rusqlite::types::Value::Text((*namespace).to_string())),
     );
-    (filter, values)
+    Ok((filter, values))
 }
 
 fn load_corpus(
@@ -246,7 +261,7 @@ fn load_corpus(
     cwd: Option<&Path>,
     terms: &[(String, f64)],
 ) -> Result<Corpus> {
-    let (filter, values) = scope_filter(namespaces, cwd);
+    let (filter, values) = scope_filter(conn, namespaces, cwd)?;
     let n: f64 = conn
         .query_row(
             &format!(

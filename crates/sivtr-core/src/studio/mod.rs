@@ -4,13 +4,19 @@ mod branch;
 pub mod drive;
 pub mod edit;
 mod field;
+mod library;
 mod store;
 
 use anyhow::{bail, ensure, Context, Result};
 use edit::Edit;
 use rusqlite::{params, Connection};
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+pub(crate) fn parse_request<T: DeserializeOwned>(value: Value, op: &str) -> Result<T> {
+    serde_json::from_value(value).with_context(|| format!("invalid `{op}` request"))
+}
 
 pub(crate) fn decode_hex(hex: &str) -> Result<Vec<u8>> {
     let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
@@ -69,6 +75,8 @@ pub fn interactive(conn: &Connection, request: Value) -> Result<Value> {
                     | "pinned"
                     | "restore"
                     | "fork"
+                    | "library_list"
+                    | "collection_list"
             )
         ),
         "operation not available on this interface"
@@ -156,6 +164,9 @@ pub fn execute(conn: &Connection, mut request: Value) -> Result<Value> {
         .to_owned();
     match op.as_str() {
         key if key.starts_with("field_") => return field::execute(conn, request),
+        key if key.starts_with("library_") || key.starts_with("collection_") => {
+            return library::execute(conn, request)
+        }
         _ => {}
     }
     let fields = request

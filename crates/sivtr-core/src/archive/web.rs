@@ -191,6 +191,10 @@ pub struct WebSessionQuery {
     pub sort: WebSessionSort,
     pub offset: u32,
     pub limit: u32,
+    /// Library state filter. Missing means the default browse view, which
+    /// excludes archived and trashed sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<crate::archive::store::LibraryVisibility>,
 }
 
 const SESSION_FILTER: &str = "WHERE (?1 IS NULL
@@ -212,9 +216,14 @@ pub fn sessions(connection: &Connection, query: &WebSessionQuery) -> Result<WebS
         .as_deref()
         .map(|value| value.replace('\\', "/").to_lowercase());
     let provider = query.provider.as_deref();
+    let visibility = query.state.unwrap_or_default();
+    let filter = format!(
+        "{SESSION_FILTER}{}",
+        crate::archive::store::library_visibility_sql(connection, "s", visibility)?
+    );
     let total: i64 = connection
         .query_row(
-            &format!("SELECT COUNT(*) FROM sessions_native s {SESSION_FILTER}"),
+            &format!("SELECT COUNT(*) FROM sessions_native s {filter}"),
             rusqlite::params![needle, workspace, provider],
             |row| row.get(0),
         )
@@ -226,7 +235,7 @@ pub fn sessions(connection: &Connection, query: &WebSessionQuery) -> Result<WebS
     };
     let sql = format!(
         "{SESSION_SELECT}
-         {SESSION_FILTER}
+         {filter}
          GROUP BY s.id
          ORDER BY {}
          LIMIT ?4 OFFSET ?5",
@@ -241,7 +250,7 @@ pub fn sessions(connection: &Connection, query: &WebSessionQuery) -> Result<WebS
             session_row,
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let (workspaces, providers) = facets(connection)?;
+    let (workspaces, providers) = facets(connection, visibility)?;
     Ok(WebSessionPage {
         total: u64::try_from(total).unwrap_or_default(),
         rows,
@@ -250,16 +259,21 @@ pub fn sessions(connection: &Connection, query: &WebSessionQuery) -> Result<WebS
     })
 }
 
-fn facets(connection: &Connection) -> Result<(Vec<WebStatBucket>, Vec<WebStatBucket>)> {
+fn facets(
+    connection: &Connection,
+    visibility: crate::archive::store::LibraryVisibility,
+) -> Result<(Vec<WebStatBucket>, Vec<WebStatBucket>)> {
+    let visibility = crate::archive::store::library_visibility_sql(connection, "s", visibility)?;
     let workspaces = connection
-        .prepare(
-            "SELECT COALESCE(NULLIF(replace(cwd, '\\', '/'), ''), '—') AS key,
+        .prepare(&format!(
+            "SELECT COALESCE(NULLIF(replace(s.cwd, '\\', '/'), ''), '—') AS key,
                     COUNT(*) AS sessions,
-                    COALESCE(SUM(record_count), 0) AS records
-             FROM sessions_native
-             GROUP BY replace(cwd, '\\', '/')
-             ORDER BY sessions DESC, key ASC",
-        )?
+                    COALESCE(SUM(s.record_count), 0) AS records
+             FROM sessions_native s
+             WHERE 1 = 1 {visibility}
+             GROUP BY replace(s.cwd, '\\', '/')
+             ORDER BY sessions DESC, key ASC"
+        ))?
         .query_map([], |row| {
             Ok(WebStatBucket {
                 key: row.get(0)?,
@@ -269,13 +283,14 @@ fn facets(connection: &Connection) -> Result<(Vec<WebStatBucket>, Vec<WebStatBuc
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let providers = connection
-        .prepare(
-            "SELECT provider AS key, COUNT(*) AS sessions,
-                    COALESCE(SUM(record_count), 0) AS records
-             FROM sessions_native
-             GROUP BY provider
-             ORDER BY sessions DESC, key ASC",
-        )?
+        .prepare(&format!(
+            "SELECT s.provider AS key, COUNT(*) AS sessions,
+                    COALESCE(SUM(s.record_count), 0) AS records
+             FROM sessions_native s
+             WHERE 1 = 1 {visibility}
+             GROUP BY s.provider
+             ORDER BY sessions DESC, key ASC"
+        ))?
         .query_map([], |row| {
             Ok(WebStatBucket {
                 key: row.get(0)?,
