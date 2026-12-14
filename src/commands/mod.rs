@@ -19,6 +19,7 @@ pub mod interactive;
 pub mod memory;
 pub mod remote;
 pub mod select;
+pub(crate) mod studio_selection;
 pub mod system;
 pub mod terminal;
 
@@ -54,6 +55,7 @@ pub(crate) fn finish_picker(
             Ok(())
         }
         browse::PickerResult::Lifecycle(request) => run_lifecycle(request),
+        browse::PickerResult::Studio(request) => run_studio(request),
     }
 }
 
@@ -137,6 +139,36 @@ fn run_lifecycle(request: browse::LifecycleRequest) -> Result<()> {
                 turn.session_id,
                 turn.updates.len()
             ));
+            Ok(())
+        }
+    }
+}
+
+/// Save or branch a work version from the picker's WorkSet selection or the
+/// focused session. The picker has already rejected remote mounts; studio
+/// itself only writes the local archive.
+fn run_studio(request: browse::StudioRequest) -> Result<()> {
+    match request {
+        browse::StudioRequest::Save(target) => {
+            let name = prompt("Work version name", "")?;
+            let conn =
+                sivtr_core::archive::open().context("failed to open the workspace archive")?;
+            let saved = studio_selection::save(&conn, &target, &name)?;
+            output::success(format!("saved work version `{}`", name.trim()));
+            output::detail("revision", &saved.revision);
+            output::detail("items", saved.item_count);
+            output::hint("the revision is frozen; forks read it by this id");
+            Ok(())
+        }
+        browse::StudioRequest::Branch(target) => {
+            let name = prompt("Branch name", "")?;
+            let conn =
+                sivtr_core::archive::open().context("failed to open the workspace archive")?;
+            let saved = studio_selection::save(&conn, &target, &name)?;
+            let session_id = studio_selection::fork(&conn, &saved.revision)?;
+            output::success(format!("branched a new session from `{}`", name.trim()));
+            output::detail("revision", &saved.revision);
+            output::detail("session", &session_id);
             Ok(())
         }
     }

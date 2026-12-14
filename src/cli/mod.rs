@@ -433,6 +433,25 @@ pub enum Commands {
     /// Manage archived session labels and listings
     Session(SessionCommand),
 
+    /// Edit frozen session revisions; read a Studio JSON request from stdin or a file
+    #[command(
+        after_help = "Examples:\n  sivtr studio capture codex/my-session --name draft\n  sivtr studio views\n  sivtr studio show REVISION\n  sivtr studio fork REVISION\n  sivtr studio --file request.json\nSee docs/session-studio-tasks.md for the request protocol."
+    )]
+    Studio {
+        /// Operation (omit to read a JSON request)
+        #[arg(conflicts_with = "file")]
+        operation: Option<String>,
+        /// Session for capture, revision for show/fork, or view for history
+        #[arg(requires = "operation")]
+        target: Option<String>,
+        #[arg(long, requires = "operation")]
+        name: Option<String>,
+        #[arg(long, requires = "operation")]
+        expected: Option<String>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+
     /// Export archived sessions as portable documents
     Export(ExportCommand),
 

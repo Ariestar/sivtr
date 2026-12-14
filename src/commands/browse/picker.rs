@@ -826,6 +826,7 @@ pub(crate) fn run(
                         HelpDispatch::Lifecycle(request) => {
                             return Ok(PickerResult::Lifecycle(request))
                         }
+                        HelpDispatch::Studio(request) => return Ok(PickerResult::Studio(request)),
                         HelpDispatch::Refresh => {
                             let size = terminal.size()?;
                             let layout = workspace_layout(

@@ -106,7 +106,7 @@ pub struct SessionTagReport {
     pub tags: Vec<String>,
 }
 
-fn normalize_tag(tag: &str) -> Result<String> {
+pub(crate) fn normalize_tag(tag: &str) -> Result<String> {
     let tag = tag.trim().trim_start_matches('#').trim().to_lowercase();
     if tag.is_empty() {
         bail!("tag must not be empty");
@@ -244,7 +244,20 @@ fn prune_with_conn(
         removed: 0,
         skipped_starred: 0,
     };
+    // Archived and trashed sessions are an explicit user decision; retention
+    // must not turn that reversible state into a permanent forget.
+    use crate::studio::drive::policy;
+    let mut hidden = store::library_hidden_ids(conn)?;
+    for stored in policy::load_all_stored(conn)? {
+        let effective = policy::resolve_stored(Some(&stored), policy::AccountPolicy::default());
+        if !effective.may_offload() || effective.retention == policy::Retention::Forever {
+            hidden.insert(stored.canonical_id);
+        }
+    }
     for row in store::list_session_rows(conn, None, None, None)? {
+        if hidden.contains(&row.global_id) {
+            continue;
+        }
         if keep_starred && row.starred {
             report.skipped_starred += 1;
             continue;
@@ -470,6 +483,7 @@ pub(crate) fn session_list_filtered_with_conn(
             starred: filter.starred.then_some(true),
             tag: tag.as_deref(),
             since: since.as_deref(),
+            visibility: store::LibraryVisibility::Active,
             limit: filter.limit,
         },
     )?;
@@ -510,13 +524,16 @@ pub fn session_offload(
 ) -> Result<store::OffloadedSession> {
     let key = cloud::load_library_key(&settings.key_file)?;
     let conn = crate::archive::open()?;
-    if store::session_row_by_key(&conn, provider, session_id)?.is_none() {
-        if let Some(offloaded) = store::offloaded_session(&conn, provider, session_id)? {
-            return Ok(offloaded);
-        }
-    }
-    cloud::verify_remote_session(&conn, backend, &key, provider, session_id)?;
-    store::offload_session(&conn, provider, session_id)
+    let env = cloud::drive_env(
+        backend,
+        &key,
+        &cloud::device_id()?,
+        &settings.remote,
+        settings.include_attachments,
+        crate::share::attached::load_sessions()?,
+    );
+    let target = crate::studio::drive::policy::resolve(&conn, &format!("{provider}/{session_id}"))?;
+    Ok(crate::studio::drive::syncops::offload(&conn, &env, &target)?.tombstone)
 }
 
 pub fn session_restore(

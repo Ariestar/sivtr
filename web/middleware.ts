@@ -39,13 +39,15 @@ export function middleware(request: NextRequest) {
   const headerToken = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
   const cookieToken = request.cookies.get(COOKIE)?.value;
   const token = queryToken ?? headerToken ?? cookieToken ?? "";
-  const scopedHome = entries[token];
+  const scopedHome = Object.prototype.hasOwnProperty.call(entries, token) ? entries[token] : undefined;
 
   if (Object.keys(entries).length > 0 && !scopedHome) {
     return new NextResponse("unauthorized", { status: 401 });
   }
 
   const headers = new Headers(request.headers);
+  // Only server-configured tenant mappings may select a different Studio store.
+  headers.delete("x-sivtr-home");
   if (scopedHome) headers.set("x-sivtr-home", scopedHome);
   const response = NextResponse.next({ request: { headers } });
   if (queryToken && scopedHome) {

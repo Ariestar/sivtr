@@ -95,7 +95,7 @@ impl SessionQuery {
     }
 
     /// Resolve the addressed archive row.
-    fn resolve_row(&self, conn: &Connection) -> Result<Option<i64>> {
+    pub(crate) fn resolve_row(&self, conn: &Connection) -> Result<Option<i64>> {
         match self {
             Self::Canonical(id) => {
                 // The canonical id is authoritative; the provider id is a
