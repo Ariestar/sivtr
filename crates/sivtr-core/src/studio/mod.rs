@@ -1,10 +1,13 @@
 //! Non-destructive editing of frozen session history.
 
 mod branch;
+pub mod disclose;
 pub mod drive;
 pub mod edit;
 mod field;
 mod library;
+mod portable;
+pub mod replica;
 mod store;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -12,10 +15,84 @@ use edit::Edit;
 use rusqlite::{params, Connection};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+
+/// Split the outer `{op, ...}` envelope into its operation name and remaining fields.
+///
+/// # Errors
+/// Returns an error when the request is not an object or has no string `op`.
+pub fn split_request(request: Value) -> Result<(String, Map<String, Value>)> {
+    let Value::Object(mut fields) = request else {
+        bail!("studio request must be a JSON object with an `op` field");
+    };
+    let op = match fields.remove("op") {
+        Some(Value::String(op)) => op,
+        Some(_) => bail!("studio `op` must be a string"),
+        None => bail!("studio request is missing the `op` field"),
+    };
+    Ok((op, fields))
+}
+
+pub(crate) fn parse_fields<T: DeserializeOwned>(fields: Map<String, Value>, op: &str) -> Result<T> {
+    parse_request(Value::Object(fields), op)
+}
 
 pub(crate) fn parse_request<T: DeserializeOwned>(value: Value, op: &str) -> Result<T> {
     serde_json::from_value(value).with_context(|| format!("invalid `{op}` request"))
+}
+
+pub(crate) fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+pub(crate) fn require_sha256(value: &str, field: &str) -> Result<()> {
+    ensure!(
+        is_sha256_hex(value),
+        "{field} must be a 64-character lowercase hex SHA-256 hash"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_text(
+    value: &str,
+    field: &str,
+    max_bytes: usize,
+    context: &str,
+) -> Result<()> {
+    ensure!(
+        !value.trim().is_empty(),
+        "{context} {field} must not be empty"
+    );
+    ensure!(
+        value.len() <= max_bytes,
+        "{context} {field} is too long ({} bytes, over the {max_bytes} byte limit)",
+        value.len()
+    );
+    ensure!(
+        !value.chars().any(char::is_control),
+        "{context} {field} contains control characters"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_attachment_name(value: &str, context: &str) -> Result<()> {
+    validate_text(value, "attachment `name`", 255, context)?;
+    ensure!(
+        !value.contains('/') && !value.contains('\\'),
+        "{context} attachment `name` must be a single path component"
+    );
+    ensure!(
+        value != "." && value != "..",
+        "{context} attachment `name` must not be a relative path"
+    );
+    ensure!(
+        !value.contains(':'),
+        "{context} attachment `name` must not contain a drive or stream separator"
+    );
+    Ok(())
 }
 
 pub(crate) fn decode_hex(hex: &str) -> Result<Vec<u8>> {
@@ -75,6 +152,7 @@ pub fn interactive(conn: &Connection, request: Value) -> Result<Value> {
                     | "pinned"
                     | "restore"
                     | "fork"
+                    | "disclose"
                     | "library_list"
                     | "collection_list"
             )
@@ -150,6 +228,10 @@ enum Action {
     Pinned {
         revision: String,
     },
+    AttachmentGc {
+        #[serde(default)]
+        apply: bool,
+    },
 }
 
 /// Execute one local Studio request. Only trusted CLI callers can use all operations.
@@ -163,7 +245,13 @@ pub fn execute(conn: &Connection, mut request: Value) -> Result<Value> {
         .context("missing studio operation")?
         .to_owned();
     match op.as_str() {
+        "disclose" => return disclose::execute(conn, request),
         key if key.starts_with("field_") => return field::execute(conn, request),
+        key if key.starts_with("replica_") => return replica::execute(conn, request),
+        "attachment_gc" => {}
+        key if key.starts_with("attachment_") || key.starts_with("portable_") => {
+            return portable::execute(conn, request)
+        }
         key if key.starts_with("library_") || key.starts_with("collection_") => {
             return library::execute(conn, request)
         }
@@ -190,6 +278,17 @@ pub fn execute(conn: &Connection, mut request: Value) -> Result<Value> {
     let required_name = || name.context("missing view name");
     let action: Action = serde_json::from_value(request).context("invalid studio operation")?;
     let revision = match action {
+        Action::AttachmentGc { apply } => {
+            // Allow interrupted imports a full day before reclaiming unlinked payloads.
+            let tx = conn.unchecked_transaction()?;
+            let filter="touched < unixepoch()-86400 AND NOT EXISTS (SELECT 1 FROM studio.attachment_refs r WHERE r.hash=blobs.hash)";
+            let (count,bytes):(i64,i64)=tx.query_row(&format!("SELECT count(*),COALESCE(sum(length(data)),0) FROM studio.blobs WHERE {filter}"),[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            if apply {
+                tx.execute(&format!("DELETE FROM studio.blobs WHERE {filter}"), [])?;
+            }
+            tx.commit()?;
+            return Ok(json!({"count":count,"bytes":bytes,"applied":apply}));
+        }
         Action::Capture { source } => store::capture(conn, &source)?,
         Action::Selection { refs } => branch::selection(conn, &refs)?,
         Action::Show { revision } => revision,
