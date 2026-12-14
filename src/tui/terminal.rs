@@ -176,22 +176,23 @@ pub fn init() -> Result<Tui> {
     };
 
     let state = Rc::new(RefCell::new(setup.commit()));
-    let panic_restore = panic::register_restore(Box::new({
+    let panic_restore = panic::register_retryable_restore(Box::new({
         let state = Rc::clone(&state);
         move || {
             // Restore in place: successful cleanup steps are disarmed, so an
             // unwinding `Drop` afterwards retries only the steps that failed
             // here. The state may be mutably borrowed by the frame that is
-            // unwinding, so borrow non-panicking: the `Drop` path is the
-            // safety net.
+            // unwinding. Keep the restore registered if the session stays
+            // alive after a panic while the state is borrowed.
             let Ok(mut state) = state.try_borrow_mut() else {
-                return;
+                return false;
             };
             // A library caller may catch the panic itself and keep using this
             // `Tui`; mark it so a later `draw` cannot paint onto the restored
             // normal screen, and a later panic knows cleanup already ran.
             state.panic_restored = true;
             let _ = restore_terminal_state(&mut state);
+            true
         }
     }));
     let tui = Tui {
