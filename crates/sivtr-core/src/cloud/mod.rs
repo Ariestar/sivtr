@@ -14,6 +14,7 @@ mod doctor;
 mod inspect;
 mod service;
 mod sync;
+mod versions;
 
 pub use bundle::*;
 pub use capability::*;
@@ -23,6 +24,7 @@ pub use doctor::*;
 pub use inspect::*;
 pub use service::*;
 pub use sync::*;
+pub use versions::*;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;

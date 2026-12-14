@@ -2392,6 +2392,9 @@ pub struct CachedCloudHash {
     pub record_count: i64,
     pub content_revision: i64,
     pub content_hash: String,
+    /// Attachment mode the hash was computed with; `None` marks a cache row
+    /// written before the mode was tracked and must be recomputed.
+    pub include_attachments: Option<bool>,
 }
 
 pub type CloudHashMap = HashMap<i64, CachedCloudHash>;
@@ -2400,7 +2403,7 @@ pub fn cloud_hash_map(conn: &Connection) -> Result<CloudHashMap> {
     let mut stmt = conn
         .prepare(
             "SELECT session_row, mtime_secs, mtime_nanos, size, files_fingerprint,
-                    record_count, content_revision, content_hash
+                    record_count, content_revision, content_hash, include_attachments
              FROM cloud_session_cache",
         )
         .context("Failed to prepare cloud hash cache listing")?;
@@ -2416,6 +2419,7 @@ pub fn cloud_hash_map(conn: &Connection) -> Result<CloudHashMap> {
                     record_count: row.get(5)?,
                     content_revision: row.get(6)?,
                     content_hash: row.get(7)?,
+                    include_attachments: row.get::<_, Option<i64>>(8)?.map(|value| value != 0),
                 },
             ))
         })
@@ -2428,18 +2432,23 @@ pub fn cloud_hash_map(conn: &Connection) -> Result<CloudHashMap> {
     Ok(cache)
 }
 
-pub fn cached_cloud_hash<'a>(cache: &'a CloudHashMap, row: &SessionRow) -> Option<&'a str> {
+pub fn cached_cloud_hash<'a>(
+    cache: &'a CloudHashMap,
+    row: &SessionRow,
+    include_attachments: bool,
+) -> Option<&'a str> {
     let cached = cache.get(&row.row_id)?;
     (cached.mtime_secs == row.mtime_secs
         && cached.mtime_nanos == row.mtime_nanos
         && cached.size == row.size
         && cached.files_fingerprint == row.files_fingerprint
         && cached.record_count == row.record_count
-        && cached.content_revision == row.content_revision)
-        .then_some(cached.content_hash.as_str())
+        && cached.content_revision == row.content_revision
+        && cached.include_attachments == Some(include_attachments))
+    .then_some(cached.content_hash.as_str())
 }
 
-pub fn store_cloud_hashes(conn: &Connection, entries: &[(SessionRow, String)]) -> Result<()> {
+pub fn store_cloud_hashes(conn: &Connection, entries: &[(SessionRow, String, bool)]) -> Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
@@ -2451,8 +2460,8 @@ pub fn store_cloud_hashes(conn: &Connection, entries: &[(SessionRow, String)]) -
             .prepare(
                 "INSERT INTO cloud_session_cache (
                      session_row, mtime_secs, mtime_nanos, size, files_fingerprint,
-                     record_count, content_revision, content_hash
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     record_count, content_revision, content_hash, include_attachments
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(session_row) DO UPDATE SET
                      mtime_secs = excluded.mtime_secs,
                      mtime_nanos = excluded.mtime_nanos,
@@ -2460,10 +2469,11 @@ pub fn store_cloud_hashes(conn: &Connection, entries: &[(SessionRow, String)]) -
                      files_fingerprint = excluded.files_fingerprint,
                      record_count = excluded.record_count,
                      content_revision = excluded.content_revision,
-                     content_hash = excluded.content_hash",
+                     content_hash = excluded.content_hash,
+                     include_attachments = excluded.include_attachments",
             )
             .context("Failed to prepare cloud hash cache writes")?;
-        for (row, content_hash) in entries {
+        for (row, content_hash, include_attachments) in entries {
             let revision: Option<i64> = transaction
                 .query_row(
                     "SELECT content_revision FROM sessions_native WHERE id = ?1",
@@ -2485,6 +2495,7 @@ pub fn store_cloud_hashes(conn: &Connection, entries: &[(SessionRow, String)]) -
                     row.record_count,
                     row.content_revision,
                     content_hash,
+                    i64::from(*include_attachments),
                 ])
                 .context("Failed to cache cloud content hash")?;
         }

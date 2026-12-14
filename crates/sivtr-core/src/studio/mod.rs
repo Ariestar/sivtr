@@ -247,6 +247,7 @@ pub fn execute(conn: &Connection, mut request: Value) -> Result<Value> {
     match op.as_str() {
         "disclose" => return disclose::execute(conn, request),
         key if key.starts_with("field_") => return field::execute(conn, request),
+        key if key.starts_with("drive_") => return drive::execute(conn, request),
         key if key.starts_with("replica_") => return replica::execute(conn, request),
         "attachment_gc" => {}
         key if key.starts_with("attachment_") || key.starts_with("portable_") => {

@@ -524,13 +524,16 @@ pub fn session_offload(
 ) -> Result<store::OffloadedSession> {
     let key = cloud::load_library_key(&settings.key_file)?;
     let conn = crate::archive::open()?;
-    if store::session_row_by_key(&conn, provider, session_id)?.is_none() {
-        if let Some(offloaded) = store::offloaded_session(&conn, provider, session_id)? {
-            return Ok(offloaded);
-        }
-    }
-    cloud::verify_remote_session(&conn, backend, &key, provider, session_id)?;
-    store::offload_session(&conn, provider, session_id)
+    let env = cloud::drive_env(
+        backend,
+        &key,
+        &cloud::device_id()?,
+        &settings.remote,
+        settings.include_attachments,
+        crate::share::attached::load_sessions()?,
+    );
+    let target = crate::studio::drive::policy::resolve(&conn, &format!("{provider}/{session_id}"))?;
+    Ok(crate::studio::drive::syncops::offload(&conn, &env, &target)?.tombstone)
 }
 
 pub fn session_restore(
