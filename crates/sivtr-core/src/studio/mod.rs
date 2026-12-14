@@ -8,7 +8,11 @@ mod field;
 mod library;
 mod portable;
 pub mod replica;
+mod run;
 mod store;
+#[cfg(test)]
+mod tests;
+mod workspace;
 
 use anyhow::{bail, ensure, Context, Result};
 use edit::Edit;
@@ -153,6 +157,7 @@ pub fn interactive(conn: &Connection, request: Value) -> Result<Value> {
                     | "restore"
                     | "fork"
                     | "disclose"
+                    | "context"
                     | "library_list"
                     | "collection_list"
             )
@@ -245,8 +250,12 @@ pub fn execute(conn: &Connection, mut request: Value) -> Result<Value> {
         .context("missing studio operation")?
         .to_owned();
     match op.as_str() {
+        "context" | "continue" | "runs" | "retry" | "replay" | "run_diff" => {
+            return run::execute(conn, request)
+        }
         "disclose" => return disclose::execute(conn, request),
         key if key.starts_with("field_") => return field::execute(conn, request),
+        key if key.starts_with("workspace_") => return workspace::execute(conn, request),
         key if key.starts_with("drive_") => return drive::execute(conn, request),
         key if key.starts_with("replica_") => return replica::execute(conn, request),
         "attachment_gc" => {}
