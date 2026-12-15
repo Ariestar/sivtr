@@ -332,12 +332,27 @@ pub fn sync_push_excluding_with(
     // stripped session uploads text only. Rows without an override keep the
     // historical defaults (upload, include per account setting).
     let account = AccountPolicy::from_include_attachments(include_attachments);
-    let policies = drive_effective_map(conn, account)?;
-    sync_push_selected_with(
+    drive_policy::ensure_schema(conn)?;
+    // Snapshot archive rows and Studio policies together before selecting
+    // uploads. The immediate transaction blocks a concurrent fork from becoming
+    // visible between the two reads, so its LocalOnly reservation is always
+    // seen before its child row can be selected.
+    let (rows, policies) = {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .context("lock archive for cloud push selection")?;
+        let rows = store::list_session_rows(&tx, None, None, None)?;
+        let policies = drive_effective_map(&tx, account)?;
+        tx.commit()
+            .context("release cloud push selection snapshot")?;
+        (rows, policies)
+    };
+    sync_push_rows_with(
         conn,
         backend,
         key,
         device_id,
+        rows,
         |row| {
             !excluded.contains(&(row.provider.clone(), row.session_id.clone()))
                 && policies
@@ -373,6 +388,34 @@ where
     F: Fn(&store::SessionRow) -> bool,
     G: Fn(&store::SessionRow) -> bool,
 {
+    let rows = store::list_session_rows(conn, None, None, None)?;
+    sync_push_rows_with(
+        conn,
+        backend,
+        key,
+        device_id,
+        rows,
+        include,
+        include_attachments,
+        strict_tombstones,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_push_rows_with<F, G>(
+    conn: &Connection,
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    device_id: &str,
+    rows: Vec<store::SessionRow>,
+    include: F,
+    include_attachments: G,
+    strict_tombstones: bool,
+) -> Result<SyncPushReport>
+where
+    F: Fn(&store::SessionRow) -> bool,
+    G: Fn(&store::SessionRow) -> bool,
+{
     let _lock = acquire_cloud_lock(backend)?;
     let previous = read_catalog(backend, key)?;
     let mut sessions_by_key: BTreeMap<(String, String), SessionEntry> = previous
@@ -382,7 +425,6 @@ where
         .map(|entry| ((entry.provider.clone(), entry.session_id.clone()), entry))
         .collect();
     let cache = store::cloud_hash_map(conn)?;
-    let rows = store::list_session_rows(conn, None, None, None)?;
     let local_keys: HashSet<(String, String)> = rows
         .iter()
         .map(|row| (row.provider.clone(), row.session_id.clone()))
