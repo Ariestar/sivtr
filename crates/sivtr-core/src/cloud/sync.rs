@@ -1,6 +1,20 @@
 //! Push, pull, verification, and garbage collection.
 
 use super::*;
+use crate::studio::drive::policy::{self as drive_policy, AccountPolicy, EffectivePolicy};
+
+fn drive_effective_map(
+    conn: &Connection,
+    account: AccountPolicy,
+) -> Result<HashMap<String, EffectivePolicy>> {
+    let mut policies = HashMap::new();
+    for stored in drive_policy::load_all_stored(conn)? {
+        let effective = drive_policy::resolve_stored(Some(&stored), account);
+        policies.insert(stored.canonical_id.clone(), effective);
+    }
+    Ok(policies)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncPushReport {
     pub generation: u64,
@@ -305,8 +319,28 @@ pub fn sync_push_excluding_with(
         .cloned()
         .map(|entry| ((entry.provider.clone(), entry.session_id.clone()), entry))
         .collect();
+    // Snapshot archive rows and Studio policies before selecting uploads. The
+    // write transaction blocks a concurrent fork from becoming visible between
+    // the two reads, so a new child cannot be selected without its reservation.
+    drive_policy::ensure_schema(conn)?;
+    let account = AccountPolicy::from_include_attachments(include_attachments);
+    let (rows, policies) = {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .context("lock archive for cloud push selection")?;
+        let rows = store::list_session_rows(&tx, None, None, None)?;
+        let policies = drive_effective_map(&tx, account)?;
+        tx.commit()
+            .context("release cloud push selection snapshot")?;
+        (rows, policies)
+    };
+    let eligible = |row: &store::SessionRow| {
+        !excluded.contains(&(row.provider.clone(), row.session_id.clone()))
+            && policies
+                .get(&row.global_id)
+                .is_none_or(|policy| policy.auto_upload())
+    };
     let cache = store::cloud_hash_map(conn)?;
-    let rows = store::list_session_rows(conn, None, None, None)?;
     let local_keys: HashSet<(String, String)> = rows
         .iter()
         .map(|row| (row.provider.clone(), row.session_id.clone()))
@@ -314,7 +348,7 @@ pub fn sync_push_excluding_with(
     let local_paths: HashMap<(String, String), (String, String)> = rows
         .iter()
         .filter(|row| !row.source_path.is_empty())
-        .filter(|row| !excluded.contains(&(row.provider.clone(), row.session_id.clone())))
+        .filter(|row| eligible(row))
         .map(|row| {
             (
                 (row.provider.clone(), row.source_path.clone()),
@@ -361,7 +395,7 @@ pub fn sync_push_excluding_with(
 
     for row in rows {
         let map_key = (row.provider.clone(), row.session_id.clone());
-        if excluded.contains(&map_key) {
+        if !eligible(&row) {
             continue;
         }
         if include_attachments {

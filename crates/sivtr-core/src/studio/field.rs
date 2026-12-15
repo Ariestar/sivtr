@@ -180,6 +180,9 @@ pub fn execute(conn: &Connection, request: Value) -> Result<Value> {
         };
         *current = Value::String(replacement);
     }
+    for item in &items {
+        super::validate_typed_item(item)?;
+    }
     let revision = store::save(conn, &items)?;
     Ok(json!({"revision": revision, "items": items}))
 }
@@ -256,9 +259,21 @@ fn field_aad(item: &Item, path: &str) -> String {
     )
 }
 
+fn is_encrypted_envelope(value: &str) -> bool {
+    let Some(encoded) = value.strip_prefix(ENVELOPE_PREFIX) else {
+        return false;
+    };
+    let Ok(bytes) = decode_hex(encoded) else {
+        return false;
+    };
+    bytes.len() >= crate::cloud::ENVELOPE_HEADER_BYTES + crate::cloud::TAG_BYTES
+        && bytes.starts_with(crate::cloud::ENVELOPE_MAGIC)
+        && bytes[8] == crate::cloud::SCHEMA_VERSION as u8
+}
+
 fn encrypt_field(plaintext: &str, key: &[u8; 32], aad: &str) -> Result<String> {
     ensure!(
-        !plaintext.starts_with(ENVELOPE_PREFIX),
+        !is_encrypted_envelope(plaintext),
         "field is already encrypted"
     );
     let envelope =
@@ -299,6 +314,7 @@ mod tests {
                 revision: "origin-demo".into(),
                 index: 1,
                 kind: "event".into(),
+                record_ref: None,
                 value: json!({"kind": "message", "role": "user", "text": "question", "at": null}),
             },
             Item {
@@ -306,6 +322,7 @@ mod tests {
                 revision: "origin-demo".into(),
                 index: 2,
                 kind: "event".into(),
+                record_ref: None,
                 value: json!({"kind": "message", "role": "assistant", "text": "answer", "at": null}),
             },
             Item {
@@ -313,6 +330,7 @@ mod tests {
                 revision: "origin-demo".into(),
                 index: 3,
                 kind: "event".into(),
+                record_ref: None,
                 value: json!({"kind": "attachment", "media_type": "image/png", "name": "shot.png", "hash": "deadbeef", "bytes": 4}),
             },
             Item {
@@ -320,6 +338,7 @@ mod tests {
                 revision: "origin-records".into(),
                 index: 1,
                 kind: "record".into(),
+                record_ref: Some("session/demo/1".into()),
                 value: json!({
                     "schema_version": 1,
                     "work_ref": "session/demo/1",
@@ -590,5 +609,61 @@ mod tests {
             serde_json::from_value(encrypted["items"][3]["value"].clone())
                 .expect("encrypted record still deserializes");
         assert!(record.title.starts_with(ENVELOPE_PREFIX));
+    }
+
+    #[test]
+    fn plaintext_with_the_envelope_prefix_can_be_encrypted() {
+        let (conn, base) = fixture();
+        for literal in ["sivtr-field-v1: example", "sivtr-field-v1: deadbeef"] {
+            let mut items = store::items(&conn, &base).expect("items");
+            apply(
+                &mut items,
+                Edit::Replace {
+                    index: 1,
+                    path: "/text".into(),
+                    value: json!(literal),
+                },
+            )
+            .expect("seed literal");
+            let seeded = store::save(&conn, &items).expect("save literal");
+            let encrypted = execute(
+                &conn,
+                request(
+                    "field_encrypt",
+                    &seeded,
+                    json!([{"index": 1, "path": "/text"}]),
+                    Some(KEY),
+                ),
+            )
+            .expect("literal text with the prefix is not an envelope");
+            let envelope = encrypted["items"][0]["value"]["text"]
+                .as_str()
+                .expect("envelope");
+            assert!(envelope.starts_with(ENVELOPE_PREFIX));
+            assert_ne!(envelope, literal);
+            let decrypted = execute(
+                &conn,
+                request(
+                    "field_decrypt",
+                    encrypted["revision"].as_str().expect("revision"),
+                    json!([{"index": 1, "path": "/text"}]),
+                    Some(KEY),
+                ),
+            )
+            .expect("decrypt literal");
+            assert_eq!(decrypted["items"][0]["value"]["text"], literal);
+
+            let error = execute(
+                &conn,
+                request(
+                    "field_encrypt",
+                    encrypted["revision"].as_str().expect("revision"),
+                    json!([{"index": 1, "path": "/text"}]),
+                    Some(KEY),
+                ),
+            )
+            .expect_err("existing envelope must be rejected");
+            assert!(error.to_string().contains("already encrypted"), "{error}");
+        }
     }
 }
