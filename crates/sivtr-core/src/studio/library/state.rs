@@ -412,7 +412,13 @@ pub(super) fn list(conn: &Connection, request: Value) -> Result<Value> {
     let state = request.state.unwrap_or_default();
     let provider = optional_nonempty(request.provider, "provider")?;
     let workspace = optional_nonempty(request.workspace, "workspace")?;
-    let query = optional_nonempty(request.query, "query")?.map(|value| value.to_lowercase());
+    // An empty query clears the text filter instead of failing the listing.
+    let query = request
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_lowercase());
     let collection = optional_nonempty(request.collection, "collection")?;
     let limit = request.limit.unwrap_or(100);
     anyhow::ensure!(limit <= 1000, "`limit` must be at most 1000");

@@ -21,6 +21,7 @@ type RawSession = {
   models?: string | null;
   parent_session_id?: string | null;
   relation?: string | null;
+  library_state?: string | null;
 };
 
 function leafId(sessionId: string) {
@@ -139,6 +140,11 @@ export async function getLibraryStats(): Promise<LibraryStats> {
   return daemonRequest<LibraryStats>("WebStats");
 }
 
+function libraryStateFromRow(value: string | null | undefined): Session["libraryState"] {
+  if (value === "archived" || value === "trashed") return value;
+  return "active";
+}
+
 function sessionFromRow(row: RawSession): Session {
   const provider = row.provider || "unknown";
   const sessionId = row.session_id || "";
@@ -155,6 +161,7 @@ function sessionFromRow(row: RawSession): Session {
     records: row.record_count ?? 0,
     duration: durationBetween(row.started_at, row.ended_at),
     state,
+    libraryState: libraryStateFromRow(row.library_state),
     revision: null,
     source: "local archive",
     cloudGeneration: null,
@@ -181,10 +188,18 @@ export type SessionFacet = {
   records: number;
 };
 
+export const SESSION_STATE_FILTERS = ["active", "archived", "trashed", "all"] as const;
+export type SessionStateFilter = (typeof SESSION_STATE_FILTERS)[number];
+
+export function isSessionStateFilter(value: unknown): value is SessionStateFilter {
+  return typeof value === "string" && (SESSION_STATE_FILTERS as readonly string[]).includes(value);
+}
+
 export type SessionQuery = {
   query?: string;
   workspace?: string;
   provider?: string;
+  state?: SessionStateFilter;
   sort?: "recent" | "title" | "records" | "tokens";
   offset?: number;
   limit?: number;
@@ -208,6 +223,7 @@ export async function getSessionPage(query: SessionQuery = {}): Promise<SessionP
       query: query.query?.trim() || null,
       workspace: query.workspace && query.workspace !== "all" ? query.workspace : null,
       provider: query.provider && query.provider !== "all" ? query.provider : null,
+      state: query.state ?? null,
       sort: query.sort ?? "recent",
       offset: query.offset ?? 0,
       limit: query.limit ?? 0,

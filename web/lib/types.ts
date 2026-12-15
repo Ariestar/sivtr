@@ -1,5 +1,7 @@
 export type SessionState = "loading" | "synced" | "changed" | "local" | "unavailable";
 
+export type LibraryState = "active" | "archived" | "trashed";
+
 export type Turn = {
   role: "user" | "assistant" | "action" | "record";
   at: string;
@@ -44,6 +46,7 @@ export type Session = {
   records: number;
   duration: string;
   state: SessionState;
+  libraryState: LibraryState;
   revision: number | null;
   source: string;
   cloudGeneration: number | null;
