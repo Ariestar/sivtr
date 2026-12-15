@@ -74,6 +74,7 @@ export type StudioRequestPayload =
   | { op: "restore"; checkpoint: string }
   | { op: "pinned"; revision: string }
   | { op: "library_list"; state?: string; query?: string; limit?: number; offset?: number }
+  | { op: "library_restore"; sessions: string[] }
   | { op: "collection_list" };
 
 export type StudioMarkKind = "pin" | "comment" | "bookmark" | "fold";
@@ -216,6 +217,14 @@ export type StudioLibraryList = {
   counts: Record<string, number>;
 };
 
+export type StudioLibraryRestore = {
+  op: "library_restore";
+  state: string;
+  audit: number | null;
+  changed: { session: string; global_id: string; before?: string; after?: string }[];
+  unchanged: { session: string; global_id: string; state?: string }[];
+};
+
 export type StudioCollection = {
   id: string;
   name: string;
@@ -243,6 +252,11 @@ export function studioApi<T>(payload: StudioRequestPayload): Promise<T> {
     headers: { "content-type": "application/json" },
     body: JSON.stringify(payload),
   });
+}
+
+/** Restore library sessions through the allowlisted studio operation. */
+export function restoreLibrarySessions(sessions: string[]): Promise<StudioLibraryRestore> {
+  return studioApi<StudioLibraryRestore>({ op: "library_restore", sessions });
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {

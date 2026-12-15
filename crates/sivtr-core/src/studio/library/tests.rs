@@ -362,6 +362,53 @@ fn web_session_search_and_pages_hide_library_states() {
 }
 
 #[test]
+fn library_list_accepts_each_state_and_clears_an_empty_query() {
+    let conn = setup();
+    for session in ["alpha", "beta", "gamma"] {
+        seed(&conn, "terminal", session, "/repo", 1, None, false);
+    }
+    call(
+        &conn,
+        json!({ "op": "library_archive", "sessions": ["terminal/alpha"] }),
+    );
+    call(
+        &conn,
+        json!({ "op": "library_trash", "sessions": ["terminal/beta"] }),
+    );
+
+    let active = call(
+        &conn,
+        json!({ "op": "library_list", "state": "active", "query": "gamma" }),
+    );
+    assert_eq!(number(&active["total"]), 1);
+    assert_eq!(active["items"][0]["session_id"], "gamma");
+    let archived = call(&conn, json!({ "op": "library_list", "state": "archived" }));
+    assert_eq!(number(&archived["total"]), 1);
+    assert_eq!(archived["items"][0]["session_id"], "alpha");
+    assert_eq!(archived["items"][0]["state"], "archived");
+    let trashed = call(&conn, json!({ "op": "library_list", "state": "trashed" }));
+    assert_eq!(number(&trashed["total"]), 1);
+    assert_eq!(trashed["items"][0]["session_id"], "beta");
+    assert_eq!(trashed["items"][0]["state"], "trashed");
+    let all = call(&conn, json!({ "op": "library_list", "state": "all" }));
+    assert_eq!(number(&all["total"]), 3);
+
+    // Clearing the search box sends an empty query and must list everything
+    // in the selected state instead of failing validation.
+    let cleared = call(
+        &conn,
+        json!({ "op": "library_list", "state": "all", "query": "   " }),
+    );
+    assert_eq!(number(&cleared["total"]), 3);
+    let cleared_active = call(
+        &conn,
+        json!({ "op": "library_list", "state": "active", "query": "" }),
+    );
+    assert_eq!(number(&cleared_active["total"]), 1);
+    assert_eq!(cleared_active["items"][0]["session_id"], "gamma");
+}
+
+#[test]
 fn smart_conditions_are_anded_and_exclusions_explain_conflicts() {
     let conn = setup();
     seed(

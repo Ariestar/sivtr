@@ -1,16 +1,30 @@
 import { NextResponse } from "next/server";
-import { getSessionPage, type SessionQuery } from "@/lib/sivtr";
+import {
+  SESSION_STATE_FILTERS,
+  getSessionPage,
+  isSessionStateFilter,
+  type SessionQuery,
+} from "@/lib/sivtr";
 
 const SORTS = new Set(["recent", "title", "records", "tokens"]);
+const STATES = new Set<string>(SESSION_STATE_FILTERS);
 
 export async function GET(request: Request) {
   try {
     const url = new URL(request.url);
     const sort = url.searchParams.get("sort") ?? "recent";
+    const stateParam = url.searchParams.get("state");
+    if (stateParam && !STATES.has(stateParam)) {
+      return NextResponse.json(
+        { error: `Unsupported session state. Allowed: ${SESSION_STATE_FILTERS.join(", ")}` },
+        { status: 400 },
+      );
+    }
     const query: SessionQuery = {
-      query: url.searchParams.get("q") ?? undefined,
-      workspace: url.searchParams.get("workspace") ?? undefined,
-      provider: url.searchParams.get("provider") ?? undefined,
+      query: url.searchParams.get("q")?.trim() || undefined,
+      workspace: url.searchParams.get("workspace") || undefined,
+      provider: url.searchParams.get("provider") || undefined,
+      state: isSessionStateFilter(stateParam) ? stateParam : undefined,
       sort: SORTS.has(sort) ? (sort as SessionQuery["sort"]) : "recent",
       offset: Math.max(0, Number.parseInt(url.searchParams.get("offset") ?? "0", 10) || 0),
       limit: Math.max(0, Number.parseInt(url.searchParams.get("limit") ?? "0", 10) || 0),
