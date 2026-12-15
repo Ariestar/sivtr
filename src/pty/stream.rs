@@ -201,6 +201,20 @@ mod tests {
     }
 
     #[test]
+    fn accepts_fish_native_markers_with_parameters() {
+        let (events, output) = run(&[
+            b"\x1b]133;C;cmdline_url=echo%20hi\x07",
+            b"hi\r\n",
+            b"\x1b]133;D;7\x1b\\",
+        ]);
+        assert_eq!(
+            events,
+            vec![Event::CommandStart, Event::CommandEnd(Some(7))]
+        );
+        assert_eq!(output, b"hi\r\n");
+    }
+
+    #[test]
     fn accepts_bel_terminator_and_missing_exit_code() {
         let (events, output) = run(&[b"\x1b]133;C\x07out\x1b]133;D\x07"]);
         assert_eq!(events, vec![Event::CommandStart, Event::CommandEnd(None)]);
