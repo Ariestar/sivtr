@@ -2724,3 +2724,36 @@ fn legacy_verify_refuses_explicit_restrictions() {
         "{stripped:#}"
     );
 }
+
+#[test]
+fn automatic_push_never_uploads_a_studio_fork() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    seed_terminal_session(&conn, "fork-source", "parent payload");
+    let captured = crate::studio::execute(
+        &conn,
+        serde_json::json!({"op": "capture", "source": "terminal/fork-source"}),
+    )
+    .expect("capture revision");
+    let revision = captured["revision"].as_str().expect("revision");
+    let fork = crate::studio::execute(
+        &conn,
+        serde_json::json!({"op": "fork", "revision": revision}),
+    )
+    .expect("fork branch");
+    let child = fork["session_id"].as_str().expect("child id");
+
+    let backend = MemoryBackend::new();
+    let key = [63_u8; 32];
+    let report = sync_push_excluding_with(&conn, &backend, &key, "device", &BTreeSet::new(), false)
+        .expect("automatic push");
+    assert_eq!(report.sessions_written, 1, "only the parent uploads");
+    let catalog = read_catalog(&backend, &key).expect("catalog");
+    assert!(
+        !catalog
+            .sessions
+            .iter()
+            .any(|entry| entry.session_id == child),
+        "a Studio fork stays local-only by default"
+    );
+}

@@ -297,6 +297,7 @@ fn attachment_attach(conn: &Connection, request: AttachRequest) -> Result<Value>
         revision: request.revision.clone(),
         index,
         kind: "event".to_string(),
+        record_ref: None,
         value,
     };
 
@@ -1366,6 +1367,7 @@ mod tests {
             revision: revision.to_string(),
             index,
             kind: "event".to_string(),
+            record_ref: None,
             value: json!({
                 "kind": "message",
                 "role": "user",

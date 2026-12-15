@@ -16,7 +16,16 @@ pub fn execute(action: &PtyProxyAction) -> Result<()> {
             cwd,
             exit,
             echoed_input,
-        } => report(command_id, command, prompt, cwd, *exit, *echoed_input),
+            no_marker,
+        } => report(
+            command_id,
+            command,
+            prompt,
+            cwd,
+            *exit,
+            *echoed_input,
+            *no_marker,
+        ),
     }
 }
 
@@ -69,7 +78,8 @@ fn spawn_shell(program: &str, args: &[String]) -> Result<()> {
 ///
 /// The metadata must be on disk *before* the `D` marker reaches the pty: the
 /// marker is the proxy's cue to read it, so writing first removes any race
-/// between the two processes.
+/// between the two processes. With `no_marker`, fish's own OSC 133 `C`/`D`
+/// markers bound the block and only the metadata needs to be prepared.
 fn report(
     command_id: &str,
     command: &str,
@@ -77,6 +87,7 @@ fn report(
     cwd: &str,
     exit: i32,
     echoed_input: bool,
+    no_marker: bool,
 ) -> Result<()> {
     let Some(terminal_id) = std::env::var("SIVTR_TERMINAL_ID")
         .ok()
@@ -100,6 +111,9 @@ fn report(
     std::fs::write(&path, serde_json::to_string(&pending)?)
         .with_context(|| format!("failed to write {}", path.display()))?;
 
+    if no_marker {
+        return Ok(());
+    }
     let mut stdout = std::io::stdout();
     write!(stdout, "\x1b]133;D;{exit}\x1b\\")?;
     stdout.flush()?;

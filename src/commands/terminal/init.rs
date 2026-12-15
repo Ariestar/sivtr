@@ -229,14 +229,30 @@ const FISH_MARKER_START: &str = "# >>> sivtr shell integration >>>";
 const FISH_MARKER_END: &str = "# <<< sivtr shell integration <<<";
 const FISH_HOOK: &str = r#"# >>> sivtr shell integration >>>
 set -gx SIVTR_TERMINAL_ID (set -q SIVTR_TERMINAL_ID; and echo $SIVTR_TERMINAL_ID; or echo $fish_pid)
+set -g __sivtr_native_marks 0
+set -l __sivtr_version_parts (string split '.' -- $version)
+set -l __sivtr_major $__sivtr_version_parts[1]
+if test "$__sivtr_major" -ge 4 2>/dev/null
+    set __sivtr_native_marks 1
+    status test-feature mark-prompt 1>/dev/null 2>/dev/null
+    if test $status -eq 1
+        set __sivtr_native_marks 0
+    end
+end
 function __sivtr_preexec --on-event fish_preexec
     if set -q SIVTR_PTY_PROXY
-        printf '\033]133;C\033\\\\'
+        if test $__sivtr_native_marks -eq 1
+            # Fish 4+ emits OSC 133 C/D itself (C before this event, D before
+            # fish_postexec), so only prepare the pending metadata here.
+            sivtr pty-proxy report --no-marker --command-id (random) --command "$argv[1]" --prompt "" --cwd "$PWD"
+        else
+            printf '\033]133;C\033\\\\'
+        end
     end
 end
 function __sivtr_postexec --on-event fish_postexec
     set -l __sivtr_status $status
-    if set -q SIVTR_PTY_PROXY
+    if set -q SIVTR_PTY_PROXY; and test $__sivtr_native_marks -ne 1
         sivtr pty-proxy report --command-id (random) --command "$argv[1]" --prompt "" --cwd "$PWD" --exit $__sivtr_status
     end
 end
@@ -1285,6 +1301,8 @@ mod tests {
         assert!(FISH_HOOK.contains("--on-event fish_postexec"));
         assert!(FISH_HOOK.contains("exec sivtr pty-proxy run fish"));
         assert!(FISH_HOOK.contains("status is-interactive"));
+        assert!(FISH_HOOK.contains("status test-feature mark-prompt"));
+        assert!(FISH_HOOK.contains("pty-proxy report --no-marker"));
     }
 
     #[test]

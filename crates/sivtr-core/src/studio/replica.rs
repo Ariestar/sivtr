@@ -634,6 +634,7 @@ mod tests {
             revision: revision.to_string(),
             index,
             kind: "event".to_string(),
+            record_ref: None,
             value: json!({
                 "kind": "message",
                 "role": "user",
@@ -649,6 +650,7 @@ mod tests {
             revision: revision.to_string(),
             index: 1,
             kind: "event".to_string(),
+            record_ref: None,
             value: json!({
                 "kind": "attachment",
                 "media_type": "image/png",
