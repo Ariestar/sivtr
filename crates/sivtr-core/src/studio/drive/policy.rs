@@ -41,6 +41,24 @@ impl fmt::Display for SyncMode {
     }
 }
 
+impl SyncMode {
+    fn validated_team_id(id: &str) -> Result<String> {
+        let id = id.trim();
+        ensure!(
+            !id.is_empty() && !id.chars().any(char::is_control),
+            "team sync mode requires a non-empty team id"
+        );
+        Ok(id.to_string())
+    }
+
+    fn validated(self) -> Result<Self> {
+        match self {
+            Self::Team(id) => Ok(Self::Team(Self::validated_team_id(&id)?)),
+            other => Ok(other),
+        }
+    }
+}
+
 impl FromStr for SyncMode {
     type Err = anyhow::Error;
 
@@ -49,12 +67,8 @@ impl FromStr for SyncMode {
             "local-only" => Ok(Self::LocalOnly),
             "encrypted-cloud" => Ok(Self::EncryptedCloud),
             value if value.starts_with("team:") => {
-                let id = value.strip_prefix("team:").unwrap_or_default().trim();
-                ensure!(
-                    !id.is_empty() && !id.chars().any(char::is_control),
-                    "team sync mode requires a non-empty team id"
-                );
-                Ok(Self::Team(id.to_string()))
+                let id = value.strip_prefix("team:").unwrap_or_default();
+                Ok(Self::Team(Self::validated_team_id(id)?))
             }
             other => bail!(
                 "unknown sync mode `{other}`; expected local-only, encrypted-cloud, or team:<id>"
@@ -145,6 +159,15 @@ impl fmt::Display for Retention {
     }
 }
 
+impl Retention {
+    fn validated(self) -> Result<Self> {
+        match self {
+            Self::Days(0) => bail!("retention days must be positive"),
+            other => Ok(other),
+        }
+    }
+}
+
 impl FromStr for Retention {
     type Err = anyhow::Error;
 
@@ -158,8 +181,7 @@ impl FromStr for Retention {
                     .unwrap_or_default()
                     .parse::<u32>()
                     .context("retention days must be a positive integer")?;
-                ensure!(days > 0, "retention days must be positive");
-                Ok(Self::Days(days))
+                Ok(Self::Days(days).validated()?)
             }
             other => bail!("unknown retention `{other}`; expected keep, days:<n>, or forever"),
         }
@@ -251,6 +273,12 @@ pub struct PolicyFields {
 impl PolicyFields {
     pub fn is_empty(&self) -> bool {
         self == &Self::default()
+    }
+
+    fn validated(mut self) -> Result<Self> {
+        self.sync = self.sync.map(SyncMode::validated).transpose()?;
+        self.retention = self.retention.map(Retention::validated).transpose()?;
+        Ok(self)
     }
 }
 
@@ -381,9 +409,9 @@ fn local_by_provider(
     conn: &Connection,
     provider: &str,
     session_id: &str,
-) -> Result<Option<(String, String)>> {
+) -> Result<Option<(String, String, String)>> {
     Ok(store::session_row_by_key(conn, provider, session_id)?
-        .map(|row| (row.provider, row.session_id)))
+        .map(|row| (row.provider, row.session_id, row.global_id)))
 }
 
 fn local_by_canonical(conn: &Connection, canonical_id: &str) -> Result<Option<(String, String)>> {
@@ -423,9 +451,20 @@ pub fn resolve(conn: &Connection, reference: &str) -> Result<Target> {
             !provider.is_empty() && !session_id.is_empty() && !session_id.contains('/'),
             "session reference `{reference}` must be provider/native-id"
         );
+        if let Some((provider, session_id, canonical_id)) =
+            local_by_provider(conn, provider, session_id)?
+        {
+            return Ok(Target {
+                local: true,
+                offloaded: false,
+                canonical_id,
+                provider,
+                session_id,
+            });
+        }
         let canonical_id = global_session_id_for(provider, session_id);
         return Ok(Target {
-            local: local_by_provider(conn, provider, session_id)?.is_some(),
+            local: false,
             offloaded: store::is_offloaded(conn, provider, session_id)?,
             canonical_id,
             provider: provider.to_string(),
@@ -643,6 +682,7 @@ pub fn save(
         !update.is_empty(),
         "a policy update must set at least one field"
     );
+    let update = update.validated()?;
     let transaction = conn
         .unchecked_transaction()
         .context("failed to begin the drive policy transaction")?;
@@ -660,7 +700,7 @@ pub fn save(
         .as_ref()
         .map(|stored| stored.fields.clone())
         .unwrap_or_default();
-    let merged = merge(&base, &update);
+    let merged = merge(&base, &update).validated()?;
     let next_revision = current_revision
         .checked_add(1)
         .context("drive policy revision overflow")?;
@@ -718,6 +758,18 @@ pub fn save(
         revision: next_revision,
         updated_at,
     })
+}
+
+/// Remove the local-only reservation for a branch that never became visible.
+pub(crate) fn release_reserved(conn: &Connection, target: &Target) -> Result<()> {
+    ensure_schema(conn)?;
+    conn.execute(
+        "DELETE FROM studio.studio_drive_policies
+         WHERE canonical_id = ?1 AND revision = 1 AND sync_mode = 'local-only'",
+        [&target.canonical_id],
+    )
+    .context("failed to release the branch policy reservation")?;
+    Ok(())
 }
 
 /// Reserve a local-only policy for a newly created branch before its session
@@ -807,35 +859,32 @@ pub fn head(conn: &Connection, canonical_id: &str) -> Result<Option<(String, u64
 }
 
 /// Move the recorded head after a push, pull, or branch restore.
+///
+/// The revision is allocated from the row inside one UPSERT so concurrent
+/// distinct changes cannot both claim the same next revision. Re-submitting
+/// the current hash returns the stored revision without incrementing it.
 pub fn set_head(conn: &Connection, canonical_id: &str, content_hash: &str) -> Result<u64> {
     ensure_schema(conn)?;
-    let current = head(conn, canonical_id)?;
-    if let Some((hash, revision)) = &current {
-        if hash == content_hash {
-            return Ok(*revision);
-        }
-    }
-    let next = current
-        .as_ref()
-        .map(|(_, revision)| revision.saturating_add(1))
-        .unwrap_or(1);
-    let revision = i64::try_from(next).context("drive head revision is too large")?;
-    conn.execute(
-        "INSERT INTO studio.studio_drive_heads (canonical_id, head_hash, revision, updated_at)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(canonical_id) DO UPDATE SET
-             head_hash = excluded.head_hash,
-             revision = excluded.revision,
-             updated_at = excluded.updated_at",
-        params![
-            canonical_id,
-            content_hash,
-            revision,
-            crate::cloud::now_rfc3339()
-        ],
-    )
-    .context("failed to record the session drive head")?;
-    Ok(next)
+    let revision: i64 = conn
+        .query_row(
+            "INSERT INTO studio.studio_drive_heads (canonical_id, head_hash, revision, updated_at)
+             VALUES (?1, ?2, 1, ?3)
+             ON CONFLICT(canonical_id) DO UPDATE SET
+                 head_hash = CASE
+                     WHEN head_hash = excluded.head_hash THEN head_hash
+                     ELSE excluded.head_hash END,
+                 revision = CASE
+                     WHEN head_hash = excluded.head_hash THEN revision
+                     ELSE revision + 1 END,
+                 updated_at = CASE
+                     WHEN head_hash = excluded.head_hash THEN updated_at
+                     ELSE excluded.updated_at END
+             RETURNING revision",
+            params![canonical_id, content_hash, crate::cloud::now_rfc3339()],
+            |row| row.get(0),
+        )
+        .context("failed to record the session drive head")?;
+    u64::try_from(revision).context("drive head revision is negative")
 }
 
 #[cfg(test)]
@@ -934,5 +983,156 @@ mod tests {
         }))
         .expect_err("unknown field must fail");
         assert!(error.to_string().contains("unknown field"));
+    }
+
+    fn test_target(canonical_id: &str, session_id: &str) -> Target {
+        Target {
+            canonical_id: canonical_id.to_string(),
+            provider: "terminal".to_string(),
+            session_id: session_id.to_string(),
+            local: true,
+            offloaded: false,
+        }
+    }
+
+    #[test]
+    fn save_validates_and_normalizes_policy_values() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        ensure_schema(&conn).expect("drive schema");
+        let target = test_target(&global_session_id_for("terminal", "validated"), "validated");
+
+        for update in [
+            PolicyFields {
+                retention: Some(Retention::Days(0)),
+                ..PolicyFields::default()
+            },
+            PolicyFields {
+                sync: Some(SyncMode::Team(String::new())),
+                ..PolicyFields::default()
+            },
+            PolicyFields {
+                sync: Some(SyncMode::Team("bad\nid".into())),
+                ..PolicyFields::default()
+            },
+        ] {
+            save(&conn, &target, update, 0).expect_err("invalid policy must not be written");
+            assert!(
+                load_stored(&conn, &target.canonical_id)
+                    .expect("load policy")
+                    .is_none(),
+                "failed save must leave the original revision untouched"
+            );
+        }
+
+        let saved = save(
+            &conn,
+            &target,
+            PolicyFields {
+                sync: Some(SyncMode::Team("  research  ".into())),
+                retention: Some(Retention::Days(7)),
+                ..PolicyFields::default()
+            },
+            0,
+        )
+        .expect("padded team id normalizes");
+        assert_eq!(saved.fields.sync, Some(SyncMode::Team("research".into())));
+        let loaded = load_stored(&conn, &target.canonical_id)
+            .expect("load")
+            .expect("stored");
+        assert_eq!(loaded.fields, saved.fields);
+        assert_eq!(loaded.revision, 1);
+
+        let retried = save(
+            &conn,
+            &target,
+            PolicyFields {
+                auto_sync: Some(false),
+                ..PolicyFields::default()
+            },
+            1,
+        )
+        .expect("valid retry uses the original revision");
+        assert_eq!(retried.revision, 2);
+    }
+
+    #[test]
+    fn resolve_uses_the_archived_canonical_id_after_a_native_rename() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        ensure_schema(&conn).expect("drive schema");
+        let message = || crate::session::SessionEvent::Message {
+            role: crate::record::MessageRole::User,
+            text: "hello".into(),
+            at: None,
+        };
+        let mut first = crate::session::Session::from_events(
+            crate::session::SessionId::new("session_1").expect("id"),
+            "claude",
+            vec![message()],
+        );
+        first.source_path = Some("renamed.jsonl".into());
+        let canonical = crate::archive::session_store::ingest(
+            &conn,
+            &first,
+            None,
+            crate::archive::SessionOrigin::Native,
+        )
+        .expect("seed session");
+        let mut renamed = crate::session::Session::from_events(
+            crate::session::SessionId::new("renamed").expect("id"),
+            "claude",
+            vec![message()],
+        );
+        renamed.source_path = first.source_path.clone();
+        let adopted = crate::archive::session_store::ingest(
+            &conn,
+            &renamed,
+            None,
+            crate::archive::SessionOrigin::Native,
+        )
+        .expect("rename adopts canonical id");
+        assert_eq!(adopted.as_str(), canonical.as_str());
+
+        let resolved = resolve(&conn, "claude/renamed").expect("resolve renamed native id");
+        assert_eq!(resolved.session_id, "renamed");
+        assert_eq!(resolved.canonical_id, canonical.as_str());
+        assert_eq!(
+            resolve(&conn, canonical.as_str())
+                .expect("resolve canonical")
+                .canonical_id,
+            canonical.as_str()
+        );
+        save(
+            &conn,
+            &resolved,
+            PolicyFields {
+                sync: Some(SyncMode::LocalOnly),
+                ..PolicyFields::default()
+            },
+            0,
+        )
+        .expect("save via native reference");
+        assert!(load_stored(&conn, canonical.as_str())
+            .expect("load by canonical")
+            .is_some());
+    }
+
+    #[test]
+    fn set_head_is_atomic_and_idempotent_for_the_same_hash() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        ensure_schema(&conn).expect("drive schema");
+        assert_eq!(set_head(&conn, "canonical", "hash-a").expect("create"), 1);
+        assert_eq!(
+            set_head(&conn, "canonical", "hash-a").expect("same hash"),
+            1
+        );
+        assert_eq!(set_head(&conn, "canonical", "hash-b").expect("move"), 2);
+        assert_eq!(
+            head(&conn, "canonical").expect("head"),
+            Some(("hash-b".into(), 2))
+        );
+        assert_eq!(set_head(&conn, "canonical", "hash-c").expect("move"), 3);
     }
 }

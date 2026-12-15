@@ -38,12 +38,12 @@ pub(super) fn selection(conn: &Connection, refs: &[WorkRef]) -> Result<String> {
             .context("missing selected record")?
             .clone();
         record.work_ref = anchor.clone();
-        if let Some(part) = anchor.part() {
-            record.parts = vec![record
-                .parts
-                .get(part - 1)
+        if anchor.part().is_some() {
+            let part = record
+                .part_for_at(anchor.at)
                 .context("missing selected part")?
-                .clone()];
+                .clone();
+            record.parts = vec![part];
             record.title.clear();
             record.cwd = None;
             record.session.path = None;
@@ -53,24 +53,44 @@ pub(super) fn selection(conn: &Connection, refs: &[WorkRef]) -> Result<String> {
             revision: revision.clone(),
             index: anchor.index() as u64,
             kind: "record".into(),
+            record_ref: Some(anchor.to_string()),
             value: serde_json::to_value(record)?,
         });
     }
     store::save(conn, &items)
 }
 
-/// Studio actions must not implicitly upload a new branch (including one assembled
-/// from a local-only or mounted source). Reserve its policy before it becomes visible.
-pub(super) fn reserve_local(conn: &Connection, session: &Session) -> Result<()> {
-    use super::drive::policy::{self, Target};
-    let target = Target {
+fn branch_target(session: &Session) -> super::drive::policy::Target {
+    super::drive::policy::Target {
         canonical_id: crate::record::global_session_id_for(&session.provider, session.id.as_str()),
         provider: session.provider.clone(),
         session_id: session.id.to_string(),
         local: true,
         offloaded: false,
-    };
-    policy::reserve_local(conn, &target)
+    }
+}
+
+/// Studio actions must not implicitly upload a new branch (including one assembled
+/// from a local-only or mounted source). Reserve its policy before it becomes visible.
+pub(super) fn reserve_local(
+    conn: &Connection,
+    session: &Session,
+) -> Result<super::drive::policy::Target> {
+    let target = branch_target(session);
+    super::drive::policy::reserve_local(conn, &target)?;
+    Ok(target)
+}
+
+fn rollback_failed_fork(
+    conn: &Connection,
+    child: Option<&SessionId>,
+    target: &super::drive::policy::Target,
+) -> Result<()> {
+    if let Some(child) = child {
+        session_crud::delete(conn, child, session_crud::DeleteScope::Archive)
+            .context("remove partially created fork session")?;
+    }
+    super::drive::policy::release_reserved(conn, target).context("remove fork policy reservation")
 }
 
 pub(super) fn fork(conn: &Connection, revision: &str) -> Result<Value> {
@@ -100,17 +120,30 @@ pub(super) fn fork(conn: &Connection, revision: &str) -> Result<Value> {
     }
     let mut branch = Session::from_events(SessionId::now_v7(), "acp", events);
     branch.attachments = blobs;
-    reserve_local(conn, &branch)?;
-    let child = session_store::ingest(conn, &branch, None, SessionOrigin::ArchiveFork)?;
-    if let Some(parent) = sources.first().filter(|_| sources.len() == 1) {
-        session_crud::set_lineage(conn, &child, &SessionId::new(*parent)?, "fork")?;
+    let target = reserve_local(conn, &branch)?;
+    let mut child = None;
+    let outcome = (|| -> Result<Value> {
+        let ingested = session_store::ingest(conn, &branch, None, SessionOrigin::ArchiveFork)?;
+        child = Some(ingested.clone());
+        if let Some(parent) = sources.first().filter(|_| sources.len() == 1) {
+            session_crud::set_lineage(conn, &ingested, &SessionId::new(*parent)?, "fork")?;
+        }
+        conn.execute(
+            "INSERT INTO studio.branches(session,revision) VALUES (?1,?2)",
+            params![ingested.as_str(), revision],
+        )
+        .context("record branch provenance")?;
+        Ok(
+            json!({"session_id":ingested.as_str(),"revision":revision,"sources":sources,"native":false}),
+        )
+    })();
+    match outcome {
+        Ok(value) => Ok(value),
+        Err(error) => match rollback_failed_fork(conn, child.as_ref(), &target) {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(error.context(format!("fork rollback failed: {cleanup:#}"))),
+        },
     }
-    conn.execute(
-        "INSERT INTO studio.branches(session,revision) VALUES (?1,?2)",
-        params![child.as_str(), revision],
-    )
-    .context("record branch provenance")?;
-    Ok(json!({"session_id":child.as_str(),"revision":revision,"sources":sources,"native":false}))
 }
 
 pub(super) fn inspect(conn: &Connection, revision: &str) -> Result<Value> {
