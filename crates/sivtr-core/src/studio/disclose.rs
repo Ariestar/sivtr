@@ -674,6 +674,7 @@ mod tests {
             revision: "origin-revision".to_string(),
             index,
             kind: "record".to_string(),
+            record_ref: Some(record.work_ref.to_string()),
             value: serde_json::to_value(record).expect("encode the test record"),
         }
     }
@@ -684,6 +685,7 @@ mod tests {
             revision: "origin-revision".to_string(),
             index,
             kind: "event".to_string(),
+            record_ref: None,
             value: json!({
                 "kind": "attachment",
                 "media_type": "image/png",
@@ -701,6 +703,7 @@ mod tests {
             revision: "origin-revision".to_string(),
             index,
             kind: "event".to_string(),
+            record_ref: None,
             value: event,
         }
     }
@@ -1201,6 +1204,7 @@ mod tests {
                 revision: "origin-revision".to_string(),
                 index: 1,
                 kind: "record".to_string(),
+                record_ref: None,
                 value: json!({"hello":"world"}),
             }],
         );

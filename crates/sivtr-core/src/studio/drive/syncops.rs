@@ -211,15 +211,29 @@ fn has_remote_attachments(catalog: &Catalog, provider: &str, session_id: &str) -
 }
 
 /// Every local session that may be uploaded, with its effective policy.
+///
+/// Rows and overrides are read in one immediate transaction so a branch that
+/// commits during selection cannot appear with its LocalOnly reservation
+/// missing from the policy snapshot.
 fn local_policies(
     conn: &Connection,
     account: AccountPolicy,
 ) -> Result<Vec<(SessionRow, EffectivePolicy)>> {
-    let overrides: HashMap<_, _> = policy::load_all_stored(conn)?
-        .into_iter()
-        .map(|s| (s.canonical_id.clone(), s))
-        .collect();
-    Ok(store::list_session_rows(conn, None, None, None)?
+    policy::ensure_schema(conn)?;
+    let (rows, overrides) = {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .context("lock archive for drive push selection")?;
+        let rows = store::list_session_rows(&tx, None, None, None)?;
+        let overrides: HashMap<_, _> = policy::load_all_stored(&tx)?
+            .into_iter()
+            .map(|s| (s.canonical_id.clone(), s))
+            .collect();
+        tx.commit()
+            .context("release drive push selection snapshot")?;
+        (rows, overrides)
+    };
+    Ok(rows
         .into_iter()
         .map(|row| {
             let effective = policy::resolve_stored(overrides.get(&row.global_id), account);
