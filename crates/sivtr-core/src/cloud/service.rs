@@ -244,8 +244,9 @@ pub struct RetentionReport {
 
 /// Offload local sessions older than `days` after verifying their remote copy.
 /// With `apply == false`, only count candidates. The drive policy is the sole
-/// decision point: local-only, offline-pinned, non-evictable, and
-/// attachment-stripped sessions are never reclaimed here.
+/// decision point: local-only, offline-pinned, non-evictable, and `forever`
+/// sessions are never reclaimed here; stripped text-only copies may be
+/// reclaimed while any local attachment keeps the session local.
 pub fn offload_older_than_days(
     settings: &CloudSettings,
     backend: &dyn CloudBackend,

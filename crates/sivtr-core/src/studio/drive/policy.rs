@@ -340,12 +340,36 @@ impl EffectivePolicy {
         self.may_upload() && self.auto_sync
     }
 
-    /// Whether the local row may be reclaimed. Attachment-stripped copies
-    /// keep their payloads only locally, so they are never offloaded.
-    pub fn may_offload(&self) -> bool {
-        self.may_upload()
-            && self.placement == Placement::Evictable
-            && self.attachments == Attachments::Include
+    /// Human-readable reason this session cannot be offloaded right now.
+    ///
+    /// One decision governs retention, explicit offload, reclaim, and prune.
+    /// `retention: forever` blocks every local removal path. Attachment
+    /// stripping keeps payloads local, so only attachment-free text sessions
+    /// may be offloaded under a strip policy; any local attachment reference
+    /// (including a zero-byte blob or a dangling reference) blocks removal.
+    pub fn offload_block(&self, has_local_attachments: bool) -> Option<&'static str> {
+        if !self.may_upload() {
+            return Some("is local-only and has no cloud copy to restore from");
+        }
+        if self.placement == Placement::Pinned {
+            return Some("is offline-pinned and cannot be offloaded");
+        }
+        if self.placement != Placement::Evictable {
+            return Some("keeps its local copy; set placement=evictable before offloading");
+        }
+        if self.retention == Retention::Forever {
+            return Some("retention is forever and cannot be offloaded");
+        }
+        if self.attachments == Attachments::Strip && has_local_attachments {
+            return Some("strips attachments from its cloud copy; offload would lose them");
+        }
+        None
+    }
+
+    /// Whether the local row may be reclaimed by retention, explicit offload,
+    /// reclaim, or prune.
+    pub fn may_offload(&self, has_local_attachments: bool) -> bool {
+        self.offload_block(has_local_attachments).is_none()
     }
 
     /// Whether the remote copy includes attachment payloads.
@@ -353,11 +377,13 @@ impl EffectivePolicy {
         self.attachments == Attachments::Include
     }
 
-    /// Automatic offload age when retention requests one.
-    pub fn retention_days(&self) -> Option<u32> {
+    /// Automatic offload age when retention requests one. An explicit override
+    /// applies to `keep` and `days:<n>` policies, never to `retention: forever`.
+    pub fn retention_days(&self, override_days: Option<u32>) -> Option<u32> {
         match self.retention {
-            Retention::Days(days) => Some(days),
-            Retention::Keep | Retention::Forever => None,
+            Retention::Forever => None,
+            Retention::Days(days) => Some(override_days.unwrap_or(days)),
+            Retention::Keep => override_days,
         }
     }
 }
@@ -973,6 +999,59 @@ mod tests {
         .expect("effective policy");
         assert_eq!(effective.attachments, Attachments::Strip);
         assert!(!effective.reasons.is_empty());
+    }
+
+    #[test]
+    fn retention_forever_and_attachment_stripping_have_single_offload_decision() {
+        let stored = StoredPolicy {
+            canonical_id: "session".to_string(),
+            provider: "terminal".to_string(),
+            session_id: "session".to_string(),
+            fields: PolicyFields {
+                placement: Some(Placement::Evictable),
+                retention: Some(Retention::Forever),
+                ..PolicyFields::default()
+            },
+            revision: 1,
+            updated_at: String::new(),
+        };
+        let forever = resolve_stored(Some(&stored), AccountPolicy::default());
+        assert!(!forever.may_offload(false));
+        assert!(forever
+            .offload_block(true)
+            .is_some_and(|reason| reason.contains("forever")));
+        assert_eq!(forever.retention_days(None), None);
+        assert_eq!(forever.retention_days(Some(1)), None);
+
+        let held = StoredPolicy {
+            fields: PolicyFields {
+                placement: Some(Placement::Evictable),
+                retention: Some(Retention::Keep),
+                ..PolicyFields::default()
+            },
+            ..stored.clone()
+        };
+        let keep = resolve_stored(Some(&held), AccountPolicy::default());
+        assert!(keep.may_offload(false));
+        assert_eq!(keep.retention_days(Some(7)), Some(7));
+
+        let stripped = StoredPolicy {
+            fields: PolicyFields {
+                placement: Some(Placement::Evictable),
+                attachments: Some(Attachments::Strip),
+                ..PolicyFields::default()
+            },
+            ..stored
+        };
+        let strip = resolve_stored(Some(&stripped), AccountPolicy::default());
+        assert!(
+            strip.may_offload(false),
+            "text-only session may be offloaded"
+        );
+        assert!(!strip.may_offload(true), "local attachments stay local");
+        assert!(strip
+            .offload_block(true)
+            .is_some_and(|reason| reason.contains("attachments")));
     }
 
     #[test]
