@@ -35,10 +35,10 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
 /// Placeholder written by `field_hide`.
-const HIDDEN: &str = "[hidden]";
+pub(super) const HIDDEN: &str = "[hidden]";
 
 /// Prefix that marks a string as an encrypted field envelope.
-const ENVELOPE_PREFIX: &str = "sivtr-field-v1:";
+pub(super) const ENVELOPE_PREFIX: &str = "sivtr-field-v1:";
 
 /// Upper bound shared with the edit envelope.
 const MAX_FIELDS: usize = 1024;
