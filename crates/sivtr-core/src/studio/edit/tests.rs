@@ -12,6 +12,7 @@ fn item(source: &str, revision: &str, index: u64, kind: &str, value: Value) -> I
         revision: revision.to_string(),
         index,
         kind: kind.to_string(),
+        record_ref: None,
         value,
     }
 }
@@ -1108,4 +1109,105 @@ fn empty_selection_operations_are_explicit() {
     assert!(left.is_empty());
     assert!(right.is_empty());
     assert!(items.is_empty());
+}
+
+#[test]
+fn record_ref_provenance_survives_edits_and_keeps_part_identity() {
+    let mut first = item(
+        "claude/s1",
+        "rev-1",
+        1,
+        "record",
+        json!({
+            "schema_version": 7,
+            "work_ref": "session/claude-s1/1/p1",
+            "time": {},
+            "title": "record",
+            "parts": [],
+        }),
+    );
+    first.record_ref = Some("session/claude-s1/1/p1".into());
+    let mut second = first.clone();
+    second.record_ref = Some("session/claude-s1/1/p2".into());
+    second.value["work_ref"] = json!("session/claude-s1/1/p2");
+    assert_ne!(first.position(), second.position());
+    assert_eq!(
+        union(std::slice::from_ref(&first), std::slice::from_ref(&second)).len(),
+        2,
+        "different part selections keep separate identities"
+    );
+
+    let mut edited = vec![first.clone()];
+    apply(
+        &mut edited,
+        Edit::Mask {
+            index: 1,
+            path: "/work_ref".into(),
+        },
+    )
+    .expect("mask work_ref");
+    let edited = &edited[0];
+    assert_eq!(edited.record_ref, first.record_ref);
+    assert_eq!(edited.position(), first.position());
+    assert_eq!(
+        intersect(&[first.clone()], std::slice::from_ref(edited)).len(),
+        1
+    );
+    assert_eq!(
+        union(&[first.clone()], std::slice::from_ref(edited)).len(),
+        1
+    );
+
+    let mut replaced = vec![first.clone()];
+    apply(
+        &mut replaced,
+        Edit::Replace {
+            index: 1,
+            path: String::new(),
+            value: json!({"schema_version": 7, "time": {}, "title": "root"}),
+        },
+    )
+    .expect("replace root");
+    let replaced = &replaced[0];
+    assert_eq!(replaced.position(), first.position());
+    assert_eq!(
+        intersect(&[first.clone()], std::slice::from_ref(replaced)).len(),
+        1
+    );
+}
+
+#[test]
+fn apply_in_place_matches_apply_and_stays_atomic() {
+    let original = selection(2);
+    let mut in_place = original.clone();
+    apply_in_place(
+        &mut in_place,
+        Edit::Mask {
+            index: 1,
+            path: "/text".into(),
+        },
+    )
+    .expect("mask in place");
+    let mut atomic = original.clone();
+    apply(
+        &mut atomic,
+        Edit::Mask {
+            index: 1,
+            path: "/text".into(),
+        },
+    )
+    .expect("mask atomic");
+    assert_eq!(in_place, atomic);
+
+    let mut unchanged = in_place.clone();
+    assert!(apply_in_place(
+        &mut unchanged,
+        Edit::Replace {
+            index: 2,
+            path: "/missing".into(),
+            value: json!("x"),
+        },
+    )
+    .is_err());
+    assert_eq!(unchanged, in_place);
 }

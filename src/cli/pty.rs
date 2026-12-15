@@ -40,5 +40,9 @@ pub enum PtyProxyAction {
         /// only start at the end of its prompt)
         #[arg(long)]
         echoed_input: bool,
+        /// Write only the pending metadata; the shell emits the closing marker
+        /// itself (fish 4+ native OSC 133 markers)
+        #[arg(long)]
+        no_marker: bool,
     },
 }
