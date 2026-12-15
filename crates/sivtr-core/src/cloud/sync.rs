@@ -3,9 +3,7 @@
 use anyhow::bail;
 
 use super::*;
-use crate::studio::drive::policy::{
-    self as drive_policy, AccountPolicy, Attachments, EffectivePolicy, Placement,
-};
+use crate::studio::drive::policy::{self as drive_policy, AccountPolicy, EffectivePolicy};
 
 /// Effective drive policies for every stored override, keyed by canonical id.
 /// Legacy push, pull, and status resolve through the same table so an explicit
@@ -273,19 +271,22 @@ pub(crate) fn mark_local_cloud_backed(conn: &Connection, sessions: &[SessionEntr
             Some(hash) => hash.to_owned(),
             None => session_hash_for_row(conn, &row, *include_attachments)?,
         };
-        if !*include_attachments
-            && crate::archive::session_log::session_attachment_bytes(conn, row.row_id)? > 0
-        {
-            // A text-only remote copy cannot restore this session fully. Do
-            // not mark it cloud-backed, so retention/offload refuses to drop
-            // the only copy of its attachments.
-            continue;
+        if crate::archive::session_log::session_has_attachments(conn, row.row_id)? {
+            // A text-only remote copy cannot restore this session fully, and
+            // a dangling local reference is never a verified replica. Do not
+            // mark the row cloud-backed, so retention/offload refuses to drop
+            // local attachments, including zero-byte or missing references.
+            if !*include_attachments
+                || !crate::archive::session_log::session_attachments_complete(conn, row.row_id)?
+            {
+                continue;
+            }
         }
         if local_hash == *remote_hash {
             keys.push((row.provider, row.session_id, row.content_revision));
         }
     }
-    store::mark_cloud_backed(conn, &keys)?;
+    store::replace_cloud_backed(conn, &keys)?;
     Ok(())
 }
 
@@ -892,34 +893,30 @@ pub fn verify_remote_session(
         })?;
     let row = store::session_row_by_key(conn, provider, session_id)?
         .with_context(|| format!("session {provider}/{session_id} is not in the local archive"))?;
+    let has_local_attachments =
+        crate::archive::session_log::session_has_attachments(conn, row.row_id)?;
     // Older offload entry points (CLI/web/daemon session lifecycle) call this
     // verifier without consulting drive policy. An explicit stored override
     // still blocks them; rows without an override keep the historical rule.
     let (stored, effective) =
         drive_policy::effective(conn, &row.global_id, AccountPolicy::default())?;
     if stored.is_some() {
-        ensure!(
-            effective.may_upload(),
-            "session {provider}/{session_id} is local-only and has no cloud copy to restore from"
-        );
-        ensure!(
-            effective.placement != Placement::Pinned,
-            "session {provider}/{session_id} is offline-pinned and cannot be offloaded"
-        );
-        ensure!(
-            effective.attachments == Attachments::Include,
-            "session {provider}/{session_id} strips attachments from its cloud copy; offload would lose them"
-        );
+        if let Some(reason) = effective.offload_block(has_local_attachments) {
+            bail!("session {provider}/{session_id} {reason}");
+        }
     }
     let include_attachments = !entry.attachments.is_empty();
     ensure!(
         session_hash_for_row(conn, &row, include_attachments)? == entry.content_hash,
         "session {provider}/{session_id} has local changes not uploaded; run `sivtr sync now` first"
     );
-    if !include_attachments
-        && crate::archive::session_log::session_attachment_bytes(conn, row.row_id)? > 0
-    {
-        bail!(
+    if has_local_attachments {
+        ensure!(
+            crate::archive::session_log::session_attachments_complete(conn, row.row_id)?,
+            "session {provider}/{session_id} has attachment references without stored payloads; refusing to offload"
+        );
+        ensure!(
+            include_attachments,
             "session {provider}/{session_id} has attachment payloads that are not in the cloud copy; refusing to offload"
         );
     }
@@ -1310,11 +1307,13 @@ pub fn reclaim_cache(
         let Some(entry) = manifest.get(&map_key) else {
             continue;
         };
+        let has_local_attachments =
+            crate::archive::session_log::session_has_attachments(conn, row.row_id)?;
         // An explicit policy keeps the local copy: reuse the same eligibility
         // rule as retention and explicit offload.
         if policies
             .get(&row.global_id)
-            .is_some_and(|policy| !policy.may_offload())
+            .is_some_and(|policy| !policy.may_offload(has_local_attachments))
         {
             continue;
         }
@@ -1327,14 +1326,21 @@ pub fn reclaim_cache(
             ));
             continue;
         }
-        if !include_attachments
-            && crate::archive::session_log::session_attachment_bytes(conn, row.row_id)? > 0
-        {
-            crate::diagnostics::warn(format!(
-                "reclaim kept {}/{}: attachment payloads are not in the cloud copy",
-                row.provider, row.session_id
-            ));
-            continue;
+        if has_local_attachments {
+            if !include_attachments {
+                crate::diagnostics::warn(format!(
+                    "reclaim kept {}/{}: attachment payloads are not in the cloud copy",
+                    row.provider, row.session_id
+                ));
+                continue;
+            }
+            if !crate::archive::session_log::session_attachments_complete(conn, row.row_id)? {
+                crate::diagnostics::warn(format!(
+                    "reclaim kept {}/{}: attachment references are incomplete",
+                    row.provider, row.session_id
+                ));
+                continue;
+            }
         }
         let session_key = session_key(key, &entry.provider, &entry.session_id);
         let scope_id = chunk_scope(&session_key, &entry.session_id);

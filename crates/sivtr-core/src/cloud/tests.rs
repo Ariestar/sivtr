@@ -2630,6 +2630,187 @@ fn reclaim_keeps_local_changes_and_local_attachments() {
 }
 
 #[test]
+fn reclaim_skips_retention_forever_and_unverified_attachments() {
+    let mut conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    seed_terminal_session(&conn, "reclaim-plain", "plain payload");
+    seed_terminal_session(&conn, "reclaim-forever", "forever payload");
+    seed_terminal_session_with_attachment(&conn, "reclaim-zero", b"");
+    seed_terminal_session(&conn, "reclaim-dangling", "dangling payload");
+    let dangling_row: i64 = conn
+        .query_row(
+            "SELECT id FROM sessions_native WHERE provider = 'terminal' AND session_id = 'reclaim-dangling'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("dangling row");
+    conn.execute(
+        "INSERT INTO session_attachments (session_row, hash, seq, name, at)
+         VALUES (?1, 'missingblobhash', 1, 'missing.png', NULL)",
+        [dangling_row],
+    )
+    .expect("insert dangling attachment reference");
+    set_drive_policy(
+        &conn,
+        "terminal",
+        "reclaim-forever",
+        PolicyFields {
+            placement: Some(drive_policy::Placement::Evictable),
+            retention: Some(drive_policy::Retention::Forever),
+            ..PolicyFields::default()
+        },
+    );
+    let backend = MemoryBackend::new();
+    let key = [103_u8; 32];
+    sync_push_excluding_with(&conn, &backend, &key, "device", &BTreeSet::new(), false)
+        .expect("text-only push");
+
+    let removed = reclaim_cache(
+        &mut conn,
+        &backend,
+        &key,
+        &CapabilityScope::Session("other".into()),
+    )
+    .expect("reclaim");
+    assert_eq!(
+        removed, 1,
+        "only the verified plain text session is reclaimed"
+    );
+    assert!(
+        store::session_row_by_key(&conn, "terminal", "reclaim-plain")
+            .expect("row")
+            .is_none()
+    );
+    for (provider, session) in [
+        ("terminal", "reclaim-forever"),
+        ("claude", "reclaim-zero"),
+        ("terminal", "reclaim-dangling"),
+    ] {
+        assert!(
+            store::session_row_by_key(&conn, provider, session)
+                .expect("row")
+                .is_some(),
+            "{provider}/{session} must stay local"
+        );
+    }
+    let zero_row: i64 = conn
+        .query_row(
+            "SELECT id FROM sessions_native WHERE provider = 'claude' AND session_id = 'reclaim-zero'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("zero row");
+    assert!(
+        crate::archive::session_log::session_has_attachments(&conn, zero_row)
+            .expect("attachment presence")
+    );
+    assert!(
+        crate::archive::session_log::session_attachments_complete(&conn, zero_row)
+            .expect("attachment completeness")
+    );
+    assert!(
+        !crate::archive::session_log::session_attachments_complete(&conn, dangling_row)
+            .expect("attachment completeness")
+    );
+}
+
+#[test]
+fn retention_prune_with_cloud_push_skips_unsynced_and_unverified_sessions() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    seed_terminal_session(&conn, "prune-backed", "backed payload");
+    seed_terminal_session(&conn, "prune-manual", "manual payload");
+    seed_terminal_session(&conn, "prune-tomb", "tomb payload");
+    let backend = MemoryBackend::new();
+    let key = [104_u8; 32];
+    sync_push_excluding_with(&conn, &backend, &key, "device", &BTreeSet::new(), false)
+        .expect("initial push");
+    assert!(
+        crate::cloud::delete_remote_session(&conn, &backend, &key, "terminal", "prune-tomb")
+            .expect("delete remote tomb")
+    );
+    seed_terminal_session(&conn, "prune-tomb", "tomb payload");
+    set_drive_policy(
+        &conn,
+        "terminal",
+        "prune-manual",
+        PolicyFields {
+            auto_sync: Some(false),
+            ..PolicyFields::default()
+        },
+    );
+    seed_terminal_session(&conn, "prune-manual", "manual local change");
+    seed_terminal_session_with_attachment(&conn, "prune-stripped", b"attachment payload");
+    set_drive_policy(
+        &conn,
+        "claude",
+        "prune-stripped",
+        PolicyFields {
+            attachments: Some(drive_policy::Attachments::Strip),
+            ..PolicyFields::default()
+        },
+    );
+    seed_terminal_session(&conn, "prune-unsynced", "never uploaded payload");
+    set_drive_policy(
+        &conn,
+        "terminal",
+        "prune-unsynced",
+        PolicyFields {
+            auto_sync: Some(false),
+            ..PolicyFields::default()
+        },
+    );
+    sync_push_excluding_with(&conn, &backend, &key, "device", &BTreeSet::new(), false)
+        .expect("policy-aware automatic push");
+
+    let row = |provider: &str, session: &str| {
+        store::session_row_by_key(&conn, provider, session)
+            .expect("read row")
+            .expect("session row")
+    };
+    assert!(row("terminal", "prune-backed").cloud_backed);
+    assert!(!row("terminal", "prune-manual").cloud_backed);
+    assert!(!row("terminal", "prune-tomb").cloud_backed);
+    assert!(!row("terminal", "prune-unsynced").cloud_backed);
+    assert!(!row("claude", "prune-stripped").cloud_backed);
+
+    conn.execute("UPDATE sessions SET ended_at = '2020-01-01T00:00:00Z'", [])
+        .expect("age sessions");
+    let report =
+        crate::archive::ops::session_prune_with_conn_with_cloud_copy(&conn, 1, true, false, true)
+            .expect("guarded prune");
+    assert_eq!(report.removed, 1, "{report:?}");
+    assert_eq!(report.candidates, 1, "{report:?}");
+    assert!(report.skipped_unsynced >= 3, "{report:?}");
+    assert!(store::session_row_by_key(&conn, "terminal", "prune-backed")
+        .expect("row")
+        .is_none());
+    for (provider, session) in [
+        ("terminal", "prune-manual"),
+        ("terminal", "prune-tomb"),
+        ("terminal", "prune-unsynced"),
+        ("claude", "prune-stripped"),
+    ] {
+        assert!(
+            store::session_row_by_key(&conn, provider, session)
+                .expect("row")
+                .is_some(),
+            "{provider}/{session} must survive automatic retention"
+        );
+    }
+
+    // Pure-local voluntary cleanup still removes unbacked local rows, while
+    // policy-protected attachments and forever rows stay.
+    let local =
+        crate::archive::ops::session_prune_with_conn_with_cloud_copy(&conn, 1, true, false, false)
+            .expect("local prune");
+    assert_eq!(local.removed, 3, "{local:?}");
+    assert!(store::session_row_by_key(&conn, "claude", "prune-stripped")
+        .expect("row")
+        .is_some());
+}
+
+#[test]
 fn service_sync_now_pushes_auto_sync_off_but_not_local_only() {
     let mut conn = Connection::open_in_memory().expect("in-memory archive");
     init_schema(&conn).expect("archive schema");
