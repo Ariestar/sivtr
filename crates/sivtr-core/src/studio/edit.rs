@@ -48,6 +48,11 @@ pub struct Item {
     pub index: u64,
     /// Body kind: `event` or `record`.
     pub kind: String,
+    /// Immutable record-reference discriminator captured when the item was
+    /// selected. Part selections of one record share source, revision, index,
+    /// and kind, so this keeps them distinct without reading editable JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_ref: Option<String>,
     /// Original event / record JSON, or a derived value after an edit.
     pub value: Value,
 }
@@ -59,15 +64,16 @@ impl Item {
     }
 
     /// Stable identity used by set operations: source, revision, original
-    /// index, and kind. Two entries with the same identity collapse in set
-    /// operations but remain distinct positions in an ordered selection.
+    /// index, kind, and the immutable record-reference discriminator. Two
+    /// entries with the same identity collapse in set operations but remain
+    /// distinct positions in an ordered selection.
     pub fn position(&self) -> Position<'_> {
         Position {
             source: &self.source,
             revision: &self.revision,
             index: self.index,
             kind: &self.kind,
-            record_ref: self.value.get("work_ref").and_then(Value::as_str),
+            record_ref: self.record_ref.as_deref(),
         }
     }
 }
@@ -236,8 +242,8 @@ impl<'de> Deserialize<'de> for Edit {
 /// Apply one edit to the current selection.
 ///
 /// Every edit is atomic: on error `items` is untouched. Provenance fields
-/// (`source`, `revision`, `index`, `kind`) are never rewritten; only the
-/// selected positions and derived `value` copies change.
+/// (`source`, `revision`, `index`, `kind`, `record_ref`) are never rewritten;
+/// only the selected positions and derived `value` copies change.
 pub fn apply(items: &mut Vec<Item>, edit: Edit) -> Result<()> {
     validate_items(items)?;
     let next = match edit {
@@ -345,6 +351,46 @@ pub fn apply(items: &mut Vec<Item>, edit: Edit) -> Result<()> {
     items.clear();
     items.extend(next);
     Ok(())
+}
+
+/// Apply one edit to a caller-owned working selection.
+///
+/// `Mask` and `Replace` mutate the addressed value in place after validation
+/// instead of cloning the whole selection. The other actions delegate to
+/// [`apply`]. Callers must discard the selection if the surrounding request
+/// fails; [`apply`] remains the atomic entry point for a live selection.
+pub(crate) fn apply_in_place(items: &mut Vec<Item>, edit: Edit) -> Result<()> {
+    validate_items(items)?;
+    match edit {
+        Edit::Mask { index, path } => {
+            let position = resolve_position(index, items.len())?;
+            pointer::validate(&path, false)?;
+            let provenance = format!(
+                "source `{}`, revision `{}`, index {}",
+                items[position].source, items[position].revision, items[position].index
+            );
+            let target =
+                pointer::resolve_mut(&mut items[position].value, &path).with_context(|| {
+                    format!("cannot mask `{path}` at edit position {index} ({provenance})")
+                })?;
+            *target = Value::String(MASK.to_string());
+            Ok(())
+        }
+        Edit::Replace { index, path, value } => {
+            let position = resolve_position(index, items.len())?;
+            let provenance = format!(
+                "source `{}`, revision `{}`, index {}",
+                items[position].source, items[position].revision, items[position].index
+            );
+            let target =
+                pointer::resolve_mut(&mut items[position].value, &path).with_context(|| {
+                    format!("cannot replace `{path}` at edit position {index} ({provenance})")
+                })?;
+            *target = value;
+            Ok(())
+        }
+        other => apply(items, other),
+    }
 }
 
 /// Apply an ordered batch of edits as one atomic unit.

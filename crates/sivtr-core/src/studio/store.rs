@@ -15,29 +15,28 @@ pub(super) fn init(conn: &Connection) -> Result<()> {
         [],
         |r| r.get(0),
     )?;
-    if attached {
-        return Ok(());
+    if !attached {
+        let path = match conn.path().filter(|path| !path.is_empty()) {
+            None => ":memory:".to_owned(),
+            Some(path) => {
+                let file = Path::new(path);
+                let target = if file.ends_with("cache/archive.db") {
+                    file.parent()
+                        .and_then(Path::parent)
+                        .context("missing archive home")?
+                        .join("studio.db")
+                } else {
+                    file.with_extension("studio.db")
+                };
+                target
+                    .to_str()
+                    .context("invalid studio database path")?
+                    .to_owned()
+            }
+        };
+        conn.execute("ATTACH DATABASE ?1 AS studio", [&path])
+            .context("open revision store")?;
     }
-    let path = match conn.path().filter(|path| !path.is_empty()) {
-        None => ":memory:".to_owned(),
-        Some(path) => {
-            let file = Path::new(path);
-            let target = if file.ends_with("cache/archive.db") {
-                file.parent()
-                    .and_then(Path::parent)
-                    .context("missing archive home")?
-                    .join("studio.db")
-            } else {
-                file.with_extension("studio.db")
-            };
-            target
-                .to_str()
-                .context("invalid studio database path")?
-                .to_owned()
-        }
-    };
-    conn.execute("ATTACH DATABASE ?1 AS studio", [&path])
-        .context("open revision store")?;
     conn.execute_batch("
         CREATE TABLE IF NOT EXISTS studio.cells(hash TEXT PRIMARY KEY, payload BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS studio.blobs(hash TEXT PRIMARY KEY, data BLOB NOT NULL, touched INTEGER DEFAULT (unixepoch()));
@@ -63,7 +62,19 @@ struct Entry {
     revision: String,
     index: u64,
     kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    record_ref: Option<String>,
     cell: String,
+}
+
+#[derive(Serialize)]
+struct AttachmentDescriptor {
+    seq: i64,
+    hash: String,
+    media_type: String,
+    name: Option<String>,
+    at: Option<String>,
+    bytes: u64,
 }
 
 pub(super) fn put_blob(conn: &Connection, bytes: &[u8]) -> Result<String> {
@@ -107,6 +118,7 @@ pub(super) fn save(conn: &Connection, items: &[Item]) -> Result<String> {
                 revision: item.revision.clone(),
                 index: item.index,
                 kind: item.kind.clone(),
+                record_ref: item.record_ref.clone(),
                 cell,
             });
         }
@@ -175,6 +187,7 @@ pub(super) fn items(conn: &Connection, revision: &str) -> Result<Vec<Item>> {
                 revision: entry.revision,
                 index: entry.index,
                 kind: entry.kind,
+                record_ref: entry.record_ref,
                 value: serde_json::from_slice(&bytes)?,
             })
         })
@@ -192,26 +205,68 @@ pub(super) fn capture(conn: &Connection, source: &str) -> Result<String> {
         r.get(0)
     })?;
     let body = crate::archive::session_store::replay(&tx, row)?;
-    let rev = attachment_hash(&serde_json::to_vec(&body)?);
-    let mut entries = Vec::with_capacity(body.len());
-    let mut add = |kind: &str, value: Value| {
+    let attachments = {
+        let mut stmt = tx.prepare(
+            "SELECT a.seq,a.hash,b.media_type,a.name,a.at,length(b.data)
+             FROM session_attachments a JOIN attachment_blobs b USING(hash)
+             WHERE a.session_row=?1 ORDER BY a.seq",
+        )?;
+        let rows = stmt.query_map([row], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?;
+        let mut descriptors = Vec::new();
+        for row in rows {
+            let (seq, hash, media_type, name, at, bytes) = row?;
+            descriptors.push(AttachmentDescriptor {
+                seq,
+                hash,
+                media_type,
+                name,
+                at,
+                bytes: u64::try_from(bytes).context("attachment byte count is negative")?,
+            });
+        }
+        descriptors
+    };
+    // The body alone does not change when captured-record attachment links are
+    // replaced, so the attachment descriptors are part of the snapshot id.
+    let snapshot = if attachments.is_empty() {
+        serde_json::to_vec(&body)?
+    } else {
+        serde_json::to_vec(&(&body, &attachments))?
+    };
+    let rev = attachment_hash(&snapshot);
+    let mut entries = Vec::with_capacity(body.len() + attachments.len());
+    let mut add = |kind: &str, record_ref: Option<String>, value: Value| {
         entries.push(Item {
             source: id.clone(),
             revision: rev.clone(),
             index: entries.len() as u64 + 1,
             kind: kind.into(),
+            record_ref,
             value,
         });
     };
     match &body {
         SessionBody::Events { events } => {
             for e in events {
-                add("event", serde_json::to_value(e)?);
+                add("event", None, serde_json::to_value(e)?);
             }
         }
         SessionBody::Captured { records } => {
             for r in records {
-                add("record", serde_json::to_value(r)?);
+                add(
+                    "record",
+                    Some(r.work_ref.to_string()),
+                    serde_json::to_value(r)?,
+                );
             }
         }
     }
@@ -230,6 +285,7 @@ pub(super) fn capture(conn: &Connection, source: &str) -> Result<String> {
             if matches!(body, SessionBody::Captured { .. }) {
                 add(
                     "event",
+                    None,
                     serde_json::to_value(crate::session::SessionEvent::Attachment {
                         hash,
                         bytes: bytes.len() as u64,
@@ -251,11 +307,13 @@ pub(super) fn move_head(
     expected: Option<&str>,
     next: Option<&str>,
     op: &str,
-) -> Result<String> {
+) -> Result<(String, Vec<Item>)> {
     let tx = conn.unchecked_transaction()?;
     let revision = set_head(&tx, name, expected, next, op)?;
+    // Verify the target can actually be loaded before committing the move.
+    let items = items(&tx, &revision)?;
     tx.commit().context("advance view")?;
-    Ok(revision)
+    Ok((revision, items))
 }
 
 pub(super) fn set_head(
