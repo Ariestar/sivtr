@@ -1,6 +1,8 @@
 //! Non-destructive editing of frozen session history.
 
 mod branch;
+#[cfg(test)]
+mod core_tests;
 pub mod drive;
 pub mod edit;
 mod field;
@@ -178,6 +180,22 @@ pub fn execute(conn: &Connection, mut request: Value) -> Result<Value> {
     let name = name.as_deref();
     let required_name = || name.context("missing view name");
     let action: Action = serde_json::from_value(request).context("invalid studio operation")?;
+    ensure!(
+        !matches!(
+            action,
+            Action::Split { .. }
+                | Action::Views
+                | Action::History
+                | Action::Checkpoints
+                | Action::Checkpoint { .. }
+                | Action::Fork { .. }
+                | Action::Inspect { .. }
+                | Action::Diff { .. }
+                | Action::Mark { .. }
+                | Action::Marks { .. }
+        ) || expected.is_none(),
+        "`expected` is not valid for this operation"
+    );
     let revision = match action {
         Action::Capture { source } => store::capture(conn, &source)?,
         Action::Selection { refs } => branch::selection(conn, &refs)?,
@@ -197,7 +215,10 @@ pub fn execute(conn: &Connection, mut request: Value) -> Result<Value> {
                         .context("field outside selection")?;
                     field::validate_target(current, path)?;
                 }
-                edit::apply(&mut items, edit)?;
+                edit::apply_in_place(&mut items, edit)?;
+            }
+            for item in &items {
+                validate_typed_item(item)?;
             }
             store::save(conn, &items)?
         }
@@ -271,7 +292,9 @@ pub fn execute(conn: &Connection, mut request: Value) -> Result<Value> {
             )
             .context("unknown checkpoint")?,
         Action::Undo | Action::Redo => {
-            store::move_head(conn, required_name()?, expected.as_deref(), None, &op)?
+            let (revision, items) =
+                store::move_head(conn, required_name()?, expected.as_deref(), None, &op)?;
+            return Ok(json!({"revision": revision, "items": items}));
         }
         Action::Fork { revision } => return branch::fork(conn, &revision),
         Action::Inspect { revision } => return branch::inspect(conn, &revision),
@@ -325,6 +348,21 @@ pub fn execute(conn: &Connection, mut request: Value) -> Result<Value> {
         store::move_head(conn, name, expected.as_deref(), Some(&revision), &op)?;
     }
     Ok(json!({"revision":revision,"items":items}))
+}
+
+pub(super) fn validate_typed_item(item: &edit::Item) -> Result<()> {
+    match item.kind.as_str() {
+        "event" => {
+            crate::session::SessionEvent::deserialize(&item.value)
+                .context("edited event does not match the typed event schema")?;
+        }
+        "record" => {
+            crate::record::WorkRecord::deserialize(&item.value)
+                .context("edited record does not match the typed record schema")?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn marks(conn: &Connection, revision: &str) -> Result<Value> {

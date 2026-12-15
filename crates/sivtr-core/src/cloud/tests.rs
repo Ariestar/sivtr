@@ -2178,3 +2178,80 @@ fn selection_capability_attaches_only_selected_parts() {
     assert_eq!(records[0].parts.len(), 1);
     assert_eq!(records[0].parts[0].seq, 2);
 }
+
+#[test]
+fn push_skips_local_only_and_auto_sync_off_sessions() {
+    use crate::studio::drive::policy::{self as drive_policy, PolicyFields, SyncMode, Target};
+
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    for (id, text) in [
+        ("private", "never leaves"),
+        ("paused", "sync disabled"),
+        ("public", "travels"),
+    ] {
+        let records = vec![terminal_record(id, 1, id, text)];
+        let source_path = format!("memory://push-policy/{id}");
+        store::upsert_session(
+            &conn,
+            &SessionUpsert {
+                provider: "terminal",
+                session_id: id,
+                source_path: Path::new(&source_path),
+                cwd: None,
+                workspace_key: "",
+                title: Some(id),
+                stamp: (0, 0, 0),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("insert session");
+    }
+    let target = |id: &str| Target {
+        canonical_id: crate::record::global_session_id_for("terminal", id),
+        provider: "terminal".to_string(),
+        session_id: id.to_string(),
+        local: true,
+        offloaded: false,
+    };
+    drive_policy::save(
+        &conn,
+        &target("private"),
+        PolicyFields {
+            sync: Some(SyncMode::LocalOnly),
+            ..PolicyFields::default()
+        },
+        0,
+    )
+    .expect("reserve local-only");
+    drive_policy::save(
+        &conn,
+        &target("paused"),
+        PolicyFields {
+            auto_sync: Some(false),
+            ..PolicyFields::default()
+        },
+        0,
+    )
+    .expect("disable auto sync");
+
+    let backend = MemoryBackend::new();
+    let key = [61_u8; 32];
+    let pushed = sync_push_excluding_with(&conn, &backend, &key, "device", &BTreeSet::new(), false)
+        .expect("push");
+    assert_eq!(pushed.sessions_written, 1);
+    assert_eq!(pushed.sessions_total, 1);
+    let catalog = read_catalog(&backend, &key).expect("catalog");
+    let ids: Vec<&str> = catalog
+        .sessions
+        .iter()
+        .map(|entry| entry.session_id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["public"],
+        "local-only and auto-sync-off stay local"
+    );
+}
