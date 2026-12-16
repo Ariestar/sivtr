@@ -394,14 +394,37 @@ fn session_from_row(conn: &Connection, row: SessionMetaRow) -> Result<crate::ses
     Ok(session)
 }
 
+/// Run `f` inside one archive read snapshot.
+///
+/// A savepoint joins an enclosing transaction instead of opening a nested
+/// one, so callers can combine several archive reads on one snapshot.
+pub(crate) fn read_snapshot<T>(conn: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    static SNAPSHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let savepoint = format!(
+        "sivtr_read_snapshot_{}",
+        SNAPSHOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    conn.execute_batch(&format!("SAVEPOINT {savepoint}"))
+        .context("failed to open the archive read snapshot")?;
+    let result = f();
+    conn.execute_batch(&format!("RELEASE {savepoint}"))
+        .context("failed to close the archive read snapshot")?;
+    result
+}
+
+/// Load one archived session inside a caller-owned read snapshot.
+///
+/// Unlike [`load`], this does not open its own transaction. Callers that need
+/// related rows from the same snapshot open one with [`read_snapshot`] first.
+pub(crate) fn load_in_snapshot(
+    conn: &Connection,
+    session_id: &SessionId,
+) -> Result<Option<crate::session::Session>> {
+    load_inner(conn, session_id)
+}
+
 pub fn load(conn: &Connection, session_id: &SessionId) -> Result<Option<crate::session::Session>> {
-    let tx = conn
-        .unchecked_transaction()
-        .context("failed to start the session load snapshot")?;
-    let session = load_inner(&tx, session_id);
-    tx.commit()
-        .context("failed to close the session load snapshot")?;
-    session
+    read_snapshot(conn, || load_in_snapshot(conn, session_id))
 }
 
 fn load_inner(

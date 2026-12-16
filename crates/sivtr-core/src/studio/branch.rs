@@ -11,50 +11,53 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn selection(conn: &Connection, refs: &[WorkRef]) -> Result<String> {
     ensure!(!refs.is_empty(), "empty selection");
-    let mut sources = BTreeMap::new();
-    let mut items = Vec::with_capacity(refs.len());
-    for anchor in refs {
-        ensure!(anchor.is_local(), "cannot capture mounted records");
-        let source = anchor.session();
-        if !sources.contains_key(source) {
-            let session = session_store::load(conn, &SessionId::new(source)?)?
-                .context("missing selected session")?;
-            ensure!(
-                session.id.as_str() == source,
-                "a canonical reference is required"
-            );
-            let row = session_store::SessionQuery::parse(source)?
-                .resolve_row(conn)?
-                .context("missing selected session")?;
-            let revision = store::snapshot_revision(conn, row, &session.body)?;
-            sources.insert(source, (revision, project(&session)?));
-        }
-        let (revision, records) = &sources[source];
-        let mut record = records
-            .iter()
-            .find(|r| r.work_ref.index() == anchor.index())
-            .context("missing selected record")?
-            .clone();
-        record.work_ref = anchor.clone();
-        if anchor.part().is_some() {
-            let part = record
-                .part_for_at(anchor.at)
-                .context("missing selected part")?
+    let items = session_store::read_snapshot(conn, || {
+        let mut sources = BTreeMap::new();
+        let mut items = Vec::with_capacity(refs.len());
+        for anchor in refs {
+            ensure!(anchor.is_local(), "cannot capture mounted records");
+            let source = anchor.session();
+            if !sources.contains_key(source) {
+                let session = session_store::load_in_snapshot(conn, &SessionId::new(source)?)?
+                    .context("missing selected session")?;
+                ensure!(
+                    session.id.as_str() == source,
+                    "a canonical reference is required"
+                );
+                let row = session_store::SessionQuery::parse(source)?
+                    .resolve_row(conn)?
+                    .context("missing selected session")?;
+                let revision = store::snapshot_revision(conn, row, &session.body)?;
+                sources.insert(source, (revision, project(&session)?));
+            }
+            let (revision, records) = &sources[source];
+            let mut record = records
+                .iter()
+                .find(|r| r.work_ref.index() == anchor.index())
+                .context("missing selected record")?
                 .clone();
-            record.parts = vec![part];
-            record.title.clear();
-            record.cwd = None;
-            record.session.path = None;
+            record.work_ref = anchor.clone();
+            if anchor.part().is_some() {
+                let part = record
+                    .part_for_at(anchor.at)
+                    .context("missing selected part")?
+                    .clone();
+                record.parts = vec![part];
+                record.title.clear();
+                record.cwd = None;
+                record.session.path = None;
+            }
+            items.push(Item {
+                source: source.into(),
+                revision: revision.clone(),
+                index: anchor.index() as u64,
+                kind: "record".into(),
+                record_ref: Some(anchor.to_string()),
+                value: serde_json::to_value(record)?,
+            });
         }
-        items.push(Item {
-            source: source.into(),
-            revision: revision.clone(),
-            index: anchor.index() as u64,
-            kind: "record".into(),
-            record_ref: Some(anchor.to_string()),
-            value: serde_json::to_value(record)?,
-        });
-    }
+        Ok(items)
+    })?;
     store::save(conn, &items)
 }
 
