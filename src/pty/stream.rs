@@ -373,6 +373,28 @@ mod tests {
     }
 
     #[test]
+    fn accepts_overlong_native_command_start_split_across_reads() {
+        let mut marker = b"\x1b]133;C;cmdline_url=echo%20".to_vec();
+        marker.extend(std::iter::repeat_n(b'x', MAX_OSC_PAYLOAD * 2));
+        marker.extend_from_slice(b"\x1b\\");
+
+        let mut stream = Stream::default();
+        let mut events = Vec::new();
+        for chunk in marker.chunks(777) {
+            events.extend(stream.push(chunk));
+        }
+        assert_eq!(events, vec![Event::CommandStart]);
+        assert!(
+            stream.payload.len() <= MAX_OSC_PAYLOAD,
+            "payload grew to {}",
+            stream.payload.len()
+        );
+
+        let events = stream.push(b"ok\x1b]133;D;0\x07");
+        assert_eq!(events, vec![end(Some(0), b"ok")]);
+    }
+
+    #[test]
     fn overlong_osc_payload_stays_bounded_and_waits_for_terminator() {
         let mut stream = Stream::default();
         stream.push(b"\x1b]0;");
