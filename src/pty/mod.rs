@@ -14,11 +14,12 @@ use anyhow::{Context, Result};
 #[cfg(unix)]
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde::{Deserialize, Serialize};
-use std::io::{IsTerminal, Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use sivtr_core::session::{self, SessionEntry, SessionState};
 use sivtr_core::workspace;
@@ -40,12 +41,13 @@ pub const PROXIED_ENV: &str = "SIVTR_PTY_PROXIED";
 /// so a shell without a proxy pays nothing per prompt.
 pub const PROXY_ENV: &str = "SIVTR_PTY_PROXY";
 
-/// Metadata the shell hands over immediately before the block's `OSC 133;D`.
+/// Metadata the shell hands over before the block's `OSC 133;D`.
 ///
-/// Written by `sivtr pty-proxy report`, read by the proxy. `report` finishes the
-/// write before it prints `D`, and `D` only reaches the proxy after that, so the
-/// proxy never reads a partial file — and a fresh session id per run means it
-/// never reads a stale one either.
+/// Written by `sivtr pty-proxy report`, read by the proxy. Each call appends
+/// one JSON line to the terminal's pending journal; the proxy consumes one line
+/// per `D` marker. The shell runs commands one at a time and appends metadata
+/// before emitting `D`, so FIFO order pairs every block with its own metadata
+/// even when the proxy is behind and several commands have backlogged.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Pending {
     pub command_id: Option<String>,
@@ -64,6 +66,149 @@ pub fn pending_path(terminal_id: &str) -> PathBuf {
     workspace::home_dir()
         .join("pty")
         .join(format!("{terminal_id}.pending"))
+}
+
+/// Append one command's metadata to the terminal's pending journal.
+pub fn append_pending(terminal_id: &str, pending: &Pending) -> Result<()> {
+    append_pending_at(&pending_path(terminal_id), pending)
+}
+
+fn append_pending_at(path: &Path, pending: &Pending) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let mut line = serde_json::to_vec(pending)?;
+    line.push(b'\n');
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    file.lock()
+        .with_context(|| format!("failed to lock {}", path.display()))?;
+    let written = file
+        .write_all(&line)
+        .with_context(|| format!("failed to write {}", path.display()));
+    let _ = file.unlock();
+    written
+}
+
+/// How long a leftover journal may sit on disk before a new proxy removes it.
+///
+/// A live session removes its own journal on exit; only a proxy killed before
+/// that leaves one behind, and it holds plaintext command metadata.
+const STALE_PENDING_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+fn prune_stale_pending(dir: &Path, keep: &Path, now: SystemTime, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep || path.extension().and_then(|ext| ext.to_str()) != Some("pending") {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        if now.duration_since(modified).is_ok_and(|age| age > max_age) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Reads pending metadata one line at a time in the order the shell appended it.
+///
+/// Producers append under an exclusive lock and the proxy consumes under the
+/// same lock, compacting each consumed line out of the file. The journal thus
+/// stays bounded to the metadata the shell has not caught up with yet, and a
+/// partial line left by an interrupted writer waits for its rest.
+struct PendingQueue {
+    path: PathBuf,
+}
+
+impl PendingQueue {
+    fn new(path: PathBuf) -> Self {
+        if let Some(dir) = path.parent() {
+            prune_stale_pending(dir, &path, SystemTime::now(), STALE_PENDING_AGE);
+        }
+        Self { path }
+    }
+
+    fn next(&mut self) -> Result<Option<Pending>> {
+        let mut file = match OpenOptions::new().read(true).write(true).open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to open {}", self.path.display()));
+            }
+        };
+        file.lock()
+            .with_context(|| format!("failed to lock {}", self.path.display()))?;
+        let result = self.next_locked(&mut file);
+        let _ = file.unlock();
+        result
+    }
+
+    fn next_locked(&mut self, file: &mut File) -> Result<Option<Pending>> {
+        let len = file
+            .metadata()
+            .with_context(|| format!("failed to stat {}", self.path.display()))?
+            .len();
+        let mut line = Vec::new();
+        let read = BufReader::new(&mut *file)
+            .read_until(b'\n', &mut line)
+            .with_context(|| format!("failed to read {}", self.path.display()))?;
+        if read == 0 {
+            return Ok(None);
+        }
+        if line.last() != Some(&b'\n') {
+            // A writer that is still mid-append cannot yet have followed its
+            // metadata with `D`; leave the partial tail for a later read.
+            return Ok(None);
+        }
+
+        // Drop the consumed line from the front. Usually nothing follows it,
+        // but pre-typed commands can have queued more lines (or the start of a
+        // partial one), which must survive for the next `D`.
+        let rest_start = read as u64;
+        let rest_len = len.saturating_sub(rest_start);
+        if rest_len > 0 {
+            let mut rest = vec![0u8; rest_len as usize];
+            file.seek(SeekFrom::Start(rest_start))
+                .with_context(|| format!("failed to seek {}", self.path.display()))?;
+            file.read_exact(&mut rest)
+                .with_context(|| format!("failed to read {}", self.path.display()))?;
+            file.seek(SeekFrom::Start(0))
+                .with_context(|| format!("failed to seek {}", self.path.display()))?;
+            file.write_all(&rest)
+                .with_context(|| format!("failed to rewrite {}", self.path.display()))?;
+        }
+        file.set_len(rest_len)
+            .with_context(|| format!("failed to truncate {}", self.path.display()))?;
+
+        serde_json::from_slice(&line[..line.len() - 1])
+            .context("invalid pending metadata")
+            .map(Some)
+    }
+}
+
+impl Drop for PendingQueue {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 struct Opened {
@@ -171,10 +316,7 @@ fn open_pty(program: &str, args: &[String], cols: u16, rows: u16, id: &str) -> R
 fn pump(mut reader: Box<dyn Read + Send>, terminal_id: String) -> Result<()> {
     let mut stdout = std::io::stdout();
     let mut stream = Stream::default();
-    let mut recorder = Recorder {
-        terminal_id,
-        ..Recorder::default()
-    };
+    let mut recorder = Recorder::new(terminal_id);
     let mut chunk = [0u8; 8192];
     // A failed terminal write must not stop this read. Before Windows 11
     // 24H2, ClosePseudoConsole waits until the output pipe is drained.
@@ -199,8 +341,7 @@ fn pump(mut reader: Box<dyn Read + Send>, terminal_id: String) -> Result<()> {
         for event in stream.push(&chunk[..read]) {
             match event {
                 Event::CommandStart => recorder.started = Some(Instant::now()),
-                Event::CommandEnd(exit_code) => {
-                    let output = stream.take_output();
+                Event::CommandEnd { exit_code, output } => {
                     recorder.record(&output, exit_code);
                 }
             }
@@ -259,31 +400,37 @@ fn spawn_resizer(
 }
 
 /// Turns finished blocks into session entries.
-#[derive(Default)]
 struct Recorder {
     terminal_id: String,
     state: SessionState,
     started: Option<Instant>,
+    pending: PendingQueue,
     /// Capture failures must not take the terminal down, but they must not be
     /// swallowed either — surface the first one and point at `sivtr doctor`.
     reported: bool,
 }
 
 impl Recorder {
+    fn new(terminal_id: String) -> Self {
+        let pending = PendingQueue::new(pending_path(&terminal_id));
+        Self {
+            terminal_id,
+            state: SessionState::default(),
+            started: None,
+            pending,
+            reported: false,
+        }
+    }
+
     fn record(&mut self, output: &[u8], exit_code: Option<i32>) {
         let duration_ms = self
             .started
             .take()
             .map(|started| started.elapsed().as_millis() as u64);
 
-        let path = pending_path(&self.terminal_id);
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        let _ = std::fs::remove_file(&path);
-
-        let metadata: Pending = match serde_json::from_str(&text) {
-            Ok(metadata) => metadata,
+        let metadata = match self.pending.next() {
+            Ok(Some(metadata)) => metadata,
+            Ok(None) => return,
             Err(error) => return self.report(error),
         };
         if !should_record(
@@ -462,9 +609,263 @@ impl RawMode {
 #[cfg(test)]
 mod tests {
     use super::{
-        drop_echo, now_timestamp, pending_path, should_record, trim_trailing_mark, Pending,
+        append_pending_at, drop_echo, now_timestamp, pending_path, should_record,
+        trim_trailing_mark, Event, Pending, PendingQueue, Stream,
     };
     use sivtr_core::session::SessionState;
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant, SystemTime};
+
+    fn temp_queue(name: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("sivtr-pty-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp queue dir");
+        let path = root.join("pty_test.pending");
+        (root, path)
+    }
+
+    fn pending(command: &str) -> Pending {
+        Pending {
+            command_id: Some(command.to_string()),
+            prompt: String::new(),
+            command: command.to_string(),
+            cwd: None,
+            echoed_input: false,
+        }
+    }
+
+    #[test]
+    fn pending_journal_reads_backlogged_entries_in_order() {
+        let (root, path) = temp_queue("backlog");
+        for command in ["one", "two", "three"] {
+            append_pending_at(&path, &pending(command)).expect("append metadata");
+        }
+        let mut queue = PendingQueue::new(path.clone());
+        for command in ["one", "two", "three"] {
+            let metadata = queue
+                .next()
+                .expect("read journal")
+                .expect("queued metadata");
+            assert_eq!(metadata.command, command);
+        }
+        assert!(queue.next().expect("read journal").is_none());
+        drop(queue);
+        assert!(
+            !path.exists(),
+            "the journal is removed with the proxy session"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pending_journal_waits_for_a_complete_line() {
+        let (root, path) = temp_queue("partial");
+        append_pending_at(&path, &pending("one")).expect("append first");
+        let second = serde_json::to_vec(&pending("two")).expect("encode second");
+        let split = second.len() / 2;
+        let mut partial = std::fs::read(&path).expect("read journal");
+        partial.extend_from_slice(&second[..split]);
+        std::fs::write(&path, partial).expect("write partial tail");
+
+        let mut queue = PendingQueue::new(path.clone());
+        let first = queue
+            .next()
+            .expect("read first")
+            .expect("first is complete");
+        assert_eq!(first.command, "one");
+        assert!(
+            queue.next().expect("read partial").is_none(),
+            "a partial tail must not be consumed"
+        );
+
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open tail");
+        file.write_all(&second[split..]).expect("finish second");
+        file.write_all(b"\n").expect("newline");
+        let second = queue
+            .next()
+            .expect("read second")
+            .expect("second is complete now");
+        assert_eq!(second.command, "two");
+        assert!(queue.next().expect("read end").is_none());
+        drop(queue);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pending_journal_handles_a_leading_partial_line() {
+        let (root, path) = temp_queue("leading-partial");
+        let encoded = serde_json::to_vec(&pending("first")).expect("encode");
+        let split = encoded.len() / 2;
+        std::fs::write(&path, &encoded[..split]).expect("write partial metadata");
+
+        let mut queue = PendingQueue::new(path.clone());
+        assert!(
+            queue.next().expect("read partial").is_none(),
+            "an incomplete line must not be consumed"
+        );
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open journal");
+        file.write_all(&encoded[split..]).expect("finish metadata");
+        file.write_all(b"\n").expect("newline");
+
+        let metadata = queue
+            .next()
+            .expect("read completed")
+            .expect("metadata complete now");
+        assert_eq!(metadata.command, "first");
+        assert_eq!(std::fs::metadata(&path).expect("stat").len(), 0);
+        drop(queue);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pending_journal_drops_consumed_lines() {
+        let (root, path) = temp_queue("compact");
+        for command in ["one", "two", "three"] {
+            append_pending_at(&path, &pending(command)).expect("append metadata");
+        }
+        let full = std::fs::read_to_string(&path).expect("read journal");
+        let mut queue = PendingQueue::new(path.clone());
+        assert_eq!(queue.next().expect("read").expect("first").command, "one");
+        let after_one = std::fs::read_to_string(&path).expect("read journal");
+        assert!(after_one.len() < full.len());
+        assert!(!after_one.contains("\"one\""));
+        assert_eq!(queue.next().expect("read").expect("second").command, "two");
+        assert_eq!(queue.next().expect("read").expect("third").command, "three");
+        assert_eq!(
+            std::fs::metadata(&path).expect("stat journal").len(),
+            0,
+            "consumed metadata must not linger in plaintext"
+        );
+        assert!(queue.next().expect("read").is_none());
+        drop(queue);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pending_journal_survives_concurrent_appends_and_compaction() {
+        let (root, path) = temp_queue("concurrent");
+        append_pending_at(&path, &pending("seed")).expect("seed");
+        let producer_path = path.clone();
+        let producer = std::thread::spawn(move || {
+            for index in 0..20 {
+                append_pending_at(&producer_path, &pending(&format!("cmd-{index}")))
+                    .expect("append metadata");
+            }
+        });
+        let mut queue = PendingQueue::new(path);
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while seen.len() < 21 && Instant::now() < deadline {
+            if let Some(metadata) = queue.next().expect("read journal") {
+                seen.push(metadata.command);
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        producer.join().expect("producer thread");
+        assert_eq!(
+            seen.len(),
+            21,
+            "all appended entries must survive: {seen:?}"
+        );
+        assert_eq!(seen[0], "seed");
+        assert_eq!(seen[20], "cmd-19");
+        drop(queue);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stale_pending_journals_are_pruned() {
+        let (root, keep) = temp_queue("stale");
+        let old = root.join("old.pending");
+        let fresh = root.join("fresh.pending");
+        let unrelated = root.join("notes.txt");
+        for path in [&keep, &old, &fresh, &unrelated] {
+            append_pending_at(path, &pending("cmd")).expect("seed journal");
+        }
+        let now = SystemTime::now();
+        let old_time = now
+            .checked_sub(super::STALE_PENDING_AGE + Duration::from_secs(60))
+            .expect("old timestamp");
+        for path in [&old, &unrelated] {
+            OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("open to age")
+                .set_modified(old_time)
+                .expect("age journal");
+        }
+        let queue = PendingQueue::new(keep.clone());
+        assert!(!old.exists(), "stale journal must be removed");
+        assert!(keep.exists(), "the active journal must be kept");
+        assert!(fresh.exists(), "a recent journal must be kept");
+        assert!(unrelated.exists(), "non-journal files must be left alone");
+        drop(queue);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_journal_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, path) = temp_queue("private");
+        append_pending_at(&path, &pending("secret")).expect("append metadata");
+        let mode = std::fs::metadata(&path)
+            .expect("stat journal")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn backlogged_blocks_pair_with_their_own_metadata() {
+        let (root, path) = temp_queue("pairing");
+        for command in ["one", "two", "three"] {
+            append_pending_at(&path, &pending(command)).expect("queue metadata");
+        }
+        let mut queue = PendingQueue::new(path);
+        let events = Stream::default().push(
+            b"\x1b]133;C;cmdline_url=one\x07out-one\x1b]133;D;0\x07prompt\
+              \x1b]133;C;cmdline_url=two\x07out-two\x1b]133;D;2\x07\
+              \x1b]133;C;cmdline_url=three\x07out-three\x1b]133;D;3\x07prompt",
+        );
+
+        let mut paired = Vec::new();
+        for event in events {
+            if let Event::CommandEnd { exit_code, output } = event {
+                let metadata = queue
+                    .next()
+                    .expect("read metadata")
+                    .expect("metadata queued for each command");
+                paired.push((
+                    metadata.command,
+                    String::from_utf8(output).expect("utf8 output"),
+                    exit_code,
+                ));
+            }
+        }
+        assert_eq!(
+            paired,
+            vec![
+                ("one".into(), "out-one".into(), Some(0)),
+                ("two".into(), "out-two".into(), Some(2)),
+                ("three".into(), "out-three".into(), Some(3)),
+            ]
+        );
+        assert!(queue.next().expect("read end").is_none());
+        drop(queue);
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn skips_empty_commands_and_repeats() {

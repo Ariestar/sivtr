@@ -19,7 +19,7 @@ use crate::archive::store::{self, SessionRow};
 use crate::cloud::{self, Catalog, GcReport, SessionEntry, SyncPullReport, SyncPushReport};
 use crate::record::global_session_id_for;
 
-use super::policy::{self, AccountPolicy, Attachments, EffectivePolicy, Target};
+use super::policy::{self, AccountPolicy, EffectivePolicy, Target};
 use super::DriveEnv;
 
 /// Which sessions an explicit push or pull touches.
@@ -748,11 +748,13 @@ pub fn retention(
         ..RetentionView::default()
     };
     for (row, effective) in policies {
-        let Some(retention_days) = days_override.or_else(|| effective.retention_days()) else {
+        let Some(retention_days) = effective.retention_days(days_override) else {
             report.skipped += 1;
             continue;
         };
-        if !effective.may_offload() {
+        let has_local_attachments =
+            crate::archive::session_log::session_has_attachments(conn, row.row_id)?;
+        if !effective.may_offload(has_local_attachments) {
             report.skipped += 1;
             continue;
         }
@@ -782,15 +784,23 @@ pub fn retention(
             report.skipped += 1;
             continue;
         }
-        if !has_remote_attachments(&catalog, &row.provider, &row.session_id)
-            && crate::archive::session_log::session_attachment_bytes(conn, row.row_id)? > 0
-        {
-            report.errors.push(format!(
-                "{}/{}: attachments are not in the cloud copy; refusing to offload",
-                row.provider, row.session_id
-            ));
-            report.skipped += 1;
-            continue;
+        if has_local_attachments {
+            if !crate::archive::session_log::session_attachments_complete(conn, row.row_id)? {
+                report.errors.push(format!(
+                    "{}/{}: attachment references are missing stored payloads; refusing to offload",
+                    row.provider, row.session_id
+                ));
+                report.skipped += 1;
+                continue;
+            }
+            if !has_remote_attachments(&catalog, &row.provider, &row.session_id) {
+                report.errors.push(format!(
+                    "{}/{}: attachments are not in the cloud copy; refusing to offload",
+                    row.provider, row.session_id
+                ));
+                report.skipped += 1;
+                continue;
+            }
         }
         report.candidates += 1;
         report.sessions.push(RetentionCandidate {
@@ -843,32 +853,22 @@ fn require_offloadable(
     row: &SessionRow,
     effective: &EffectivePolicy,
 ) -> Result<()> {
-    ensure!(
-        effective.may_upload(),
-        "session `{}` is local-only and has no cloud copy to restore from",
-        row.global_id
-    );
-    ensure!(
-        effective.placement != policy::Placement::Pinned,
-        "session `{}` is offline-pinned and cannot be offloaded",
-        row.global_id
-    );
-    ensure!(
-        effective.placement == policy::Placement::Evictable,
-        "session `{}` keeps its local copy; set placement=evictable before offloading",
-        row.global_id
-    );
-    ensure!(
-        effective.attachments == Attachments::Include,
-        "session `{}` strips attachments from its cloud copy; offload would lose them",
-        row.global_id
-    );
+    let has_local_attachments =
+        crate::archive::session_log::session_has_attachments(conn, row.row_id)?;
+    if let Some(reason) = effective.offload_block(has_local_attachments) {
+        bail!("session `{}` {reason}", row.global_id);
+    }
     ensure!(
         catalog_entry(catalog, &row.provider, &row.session_id).is_some(),
         "session `{}` is not in the cloud catalog; run a policy push first",
         row.global_id
     );
-    if crate::archive::session_log::session_attachment_bytes(conn, row.row_id)? > 0 {
+    if has_local_attachments {
+        ensure!(
+            crate::archive::session_log::session_attachments_complete(conn, row.row_id)?,
+            "session `{}` has attachment references without stored payloads; refusing to offload",
+            row.global_id
+        );
         ensure!(
             has_remote_attachments(catalog, &row.provider, &row.session_id),
             "session `{}` has attachments that are not in the cloud copy; refusing to offload",

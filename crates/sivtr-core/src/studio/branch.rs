@@ -3,7 +3,7 @@
 use super::{edit::Item, store};
 use crate::archive::{session_crud, session_store, SessionOrigin};
 use crate::record::{MessageRole, WorkRecord, WorkRef};
-use crate::session::{attachment_hash, project, Session, SessionEvent, SessionId};
+use crate::session::{project, Session, SessionEvent, SessionId};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -23,13 +23,11 @@ pub(super) fn selection(conn: &Connection, refs: &[WorkRef]) -> Result<String> {
                 session.id.as_str() == source,
                 "a canonical reference is required"
             );
-            sources.insert(
-                source,
-                (
-                    attachment_hash(&serde_json::to_vec(&session.body)?),
-                    project(&session)?,
-                ),
-            );
+            let row = session_store::SessionQuery::parse(source)?
+                .resolve_row(conn)?
+                .context("missing selected session")?;
+            let revision = store::snapshot_revision(conn, row, &session.body)?;
+            sources.insert(source, (revision, project(&session)?));
         }
         let (revision, records) = &sources[source];
         let mut record = records

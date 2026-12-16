@@ -203,19 +203,23 @@ pub struct PruneReport {
     pub candidates: usize,
     pub removed: usize,
     pub skipped_starred: usize,
+    pub skipped_unsynced: usize,
 }
 
+/// Explicit local CLI prune: voluntary cleanup keeps its pure-local
+/// semantics (native sources and cloud copies stay untouched).
 pub fn session_prune(days: u64, apply: bool, keep_starred: bool) -> Result<PruneReport> {
     if days == 0 {
         bail!("retention days must be positive");
     }
     let conn = crate::archive::open()?;
     ensure_fresh_with_conn(&conn)?;
-    prune_with_conn(&conn, days, apply, keep_starred)
+    prune_with_conn(&conn, days, apply, keep_starred, false)
 }
 
-/// Apply retention on an existing connection. The daemon calls this after a
-/// capture pass; the CLI path validates and syncs first.
+/// Apply automatic retention on an existing connection for the legacy daemon
+/// entry. When cloud push is configured, only verified identical cloud copies
+/// may be pruned; an unconfigured cloud keeps pure-local cleanup semantics.
 pub fn session_prune_with_conn(
     conn: &rusqlite::Connection,
     days: u64,
@@ -225,7 +229,32 @@ pub fn session_prune_with_conn(
     if days == 0 {
         bail!("retention days must be positive");
     }
-    prune_with_conn(conn, days, apply, keep_starred)
+    let require_cloud_copy = retention_requires_cloud_copy()?;
+    prune_with_conn(conn, days, apply, keep_starred, require_cloud_copy)
+}
+
+/// Apply daemon retention with the caller's cloud-push boundary. With
+/// `require_cloud_copy`, only rows currently verified identical to the cloud
+/// replica (`cloud_backed`) are candidates; skipped or changed local sessions
+/// remain local.
+pub fn session_prune_with_conn_with_cloud_copy(
+    conn: &rusqlite::Connection,
+    days: u64,
+    apply: bool,
+    keep_starred: bool,
+    require_cloud_copy: bool,
+) -> Result<PruneReport> {
+    if days == 0 {
+        bail!("retention days must be positive");
+    }
+    prune_with_conn(conn, days, apply, keep_starred, require_cloud_copy)
+}
+
+fn retention_requires_cloud_copy() -> Result<bool> {
+    if !crate::config::SivtrConfig::load()?.capture.cloud_push {
+        return Ok(false);
+    }
+    Ok(crate::cloud::load_settings()?.is_some())
 }
 
 fn prune_with_conn(
@@ -233,6 +262,7 @@ fn prune_with_conn(
     days: u64,
     apply: bool,
     keep_starred: bool,
+    require_cloud_copy: bool,
 ) -> Result<PruneReport> {
     let cutoff = Utc::now()
         - Duration::try_days(i64::try_from(days).context("retention days are too large")?)
@@ -243,23 +273,36 @@ fn prune_with_conn(
         candidates: 0,
         removed: 0,
         skipped_starred: 0,
+        skipped_unsynced: 0,
     };
     // Archived and trashed sessions are an explicit user decision; retention
     // must not turn that reversible state into a permanent forget.
     use crate::studio::drive::policy;
-    let mut hidden = store::library_hidden_ids(conn)?;
-    for stored in policy::load_all_stored(conn)? {
-        let effective = policy::resolve_stored(Some(&stored), policy::AccountPolicy::default());
-        if !effective.may_offload() || effective.retention == policy::Retention::Forever {
-            hidden.insert(stored.canonical_id);
-        }
-    }
+    let hidden = store::library_hidden_ids(conn)?;
+    let policies: BTreeMap<String, policy::EffectivePolicy> = policy::load_all_stored(conn)?
+        .into_iter()
+        .map(|stored| {
+            let effective = policy::resolve_stored(Some(&stored), policy::AccountPolicy::default());
+            (stored.canonical_id, effective)
+        })
+        .collect();
     for row in store::list_session_rows(conn, None, None, None)? {
         if hidden.contains(&row.global_id) {
             continue;
         }
+        if let Some(effective) = policies.get(&row.global_id) {
+            let has_attachments =
+                crate::archive::session_log::session_has_attachments(conn, row.row_id)?;
+            if !effective.may_offload(has_attachments) {
+                continue;
+            }
+        }
         if keep_starred && row.starred {
             report.skipped_starred += 1;
+            continue;
+        }
+        if require_cloud_copy && !row.cloud_backed {
+            report.skipped_unsynced += 1;
             continue;
         }
         let active = row
@@ -1035,7 +1078,7 @@ mod tests {
 
         seed("aged", false);
         seed("kept", true);
-        let pruned = prune_with_conn(&conn, 1, true, true).expect("prune");
+        let pruned = prune_with_conn(&conn, 1, true, true, false).expect("prune");
         assert_eq!(pruned.candidates, 1);
         assert_eq!(pruned.removed, 1);
         assert_eq!(pruned.skipped_starred, 1);
@@ -1045,6 +1088,148 @@ mod tests {
         assert!(store::session_row_by_key(&conn, "terminal", "kept")
             .expect("read starred")
             .is_some());
+    }
+
+    #[test]
+    fn prune_respects_retention_forever_and_cloud_copy_boundary() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory archive");
+        crate::archive::schema::init_schema(&conn).expect("init schema");
+        let seed = |session: &str| {
+            let mut record = crate::test_fixtures::terminal_record(session, 1, session, "output");
+            record.time.ended_at = Some("2020-01-01T00:00:00Z".to_string());
+            store::upsert_session(
+                &conn,
+                &SessionUpsert {
+                    provider: "terminal",
+                    session_id: session,
+                    source_path: Path::new(&format!("/repo/terminals/{session}.jsonl")),
+                    cwd: Some("/repo"),
+                    workspace_key: "repo-key",
+                    title: Some(session),
+                    stamp: (1, 0, 0),
+                    fingerprint: 0,
+                    records: &[record],
+                    usage_events: &[],
+                },
+            )
+            .expect("seed session");
+        };
+        seed("forever");
+        seed("unbacked");
+        seed("verified");
+        crate::studio::drive::policy::ensure_schema(&conn).expect("drive schema");
+        crate::studio::drive::policy::save(
+            &conn,
+            &crate::studio::drive::policy::Target {
+                canonical_id: crate::record::global_session_id_for("terminal", "forever"),
+                provider: "terminal".to_string(),
+                session_id: "forever".to_string(),
+                local: true,
+                offloaded: false,
+            },
+            crate::studio::drive::policy::PolicyFields {
+                placement: Some(crate::studio::drive::policy::Placement::Evictable),
+                retention: Some(crate::studio::drive::policy::Retention::Forever),
+                ..crate::studio::drive::policy::PolicyFields::default()
+            },
+            0,
+        )
+        .expect("store forever policy");
+        for session in ["forever", "verified"] {
+            let row = store::session_row_by_key(&conn, "terminal", session)
+                .expect("read row")
+                .expect("session row");
+            store::mark_cloud_backed(
+                &conn,
+                &[(
+                    "terminal".to_string(),
+                    session.to_string(),
+                    row.content_revision,
+                )],
+            )
+            .expect("mark verified row");
+        }
+
+        let guarded = session_prune_with_conn_with_cloud_copy(&conn, 1, true, false, true)
+            .expect("guarded prune");
+        assert_eq!(guarded.candidates, 1, "{guarded:?}");
+        assert_eq!(guarded.removed, 1, "{guarded:?}");
+        assert_eq!(guarded.skipped_unsynced, 1, "{guarded:?}");
+        assert!(store::session_row_by_key(&conn, "terminal", "verified")
+            .expect("row")
+            .is_none());
+        assert!(store::session_row_by_key(&conn, "terminal", "unbacked")
+            .expect("row")
+            .is_some());
+        assert!(store::session_row_by_key(&conn, "terminal", "forever")
+            .expect("row")
+            .is_some());
+
+        let voluntary = session_prune_with_conn_with_cloud_copy(&conn, 1, true, false, false)
+            .expect("voluntary local prune");
+        assert_eq!(voluntary.removed, 1, "{voluntary:?}");
+        assert!(store::session_row_by_key(&conn, "terminal", "unbacked")
+            .expect("row")
+            .is_none());
+        assert!(
+            store::session_row_by_key(&conn, "terminal", "forever")
+                .expect("row")
+                .is_some(),
+            "retention forever blocks prune even without cloud push"
+        );
+    }
+
+    #[test]
+    fn legacy_daemon_prune_requires_cloud_copy_only_when_cloud_push_is_configured() {
+        let _env = crate::test_fixtures::EnvGuard::capture(&["SIVTR_HOME"]);
+        let home = tempfile::tempdir().expect("temporary home");
+        std::env::set_var("SIVTR_HOME", home.path());
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory archive");
+        crate::archive::schema::init_schema(&conn).expect("init schema");
+        let seed = |session: &str| {
+            let mut record = crate::test_fixtures::terminal_record(session, 1, session, "output");
+            record.time.ended_at = Some("2020-01-01T00:00:00Z".to_string());
+            store::upsert_session(
+                &conn,
+                &SessionUpsert {
+                    provider: "terminal",
+                    session_id: session,
+                    source_path: Path::new(&format!("/repo/terminals/{session}.jsonl")),
+                    cwd: Some("/repo"),
+                    workspace_key: "repo-key",
+                    title: Some(session),
+                    stamp: (1, 0, 0),
+                    fingerprint: 0,
+                    records: &[record],
+                    usage_events: &[],
+                },
+            )
+            .expect("seed session");
+        };
+
+        seed("local-only-home");
+        let local = session_prune_with_conn(&conn, 1, true, false).expect("local prune");
+        assert_eq!(local.removed, 1, "{local:?}");
+        assert!(
+            store::session_row_by_key(&conn, "terminal", "local-only-home")
+                .expect("row")
+                .is_none()
+        );
+
+        std::fs::write(
+            home.path().join("cloud.toml"),
+            "remote = \"file:///tmp/sivtr-cloud\"\nkey_file = \"/tmp/cloud.key\"\n",
+        )
+        .expect("write cloud settings");
+        seed("cloud-unbacked");
+        let guarded = session_prune_with_conn(&conn, 1, true, false).expect("guarded prune");
+        assert_eq!(guarded.removed, 0, "{guarded:?}");
+        assert_eq!(guarded.skipped_unsynced, 1, "{guarded:?}");
+        assert!(
+            store::session_row_by_key(&conn, "terminal", "cloud-unbacked")
+                .expect("row")
+                .is_some()
+        );
     }
 
     #[test]

@@ -140,6 +140,34 @@ pub fn session_attachment_bytes(conn: &Connection, session_row: i64) -> Result<u
     Ok(u64::try_from(bytes).unwrap_or_default())
 }
 
+/// True when one session references any attachment, including a zero-byte
+/// payload or a dangling link whose blob is missing.
+pub fn session_has_attachments(conn: &Connection, session_row: i64) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_attachments WHERE session_row = ?1)",
+        [session_row],
+        |row| row.get(0),
+    )
+    .context("failed to check the session attachments")
+}
+
+/// True when every referenced attachment has a stored blob. A zero-byte blob
+/// is complete; a dangling session reference is not.
+pub fn session_attachments_complete(conn: &Connection, session_row: i64) -> Result<bool> {
+    let missing: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM session_attachments a
+                 LEFT JOIN attachment_blobs b ON b.hash = a.hash
+                 WHERE a.session_row = ?1 AND b.hash IS NULL
+             )",
+            [session_row],
+            |row| row.get(0),
+        )
+        .context("failed to check the session attachment payloads")?;
+    Ok(!missing)
+}
+
 /// Replace one session's attachment links and store any new blobs.
 ///
 /// The session body is untouched; callers use this after restoring a shared
