@@ -26,14 +26,22 @@ if (-not $Global:_sivtr_prompt_wrapped) {
             "PS $($executionContext.SessionState.Path.CurrentLocation)> "
         }
         if ($env:SIVTR_PTY_PROXY) {
-            $last = Get-History -Count 1 -ErrorAction SilentlyContinue
-            if ($last) {
-                $code = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 0 }
-                sivtr pty-proxy report --command-id "$($last.Id)" --command "$($last.CommandLine)" --prompt "$rendered" --cwd "$($PWD.Path)" --exit $code --echoed-input
+            # Only close a block this hook actually opened: the first prompt has
+            # no start marker yet, so a stale history entry must not emit a D.
+            if ($Global:_sivtr_block_open) {
+                $last = Get-History -Count 1 -ErrorAction SilentlyContinue
+                if ($last) {
+                    $code = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 0 }
+                    sivtr pty-proxy report --command-id "$($last.Id)" --command "$($last.CommandLine)" --prompt "$rendered" --cwd "$($PWD.Path)" --exit $code --echoed-input
+                    $Global:_sivtr_block_open = $false
+                }
             }
-            # PowerShell has no pre-exec hook, so the block can only open here;
-            # `--echoed-input` tells the proxy the echoed input comes first.
-            [Console]::Write([char]27 + "]133;C" + [char]27 + "\")
+            if (-not $Global:_sivtr_block_open) {
+                # PowerShell has no pre-exec hook, so the block can only open here;
+                # `--echoed-input` tells the proxy the echoed input comes first.
+                [Console]::Write([char]27 + "]133;C" + [char]27 + "\")
+                $Global:_sivtr_block_open = $true
+            }
         }
         $rendered
     }
@@ -63,7 +71,13 @@ const BASH_HOOK: &str = r#"# >>> sivtr shell integration >>>
 export SIVTR_TERMINAL_ID="${SIVTR_TERMINAL_ID:-$$}"
 __sivtr_precmd() {
   local exit_status=$?
-  if [[ -n "${SIVTR_PTY_PROXY:-}" ]]; then
+  # Disarm first: on an empty line PROMPT_COMMAND runs again before bash has
+  # displayed a prompt, and the DEBUG trap would otherwise see our own helpers.
+  __sivtr_armed=0
+  # A prompt without a preceding preexec has no open block (first prompt,
+  # empty input), so it must not report a D that would close an outer block.
+  if [[ -n "${SIVTR_PTY_PROXY:-}" && "${__sivtr_block_open:-0}" == 1 ]]; then
+    __sivtr_block_open=0
     local hist_entry command_id="" command=""
     hist_entry="$(HISTTIMEFORMAT= history 1)"
     if [[ $hist_entry =~ ^[[:space:]]*([0-9]+)[[:space:]]+(.*)$ ]]; then
@@ -86,14 +100,33 @@ __sivtr_precmd() {
 # cleared by the first command it sees, which is the user's own line.
 __sivtr_preexec() {
   [[ -n "${COMP_LINE:-}" ]] && return
+  case "${BASH_COMMAND:-}" in
+    __sivtr_precmd|__sivtr_prompt_ready|__sivtr_exit_cleanup) return 0 ;;
+  esac
   [[ "${__sivtr_armed:-0}" == 1 ]] || return
   __sivtr_armed=0
+  __sivtr_block_open=1
   printf '\033]133;C\033\\'
   # Whatever pre-exec handler was already installed still runs.
   [[ -n "${__sivtr_previous_debug_action:-}" ]] && eval "$__sivtr_previous_debug_action"
   return 0
 }
 __sivtr_prompt_ready() { __sivtr_armed=1; }
+# The DEBUG trap also fires for `exit`, which skips PROMPT_COMMAND. Close that
+# block on shell exit so an outer nested shell's D still lands on its own block.
+__sivtr_exit_cleanup() {
+  local exit_status=$?
+  if [[ -n "${SIVTR_PTY_PROXY:-}" && "${__sivtr_block_open:-0}" == 1 ]]; then
+    __sivtr_block_open=0
+    sivtr pty-proxy report --command "" --prompt "" --cwd "$PWD" --exit "$exit_status" || true
+  fi
+  local previous_exit="${__sivtr_previous_exit_action:-}"
+  __sivtr_previous_exit_action=""
+  if [[ -n "$previous_exit" ]]; then
+    (exit "$exit_status")
+    eval "$previous_exit"
+  fi
+}
 if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
   if [[ " ${PROMPT_COMMAND[*]} " != *" __sivtr_precmd "* ]]; then
     PROMPT_COMMAND=(__sivtr_precmd "${PROMPT_COMMAND[@]}")
@@ -126,6 +159,13 @@ if [[ -n "${SIVTR_PTY_PROXY:-}" ]]; then
     eval "__sivtr_previous_debug_action=${__sivtr_previous_debug}"
   fi
   trap '__sivtr_preexec' DEBUG
+  __sivtr_previous_exit="$(trap -p EXIT)"
+  if [[ -n "$__sivtr_previous_exit" ]]; then
+    __sivtr_previous_exit="${__sivtr_previous_exit#trap -- }"
+    __sivtr_previous_exit="${__sivtr_previous_exit% EXIT}"
+    eval "__sivtr_previous_exit_action=${__sivtr_previous_exit}"
+  fi
+  trap '__sivtr_exit_cleanup' EXIT
 fi
 # Hand the terminal to the capture proxy; the profile is sourced again inside
 # it and installs the hooks above. Everything below the guard is skipped there.
@@ -140,14 +180,24 @@ const ZSH_MARKER_END: &str = "# <<< sivtr shell integration <<<";
 const ZSH_HOOK: &str = r#"# >>> sivtr shell integration >>>
 export SIVTR_TERMINAL_ID="${SIVTR_TERMINAL_ID:-$$}"
 _sivtr_preexec() {
+  __sivtr_block_open=1
   printf '\033]133;C\033\\'
 }
 _sivtr_precmd() {
   local exit_status=$?
-  if [[ -n "${SIVTR_PTY_PROXY:-}" ]]; then
+  # First prompt and empty input have no matching C; do not report a D.
+  if [[ -n "${SIVTR_PTY_PROXY:-}" && "${__sivtr_block_open:-0}" == 1 ]]; then
+    __sivtr_block_open=0
     sivtr pty-proxy report --command-id "$HISTCMD" --command "$(fc -ln -1)" --prompt "$(print -P "$PROMPT")" --cwd "$PWD" --exit "$exit_status"
   fi
   return $exit_status
+}
+_sivtr_exit_cleanup() {
+  local exit_status=$?
+  if [[ -n "${SIVTR_PTY_PROXY:-}" && "${__sivtr_block_open:-0}" == 1 ]]; then
+    __sivtr_block_open=0
+    sivtr pty-proxy report --command "" --prompt "" --cwd "$PWD" --exit "$exit_status" || true
+  fi
 }
 if [[ -n "${SIVTR_PTY_PROXY:-}" ]]; then
   typeset -ga preexec_functions precmd_functions
@@ -157,6 +207,7 @@ if [[ -n "${SIVTR_PTY_PROXY:-}" ]]; then
   if [[ " ${precmd_functions[*]:-} " != *" _sivtr_precmd "* ]]; then
     precmd_functions=(_sivtr_precmd $precmd_functions)
   fi
+  trap '_sivtr_exit_cleanup' EXIT
 fi
 if [[ -z "${SIVTR_PTY_PROXIED:-}" ]] && [[ $- == *i* ]] && [[ -z "${SIVTR_NO_PTY_PROXY:-}" ]] && (( $+commands[sivtr] )); then
   exec sivtr pty-proxy run zsh
@@ -1211,6 +1262,149 @@ mod tests {
             assert!(!hook.contains("terminal-log"));
             assert!(!hook.contains("SIVTR_SESSION_LOG"));
         }
+    }
+
+    #[test]
+    fn hooks_only_report_with_a_matching_start_and_close_open_blocks_on_exit() {
+        for hook in [BASH_HOOK, ZSH_HOOK] {
+            assert!(hook.contains("__sivtr_block_open=1"), "{hook}");
+            assert!(hook.contains("__sivtr_block_open:-0"), "{hook}");
+        }
+        assert!(POWERSHELL_HOOK.contains("$Global:_sivtr_block_open"));
+        assert!(BASH_HOOK.contains("__sivtr_exit_cleanup"));
+        assert!(ZSH_HOOK.contains("_sivtr_exit_cleanup"));
+    }
+
+    #[cfg(unix)]
+    fn run_interactive_hook_shell(
+        shell: &str,
+        profile: &str,
+        input: &str,
+        hook: &str,
+    ) -> (Option<i32>, String) {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hook_path = dir.path().join("hook.sh");
+        let log_path = dir.path().join("reports.log");
+        let history_path = dir.path().join("history");
+        std::fs::write(&hook_path, hook).expect("write hook");
+        std::fs::write(&history_path, "stale-history-command\n").expect("write history");
+        let rc = profile
+            .replace("@LOG@", &log_path.display().to_string())
+            .replace("@HOOK@", &hook_path.display().to_string())
+            .replace("@HISTORY@", &history_path.display().to_string());
+
+        let mut command = Command::new(shell);
+        if shell == "bash" {
+            let rc_path = dir.path().join("rc");
+            std::fs::write(&rc_path, rc).expect("write bash rc");
+            command
+                .args(["--noprofile", "--rcfile"])
+                .arg(&rc_path)
+                .arg("-i");
+        } else {
+            std::fs::write(dir.path().join(".zshrc"), rc).expect("write zshrc");
+            command.env("ZDOTDIR", dir.path()).arg("-i");
+        }
+        let mut child = command
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("SIVTR_HOME", dir.path().join("sivtr"))
+            .env("TERM", "dumb")
+            .env("HOOK_LOG", &log_path)
+            .env("HOOK_FILE", &hook_path)
+            .env("HOOK_HISTORY", &history_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn hook shell");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(input.as_bytes())
+            .expect("write input");
+        let output = child.wait_with_output().expect("wait hook shell");
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        (output.status.code(), log)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_hook_reports_only_blocks_with_a_start_and_closes_on_exit() {
+        let rc = r#": > "@LOG@"
+sivtr() { printf 'REPORT %s\n' "$*" >> "$HOOK_LOG"; }
+export SIVTR_PTY_PROXY=1
+export SIVTR_PTY_PROXIED=1
+PS1='$ '
+HISTFILE="@HISTORY@"
+source "@HOOK@"
+"#;
+        let (code, log) =
+            run_interactive_hook_shell("bash", rc, "echo hook-body\n\nexit 0\n", BASH_HOOK);
+        assert_eq!(code, Some(0));
+        assert!(
+            !log.contains("stale-history-command"),
+            "first prompt must not report seeded history: {log}"
+        );
+        assert!(
+            log.lines()
+                .any(|line| line.contains("--command echo hook-body")),
+            "{log}"
+        );
+        assert!(
+            !log.contains("--command exit"),
+            "exit must not be reported as a user command: {log}"
+        );
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.starts_with("REPORT"))
+                .count(),
+            2,
+            "only echo and the exit cleanup report: {log}"
+        );
+
+        let (code, log) = run_interactive_hook_shell("bash", rc, "exit 7\n", BASH_HOOK);
+        assert_eq!(code, Some(7));
+        assert!(log.contains("--exit 7"), "{log}");
+        assert!(!log.contains("stale-history-command"), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zsh_hook_reports_only_blocks_with_a_start() {
+        if std::process::Command::new("zsh")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let rc = r#": > "@LOG@"
+sivtr() { printf 'REPORT %s\n' "$*" >> "$HOOK_LOG"; }
+export SIVTR_PTY_PROXY=1
+export SIVTR_PTY_PROXIED=1
+PS1='$ '
+HISTFILE="@HISTORY@"
+source "@HOOK@"
+"#;
+        let (code, log) =
+            run_interactive_hook_shell("zsh", rc, "echo hook-body\n\nexit 0\n", ZSH_HOOK);
+        assert_eq!(code, Some(0));
+        assert!(
+            !log.contains("stale-history-command"),
+            "first prompt must not report seeded history: {log}"
+        );
+        assert!(
+            log.lines()
+                .any(|line| line.contains("--command echo hook-body")),
+            "{log}"
+        );
+        assert!(!log.contains("--command exit"), "{log}");
     }
 
     #[test]
