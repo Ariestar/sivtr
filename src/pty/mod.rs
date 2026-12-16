@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 #[cfg(unix)]
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -24,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime};
 use sivtr_core::session::{self, SessionEntry, SessionState};
 use sivtr_core::workspace;
 
-use stream::{Event, Stream};
+use stream::{CommandHint, Event, Stream};
 
 /// How often the outer terminal size is compared against the pty's.
 ///
@@ -41,14 +42,14 @@ pub const PROXIED_ENV: &str = "SIVTR_PTY_PROXIED";
 /// so a shell without a proxy pays nothing per prompt.
 pub const PROXY_ENV: &str = "SIVTR_PTY_PROXY";
 
-/// Metadata the shell hands over before the block's `OSC 133;D`.
+/// Metadata the shell hands over for one block.
 ///
 /// Written by `sivtr pty-proxy report`, read by the proxy. Each call appends
-/// one JSON line to the terminal's pending journal; the proxy consumes one line
-/// per `D` marker. The shell runs commands one at a time and appends metadata
-/// before emitting `D`, so FIFO order pairs every block with its own metadata
-/// even when the proxy is behind and several commands have backlogged.
-#[derive(Debug, Serialize, Deserialize)]
+/// one JSON line to the terminal's pending journal. Most shells append their
+/// metadata immediately before their own `D` marker; fish 4's native markers
+/// queue it at command start (`C`), so the journal records that timing too and
+/// the proxy pairs nested starts and ends without relying on completion order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Pending {
     pub command_id: Option<String>,
     pub prompt: String,
@@ -70,18 +71,65 @@ pub fn pending_path(terminal_id: &str) -> PathBuf {
 
 /// Append one command's metadata to the terminal's pending journal.
 pub fn append_pending(terminal_id: &str, pending: &Pending) -> Result<()> {
-    append_pending_at(&pending_path(terminal_id), pending)
+    append_pending_at_with(&pending_path(terminal_id), pending, false)
 }
 
+/// Append metadata that was queued at command start, before the shell emits
+/// its own closing marker (fish 4 native OSC 133 markers).
+pub fn append_pending_queued_at_start(terminal_id: &str, pending: &Pending) -> Result<()> {
+    append_pending_at_with(&pending_path(terminal_id), pending, true)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct JournalRecord {
+    #[serde(flatten)]
+    pending: Pending,
+    #[serde(default, skip_serializing_if = "is_false")]
+    queued_at_start: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug)]
+struct QueuedPending {
+    pending: Pending,
+    queued_at_start: bool,
+}
+
+#[cfg(test)]
 fn append_pending_at(path: &Path, pending: &Pending) -> Result<()> {
+    append_pending_at_with(path, pending, false)
+}
+
+fn append_pending_at_with(path: &Path, pending: &Pending, queued_at_start: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    let mut line = serde_json::to_vec(pending)?;
+    let record = JournalRecord {
+        pending: pending.clone(),
+        queued_at_start,
+    };
+    let mut line = serde_json::to_vec(&record)?;
     line.push(b'\n');
+
+    // Hold the owner lock shared while the journal is updated: pruning takes
+    // it exclusive before removing another session's journal, so cleanup and
+    // an in-flight append cannot race.
+    let lock_path = owner_lock_path(path);
+    let owner_guard = open_owner_lock(&lock_path)?;
+    fs2::FileExt::lock_shared(&owner_guard)
+        .with_context(|| format!("failed to lock {}", lock_path.display()))?;
+    let result = append_locked(path, &line);
+    let _ = fs2::FileExt::unlock(&owner_guard);
+    result
+}
+
+fn append_locked(path: &Path, line: &[u8]) -> Result<()> {
     let mut options = OpenOptions::new();
-    options.create(true).read(true).append(true);
+    options.create(true).read(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -95,19 +143,117 @@ fn append_pending_at(path: &Path, pending: &Pending) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
-    file.lock()
+    fs2::FileExt::lock_exclusive(&file)
         .with_context(|| format!("failed to lock {}", path.display()))?;
-    let written = file
-        .write_all(&line)
-        .with_context(|| format!("failed to write {}", path.display()));
-    let _ = file.unlock();
-    written
+    let result = append_locked_file(&mut file, path, line);
+    let _ = fs2::FileExt::unlock(&file);
+    result
+}
+
+fn append_locked_file(file: &mut File, path: &Path, line: &[u8]) -> Result<()> {
+    let len = file
+        .metadata()
+        .with_context(|| format!("failed to stat {}", path.display()))?
+        .len();
+    let complete_len = complete_prefix_len(file, path, len)?;
+    if complete_len < len {
+        // A writer killed or failed mid-line left a partial JSON tail. Drop
+        // only that tail; every complete queued record before it survives.
+        file.set_len(complete_len)
+            .with_context(|| format!("failed to truncate {}", path.display()))?;
+    }
+    file.seek(SeekFrom::Start(complete_len))
+        .with_context(|| format!("failed to seek {}", path.display()))?;
+    write_pending_line(file, complete_len, path, |file| file.write_all(line))
+}
+
+/// Write one journal line, rolling back a partial write so the next append
+/// starts from a complete record boundary.
+fn write_pending_line(
+    file: &mut File,
+    complete_len: u64,
+    path: &Path,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Result<()> {
+    match write(file) {
+        Ok(()) => file
+            .flush()
+            .with_context(|| format!("failed to flush {}", path.display())),
+        Err(error) => {
+            if let Err(rollback) = file
+                .set_len(complete_len)
+                .and_then(|_| file.seek(SeekFrom::Start(complete_len)).map(|_| ()))
+            {
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to write {} (rollback failed: {rollback})",
+                        path.display()
+                    )
+                });
+            }
+            Err(error).with_context(|| format!("failed to write {}", path.display()))
+        }
+    }
+}
+
+/// Byte offset just past the last newline, so everything before it is a
+/// complete line. Scans backwards in bounded chunks so a large journal does
+/// not have to be loaded into memory.
+fn complete_prefix_len(file: &mut File, path: &Path, len: u64) -> Result<u64> {
+    if len == 0 {
+        return Ok(0);
+    }
+    let mut end = len;
+    let mut chunk = [0u8; 8192];
+    while end > 0 {
+        let start = end.saturating_sub(chunk.len() as u64);
+        let size = (end - start) as usize;
+        file.seek(SeekFrom::Start(start))
+            .with_context(|| format!("failed to seek {}", path.display()))?;
+        file.read_exact(&mut chunk[..size])
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        if let Some(position) = chunk[..size].iter().rposition(|&byte| byte == b'\n') {
+            return Ok(start + position as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
+}
+
+fn owner_lock_path(path: &Path) -> PathBuf {
+    let mut lock = path.as_os_str().to_os_string();
+    lock.push(".lock");
+    PathBuf::from(lock)
+}
+
+fn open_owner_lock(path: &Path) -> Result<File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
 }
 
 /// How long a leftover journal may sit on disk before a new proxy removes it.
 ///
-/// A live session removes its own journal on exit; only a proxy killed before
-/// that leaves one behind, and it holds plaintext command metadata.
+/// A live session holds its owner lock and removes its own journal on exit;
+/// only a proxy killed before that leaves one behind, and it holds plaintext
+/// command metadata.
 const STALE_PENDING_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 fn prune_stale_pending(dir: &Path, keep: &Path, now: SystemTime, max_age: Duration) {
@@ -119,12 +265,32 @@ fn prune_stale_pending(dir: &Path, keep: &Path, now: SystemTime, max_age: Durati
         if path == keep || path.extension().and_then(|ext| ext.to_str()) != Some("pending") {
             continue;
         }
-        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+        let age_limit = entry.metadata().and_then(|meta| meta.modified()).ok();
+        if !age_limit
+            .is_some_and(|modified| now.duration_since(modified).is_ok_and(|age| age > max_age))
+        {
+            continue;
+        }
+
+        // A live proxy holds the owner lock shared for its whole session, and
+        // `append_pending_at_with` holds it shared while writing. Only take
+        // the journal if we can acquire it exclusively (owner exited and no
+        // writer is in flight), then re-check age under that lock.
+        let Ok(lock_file) = open_owner_lock(&owner_lock_path(&path)) else {
             continue;
         };
-        if now.duration_since(modified).is_ok_and(|age| age > max_age) {
-            let _ = std::fs::remove_file(path);
+        if fs2::FileExt::try_lock_exclusive(&lock_file).is_err() {
+            continue;
         }
+        let stale = std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > max_age);
+        if stale {
+            let _ = std::fs::remove_file(&path);
+        }
+        let _ = fs2::FileExt::unlock(&lock_file);
     }
 }
 
@@ -136,17 +302,33 @@ fn prune_stale_pending(dir: &Path, keep: &Path, now: SystemTime, max_age: Durati
 /// partial line left by an interrupted writer waits for its rest.
 struct PendingQueue {
     path: PathBuf,
+    /// Shared owner lock held for the proxy session's lifetime.
+    owner: Option<File>,
 }
 
 impl PendingQueue {
     fn new(path: PathBuf) -> Self {
-        if let Some(dir) = path.parent() {
-            prune_stale_pending(dir, &path, SystemTime::now(), STALE_PENDING_AGE);
+        let owner = open_owner_lock(&owner_lock_path(&path))
+            .ok()
+            .and_then(|file| match fs2::FileExt::lock_shared(&file) {
+                Ok(()) => Some(file),
+                Err(_) => None,
+            });
+        // Only prune when our own liveness is protected by the owner lock.
+        if owner.is_some() {
+            if let Some(dir) = path.parent() {
+                prune_stale_pending(dir, &path, SystemTime::now(), STALE_PENDING_AGE);
+            }
         }
-        Self { path }
+        Self { path, owner }
     }
 
+    #[cfg(test)]
     fn next(&mut self) -> Result<Option<Pending>> {
+        Ok(self.next_queued()?.map(|entry| entry.pending))
+    }
+
+    fn next_queued(&mut self) -> Result<Option<QueuedPending>> {
         let mut file = match OpenOptions::new().read(true).write(true).open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -155,14 +337,14 @@ impl PendingQueue {
                     .with_context(|| format!("failed to open {}", self.path.display()));
             }
         };
-        file.lock()
+        fs2::FileExt::lock_exclusive(&file)
             .with_context(|| format!("failed to lock {}", self.path.display()))?;
         let result = self.next_locked(&mut file);
-        let _ = file.unlock();
+        let _ = fs2::FileExt::unlock(&file);
         result
     }
 
-    fn next_locked(&mut self, file: &mut File) -> Result<Option<Pending>> {
+    fn next_locked(&mut self, file: &mut File) -> Result<Option<QueuedPending>> {
         let len = file
             .metadata()
             .with_context(|| format!("failed to stat {}", self.path.display()))?
@@ -185,29 +367,159 @@ impl PendingQueue {
         // partial one), which must survive for the next `D`.
         let rest_start = read as u64;
         let rest_len = len.saturating_sub(rest_start);
-        if rest_len > 0 {
-            let mut rest = vec![0u8; rest_len as usize];
-            file.seek(SeekFrom::Start(rest_start))
+        let mut chunk = [0u8; 8192];
+        let mut copied = 0u64;
+        while copied < rest_len {
+            let size = (rest_len - copied).min(chunk.len() as u64) as usize;
+            file.seek(SeekFrom::Start(rest_start + copied))
                 .with_context(|| format!("failed to seek {}", self.path.display()))?;
-            file.read_exact(&mut rest)
+            file.read_exact(&mut chunk[..size])
                 .with_context(|| format!("failed to read {}", self.path.display()))?;
-            file.seek(SeekFrom::Start(0))
+            file.seek(SeekFrom::Start(copied))
                 .with_context(|| format!("failed to seek {}", self.path.display()))?;
-            file.write_all(&rest)
+            file.write_all(&chunk[..size])
                 .with_context(|| format!("failed to rewrite {}", self.path.display()))?;
+            copied += size as u64;
         }
         file.set_len(rest_len)
             .with_context(|| format!("failed to truncate {}", self.path.display()))?;
 
-        serde_json::from_slice(&line[..line.len() - 1])
-            .context("invalid pending metadata")
-            .map(Some)
+        let record: JournalRecord =
+            serde_json::from_slice(&line[..line.len() - 1]).context("invalid pending metadata")?;
+        Ok(Some(QueuedPending {
+            pending: record.pending,
+            queued_at_start: record.queued_at_start,
+        }))
     }
 }
 
 impl Drop for PendingQueue {
     fn drop(&mut self) {
+        let lock_path = owner_lock_path(&self.path);
         let _ = std::fs::remove_file(&self.path);
+        // Release the lifetime lock only after the plaintext journal is gone.
+        self.owner.take();
+        let _ = std::fs::remove_file(lock_path);
+    }
+}
+
+/// Pairs stream blocks with queued metadata.
+///
+/// Metadata written just before a shell's own `D` marker stays FIFO: that is
+/// completion order, and sequential backlog keeps matching in order. Native
+/// fish markers instead queue metadata at `C` (start order), which differs
+/// from completion order when shells nest, so those entries are bound to the
+/// open block whose `cmdline_url` hint matches them. A block whose native
+/// metadata is missing is skipped rather than stealing a later command's line.
+struct PendingMatcher {
+    queue: PendingQueue,
+    buffered: VecDeque<QueuedPending>,
+    blocks: Vec<OpenBlock>,
+    error: Option<anyhow::Error>,
+}
+
+struct OpenBlock {
+    started: Instant,
+    hint: Option<CommandHint>,
+    metadata: Option<Pending>,
+}
+
+struct MatchedPending {
+    metadata: Pending,
+    duration_ms: Option<u64>,
+}
+
+impl PendingMatcher {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            queue: PendingQueue::new(path),
+            buffered: VecDeque::new(),
+            blocks: Vec::new(),
+            error: None,
+        }
+    }
+
+    fn start(&mut self, hint: Option<CommandHint>) {
+        self.drain();
+        self.blocks.push(OpenBlock {
+            started: Instant::now(),
+            hint,
+            metadata: None,
+        });
+        self.bind_native();
+    }
+
+    fn finish(&mut self) -> Option<MatchedPending> {
+        self.drain();
+        self.bind_native();
+        let block = self.blocks.pop()?;
+        let metadata = match block.metadata {
+            Some(metadata) => metadata,
+            // A native block matches its own queued metadata; if that line is
+            // missing, leave the remaining entries for their own blocks.
+            None if block.hint.is_some() => return None,
+            None => {
+                let index = self
+                    .buffered
+                    .iter()
+                    .position(|entry| !entry.queued_at_start)
+                    // Older fish builds may omit cmdline_url from native `C`;
+                    // their start-ordered entries still pair FIFO.
+                    .or_else(|| self.buffered.iter().position(|_| true))?;
+                self.buffered.remove(index)?.pending
+            }
+        };
+        Some(MatchedPending {
+            metadata,
+            duration_ms: Some(block.started.elapsed().as_millis() as u64),
+        })
+    }
+
+    fn take_error(&mut self) -> Option<anyhow::Error> {
+        self.error.take()
+    }
+
+    fn drain(&mut self) {
+        loop {
+            match self.queue.next_queued() {
+                Ok(Some(entry)) => self.buffered.push_back(entry),
+                Ok(None) => break,
+                Err(error) => {
+                    if self.error.is_none() {
+                        self.error = Some(error);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    fn bind_native(&mut self) {
+        for block in &mut self.blocks {
+            let Some(hint) = block.hint.as_ref() else {
+                continue;
+            };
+            if block.metadata.is_some() {
+                continue;
+            }
+            let index = self
+                .buffered
+                .iter()
+                .position(|entry| entry.queued_at_start && hint.matches(&entry.pending.command))
+                // Older journal lines (and tests seeding the public journal API)
+                // may not carry the timing flag; the command hint still binds.
+                .or_else(|| {
+                    self.buffered
+                        .iter()
+                        .position(|entry| hint.matches(&entry.pending.command))
+                });
+            let Some(index) = index else {
+                continue;
+            };
+            if let Some(entry) = self.buffered.remove(index) {
+                block.metadata = Some(entry.pending);
+            }
+        }
     }
 }
 
@@ -338,9 +650,13 @@ fn pump(mut reader: Box<dyn Read + Send>, terminal_id: String) -> Result<()> {
                 forward_error = Some(error);
             }
         }
-        for event in stream.push(&chunk[..read]) {
+        let events = stream.push(&chunk[..read]);
+        for event in events {
             match event {
-                Event::CommandStart => recorder.started = Some(Instant::now()),
+                Event::CommandStart => {
+                    let hint = stream.take_start_hint();
+                    recorder.start(hint);
+                }
                 Event::CommandEnd { exit_code, output } => {
                     recorder.record(&output, exit_code);
                 }
@@ -403,8 +719,7 @@ fn spawn_resizer(
 struct Recorder {
     terminal_id: String,
     state: SessionState,
-    started: Option<Instant>,
-    pending: PendingQueue,
+    pending: PendingMatcher,
     /// Capture failures must not take the terminal down, but they must not be
     /// swallowed either — surface the first one and point at `sivtr doctor`.
     reported: bool,
@@ -412,27 +727,28 @@ struct Recorder {
 
 impl Recorder {
     fn new(terminal_id: String) -> Self {
-        let pending = PendingQueue::new(pending_path(&terminal_id));
+        let pending = PendingMatcher::new(pending_path(&terminal_id));
         Self {
             terminal_id,
             state: SessionState::default(),
-            started: None,
             pending,
             reported: false,
         }
     }
 
-    fn record(&mut self, output: &[u8], exit_code: Option<i32>) {
-        let duration_ms = self
-            .started
-            .take()
-            .map(|started| started.elapsed().as_millis() as u64);
+    fn start(&mut self, hint: Option<CommandHint>) {
+        self.pending.start(hint);
+        self.report_pending_error();
+    }
 
-        let metadata = match self.pending.next() {
-            Ok(Some(metadata)) => metadata,
-            Ok(None) => return,
-            Err(error) => return self.report(error),
+    fn record(&mut self, output: &[u8], exit_code: Option<i32>) {
+        let matched = self.pending.finish();
+        self.report_pending_error();
+        let Some(matched) = matched else {
+            return;
         };
+        let metadata = matched.metadata;
+        let duration_ms = matched.duration_ms;
         if !should_record(
             &self.state,
             metadata.command_id.as_deref(),
@@ -454,6 +770,12 @@ impl Recorder {
                 self.state.last_command = Some(metadata.command);
             }
             Err(error) => self.report(error),
+        }
+    }
+
+    fn report_pending_error(&mut self) {
+        if let Some(error) = self.pending.take_error() {
+            self.report(error);
         }
     }
 
@@ -609,14 +931,22 @@ impl RawMode {
 #[cfg(test)]
 mod tests {
     use super::{
-        append_pending_at, drop_echo, now_timestamp, pending_path, should_record,
-        trim_trailing_mark, Event, Pending, PendingQueue, Stream,
+        append_pending_at, append_pending_at_with, drop_echo, now_timestamp, owner_lock_path,
+        pending_path, prune_stale_pending, should_record, trim_trailing_mark, write_pending_line,
+        CommandHint, Event, Pending, PendingMatcher, PendingQueue, Stream, STALE_PENDING_AGE,
     };
     use sivtr_core::session::SessionState;
     use std::fs::OpenOptions;
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
     use std::path::PathBuf;
     use std::time::{Duration, Instant, SystemTime};
+
+    fn hint(command: &str) -> CommandHint {
+        CommandHint {
+            command: command.as_bytes().to_vec(),
+            truncated: false,
+        }
+    }
 
     fn temp_queue(name: &str) -> (PathBuf, PathBuf) {
         let root = std::env::temp_dir().join(format!("sivtr-pty-{name}-{}", std::process::id()));
@@ -726,6 +1056,88 @@ mod tests {
     }
 
     #[test]
+    fn append_recovers_abandoned_partial_tail_and_keeps_complete_records() {
+        let (root, path) = temp_queue("recover-tail");
+        append_pending_at(&path, &pending("one")).expect("seed");
+        let second = serde_json::to_vec(&pending("two")).expect("encode second");
+        let mut raw = std::fs::read(&path).expect("read journal");
+        raw.extend_from_slice(&second[..second.len() / 2]);
+        std::fs::write(&path, raw).expect("simulate interrupted writer");
+
+        append_pending_at(&path, &pending("three")).expect("append after partial tail");
+        let mut queue = PendingQueue::new(path.clone());
+        assert_eq!(queue.next().expect("read one").expect("one").command, "one");
+        assert_eq!(
+            queue.next().expect("read three").expect("three").command,
+            "three"
+        );
+        assert!(queue.next().expect("read end").is_none());
+        drop(queue);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_append_rolls_back_partial_line_without_breaking_later_commands() {
+        let (root, path) = temp_queue("rollback");
+        append_pending_at(&path, &pending("one")).expect("seed");
+        let before = std::fs::read(&path).expect("read seed");
+
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open journal");
+        let start = file.metadata().expect("stat").len();
+        file.seek(SeekFrom::Start(start)).expect("seek end");
+        let result = write_pending_line(&mut file, start, &path, |file| {
+            file.write_all(b"{\"command\":\"broken")?;
+            Err(std::io::Error::other("simulated write failure"))
+        });
+        assert!(result.is_err(), "simulated failure must surface");
+        drop(file);
+        assert_eq!(
+            std::fs::read(&path).expect("read journal"),
+            before,
+            "the partial write must be rolled back"
+        );
+
+        append_pending_at(&path, &pending("two")).expect("append after failure");
+        let mut queue = PendingQueue::new(path.clone());
+        assert_eq!(queue.next().expect("read one").expect("one").command, "one");
+        assert_eq!(queue.next().expect("read two").expect("two").command, "two");
+        assert!(queue.next().expect("read end").is_none());
+        drop(queue);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_append_on_an_empty_journal_leaves_a_clean_file() {
+        let (root, path) = temp_queue("rollback-empty");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open journal");
+        let result = write_pending_line(&mut file, 0, &path, |file| {
+            file.write_all(b"{\"partial")?;
+            Err(std::io::Error::other("simulated write failure"))
+        });
+        assert!(result.is_err());
+        drop(file);
+        assert_eq!(std::fs::metadata(&path).expect("stat").len(), 0);
+        append_pending_at(&path, &pending("next")).expect("append after failure");
+        let mut queue = PendingQueue::new(path.clone());
+        assert_eq!(
+            queue.next().expect("read").expect("metadata").command,
+            "next"
+        );
+        drop(queue);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn pending_journal_drops_consumed_lines() {
         let (root, path) = temp_queue("compact");
         for command in ["one", "two", "three"] {
@@ -812,6 +1224,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn stale_pruning_keeps_journals_of_active_sessions() {
+        let (root, active) = temp_queue("active-stale");
+        append_pending_at(&active, &pending("long-running")).expect("queue metadata");
+        let mut queue = PendingQueue::new(active.clone());
+        let old_time = SystemTime::now()
+            .checked_sub(STALE_PENDING_AGE + Duration::from_secs(60))
+            .expect("old timestamp");
+        OpenOptions::new()
+            .write(true)
+            .open(&active)
+            .expect("open to age")
+            .set_modified(old_time)
+            .expect("age journal");
+
+        // Starting another proxy triggers pruning, but this session is alive.
+        let _other = PendingQueue::new(root.join("other.pending"));
+        assert!(
+            active.exists(),
+            "an active session's old journal must not be pruned"
+        );
+        let metadata = queue
+            .next()
+            .expect("read active journal")
+            .expect("metadata must still be queued");
+        assert_eq!(metadata.command, "long-running");
+        drop(queue);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pruning_does_not_remove_a_journal_with_an_inflight_append() {
+        let (root, path) = temp_queue("inflight");
+        append_pending_at(&path, &pending("one")).expect("seed");
+        let old_time = SystemTime::now()
+            .checked_sub(STALE_PENDING_AGE + Duration::from_secs(60))
+            .expect("old timestamp");
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open to age")
+            .set_modified(old_time)
+            .expect("age journal");
+
+        // An append holds the owner lock shared while it writes.
+        let lock_file = super::open_owner_lock(&owner_lock_path(&path)).expect("open owner lock");
+        fs2::FileExt::lock_shared(&lock_file).expect("simulate in-flight append");
+        let keep = root.join("keep.pending");
+        prune_stale_pending(&root, &keep, SystemTime::now(), STALE_PENDING_AGE);
+        assert!(
+            path.exists(),
+            "pruning must not remove a journal while a writer holds the lock"
+        );
+
+        fs2::FileExt::unlock(&lock_file).expect("release append lock");
+        prune_stale_pending(&root, &keep, SystemTime::now(), STALE_PENDING_AGE);
+        assert!(
+            !path.exists(),
+            "a stale journal with no live owner must still be pruned"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn pending_journal_is_private() {
@@ -864,6 +1339,247 @@ mod tests {
         );
         assert!(queue.next().expect("read end").is_none());
         drop(queue);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn collect_paired(
+        stream: &mut Stream,
+        bytes: &[u8],
+        matcher: &mut PendingMatcher,
+    ) -> Vec<(String, String, Option<i32>)> {
+        let mut paired = Vec::new();
+        for event in stream.push(bytes) {
+            match event {
+                Event::CommandStart => matcher.start(stream.take_start_hint()),
+                Event::CommandEnd { exit_code, output } => {
+                    if let Some(matched) = matcher.finish() {
+                        paired.push((
+                            matched.metadata.command,
+                            String::from_utf8(output).expect("utf8 output"),
+                            exit_code,
+                        ));
+                    }
+                }
+            }
+        }
+        paired
+    }
+
+    #[test]
+    fn nested_native_blocks_pair_with_their_own_metadata_and_exit_codes() {
+        let (root, path) = temp_queue("matcher-nested");
+        append_pending_at_with(&path, &pending("fish"), true).expect("queue outer");
+        append_pending_at_with(&path, &pending("echo inner"), true).expect("queue inner");
+        let mut matcher = PendingMatcher::new(path);
+        let mut stream = Stream::default();
+        assert_eq!(
+            collect_paired(
+                &mut stream,
+                b"\x1b]133;C;cmdline_url=fish\x07outer-\
+                  \x1b]133;C;cmdline_url=echo%20inner\x07inner-out\x1b]133;D;5\x07after-\
+                  \x1b]133;D;0\x07",
+                &mut matcher,
+            ),
+            vec![
+                ("echo inner".into(), "inner-out".into(), Some(5)),
+                ("fish".into(), "outer-inner-outafter-".into(), Some(0)),
+            ]
+        );
+        assert!(matcher.take_error().is_none());
+        drop(matcher);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn native_hint_binds_metadata_even_without_the_timing_flag() {
+        let (root, path) = temp_queue("matcher-legacy-flag");
+        append_pending_at(&path, &pending("fish")).expect("queue outer");
+        append_pending_at(&path, &pending("echo inner")).expect("queue inner");
+        let mut matcher = PendingMatcher::new(path);
+        let mut stream = Stream::default();
+        assert_eq!(
+            collect_paired(
+                &mut stream,
+                b"\x1b]133;C;cmdline_url=fish\x07outer-\
+                  \x1b]133;C;cmdline_url=echo%20inner\x07inner-out\x1b]133;D;5\x07after-\
+                  \x1b]133;D;0\x07",
+                &mut matcher,
+            ),
+            vec![
+                ("echo inner".into(), "inner-out".into(), Some(5)),
+                ("fish".into(), "outer-inner-outafter-".into(), Some(0)),
+            ]
+        );
+        drop(matcher);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn native_metadata_written_after_start_still_binds_in_start_order() {
+        let (root, path) = temp_queue("matcher-late");
+        let mut matcher = PendingMatcher::new(path.clone());
+        // The native `C` can reach the proxy before the preexec report has
+        // written its journal line.
+        matcher.start(Some(hint("fish")));
+        append_pending_at_with(&path, &pending("fish"), true).expect("queue outer");
+        append_pending_at_with(&path, &pending("echo inner"), true).expect("queue inner");
+        matcher.start(Some(hint("echo inner")));
+
+        let inner = matcher.finish().expect("inner metadata");
+        assert_eq!(inner.metadata.command, "echo inner");
+        let outer = matcher.finish().expect("outer metadata");
+        assert_eq!(outer.metadata.command, "fish");
+        drop(matcher);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mixed_native_outer_and_report_queued_inner_pair_by_timing() {
+        let (root, path) = temp_queue("matcher-mixed");
+        let mut matcher = PendingMatcher::new(path.clone());
+        append_pending_at_with(&path, &pending("fish"), true).expect("queue outer");
+        matcher.start(Some(hint("fish")));
+
+        matcher.start(None);
+        // Report-based shells append their metadata immediately before `D`.
+        append_pending_at_with(&path, &pending("echo inner"), false).expect("queue inner");
+        let inner = matcher.finish().expect("inner metadata");
+        assert_eq!(inner.metadata.command, "echo inner");
+        let outer = matcher.finish().expect("outer metadata");
+        assert_eq!(outer.metadata.command, "fish");
+        drop(matcher);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn native_backlog_in_one_chunk_stays_fifo() {
+        let (root, path) = temp_queue("matcher-native-fifo");
+        for command in ["one", "two", "three"] {
+            append_pending_at_with(&path, &pending(command), true).expect("queue metadata");
+        }
+        let mut matcher = PendingMatcher::new(path);
+        let mut stream = Stream::default();
+        assert_eq!(
+            collect_paired(
+                &mut stream,
+                b"\x1b]133;C;cmdline_url=one\x07out-one\x1b]133;D;0\x07prompt\
+                  \x1b]133;C;cmdline_url=two\x07out-two\x1b]133;D;2\x07\
+                  \x1b]133;C;cmdline_url=three\x07out-three\x1b]133;D;3\x07prompt",
+                &mut matcher,
+            ),
+            vec![
+                ("one".into(), "out-one".into(), Some(0)),
+                ("two".into(), "out-two".into(), Some(2)),
+                ("three".into(), "out-three".into(), Some(3)),
+            ]
+        );
+        drop(matcher);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn report_queued_backlog_still_pairs_fifo() {
+        let (root, path) = temp_queue("matcher-fifo");
+        append_pending_at_with(&path, &pending("one"), false).expect("queue one");
+        append_pending_at_with(&path, &pending("two"), false).expect("queue two");
+        let mut matcher = PendingMatcher::new(path);
+        let mut stream = Stream::default();
+        assert_eq!(
+            collect_paired(
+                &mut stream,
+                b"\x1b]133;C\x07out-one\x1b]133;D;0\x07prompt\
+                  \x1b]133;C\x07out-two\x1b]133;D;2\x07",
+                &mut matcher,
+            ),
+            vec![
+                ("one".into(), "out-one".into(), Some(0)),
+                ("two".into(), "out-two".into(), Some(2)),
+            ]
+        );
+        drop(matcher);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bare_native_markers_fall_back_to_start_ordered_fifo() {
+        // Older fish native markers may omit cmdline_url; their queued entries
+        // are still in start order and pair sequentially.
+        let (root, path) = temp_queue("matcher-bare-native");
+        append_pending_at_with(&path, &pending("one"), true).expect("queue one");
+        let mut matcher = PendingMatcher::new(path);
+        let mut stream = Stream::default();
+        assert_eq!(
+            collect_paired(
+                &mut stream,
+                b"\x1b]133;C\x07out\x1b]133;D;3\x07",
+                &mut matcher,
+            ),
+            vec![("one".into(), "out".into(), Some(3))]
+        );
+        drop(matcher);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn extra_and_missing_markers_do_not_steal_metadata() {
+        let (root, path) = temp_queue("matcher-extra");
+        append_pending_at_with(&path, &pending("fish"), true).expect("queue outer");
+        append_pending_at_with(&path, &pending("exit"), true).expect("queue leftover");
+        let mut matcher = PendingMatcher::new(path);
+        // Inner `C` has no metadata and a leftover `exit` entry sits behind the
+        // outer one: the outer block must still get `fish`, not `exit`.
+        let mut stream = Stream::default();
+        assert_eq!(
+            collect_paired(
+                &mut stream,
+                b"\x1b]133;C;cmdline_url=fish\x07outer\
+                  \x1b]133;C;cmdline_url=missing\x07inner\x1b]133;D;4\x07\
+                  \x1b]133;D;0\x07",
+                &mut matcher,
+            ),
+            vec![("fish".into(), "outerinner".into(), Some(0))]
+        );
+        drop(matcher);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn extra_end_marker_is_ignored_without_consuming_metadata() {
+        let (root, path) = temp_queue("matcher-extra-d");
+        append_pending_at_with(&path, &pending("one"), true).expect("queue one");
+        append_pending_at_with(&path, &pending("two"), true).expect("queue two");
+        let mut matcher = PendingMatcher::new(path);
+        let mut stream = Stream::default();
+        assert_eq!(
+            collect_paired(
+                &mut stream,
+                b"\x1b]133;C;cmdline_url=one\x07out-one\x1b]133;D;0\x07\
+                  \x1b]133;D;7\x07\
+                  \x1b]133;C;cmdline_url=two\x07out-two\x1b]133;D;2\x07",
+                &mut matcher,
+            ),
+            vec![
+                ("one".into(), "out-one".into(), Some(0)),
+                ("two".into(), "out-two".into(), Some(2)),
+            ]
+        );
+        drop(matcher);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn truncated_native_hint_matches_the_prefix_of_its_metadata() {
+        let (root, path) = temp_queue("matcher-truncated");
+        let command = format!("echo {}", "x".repeat(5000));
+        append_pending_at_with(&path, &pending(&command), true).expect("queue long");
+        let mut matcher = PendingMatcher::new(path);
+        matcher.start(Some(CommandHint {
+            command: b"echo xxx".to_vec(),
+            truncated: true,
+        }));
+        let matched = matcher.finish().expect("truncated hint must match");
+        assert_eq!(matched.metadata.command, command);
+        drop(matcher);
         let _ = std::fs::remove_dir_all(root);
     }
 

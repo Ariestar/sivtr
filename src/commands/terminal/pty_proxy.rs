@@ -104,11 +104,11 @@ fn report(
         cwd: non_empty(cwd),
         echoed_input,
     };
-    crate::pty::append_pending(&terminal_id, &pending)?;
-
     if no_marker {
+        crate::pty::append_pending_queued_at_start(&terminal_id, &pending)?;
         return Ok(());
     }
+    crate::pty::append_pending(&terminal_id, &pending)?;
     let mut stdout = std::io::stdout();
     write!(stdout, "\x1b]133;D;{exit}\x1b\\")?;
     stdout.flush()?;
