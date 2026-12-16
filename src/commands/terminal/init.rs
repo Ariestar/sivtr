@@ -1305,6 +1305,9 @@ mod tests {
         hook: &str,
         term: &str,
     ) -> (Option<i32>, String, String) {
+        if shell == "fish" {
+            return run_interactive_fish_shell_env(profile, input, hook, term);
+        }
         use std::io::Write;
         use std::process::{Command, Stdio};
 
@@ -1333,12 +1336,6 @@ mod tests {
             "zsh" => {
                 std::fs::write(dir.path().join(".zshrc"), rc).expect("write zshrc");
                 command.env("ZDOTDIR", dir.path()).arg("-i");
-            }
-            "fish" => {
-                let fish_config_dir = config_dir.join("fish");
-                std::fs::create_dir_all(&fish_config_dir).expect("fish config dir");
-                std::fs::write(fish_config_dir.join("config.fish"), rc).expect("write fish config");
-                command.arg("-i");
             }
             other => panic!("unsupported hook shell: {other}"),
         }
@@ -1369,6 +1366,98 @@ mod tests {
         let log = std::fs::read_to_string(&log_path).unwrap_or_default();
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         (output.status.code(), log, stdout)
+    }
+
+    /// Fish only runs its interactive reader (and fires `fish_preexec` /
+    /// `fish_postexec`) when stdin is a terminal, so hook tests need a pty
+    /// instead of pipes.
+    #[cfg(unix)]
+    fn run_interactive_fish_shell_env(
+        profile: &str,
+        input: &str,
+        hook: &str,
+        term: &str,
+    ) -> (Option<i32>, String, String) {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hook_path = dir.path().join("hook.sh");
+        let log_path = dir.path().join("reports.log");
+        let history_path = dir.path().join("history");
+        let config_dir = dir.path().join("config");
+        let fish_config_dir = config_dir.join("fish");
+        std::fs::write(&hook_path, hook).expect("write hook");
+        std::fs::write(&history_path, "stale-history-command\n").expect("write history");
+        let rc = profile
+            .replace("@LOG@", &log_path.display().to_string())
+            .replace("@HOOK@", &hook_path.display().to_string())
+            .replace("@HISTORY@", &history_path.display().to_string());
+        std::fs::create_dir_all(&fish_config_dir).expect("fish config dir");
+        std::fs::write(fish_config_dir.join("config.fish"), rc).expect("write fish config");
+
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open hook pty");
+        let mut command = CommandBuilder::new("fish");
+        command.arg("-i");
+        command.env("HOME", dir.path());
+        command.env("USERPROFILE", dir.path());
+        command.env("XDG_CONFIG_HOME", &config_dir);
+        command.env("XDG_DATA_HOME", dir.path().join("data"));
+        command.env("XDG_CACHE_HOME", dir.path().join("cache"));
+        command.env("XDG_STATE_HOME", dir.path().join("state"));
+        command.env("SIVTR_HOME", dir.path().join("sivtr"));
+        command.env("TERM", term);
+        command.env("HOOK_LOG", &log_path);
+        command.env("HOOK_FILE", &hook_path);
+        command.env("HOOK_HISTORY", &history_path);
+        let mut child = pair.slave.spawn_command(command).expect("spawn hook shell");
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().expect("pty reader");
+        let mut writer = pair.master.take_writer().expect("pty writer");
+        let drain = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => out.extend_from_slice(&buffer[..read]),
+                }
+            }
+            out
+        });
+        writer.write_all(input.as_bytes()).expect("write input");
+        writer.flush().expect("flush");
+        drop(writer);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut exit_code = None;
+        let mut reaped = false;
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exit_code = i32::try_from(status.exit_code()).ok();
+                    reaped = true;
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) => break,
+            }
+        }
+        if !reaped {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let stdout = String::from_utf8_lossy(&drain.join().unwrap_or_default()).into_owned();
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        (exit_code, log, stdout)
     }
 
     #[cfg(unix)]
@@ -1620,9 +1709,14 @@ source "@HOOK@"
         {
             return;
         }
+        let native_marks = std::process::Command::new("fish")
+            .args(["--no-config", "-c", "status test-feature mark-prompt"])
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
         let rc = r#": > "$HOOK_LOG"
 function sivtr
-    printf 'REPORT %s\n' (string join ' ' $argv) >> "$HOOK_LOG"
+    printf 'REPORT %s\n' (string join ' ' -- $argv) >> "$HOOK_LOG"
 end
 set -gx SIVTR_PTY_PROXY 1
 set -gx SIVTR_PTY_PROXIED 1
@@ -1654,16 +1748,14 @@ source "$HOOK_FILE"
             stdout.contains("\x1b]133;C\x1b\\"),
             "dumb terminal must get explicit C: {stdout:?}"
         );
-        assert!(
-            !stdout.contains("\x1b]133;D"),
-            "dumb fish must not emit native D: {stdout:?}"
-        );
-
-        let native_marks = std::process::Command::new("fish")
-            .args(["--no-config", "-c", "status test-feature mark-prompt"])
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
+        // Fish before the mark-prompt feature query still emits its own
+        // markers; newer fish suppress them on dumb terminals.
+        if native_marks {
+            assert!(
+                !stdout.contains("\x1b]133;D"),
+                "dumb fish must not emit native D: {stdout:?}"
+            );
+        }
         if !native_marks {
             return;
         }
