@@ -71,13 +71,22 @@ pub fn pending_path(terminal_id: &str) -> PathBuf {
 
 /// Append one command's metadata to the terminal's pending journal.
 pub fn append_pending(terminal_id: &str, pending: &Pending) -> Result<()> {
-    append_pending_at_with(&pending_path(terminal_id), pending, false)
+    append_pending_at_with_token(&pending_path(terminal_id), pending, false, None)
+}
+
+/// Append metadata tagged with the unique token its closing `D` marker carries.
+///
+/// The token is random and carries no command data. A `D` marker matches only
+/// the entry with the same token, so a report whose closing marker was lost
+/// cannot shift the next command's metadata.
+pub fn append_pending_with_token(terminal_id: &str, pending: &Pending, token: &str) -> Result<()> {
+    append_pending_at_with_token(&pending_path(terminal_id), pending, false, Some(token))
 }
 
 /// Append metadata that was queued at command start, before the shell emits
 /// its own closing marker (fish 4 native OSC 133 markers).
 pub fn append_pending_queued_at_start(terminal_id: &str, pending: &Pending) -> Result<()> {
-    append_pending_at_with(&pending_path(terminal_id), pending, true)
+    append_pending_at_with_token(&pending_path(terminal_id), pending, true, None)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -86,6 +95,8 @@ struct JournalRecord {
     pending: Pending,
     #[serde(default, skip_serializing_if = "is_false")]
     queued_at_start: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    report_token: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -96,6 +107,7 @@ fn is_false(value: &bool) -> bool {
 struct QueuedPending {
     pending: Pending,
     queued_at_start: bool,
+    report_token: Option<String>,
 }
 
 #[cfg(test)]
@@ -103,7 +115,17 @@ fn append_pending_at(path: &Path, pending: &Pending) -> Result<()> {
     append_pending_at_with(path, pending, false)
 }
 
+#[cfg(test)]
 fn append_pending_at_with(path: &Path, pending: &Pending, queued_at_start: bool) -> Result<()> {
+    append_pending_at_with_token(path, pending, queued_at_start, None)
+}
+
+fn append_pending_at_with_token(
+    path: &Path,
+    pending: &Pending,
+    queued_at_start: bool,
+    report_token: Option<&str>,
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
@@ -111,19 +133,31 @@ fn append_pending_at_with(path: &Path, pending: &Pending, queued_at_start: bool)
     let record = JournalRecord {
         pending: pending.clone(),
         queued_at_start,
+        report_token: report_token.map(str::to_string),
     };
     let mut line = serde_json::to_vec(&record)?;
     line.push(b'\n');
 
     // Hold the owner lock shared while the journal is updated: pruning takes
     // it exclusive before removing another session's journal, so cleanup and
-    // an in-flight append cannot race.
+    // an in-flight append cannot race. The short-lived io lock serializes
+    // appends and transactional compaction of the journal itself.
     let lock_path = owner_lock_path(path);
     let owner_guard = open_owner_lock(&lock_path)?;
     fs2::FileExt::lock_shared(&owner_guard)
         .with_context(|| format!("failed to lock {}", lock_path.display()))?;
-    let result = append_locked(path, &line);
+    let result = with_io_lock(path, || append_locked(path, &line));
     let _ = fs2::FileExt::unlock(&owner_guard);
+    result
+}
+
+fn with_io_lock<T>(path: &Path, action: impl FnOnce() -> Result<T>) -> Result<T> {
+    let io_path = io_lock_path(path);
+    let io_guard = open_owner_lock(&io_path)?;
+    fs2::FileExt::lock_exclusive(&io_guard)
+        .with_context(|| format!("failed to lock {}", io_path.display()))?;
+    let result = action();
+    let _ = fs2::FileExt::unlock(&io_guard);
     result
 }
 
@@ -143,11 +177,7 @@ fn append_locked(path: &Path, line: &[u8]) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
-    fs2::FileExt::lock_exclusive(&file)
-        .with_context(|| format!("failed to lock {}", path.display()))?;
-    let result = append_locked_file(&mut file, path, line);
-    let _ = fs2::FileExt::unlock(&file);
-    result
+    append_locked_file(&mut file, path, line)
 }
 
 fn append_locked_file(file: &mut File, path: &Path, line: &[u8]) -> Result<()> {
@@ -220,10 +250,25 @@ fn complete_prefix_len(file: &mut File, path: &Path, len: u64) -> Result<u64> {
     Ok(0)
 }
 
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut sidecar = path.as_os_str().to_os_string();
+    sidecar.push(suffix);
+    PathBuf::from(sidecar)
+}
+
 fn owner_lock_path(path: &Path) -> PathBuf {
-    let mut lock = path.as_os_str().to_os_string();
-    lock.push(".lock");
-    PathBuf::from(lock)
+    sidecar_path(path, ".lock")
+}
+
+/// Short-lived lock serializing journal appends and transactional compaction.
+/// It is not the journal itself, so compaction can swap the journal file while
+/// every reader and writer opens the latest path under this lock.
+fn io_lock_path(path: &Path) -> PathBuf {
+    sidecar_path(path, ".io")
+}
+
+fn temp_journal_path(path: &Path) -> PathBuf {
+    sidecar_path(path, ".tmp")
 }
 
 fn open_owner_lock(path: &Path) -> Result<File> {
@@ -268,19 +313,21 @@ fn prune_stale_pending(dir: &Path, keep: &Path, now: SystemTime, max_age: Durati
         if path == keep {
             continue;
         }
-        let extension = path.extension().and_then(|ext| ext.to_str());
-        let is_owner_lock = path
+        let name = path
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| name.ends_with(".pending.lock"));
-        if extension != Some("pending") && !is_owner_lock {
+            .unwrap_or_default();
+        let is_journal = path.extension().and_then(|ext| ext.to_str()) == Some("pending");
+        let is_sidecar_lock = name.ends_with(".pending.lock") || name.ends_with(".pending.io");
+        let is_temp = name.ends_with(".pending.tmp");
+        if !is_journal && !is_sidecar_lock && !is_temp {
             continue;
         }
         let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
         if !expired(modified) {
             continue;
         }
-        if is_owner_lock {
+        if is_sidecar_lock {
             // A lock whose journal is still present is handled with that
             // journal (and may belong to a live session); only prune orphan
             // lock files left behind by an interrupted cleanup.
@@ -288,27 +335,17 @@ fn prune_stale_pending(dir: &Path, keep: &Path, now: SystemTime, max_age: Durati
             if journal == keep || journal.exists() {
                 continue;
             }
-            let Ok(lock_file) = OpenOptions::new().read(true).write(true).open(&path) else {
+            prune_stale_lock(&path, now, max_age);
+            continue;
+        }
+        if is_temp {
+            // Transactional compaction writes `<journal>.tmp`; a crashed
+            // writer can leave it behind.
+            let journal = path.with_extension("");
+            if journal == keep {
                 continue;
-            };
-            let mut remove = false;
-            if fs2::FileExt::try_lock_exclusive(&lock_file).is_ok() {
-                let still_stale = std::fs::metadata(&path)
-                    .and_then(|meta| meta.modified())
-                    .ok()
-                    .is_some_and(|modified| {
-                        now.duration_since(modified).is_ok_and(|age| age > max_age)
-                    });
-                if still_stale {
-                    let _ = std::fs::remove_file(&path);
-                    remove = true;
-                }
-                let _ = fs2::FileExt::unlock(&lock_file);
             }
-            drop(lock_file);
-            if remove {
-                let _ = std::fs::remove_file(&path);
-            }
+            let _ = std::fs::remove_file(&path);
             continue;
         }
 
@@ -327,15 +364,41 @@ fn prune_stale_pending(dir: &Path, keep: &Path, now: SystemTime, max_age: Durati
             .and_then(|meta| meta.modified())
             .ok()
             .is_some_and(|modified| now.duration_since(modified).is_ok_and(|age| age > max_age));
+        let io_path = io_lock_path(&path);
         if stale {
             let _ = std::fs::remove_file(&path);
             let _ = std::fs::remove_file(&lock_path);
+            let _ = std::fs::remove_file(&io_path);
+            let _ = std::fs::remove_file(temp_journal_path(&path));
         }
         let _ = fs2::FileExt::unlock(&lock_file);
         drop(lock_file);
         if stale {
             let _ = std::fs::remove_file(lock_path);
+            let _ = std::fs::remove_file(io_path);
         }
+    }
+}
+
+fn prune_stale_lock(path: &Path, now: SystemTime, max_age: Duration) {
+    let Ok(lock_file) = OpenOptions::new().read(true).write(true).open(path) else {
+        return;
+    };
+    let mut remove = false;
+    if fs2::FileExt::try_lock_exclusive(&lock_file).is_ok() {
+        let still_stale = std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .is_some_and(|modified| now.duration_since(modified).is_ok_and(|age| age > max_age));
+        if still_stale {
+            let _ = std::fs::remove_file(path);
+            remove = true;
+        }
+        let _ = fs2::FileExt::unlock(&lock_file);
+    }
+    drop(lock_file);
+    if remove {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -374,6 +437,11 @@ impl PendingQueue {
     }
 
     fn next_queued(&mut self) -> Result<Option<QueuedPending>> {
+        let path = self.path.clone();
+        with_io_lock(&path, || self.next_locked())
+    }
+
+    fn next_locked(&mut self) -> Result<Option<QueuedPending>> {
         let mut file = match OpenOptions::new().read(true).write(true).open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -382,20 +450,12 @@ impl PendingQueue {
                     .with_context(|| format!("failed to open {}", self.path.display()));
             }
         };
-        fs2::FileExt::lock_exclusive(&file)
-            .with_context(|| format!("failed to lock {}", self.path.display()))?;
-        let result = self.next_locked(&mut file);
-        let _ = fs2::FileExt::unlock(&file);
-        result
-    }
-
-    fn next_locked(&mut self, file: &mut File) -> Result<Option<QueuedPending>> {
         let len = file
             .metadata()
             .with_context(|| format!("failed to stat {}", self.path.display()))?
             .len();
         let mut line = Vec::new();
-        let read = BufReader::new(&mut *file)
+        let read = BufReader::new(&mut file)
             .read_until(b'\n', &mut line)
             .with_context(|| format!("failed to read {}", self.path.display()))?;
         if read == 0 {
@@ -407,34 +467,92 @@ impl PendingQueue {
             return Ok(None);
         }
 
-        // Drop the consumed line from the front. Usually nothing follows it,
-        // but pre-typed commands can have queued more lines (or the start of a
-        // partial one), which must survive for the next `D`.
+        // Drop the consumed line by writing the remaining bytes to a fresh
+        // file and atomically replacing the journal. A failed copy never
+        // touches the unread records, so a retry sees the same queue.
         let rest_start = read as u64;
         let rest_len = len.saturating_sub(rest_start);
-        let mut chunk = [0u8; 8192];
-        let mut copied = 0u64;
-        while copied < rest_len {
-            let size = (rest_len - copied).min(chunk.len() as u64) as usize;
-            file.seek(SeekFrom::Start(rest_start + copied))
-                .with_context(|| format!("failed to seek {}", self.path.display()))?;
-            file.read_exact(&mut chunk[..size])
-                .with_context(|| format!("failed to read {}", self.path.display()))?;
-            file.seek(SeekFrom::Start(copied))
-                .with_context(|| format!("failed to seek {}", self.path.display()))?;
-            file.write_all(&chunk[..size])
-                .with_context(|| format!("failed to rewrite {}", self.path.display()))?;
-            copied += size as u64;
-        }
-        file.set_len(rest_len)
-            .with_context(|| format!("failed to truncate {}", self.path.display()))?;
+        let temp_path = temp_journal_path(&self.path);
+        rewrite_journal_rest(
+            &mut file,
+            &temp_path,
+            &self.path,
+            rest_start,
+            rest_len,
+            &mut |temp, chunk| temp.write_all(chunk),
+        )?;
+        drop(file);
+        commit_journal_rewrite(&temp_path, &self.path)?;
 
         let record: JournalRecord =
             serde_json::from_slice(&line[..line.len() - 1]).context("invalid pending metadata")?;
         Ok(Some(QueuedPending {
             pending: record.pending,
             queued_at_start: record.queued_at_start,
+            report_token: record.report_token,
         }))
+    }
+}
+
+/// Copy the unread journal tail into a temporary file. On any failure the
+/// temporary file is removed and the original journal is left untouched.
+fn rewrite_journal_rest(
+    source: &mut File,
+    temp_path: &Path,
+    path: &Path,
+    rest_start: u64,
+    rest_len: u64,
+    write: &mut dyn FnMut(&mut File, &[u8]) -> std::io::Result<()>,
+) -> Result<()> {
+    let result = (|| -> Result<()> {
+        let mut options = OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut temp = options
+            .open(temp_path)
+            .with_context(|| format!("failed to create {}", temp_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(temp_path, std::fs::Permissions::from_mode(0o600));
+        }
+        let mut chunk = [0u8; 8192];
+        let mut copied = 0u64;
+        while copied < rest_len {
+            let size = (rest_len - copied).min(chunk.len() as u64) as usize;
+            source
+                .seek(SeekFrom::Start(rest_start + copied))
+                .with_context(|| format!("failed to seek {}", path.display()))?;
+            source
+                .read_exact(&mut chunk[..size])
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            write(&mut temp, &chunk[..size])
+                .with_context(|| format!("failed to rewrite {}", path.display()))?;
+            copied += size as u64;
+        }
+        temp.flush()
+            .with_context(|| format!("failed to flush {}", temp_path.display()))?;
+        temp.sync_all()
+            .with_context(|| format!("failed to sync {}", temp_path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp_path);
+    }
+    result
+}
+
+fn commit_journal_rewrite(temp_path: &Path, path: &Path) -> Result<()> {
+    match std::fs::rename(temp_path, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(temp_path);
+            Err(error).with_context(|| format!("failed to replace {}", path.display()))
+        }
     }
 }
 
@@ -446,11 +564,23 @@ impl Drop for PendingQueue {
             return;
         }
         let lock_path = owner_lock_path(&self.path);
+        let io_path = io_lock_path(&self.path);
+        let io_guard = open_owner_lock(&io_path).ok();
+        if let Some(guard) = &io_guard {
+            let _ = fs2::FileExt::lock_exclusive(guard);
+        }
         let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(temp_journal_path(&self.path));
         // Unlink while still locked, then retry after release for platforms
         // that refuse to delete an open file. The plaintext journal is gone
         // before any lock is released.
+        let _ = std::fs::remove_file(&io_path);
         let _ = std::fs::remove_file(&lock_path);
+        if let Some(guard) = &io_guard {
+            let _ = fs2::FileExt::unlock(guard);
+        }
+        drop(io_guard);
+        let _ = std::fs::remove_file(io_path);
         self.owner.take();
         let _ = std::fs::remove_file(lock_path);
     }
@@ -482,6 +612,11 @@ struct MatchedPending {
     duration_ms: Option<u64>,
 }
 
+/// Bound on buffered report metadata whose closing marker never arrived. A
+/// tokenized entry is consumed by its exact token, so orphaned entries are
+/// dropped oldest-first to keep a broken reporter from growing memory forever.
+const MAX_BUFFERED_REPORT_TOKENS: usize = 256;
+
 impl PendingMatcher {
     fn new(path: PathBuf) -> Self {
         Self {
@@ -502,21 +637,32 @@ impl PendingMatcher {
         self.bind_native();
     }
 
+    #[cfg(test)]
     fn finish(&mut self) -> Option<MatchedPending> {
+        self.finish_with_token(None)
+    }
+
+    fn finish_with_token(&mut self, token: Option<&str>) -> Option<MatchedPending> {
         self.drain();
         self.bind_native();
         let Some(block) = self.blocks.pop() else {
             // A `D` without an open block can still carry report metadata: a
-            // report-based shell writes one line right before every `D`,
-            // including the first prompt or after a dropped `C`. Consume that
-            // line so the next command keeps its own metadata. Native
-            // start-ordered entries belong to their own `C`, so leave them.
-            if let Some(index) = self
-                .buffered
-                .iter()
-                .position(|entry| !entry.queued_at_start)
-            {
-                let _ = self.buffered.remove(index);
+            // report-based shell writes one line right before every `D`. With
+            // a token, consume exactly that entry so a lost marker cannot
+            // shift the next command. Legacy entries fall back to FIFO.
+            match token {
+                Some(token) => {
+                    let _ = self.take_token_match(token);
+                }
+                None => {
+                    if let Some(index) = self
+                        .buffered
+                        .iter()
+                        .position(|entry| !entry.queued_at_start && entry.report_token.is_none())
+                    {
+                        let _ = self.buffered.remove(index);
+                    }
+                }
             }
             return None;
         };
@@ -525,21 +671,70 @@ impl PendingMatcher {
             // A native block matches its own queued metadata; if that line is
             // missing, leave the remaining entries for their own blocks.
             None if block.hint.is_some() => return None,
-            None => {
-                let index = self
-                    .buffered
-                    .iter()
-                    .position(|entry| !entry.queued_at_start)
-                    // Older fish builds may omit cmdline_url from native `C`;
-                    // their start-ordered entries still pair FIFO.
-                    .or_else(|| self.buffered.iter().position(|_| true))?;
-                self.buffered.remove(index)?.pending
-            }
+            None => match token {
+                Some(token) => {
+                    let (entry, stale) = self.take_token_match(token)?;
+                    self.discard_leaked_blocks(stale);
+                    entry.pending
+                }
+                None => {
+                    let index = self
+                        .buffered
+                        .iter()
+                        .position(|entry| !entry.queued_at_start && entry.report_token.is_none())
+                        // Older fish builds may omit cmdline_url from native `C`;
+                        // their start-ordered entries still pair FIFO.
+                        .or_else(|| {
+                            self.buffered
+                                .iter()
+                                .position(|entry| entry.report_token.is_none())
+                        })?;
+                    self.buffered.remove(index)?.pending
+                }
+            },
         };
         Some(MatchedPending {
             metadata,
             duration_ms: Some(block.started.elapsed().as_millis() as u64),
         })
+    }
+
+    /// Consume the report entry with exactly `token`. Tokenized entries ahead
+    /// of it belong to completed reports whose own `D` was lost (their `D`
+    /// would have arrived before this one); drop them and report how many
+    /// blocks they left open.
+    fn take_token_match(&mut self, token: &str) -> Option<(QueuedPending, usize)> {
+        let mut index = self.buffered.iter().position(|entry| {
+            !entry.queued_at_start && entry.report_token.as_deref() == Some(token)
+        })?;
+        let mut stale = 0;
+        let mut position = 0;
+        while position < index {
+            let stale_token = !self.buffered[position].queued_at_start
+                && self.buffered[position].report_token.is_some();
+            if stale_token {
+                let _ = self.buffered.remove(position);
+                index -= 1;
+                stale += 1;
+            } else {
+                position += 1;
+            }
+        }
+        let entry = self.buffered.remove(index)?;
+        Some((entry, stale))
+    }
+
+    /// Drop report-style blocks whose metadata was orphaned by a lost `D`.
+    /// Native blocks keep their command hint and are never discarded here.
+    fn discard_leaked_blocks(&mut self, count: usize) {
+        for _ in 0..count {
+            match self.blocks.last() {
+                Some(block) if block.hint.is_none() => {
+                    self.blocks.pop();
+                }
+                _ => break,
+            }
+        }
     }
 
     fn take_error(&mut self) -> Option<anyhow::Error> {
@@ -549,7 +744,10 @@ impl PendingMatcher {
     fn drain(&mut self) {
         loop {
             match self.queue.next_queued() {
-                Ok(Some(entry)) => self.buffered.push_back(entry),
+                Ok(Some(entry)) => {
+                    self.buffered.push_back(entry);
+                    self.trim_report_tokens();
+                }
                 Ok(None) => break,
                 Err(error) => {
                     if self.error.is_none() {
@@ -557,6 +755,27 @@ impl PendingMatcher {
                     }
                     break;
                 }
+            }
+        }
+    }
+
+    fn trim_report_tokens(&mut self) {
+        let tokens = self
+            .buffered
+            .iter()
+            .filter(|entry| entry.report_token.is_some())
+            .count();
+        if tokens <= MAX_BUFFERED_REPORT_TOKENS {
+            return;
+        }
+        let mut excess = tokens - MAX_BUFFERED_REPORT_TOKENS;
+        let mut index = 0;
+        while excess > 0 && index < self.buffered.len() {
+            if self.buffered[index].report_token.is_some() {
+                let _ = self.buffered.remove(index);
+                excess -= 1;
+            } else {
+                index += 1;
             }
         }
     }
@@ -572,13 +791,17 @@ impl PendingMatcher {
             let index = self
                 .buffered
                 .iter()
-                .position(|entry| entry.queued_at_start && hint.matches(&entry.pending.command))
+                .position(|entry| {
+                    entry.report_token.is_none()
+                        && entry.queued_at_start
+                        && hint.matches(&entry.pending.command)
+                })
                 // Older journal lines (and tests seeding the public journal API)
                 // may not carry the timing flag; the command hint still binds.
                 .or_else(|| {
-                    self.buffered
-                        .iter()
-                        .position(|entry| hint.matches(&entry.pending.command))
+                    self.buffered.iter().position(|entry| {
+                        entry.report_token.is_none() && hint.matches(&entry.pending.command)
+                    })
                 });
             let Some(index) = index else {
                 continue;
@@ -725,7 +948,8 @@ fn pump(mut reader: Box<dyn Read + Send>, terminal_id: String) -> Result<()> {
                     recorder.start(hint);
                 }
                 Event::CommandEnd { exit_code, output } => {
-                    recorder.record(&output, exit_code);
+                    let token = stream.take_end_token();
+                    recorder.record(&output, exit_code, token.as_deref());
                 }
             }
         }
@@ -808,8 +1032,8 @@ impl Recorder {
         self.report_pending_error();
     }
 
-    fn record(&mut self, output: &[u8], exit_code: Option<i32>) {
-        let matched = self.pending.finish();
+    fn record(&mut self, output: &[u8], exit_code: Option<i32>, token: Option<&str>) {
+        let matched = self.pending.finish_with_token(token);
         self.report_pending_error();
         let Some(matched) = matched else {
             return;
@@ -998,10 +1222,13 @@ impl RawMode {
 #[cfg(test)]
 mod tests {
     use super::{
-        append_pending_at, append_pending_at_with, drop_echo, now_timestamp, owner_lock_path,
-        pending_path, prune_stale_pending, should_record, trim_trailing_mark, write_pending_line,
-        CommandHint, Event, Pending, PendingMatcher, PendingQueue, Stream, STALE_PENDING_AGE,
+        append_pending_at, append_pending_at_with, append_pending_at_with_token, drop_echo,
+        io_lock_path, now_timestamp, owner_lock_path, pending_path, prune_stale_pending,
+        rewrite_journal_rest, should_record, temp_journal_path, trim_trailing_mark,
+        write_pending_line, CommandHint, Event, Pending, PendingMatcher, PendingQueue, Stream,
+        MAX_BUFFERED_REPORT_TOKENS, STALE_PENDING_AGE,
     };
+    use crate::pty::stream::MAX_OPEN_BLOCKS;
     use sivtr_core::session::SessionState;
     use std::fs::OpenOptions;
     use std::io::{Seek, SeekFrom, Write};
@@ -1460,7 +1687,8 @@ mod tests {
             match event {
                 Event::CommandStart => matcher.start(stream.take_start_hint()),
                 Event::CommandEnd { exit_code, output } => {
-                    if let Some(matched) = matcher.finish() {
+                    let token = stream.take_end_token();
+                    if let Some(matched) = matcher.finish_with_token(token.as_deref()) {
                         paired.push((
                             matched.metadata.command,
                             String::from_utf8(output).expect("utf8 output"),
@@ -1867,5 +2095,269 @@ mod tests {
     fn keeps_everything_when_no_prompt_was_recorded() {
         let output = "one\n\u{1b}[7m%\u{1b}[0m";
         assert_eq!(trim_trailing_mark(output, ""), output);
+    }
+
+    #[test]
+    fn failed_compaction_write_leaves_queue_unchanged_and_retry_reads_same_entry() {
+        let (root, path) = temp_queue("compact-fail");
+        append_pending_at(&path, &pending("one")).expect("seed one");
+        append_pending_at(&path, &pending("two")).expect("seed two");
+        let before = std::fs::read(&path).expect("read journal");
+        let rest_start = before
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .expect("first line newline") as u64
+            + 1;
+        let rest_len = before.len() as u64 - rest_start;
+        let temp = temp_journal_path(&path);
+        let mut source = OpenOptions::new()
+            .read(true)
+            .open(&path)
+            .expect("open source");
+        let result = rewrite_journal_rest(
+            &mut source,
+            &temp,
+            &path,
+            rest_start,
+            rest_len,
+            &mut |dest, chunk| {
+                dest.write_all(&chunk[..chunk.len() / 2])?;
+                Err(std::io::Error::other("simulated partial write"))
+            },
+        );
+        assert!(result.is_err(), "simulated partial write must fail");
+        drop(source);
+        assert_eq!(
+            std::fs::read(&path).expect("read journal"),
+            before,
+            "unread records and the first line must stay untouched"
+        );
+        assert!(
+            !temp.exists(),
+            "failed compaction must remove its temp file"
+        );
+
+        let mut queue = PendingQueue::new(path.clone());
+        assert_eq!(
+            queue.next().expect("retry one").expect("one").command,
+            "one"
+        );
+        assert_eq!(queue.next().expect("two").expect("two").command, "two");
+        assert!(queue.next().expect("end").is_none());
+        drop(queue);
+        assert!(!io_lock_path(&path).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn compaction_temp_failure_preserves_queue_and_retry_succeeds() {
+        let (root, path) = temp_queue("compact-temp-fail");
+        append_pending_at(&path, &pending("one")).expect("seed one");
+        append_pending_at(&path, &pending("two")).expect("seed two");
+        let before = std::fs::read(&path).expect("read journal");
+        let mut queue = PendingQueue::new(path.clone());
+        let temp = temp_journal_path(&path);
+        std::fs::create_dir(&temp).expect("block temp path");
+        assert!(queue.next().is_err(), "blocked temp must surface an error");
+        assert_eq!(std::fs::read(&path).expect("read journal"), before);
+        std::fs::remove_dir(&temp).expect("unblock temp path");
+
+        assert_eq!(
+            queue.next().expect("retry one").expect("one").command,
+            "one"
+        );
+        assert_eq!(queue.next().expect("two").expect("two").command, "two");
+        assert!(queue.next().expect("end").is_none());
+        drop(queue);
+        assert!(!io_lock_path(&path).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn report_tokens_bind_exact_end_markers_and_survive_a_lost_end() {
+        let (root, path) = temp_queue("report-lost-d");
+        append_pending_at_with_token(&path, &pending("first"), false, Some("token-a"))
+            .expect("queue first");
+        append_pending_at_with_token(&path, &pending("second"), false, Some("token-b"))
+            .expect("queue second");
+        let mut matcher = PendingMatcher::new(path.clone());
+        let mut stream = Stream::default();
+        // The first command's D never arrives; the second D closes the inner
+        // block and must match the second report, not the first FIFO entry.
+        assert_eq!(
+            collect_paired(
+                &mut stream,
+                b"\x1b]133;C\x07out-a\x1b]133;C\x07out-b\x1b]133;D;0;sivtr=token-b\x07",
+                &mut matcher,
+            ),
+            vec![("second".into(), "out-b".into(), Some(0))]
+        );
+        assert!(matcher.buffered.is_empty(), "stale reports must be dropped");
+
+        append_pending_at_with_token(&path, &pending("third"), false, Some("token-c"))
+            .expect("queue third");
+        assert_eq!(
+            collect_paired(
+                &mut stream,
+                b"\x1b]133;C\x07out-c\x1b]133;D;0;sivtr=token-c\x07",
+                &mut matcher,
+            ),
+            vec![("third".into(), "out-c".into(), Some(0))]
+        );
+        assert!(matcher.take_error().is_none());
+        drop(matcher);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unknown_or_legacy_end_markers_do_not_steal_tokenized_reports() {
+        let (root, path) = temp_queue("report-token-exact");
+        append_pending_at_with_token(&path, &pending("first"), false, Some("token-a"))
+            .expect("queue first");
+        let mut matcher = PendingMatcher::new(path);
+        let mut stream = Stream::default();
+        assert!(collect_paired(
+            &mut stream,
+            b"\x1b]133;C\x07lost\x1b]133;D;0;sivtr=unknown\x07",
+            &mut matcher,
+        )
+        .is_empty());
+        assert!(collect_paired(
+            &mut stream,
+            b"\x1b]133;C\x07legacy\x1b]133;D;0\x07",
+            &mut matcher,
+        )
+        .is_empty());
+        assert_eq!(
+            collect_paired(
+                &mut stream,
+                b"\x1b]133;C\x07ok\x1b]133;D;3;sivtr=token-a\x07",
+                &mut matcher,
+            ),
+            vec![("first".into(), "ok".into(), Some(3))]
+        );
+        drop(matcher);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn orphan_report_tokens_stay_bounded_and_newest_still_matches() {
+        let (root, path) = temp_queue("report-bounded");
+        let total = MAX_BUFFERED_REPORT_TOKENS + 4;
+        for index in 0..total {
+            append_pending_at_with_token(
+                &path,
+                &pending(&format!("cmd-{index}")),
+                false,
+                Some(&format!("tok-{index}")),
+            )
+            .expect("queue report");
+        }
+        let mut matcher = PendingMatcher::new(path);
+        matcher.drain();
+        let tokens = matcher
+            .buffered
+            .iter()
+            .filter(|entry| entry.report_token.is_some())
+            .count();
+        assert_eq!(tokens, MAX_BUFFERED_REPORT_TOKENS);
+        let last_index = total - 1;
+        assert!(matcher
+            .buffered
+            .iter()
+            .any(|entry| entry.report_token.as_deref() == Some(&format!("tok-{last_index}"))));
+
+        let mut stream = Stream::default();
+        let bytes = format!("\x1b]133;C\x07ok\x1b]133;D;0;sivtr=tok-{last_index}\x07");
+        assert_eq!(
+            collect_paired(&mut stream, bytes.as_bytes(), &mut matcher),
+            vec![(format!("cmd-{last_index}"), "ok".into(), Some(0))]
+        );
+        drop(matcher);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ignored_deep_native_start_keeps_exit_codes_and_metadata_aligned() {
+        let (root, path) = temp_queue("matcher-deep");
+        let depth = MAX_OPEN_BLOCKS;
+        for level in 0..=depth {
+            append_pending_at_with(&path, &pending(&format!("cmd-{level}")), true)
+                .expect("queue native metadata");
+        }
+        let mut matcher = PendingMatcher::new(path.clone());
+        let mut stream = Stream::default();
+        let mut bytes = Vec::new();
+        for level in 0..=depth {
+            bytes.extend_from_slice(format!("\x1b]133;C;cmdline_url=cmd-{level}\x07").as_bytes());
+        }
+        // The ignored level's end has a different exit code and must not close
+        // the innermost real block or consume its metadata.
+        bytes.extend_from_slice(b"\x1b]133;D;99\x07");
+        for level in (0..depth).rev() {
+            bytes.extend_from_slice(format!("\x1b]133;D;{level}\x07").as_bytes());
+        }
+        let paired = collect_paired(&mut stream, &bytes, &mut matcher);
+        assert_eq!(paired.len(), depth, "{paired:?}");
+        for (index, (command, output, exit_code)) in paired.iter().enumerate() {
+            let level = depth - 1 - index;
+            assert_eq!(command, &format!("cmd-{level}"));
+            assert_eq!(*exit_code, Some(level as i32));
+            assert!(output.is_empty(), "{output:?}");
+        }
+
+        append_pending_at_with(&path, &pending("after"), true).expect("queue after");
+        assert_eq!(
+            collect_paired(
+                &mut stream,
+                b"\x1b]133;C;cmdline_url=after\x07ok\x1b]133;D;7\x07",
+                &mut matcher,
+            ),
+            vec![("after".into(), "ok".into(), Some(7))]
+        );
+        assert!(matcher.take_error().is_none());
+        drop(matcher);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn nested_report_exit_cleanup_closes_its_own_block_before_the_outer_end() {
+        let (root, path) = temp_queue("nested-exit-cleanup");
+        append_pending_at_with(&path, &pending("bash"), true).expect("queue outer");
+        append_pending_at_with_token(&path, &pending("echo nested"), false, Some("tok-echo"))
+            .expect("queue echo");
+        append_pending_at_with_token(&path, &pending(""), false, Some("tok-exit"))
+            .expect("queue exit cleanup");
+        let mut matcher = PendingMatcher::new(path);
+        let mut stream = Stream::default();
+        let paired = collect_paired(
+            &mut stream,
+            b"\x1b]133;C;cmdline_url=bash\x07outer-\
+              \x1b]133;C\x07prompt$ echo nested\r\nnested\r\n\
+              \x1b]133;D;0;sivtr=tok-echo\x07\
+              \x1b]133;C\x07\
+              \x1b]133;D;0;sivtr=tok-exit\x07\
+              after-nested\x1b]133;D;0\x07",
+            &mut matcher,
+        );
+        assert_eq!(
+            paired,
+            vec![
+                (
+                    "echo nested".into(),
+                    "prompt$ echo nested\r\nnested\r\n".into(),
+                    Some(0)
+                ),
+                (String::new(), String::new(), Some(0)),
+                (
+                    "bash".into(),
+                    "outer-prompt$ echo nested\r\nnested\r\nafter-nested".into(),
+                    Some(0)
+                ),
+            ]
+        );
+        assert!(matcher.take_error().is_none());
+        drop(matcher);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
