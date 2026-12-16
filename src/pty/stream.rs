@@ -1,29 +1,17 @@
-//! OSC 133 marker parsing and per-command output accumulation.
+//! OSC 133 marker parsing.
 //!
 //! Shell integration emits `OSC 133;C` before a command runs and `OSC 133;D`
-//! once it finishes. The proxy forwards every byte to the real terminal
-//! untouched and uses those two markers to slice one command's output out of
-//! the stream. Markers nest when a shell starts another interactive shell, so
-//! output buffers form a stack: the inner block closes first and the outer
-//! block keeps the whole terminal output it produced.
+//! once it finishes. The parser forwards ordinary output bytes and reports the
+//! markers in stream order. The recorder owns the open output blocks, so block
+//! lifetime, output slicing and metadata pairing all live in one place.
 
-/// Cap on captured output. A command that prints without bound (`yes`) would
-/// otherwise grow the proxy heap until the OOM killer steps in. This is the
-/// total budget across every open nested block.
-/// ponytail: keep the first 8 MiB; spill to a file per command if that bites.
-const MAX_BLOCK_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_OSC_PAYLOAD: usize = 4096;
 
-/// Cap on the bytes of one OSC payload kept for classification. Extra payload
-/// bytes are still consumed up to the BEL/ST terminator but not stored: Fish 4
-/// puts the whole command line in `133;C;cmdline_url=...`, so a long command
-/// must neither make the parser give up nor grow its heap.
-const MAX_OSC_PAYLOAD: usize = 4096;
+/// Cap on raw bytes held for an OSC that may turn out to be ordinary output.
+/// Longer 133 markers only keep their truncated payload for classification.
+const MAX_HELD_OSC: usize = MAX_OSC_PAYLOAD + 16;
 
-/// Cap on open blocks so a stream of unmatched `C` markers cannot grow the
-/// stack without bound. Real shells nest a handful of levels at most.
-pub(crate) const MAX_OPEN_BLOCKS: usize = 64;
-
-use std::collections::VecDeque;
+use std::borrow::Cow;
 
 const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;
@@ -51,24 +39,19 @@ impl CommandHint {
     }
 }
 
-/// What the proxy reacts to.
+/// One parsed piece of terminal traffic, in stream order.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Event {
+pub enum Event<'a> {
+    /// Bytes that belong to terminal output: everything outside a classified
+    /// `133;C`/`133;D` marker. Non-marker OSC sequences are ordinary output.
+    Output(Cow<'a, [u8]>),
     /// `OSC 133 ; C [ ; cmdline_url=... ]` — the shell is about to run a command.
-    ///
-    /// Fish 4 native markers carry the command line; consume it in order with
-    /// [`Stream::take_start_hint`] to pair nested blocks with the metadata
-    /// queued at their start.
-    CommandStart,
-    /// `OSC 133 ; D [ ; <exit> ]` — the command finished.
-    ///
-    /// The block's output travels with the event: a single pty read can hold
-    /// several completed commands, and bytes after `D` belong to the prompt,
-    /// not to the block that just ended. For nested markers this is the output
-    /// of the innermost open block.
+    /// Fish 4 native markers carry the command line hint.
+    CommandStart { hint: Option<CommandHint> },
+    /// `OSC 133 ; D [ ; <exit> ] [ ; sivtr=<token> ]` — the command finished.
     CommandEnd {
         exit_code: Option<i32>,
-        output: Vec<u8>,
+        token: Option<String>,
     },
 }
 
@@ -83,96 +66,67 @@ enum State {
     OscEsc,
 }
 
-#[derive(Debug, Default)]
-struct OutputBlock {
-    bytes: Vec<u8>,
-    /// Set once the shared byte budget refused a byte while this block was
-    /// open. The block keeps its contiguous prefix and never resumes writing
-    /// after space is freed by a nested block closing.
-    sealed: bool,
-}
-
-/// Incremental OSC 133 parser plus the open command output buffers.
+/// Incremental OSC 133 parser.
 #[derive(Debug, Default)]
 pub struct Stream {
-    /// One buffer per open `C` marker, outermost first. Bytes inside a block
-    /// are copied to every open buffer, so an outer block includes the output
-    /// of any nested commands.
-    buffers: Vec<OutputBlock>,
-    /// Sum of the lengths of all buffers, capped at [`MAX_BLOCK_BYTES`].
-    buffered: usize,
     state: State,
     payload: Vec<u8>,
     payload_truncated: bool,
-    /// Per-buffer lengths just before the ESC that opened the current OSC.
-    /// Used to remove a classified `C`/`D` marker from every open buffer.
-    marker_starts: Vec<usize>,
-    /// Per-buffer lengths just before an ESC seen inside an OSC payload. If
-    /// the next byte is `]`, that ESC begins a fresh OSC and these become the
-    /// new marker start positions.
-    candidate_starts: Vec<usize>,
-    /// Hints for completed `CommandStart` events, in event order.
-    start_hints: VecDeque<Option<CommandHint>>,
-    /// Start markers ignored because [`MAX_OPEN_BLOCKS`] was already reached.
-    /// Their matching `D` markers must be ignored too.
-    ignored_starts: usize,
-    /// End-marker report tokens, one slot per `CommandEnd` event in order.
-    /// Consume with [`Stream::take_end_token`].
-    end_tokens: VecDeque<Option<String>>,
+    /// Raw bytes of the OSC sequence currently being parsed, kept so an
+    /// ordinary (non-133) OSC can be emitted unchanged. Bounded so an overlong
+    /// Fish command line or broken OSC cannot grow memory without bound.
+    held: Vec<u8>,
 }
 
 impl Stream {
-    /// Consume the command hint for the next [`Event::CommandStart`] returned
-    /// by [`Stream::push`]. Shells without native fish markers return `None`.
-    pub fn take_start_hint(&mut self) -> Option<CommandHint> {
-        self.start_hints.pop_front().flatten()
-    }
-    /// Consume the report token carried by the next [`Event::CommandEnd`], in
-    /// event order. Shells that emit their own markers return `None`.
-    pub fn take_end_token(&mut self) -> Option<String> {
-        self.end_tokens.pop_front().flatten()
-    }
-    /// Feed output bytes; returns the events completed by this chunk.
+    /// Feed output bytes; returns the output pieces and markers in order.
     ///
     /// A marker split across two reads is fine — the state machine carries over.
-    pub fn push(&mut self, bytes: &[u8]) -> Vec<Event> {
+    pub fn push<'a>(&mut self, bytes: &'a [u8]) -> Vec<Event<'a>> {
         let mut events = Vec::new();
-        for &byte in bytes {
+        let mut index = 0;
+        while index < bytes.len() {
             match self.state {
                 State::Ground => {
-                    if byte == ESC {
-                        self.marker_starts.clear();
-                        self.marker_starts
-                            .extend(self.buffers.iter().map(|buffer| buffer.bytes.len()));
-                        self.capture(byte);
+                    let start = index;
+                    while index < bytes.len() && bytes[index] != ESC {
+                        index += 1;
+                    }
+                    if index > start {
+                        events.push(Event::Output(Cow::Borrowed(&bytes[start..index])));
+                    }
+                    if index < bytes.len() {
+                        self.held.clear();
+                        self.push_held(ESC);
                         self.state = State::Esc;
-                    } else {
-                        self.capture(byte);
+                        index += 1;
                     }
                 }
                 State::Esc => {
-                    self.capture(byte);
+                    let byte = bytes[index];
+                    index += 1;
                     if byte == b']' {
-                        self.state = State::Osc;
+                        self.push_held(byte);
                         self.payload.clear();
                         self.payload_truncated = false;
+                        self.state = State::Osc;
                     } else {
-                        self.marker_starts.clear();
+                        self.push_held(byte);
+                        let held = std::mem::take(&mut self.held);
+                        events.push(Event::Output(Cow::Owned(held)));
                         self.state = State::Ground;
                     }
                 }
                 State::Osc => {
+                    let byte = bytes[index];
+                    index += 1;
                     if byte == BEL {
-                        self.capture(byte);
-                        self.finish(&mut events);
+                        self.push_held(byte);
+                        self.finish_osc(&mut events);
                     } else if byte == ESC {
-                        self.candidate_starts.clear();
-                        self.candidate_starts
-                            .extend(self.buffers.iter().map(|buffer| buffer.bytes.len()));
-                        self.capture(byte);
                         self.state = State::OscEsc;
                     } else {
-                        self.capture(byte);
+                        self.push_held(byte);
                         if self.payload.len() < MAX_OSC_PAYLOAD {
                             self.payload.push(byte);
                         } else if self.payload_truncated || classify(&self.payload, true).is_some()
@@ -184,10 +138,12 @@ impl Stream {
                         } else {
                             // An overlong non-marker OSC (typically an
                             // unterminated window title) is ordinary output.
-                            // Re-enter Ground so a following marker is not
-                            // swallowed as more payload.
-                            self.marker_starts.clear();
-                            self.candidate_starts.clear();
+                            // Flush what was held and resynchronize in Ground so
+                            // a following marker is not swallowed as payload.
+                            let held = std::mem::take(&mut self.held);
+                            if !held.is_empty() {
+                                events.push(Event::Output(Cow::Owned(held)));
+                            }
                             self.payload.clear();
                             self.payload_truncated = false;
                             self.state = State::Ground;
@@ -195,20 +151,27 @@ impl Stream {
                     }
                 }
                 State::OscEsc => {
+                    let byte = bytes[index];
+                    index += 1;
                     if byte == b'\\' {
-                        self.capture(byte);
-                        self.finish(&mut events);
+                        self.push_held(ESC);
+                        self.push_held(byte);
+                        self.finish_osc(&mut events);
                     } else if byte == b']' {
                         // A new OSC begins here; the previous one was never
-                        // terminated. Treat this ESC as the new marker start.
-                        self.marker_starts = std::mem::take(&mut self.candidate_starts);
-                        self.capture(byte);
+                        // terminated, so its bytes are ordinary output.
+                        let held = std::mem::take(&mut self.held);
+                        if !held.is_empty() {
+                            events.push(Event::Output(Cow::Owned(held)));
+                        }
+                        self.push_held(ESC);
+                        self.push_held(byte);
                         self.payload.clear();
                         self.payload_truncated = false;
                         self.state = State::Osc;
                     } else {
-                        self.capture(byte);
-                        self.candidate_starts.clear();
+                        self.push_held(ESC);
+                        self.push_held(byte);
                         self.state = State::Osc;
                     }
                 }
@@ -217,81 +180,30 @@ impl Stream {
         events
     }
 
-    /// Copy one stream byte into every open block, within the total budget.
-    ///
-    /// A block that cannot take a byte is sealed: later bytes never append to
-    /// it even after a nested block closes and frees budget. New blocks can
-    /// use that freed space with their own contiguous prefix.
-    fn capture(&mut self, byte: u8) {
-        let mut buffered = self.buffered;
-        for buffer in &mut self.buffers {
-            if buffer.sealed {
-                continue;
-            }
-            if buffered < MAX_BLOCK_BYTES {
-                buffer.bytes.push(byte);
-                buffered += 1;
-            } else {
-                buffer.sealed = true;
-            }
+    fn push_held(&mut self, byte: u8) {
+        if self.held.len() < MAX_HELD_OSC {
+            self.held.push(byte);
         }
-        self.buffered = buffered;
     }
 
-    /// A marker sequence just ended; classify it and act on the block stack.
-    fn finish(&mut self, events: &mut Vec<Event>) {
+    /// A marker sequence just ended; emit the marker or flush it as output.
+    fn finish_osc<'a>(&mut self, events: &mut Vec<Event<'a>>) {
         self.state = State::Ground;
         let payload = std::mem::take(&mut self.payload);
         let truncated = self.payload_truncated;
         self.payload_truncated = false;
-        self.candidate_starts.clear();
-        let starts = std::mem::take(&mut self.marker_starts);
+        let held = std::mem::take(&mut self.held);
         match classify(&payload, truncated) {
-            Some(Marker::Start { hint }) => {
-                // Everything before `C` (prompt, echoed input) is not output.
-                // The marker itself was captured while parsing; remove it from
-                // the open outer blocks, then open a fresh inner block.
-                self.remove_marker_bytes(&starts);
-                if self.buffers.len() < MAX_OPEN_BLOCKS {
-                    self.buffers.push(OutputBlock::default());
-                    self.start_hints.push_back(hint);
-                    events.push(Event::CommandStart);
-                } else {
-                    // No block was opened, so no event or hint may be emitted;
-                    // its matching end marker is ignored below.
-                    self.ignored_starts = self.ignored_starts.saturating_add(1);
-                }
-            }
+            Some(Marker::Start { hint }) => events.push(Event::CommandStart { hint }),
             Some(Marker::End { exit_code, token }) => {
-                // The marker sits at the end of every open buffer; drop it.
-                self.remove_marker_bytes(&starts);
-                if self.ignored_starts > 0 {
-                    self.ignored_starts -= 1;
-                    return;
+                events.push(Event::CommandEnd { exit_code, token })
+            }
+            None => {
+                if !held.is_empty() {
+                    events.push(Event::Output(Cow::Owned(held)));
                 }
-                let output = if let Some(block) = self.buffers.pop() {
-                    self.buffered = self.buffered.saturating_sub(block.bytes.len());
-                    block.bytes
-                } else {
-                    Vec::new()
-                };
-                self.end_tokens.push_back(token);
-                events.push(Event::CommandEnd { exit_code, output });
-            }
-            None => {}
-        }
-    }
-
-    /// Remove the bytes of a classified marker from every open buffer.
-    fn remove_marker_bytes(&mut self, starts: &[usize]) {
-        let mut removed = 0;
-        for (buffer, start) in self.buffers.iter_mut().zip(starts) {
-            if *start < buffer.bytes.len() {
-                removed += buffer.bytes.len() - *start;
-                buffer.bytes.truncate(*start);
             }
         }
-        self.buffered = self.buffered.saturating_sub(removed);
     }
 }
 
@@ -393,16 +305,35 @@ fn hex_digit(byte: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CommandHint, Event, Stream, BEL, MAX_BLOCK_BYTES, MAX_OPEN_BLOCKS, MAX_OSC_PAYLOAD,
-    };
+    use super::{CommandHint, Event, Stream, BEL, MAX_OSC_PAYLOAD};
     use sivtr_core::session::SessionEntry;
 
-    fn run(chunks: &[&[u8]]) -> Vec<Event> {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum OwnedEvent {
+        Output(Vec<u8>),
+        Start(Option<CommandHint>),
+        End {
+            exit_code: Option<i32>,
+            token: Option<String>,
+        },
+    }
+
+    fn own(events: Vec<Event<'_>>) -> Vec<OwnedEvent> {
+        events
+            .into_iter()
+            .map(|event| match event {
+                Event::Output(data) => OwnedEvent::Output(data.into_owned()),
+                Event::CommandStart { hint } => OwnedEvent::Start(hint),
+                Event::CommandEnd { exit_code, token } => OwnedEvent::End { exit_code, token },
+            })
+            .collect()
+    }
+
+    fn run(chunks: &[&[u8]]) -> Vec<OwnedEvent> {
         let mut stream = Stream::default();
         let mut events = Vec::new();
         for chunk in chunks {
-            events.extend(stream.push(chunk));
+            events.extend(own(stream.push(chunk)));
         }
         events
     }
@@ -414,35 +345,57 @@ mod tests {
         }
     }
 
-    fn end(exit_code: Option<i32>, output: &[u8]) -> Event {
-        Event::CommandEnd {
+    fn start(hint: Option<CommandHint>) -> OwnedEvent {
+        OwnedEvent::Start(hint)
+    }
+
+    fn end(exit_code: Option<i32>, token: Option<&str>) -> OwnedEvent {
+        OwnedEvent::End {
             exit_code,
-            output: output.to_vec(),
+            token: token.map(str::to_string),
         }
     }
 
-    fn last_output(events: &[Event]) -> Vec<u8> {
-        events
-            .iter()
-            .rev()
-            .find_map(|event| match event {
-                Event::CommandEnd { output, .. } => Some(output.clone()),
-                Event::CommandStart => None,
-            })
-            .unwrap_or_default()
+    /// Reference block accumulator: output bytes go to every open block, and
+    /// `D` closes the innermost one.
+    fn block_outputs(events: &[OwnedEvent]) -> Vec<(Vec<u8>, Option<i32>, Option<String>)> {
+        let mut stack: Vec<Vec<u8>> = Vec::new();
+        let mut finished = Vec::new();
+        for event in events {
+            match event {
+                OwnedEvent::Start(_) => stack.push(Vec::new()),
+                OwnedEvent::Output(data) => {
+                    for block in &mut stack {
+                        block.extend_from_slice(data);
+                    }
+                }
+                OwnedEvent::End { exit_code, token } => {
+                    let output = stack.pop().unwrap_or_default();
+                    finished.push((output, *exit_code, token.clone()));
+                }
+            }
+        }
+        finished
     }
 
     #[test]
     fn slices_output_between_c_and_d() {
         let events = run(&[b"\x1b]133;C\x1b\\ok\x1b]133;D;0\x1b\\"]);
-        assert_eq!(events, vec![Event::CommandStart, end(Some(0), b"ok")]);
+        assert_eq!(
+            events,
+            vec![
+                start(None),
+                OwnedEvent::Output(b"ok".to_vec()),
+                end(Some(0), None),
+            ]
+        );
     }
 
     #[test]
     fn drops_prompt_and_echo_before_c() {
         // Prompt text and the echoed command must not leak into the output.
         let events = run(&[b"repo on main\n\xe2\x9d\xaf ls\x1b]133;C\x1b\\a\x1b]133;D\x1b\\"]);
-        assert_eq!(last_output(&events), b"a");
+        assert_eq!(block_outputs(&events), vec![(b"a".to_vec(), None, None)]);
     }
 
     #[test]
@@ -454,10 +407,16 @@ mod tests {
             b"hi\r\n",
             b"\x1b]133;D;7\x1b\\",
         ] {
-            events.extend(stream.push(chunk));
+            events.extend(own(stream.push(chunk)));
         }
-        assert_eq!(events, vec![Event::CommandStart, end(Some(7), b"hi\r\n")]);
-        assert_eq!(stream.take_start_hint(), Some(hint("echo hi")));
+        assert_eq!(
+            events,
+            vec![
+                start(Some(hint("echo hi"))),
+                OwnedEvent::Output(b"hi\r\n".to_vec()),
+                end(Some(7), None),
+            ]
+        );
     }
 
     #[test]
@@ -474,19 +433,22 @@ mod tests {
         chunk.extend_from_slice(b"\r\xe2\x8f\x8e \r\x1b[K\x1b]0;~\x07\x1b]133;A\x07prompt> ");
 
         let mut stream = Stream::default();
-        let events = stream.push(&chunk);
+        let events = own(stream.push(&chunk));
         assert_eq!(
-            events,
-            vec![
-                Event::CommandStart,
-                end(
-                    Some(0),
-                    b"\x1b]0;echo fish-through ~\x07\x1b[m\rfish-through\r\n"
-                ),
-            ]
+            block_outputs(&events),
+            vec![(
+                b"\x1b]0;echo fish-through ~\x07\x1b[m\rfish-through\r\n".to_vec(),
+                Some(0),
+                None
+            )]
         );
-        assert_eq!(stream.take_start_hint(), Some(hint("echo fish-through")));
-        let raw = String::from_utf8(last_output(&events)).expect("utf8 output");
+        assert_eq!(
+            events
+                .iter()
+                .find(|event| matches!(event, OwnedEvent::Start(_))),
+            Some(&start(Some(hint("echo fish-through"))))
+        );
+        let raw = String::from_utf8(block_outputs(&events).remove(0).0).expect("utf8 output");
         let entry = SessionEntry::new("", "echo fish-through", raw);
         assert_eq!(entry.output, "fish-through");
     }
@@ -494,7 +456,7 @@ mod tests {
     #[test]
     fn accepts_bel_terminator_and_missing_exit_code() {
         let events = run(&[b"\x1b]133;C\x07out\x1b]133;D\x07"]);
-        assert_eq!(events, vec![Event::CommandStart, end(None, b"out")]);
+        assert_eq!(block_outputs(&events), vec![(b"out".to_vec(), None, None)]);
     }
 
     #[test]
@@ -507,8 +469,8 @@ mod tests {
             b"0\x1b\\",
         ]);
         assert_eq!(
-            events,
-            vec![Event::CommandStart, end(Some(130), b"partial")]
+            block_outputs(&events),
+            vec![(b"partial".to_vec(), Some(130), None)]
         );
     }
 
@@ -516,13 +478,16 @@ mod tests {
     fn keeps_an_osc_title_inside_the_output() {
         // Only 133 is a boundary; other OSC sequences are ordinary output.
         let events = run(&[b"\x1b]133;C\x1b\\\x1b]0;title\x07body\x1b]133;D\x1b\\"]);
-        assert_eq!(last_output(&events), b"\x1b]0;title\x07body");
+        assert_eq!(
+            block_outputs(&events)[0].0,
+            b"\x1b]0;title\x07body".to_vec()
+        );
     }
 
     #[test]
     fn keeps_csi_colour_sequences() {
         let events = run(&[b"\x1b]133;C\x1b\\\x1b[32mok\x1b[0m\x1b]133;D\x1b\\"]);
-        assert_eq!(last_output(&events), b"\x1b[32mok\x1b[0m");
+        assert_eq!(block_outputs(&events)[0].0, b"\x1b[32mok\x1b[0m".to_vec());
     }
 
     #[test]
@@ -532,7 +497,7 @@ mod tests {
             "中文 🎨\n".as_bytes(),
             b"\x1b]133;D\x1b\\",
         ]);
-        assert_eq!(last_output(&events), "中文 🎨\n".as_bytes());
+        assert_eq!(block_outputs(&events)[0].0, "中文 🎨\n".as_bytes().to_vec());
     }
 
     #[test]
@@ -540,7 +505,14 @@ mod tests {
         // A shell that never emits `C` must record nothing rather than the
         // prompt and echoed input.
         let events = run(&[b"repo on main\n\xe2\x9d\xaf ls\x1b]133;D\x1b\\"]);
-        assert_eq!(events, vec![end(None, b"")]);
+        assert_eq!(
+            events,
+            vec![
+                OwnedEvent::Output(b"repo on main\n\xe2\x9d\xaf ls".to_vec()),
+                end(None, None),
+            ]
+        );
+        assert_eq!(block_outputs(&events), vec![(Vec::new(), None, None)]);
     }
 
     #[test]
@@ -550,12 +522,10 @@ mod tests {
             b"\x1b]133;C\x1b\\second\x1b]133;D\x1b\\",
         ]);
         assert_eq!(
-            events,
+            block_outputs(&events),
             vec![
-                Event::CommandStart,
-                end(None, b"first"),
-                Event::CommandStart,
-                end(None, b"second"),
+                (b"first".to_vec(), None, None),
+                (b"second".to_vec(), None, None),
             ]
         );
     }
@@ -568,12 +538,10 @@ mod tests {
             b"\x1b]133;C\x07one\x1b]133;D;0\x07prompt\x1b]133;C\x07two\x1b]133;D;3\x07after",
         ]);
         assert_eq!(
-            events,
+            block_outputs(&events),
             vec![
-                Event::CommandStart,
-                end(Some(0), b"one"),
-                Event::CommandStart,
-                end(Some(3), b"two"),
+                (b"one".to_vec(), Some(0), None),
+                (b"two".to_vec(), Some(3), None),
             ]
         );
     }
@@ -581,19 +549,23 @@ mod tests {
     #[test]
     fn bytes_after_d_are_not_captured_without_another_start() {
         let events = run(&[b"\x1b]133;C\x07out\x1b]133;D;0\x07trailing prompt"]);
-        assert_eq!(events, vec![Event::CommandStart, end(Some(0), b"out")]);
+        assert_eq!(
+            block_outputs(&events),
+            vec![(b"out".to_vec(), Some(0), None)]
+        );
     }
 
     #[test]
     fn end_without_start_yields_empty_output() {
         let events = run(&[b"\x1b]133;D;1\x1b\\"]);
-        assert_eq!(events, vec![end(Some(1), b"")]);
+        assert_eq!(events, vec![end(Some(1), None)]);
+        assert_eq!(block_outputs(&events), vec![(Vec::new(), Some(1), None)]);
     }
 
     #[test]
     fn ignores_other_osc_codes() {
         let events = run(&[b"\x1b]1338;C\x1b\\\x1b]133;C\x1b\\\x1b]133;D\x1b\\"]);
-        assert_eq!(events, vec![Event::CommandStart, end(None, b"")]);
+        assert_eq!(block_outputs(&events), vec![(Vec::new(), None, None)]);
     }
 
     #[test]
@@ -605,11 +577,11 @@ mod tests {
         marker.push(BEL);
 
         let mut stream = Stream::default();
-        let events = stream.push(&marker);
-        assert_eq!(events.len(), 1);
-        let start_hint = stream
-            .take_start_hint()
-            .expect("overlong native C carries a hint");
+        let events = own(stream.push(&marker));
+        assert_eq!(events.len(), 1, "{events:?}");
+        let OwnedEvent::Start(Some(start_hint)) = &events[0] else {
+            panic!("expected start hint, got {:?}", events[0]);
+        };
         assert!(start_hint.truncated);
         assert!(start_hint.command.starts_with(b"echo xxx"));
         let long_command = format!("echo {}", "x".repeat(MAX_OSC_PAYLOAD * 2));
@@ -620,8 +592,11 @@ mod tests {
             stream.payload.len()
         );
 
-        let events = stream.push(b"hi\r\n\x1b]133;D;0\x07");
-        assert_eq!(events, vec![end(Some(0), b"hi\r\n")]);
+        let events = own(stream.push(b"hi\r\n\x1b]133;D;0\x07"));
+        assert_eq!(
+            events,
+            vec![OwnedEvent::Output(b"hi\r\n".to_vec()), end(Some(0), None),]
+        );
     }
 
     #[test]
@@ -631,18 +606,21 @@ mod tests {
         let mut stream = Stream::default();
         let mut events = Vec::new();
         for chunk in marker.chunks(777) {
-            events.extend(stream.push(chunk));
+            events.extend(own(stream.push(chunk)));
         }
         assert!(events.is_empty(), "unterminated C must wait: {events:?}");
-        assert!(stream.take_start_hint().is_none());
 
-        let events = stream.push(b"\x1b\\");
-        assert_eq!(events, vec![Event::CommandStart]);
-        let hint = stream
-            .take_start_hint()
-            .expect("terminated C carries a hint");
-        assert!(hint.truncated);
-        assert!(stream.push(b"ok\x1b]133;D;0\x07") == vec![end(Some(0), b"ok")]);
+        let events = own(stream.push(b"\x1b\\"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        let OwnedEvent::Start(Some(start_hint)) = &events[0] else {
+            panic!("expected start hint, got {:?}", events[0]);
+        };
+        assert!(start_hint.truncated);
+        let events = own(stream.push(b"ok\x1b]133;D;0\x07"));
+        assert_eq!(
+            events,
+            vec![OwnedEvent::Output(b"ok".to_vec()), end(Some(0), None),]
+        );
     }
 
     #[test]
@@ -654,12 +632,12 @@ mod tests {
         let mut stream = Stream::default();
         let mut events = Vec::new();
         for chunk in marker.chunks(777) {
-            events.extend(stream.push(chunk));
+            events.extend(own(stream.push(chunk)));
         }
-        assert_eq!(events.len(), 1);
-        let start_hint = stream
-            .take_start_hint()
-            .expect("split overlong C carries a hint");
+        assert_eq!(events.len(), 1, "{events:?}");
+        let OwnedEvent::Start(Some(start_hint)) = &events[0] else {
+            panic!("expected start hint, got {:?}", events[0]);
+        };
         assert!(start_hint.truncated);
         let long_command = format!("echo {}", "x".repeat(MAX_OSC_PAYLOAD * 2));
         assert!(start_hint.matches(&long_command));
@@ -669,45 +647,67 @@ mod tests {
             stream.payload.len()
         );
 
-        let events = stream.push(b"ok\x1b]133;D;0\x07");
-        assert_eq!(events, vec![end(Some(0), b"ok")]);
+        let events = own(stream.push(b"ok\x1b]133;D;0\x07"));
+        assert_eq!(
+            events,
+            vec![OwnedEvent::Output(b"ok".to_vec()), end(Some(0), None),]
+        );
     }
 
     #[test]
     fn overlong_non_marker_osc_resyncs_before_the_next_marker() {
         let mut stream = Stream::default();
-        stream.push(b"\x1b]0;");
+        let mut events = Vec::new();
+        events.extend(own(stream.push(b"\x1b]0;")));
         // An unterminated non-marker OSC that keeps feeding bytes must not
         // buffer forever; once it is clearly not 133, the parser resynchronizes.
         for _ in 0..64 {
-            let events = stream.push(&[b'x'; 1024]);
-            assert!(events.is_empty());
+            let pushed = own(stream.push(&[b'x'; 1024]));
+            for event in pushed {
+                assert!(
+                    matches!(event, OwnedEvent::Output(_)),
+                    "unexpected marker while parsing title: {event:?}"
+                );
+                events.push(event);
+            }
         }
         assert!(
             stream.payload.len() <= MAX_OSC_PAYLOAD,
             "payload grew to {}",
             stream.payload.len()
         );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, OwnedEvent::Output(_))),
+            "overlong title bytes must stay ordinary output"
+        );
 
         // A following marker is no longer swallowed as more OSC payload.
-        let events = stream.push(b"\x1b]133;C\x1b\\ok\x1b]133;D;0\x1b\\");
-        assert_eq!(events, vec![Event::CommandStart, end(Some(0), b"ok")]);
+        let pushed = own(stream.push(b"\x1b]133;C\x1b\\ok\x1b]133;D;0\x1b\\"));
+        assert_eq!(
+            pushed,
+            vec![
+                start(None),
+                OwnedEvent::Output(b"ok".to_vec()),
+                end(Some(0), None),
+            ]
+        );
     }
 
     #[test]
     fn unterminated_overlong_title_does_not_swallow_the_next_end_marker() {
         let mut stream = Stream::default();
-        let events = stream.push(b"\x1b]133;C\x07before");
-        assert_eq!(events, vec![Event::CommandStart]);
+        let mut events = Vec::new();
+        events.extend(own(stream.push(b"\x1b]133;C\x07before")));
         let mut title = b"\x1b]0;".to_vec();
         title.extend(std::iter::repeat_n(b'x', MAX_OSC_PAYLOAD * 2));
-        assert!(stream.push(&title).is_empty());
+        events.extend(own(stream.push(&title)));
 
-        let events = stream.push(b"\x1b]133;D;4\x07");
-        assert_eq!(events.len(), 1, "{events:?}");
-        let Event::CommandEnd { exit_code, output } = &events[0] else {
-            panic!("expected command end, got {:?}", events[0]);
-        };
+        events.extend(own(stream.push(b"\x1b]133;D;4\x07")));
+        let finished = block_outputs(&events);
+        assert_eq!(finished.len(), 1);
+        let (output, exit_code, _) = &finished[0];
         assert_eq!(*exit_code, Some(4));
         assert!(output.starts_with(b"before\x1b]0;"), "{output:?}");
         assert!(!output.windows(8).any(|window| window == b"133;D;4\x07"));
@@ -716,12 +716,12 @@ mod tests {
     #[test]
     fn unterminated_short_title_resyncs_at_the_next_osc() {
         let mut stream = Stream::default();
+        let mut events = own(stream.push(b"\x1b]133;C\x07out\x1b]0;unfinished"));
+        events.extend(own(stream.push(b"\x1b]133;D;2\x07")));
         assert_eq!(
-            stream.push(b"\x1b]133;C\x07out\x1b]0;unfinished"),
-            vec![Event::CommandStart]
+            block_outputs(&events),
+            vec![(b"out\x1b]0;unfinished".to_vec(), Some(2), None)]
         );
-        let events = stream.push(b"\x1b]133;D;2\x07");
-        assert_eq!(events, vec![end(Some(2), b"out\x1b]0;unfinished")]);
     }
 
     #[test]
@@ -734,12 +734,10 @@ mod tests {
             after-inner\
             \x1b]133;D;0\x07trailing"]);
         assert_eq!(
-            events,
+            block_outputs(&events),
             vec![
-                Event::CommandStart,
-                Event::CommandStart,
-                end(Some(7), b"inner-out"),
-                end(Some(0), b"outer-beforeinner-outafter-inner"),
+                (b"inner-out".to_vec(), Some(7), None),
+                (b"outer-beforeinner-outafter-inner".to_vec(), Some(0), None),
             ]
         );
     }
@@ -754,12 +752,10 @@ mod tests {
             b"3;D;2\x07tail\x1b]133;D;0\x1b\\",
         ]);
         assert_eq!(
-            events,
+            block_outputs(&events),
             vec![
-                Event::CommandStart,
-                Event::CommandStart,
-                end(Some(2), b"in"),
-                end(Some(0), b"outerintail"),
+                (b"in".to_vec(), Some(2), None),
+                (b"outerintail".to_vec(), Some(0), None),
             ]
         );
     }
@@ -770,129 +766,21 @@ mod tests {
               \x1b]133;D;9\x07\
               \x1b]133;C\x07second\x1b]133;D;3\x07"]);
         assert_eq!(
-            events,
+            block_outputs(&events),
             vec![
-                Event::CommandStart,
-                end(Some(0), b"first"),
-                end(Some(9), b""),
-                Event::CommandStart,
-                end(Some(3), b"second"),
+                (b"first".to_vec(), Some(0), None),
+                (Vec::new(), Some(9), None),
+                (b"second".to_vec(), Some(3), None),
             ]
         );
     }
 
     #[test]
-    fn unmatched_start_depth_is_bounded() {
-        let mut marker = Vec::new();
-        for _ in 0..MAX_OPEN_BLOCKS * 3 {
-            marker.extend_from_slice(b"\x1b]133;C\x07");
-        }
-        marker.extend_from_slice(b"out");
-        // Each ignored start has a matching end that must not close a real block.
-        for _ in 0..MAX_OPEN_BLOCKS * 2 {
-            marker.extend_from_slice(b"\x1b]133;D;9\x07");
-        }
-        for _ in 0..MAX_OPEN_BLOCKS {
-            marker.extend_from_slice(b"\x1b]133;D;0\x07");
-        }
-
-        let mut stream = Stream::default();
-        let events = stream.push(&marker);
-        assert!(stream.buffers.len() <= MAX_OPEN_BLOCKS);
+    fn parses_report_tokens_from_complete_end_markers() {
+        let events = run(&[b"\x1b]133;C\x07ok\x1b]133;D;5;sivtr=abc123\x07"]);
         assert_eq!(
-            events
-                .iter()
-                .filter(|event| matches!(event, Event::CommandStart))
-                .count(),
-            MAX_OPEN_BLOCKS
+            block_outputs(&events),
+            vec![(b"ok".to_vec(), Some(5), Some("abc123".to_string()))]
         );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| matches!(event, Event::CommandEnd { .. }))
-                .count(),
-            MAX_OPEN_BLOCKS
-        );
-        assert!(events
-            .iter()
-            .filter_map(|event| match event {
-                Event::CommandEnd { exit_code, output } => Some((exit_code, output)),
-                Event::CommandStart => None,
-            })
-            .all(|(exit_code, output)| *exit_code == Some(0) && output == b"out"));
-    }
-
-    #[test]
-    fn ignored_deep_start_and_end_leave_nested_exit_codes_untouched() {
-        let mut stream = Stream::default();
-        let mut events = Vec::new();
-        for _ in 0..MAX_OPEN_BLOCKS {
-            events.extend(stream.push(b"\x1b]133;C\x07"));
-        }
-        assert_eq!(events.len(), MAX_OPEN_BLOCKS);
-
-        let ignored = stream.push(b"\x1b]133;C\x07out\x1b]133;D;99\x07");
-        assert!(
-            ignored.is_empty(),
-            "ignored depth must not emit start or end: {ignored:?}"
-        );
-
-        assert_eq!(
-            stream.push(b"\x1b]133;D;64\x07"),
-            vec![end(Some(64), b"out")]
-        );
-        let mut rest = Vec::new();
-        for exit in (1..MAX_OPEN_BLOCKS).rev() {
-            rest.extend_from_slice(format!("\x1b]133;D;{exit}\x07").as_bytes());
-        }
-        let ends = stream.push(&rest);
-        let codes: Vec<Option<i32>> = ends
-            .iter()
-            .filter_map(|event| match event {
-                Event::CommandEnd { exit_code, .. } => Some(*exit_code),
-                Event::CommandStart => None,
-            })
-            .collect();
-        let expected: Vec<Option<i32>> = (1..MAX_OPEN_BLOCKS)
-            .rev()
-            .map(|exit| Some(exit as i32))
-            .collect();
-        assert_eq!(codes, expected);
-    }
-
-    #[test]
-    fn nested_budget_seals_buffers_and_new_blocks_reuse_freed_space() {
-        let mut stream = Stream::default();
-        stream.push(b"\x1b]133;C\x07");
-        stream.push(b"\x1b]133;C\x07");
-        let chunk = vec![b'a'; MAX_BLOCK_BYTES / 2 / 32];
-        for _ in 0..32 {
-            assert!(stream.push(&chunk).is_empty());
-        }
-        // The shared budget is exhausted; this byte is refused and seals both.
-        stream.push(b"b");
-
-        let inner = stream.push(b"\x1b]133;D;1\x07");
-        assert_eq!(inner.len(), 1);
-        let Event::CommandEnd { output, .. } = &inner[0] else {
-            panic!("expected inner end");
-        };
-        assert_eq!(output.len(), MAX_BLOCK_BYTES / 2);
-        assert!(output.iter().all(|&byte| byte == b'a'));
-
-        // A fresh nested block reuses the space the closed block freed.
-        stream.push(b"\x1b]133;C\x07");
-        let events = stream.push(b"fresh\x1b]133;D;2\x07");
-        assert_eq!(events, vec![end(Some(2), b"fresh")]);
-
-        // The outer block stays sealed: later output cannot splice onto its prefix.
-        stream.push(b"tail");
-        let outer = stream.push(b"\x1b]133;D;0\x07");
-        assert_eq!(outer.len(), 1);
-        let Event::CommandEnd { output, .. } = &outer[0] else {
-            panic!("expected outer end");
-        };
-        assert_eq!(output.len(), MAX_BLOCK_BYTES / 2);
-        assert!(output.iter().all(|&byte| byte == b'a'));
     }
 }
