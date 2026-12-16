@@ -2506,6 +2506,27 @@ pub fn store_cloud_hashes(conn: &Connection, entries: &[(SessionRow, String, boo
     Ok(())
 }
 
+fn set_cloud_backed(
+    transaction: &rusqlite::Transaction<'_>,
+    keys: &[(String, String, i64)],
+) -> Result<usize> {
+    let mut updated = 0usize;
+    let mut statement = transaction
+        .prepare(
+            "UPDATE sessions SET cloud_backed = 1
+             WHERE id IN (SELECT id FROM sessions_native
+                          WHERE provider = ?1 AND session_id = ?2)
+               AND content_revision = ?3 AND cloud_backed = 0",
+        )
+        .context("Failed to prepare cloud-backed marker updates")?;
+    for (provider, session_id, content_revision) in keys {
+        updated += statement
+            .execute(params![provider, session_id, content_revision])
+            .context("Failed to mark session as cloud backed")?;
+    }
+    Ok(updated)
+}
+
 pub fn mark_cloud_backed(conn: &Connection, keys: &[(String, String, i64)]) -> Result<usize> {
     if keys.is_empty() {
         return Ok(0);
@@ -2513,22 +2534,27 @@ pub fn mark_cloud_backed(conn: &Connection, keys: &[(String, String, i64)]) -> R
     let transaction = conn
         .unchecked_transaction()
         .context("Failed to begin cloud-backed marker transaction")?;
-    let mut updated = 0usize;
-    {
-        let mut statement = transaction
-            .prepare(
-                "UPDATE sessions SET cloud_backed = 1
-                 WHERE id IN (SELECT id FROM sessions_native
-                              WHERE provider = ?1 AND session_id = ?2)
-                   AND content_revision = ?3 AND cloud_backed = 0",
-            )
-            .context("Failed to prepare cloud-backed marker updates")?;
-        for (provider, session_id, content_revision) in keys {
-            updated += statement
-                .execute(params![provider, session_id, content_revision])
-                .context("Failed to mark session as cloud backed")?;
-        }
-    }
+    let updated = set_cloud_backed(&transaction, keys)?;
+    transaction
+        .commit()
+        .context("Failed to commit cloud-backed markers")?;
+    Ok(updated)
+}
+
+/// Replace every local cloud-backed marker with the verified current keys.
+/// Rows whose local content no longer matches a verified remote copy are
+/// demoted so retention never treats them as an identical cloud replica.
+pub fn replace_cloud_backed(conn: &Connection, keys: &[(String, String, i64)]) -> Result<usize> {
+    let transaction = conn
+        .unchecked_transaction()
+        .context("Failed to begin cloud-backed marker transaction")?;
+    transaction
+        .execute(
+            "UPDATE sessions SET cloud_backed = 0 WHERE cloud_backed != 0",
+            [],
+        )
+        .context("Failed to clear cloud-backed markers")?;
+    let updated = set_cloud_backed(&transaction, keys)?;
     transaction
         .commit()
         .context("Failed to commit cloud-backed markers")?;
