@@ -261,10 +261,7 @@ fn prune_stale_pending(dir: &Path, keep: &Path, now: SystemTime, max_age: Durati
         return;
     };
     let expired = |modified: Option<SystemTime>| {
-        modified.is_some_and(|modified| {
-            now.duration_since(modified)
-                .is_ok_and(|age| age > max_age)
-        })
+        modified.is_some_and(|modified| now.duration_since(modified).is_ok_and(|age| age > max_age))
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -300,8 +297,7 @@ fn prune_stale_pending(dir: &Path, keep: &Path, now: SystemTime, max_age: Durati
                     .and_then(|meta| meta.modified())
                     .ok()
                     .is_some_and(|modified| {
-                        now.duration_since(modified)
-                            .is_ok_and(|age| age > max_age)
+                        now.duration_since(modified).is_ok_and(|age| age > max_age)
                     });
                 if still_stale {
                     let _ = std::fs::remove_file(&path);
@@ -330,10 +326,7 @@ fn prune_stale_pending(dir: &Path, keep: &Path, now: SystemTime, max_age: Durati
         let stale = std::fs::metadata(&path)
             .and_then(|meta| meta.modified())
             .ok()
-            .is_some_and(|modified| {
-                now.duration_since(modified)
-                    .is_ok_and(|age| age > max_age)
-            });
+            .is_some_and(|modified| now.duration_since(modified).is_ok_and(|age| age > max_age));
         if stale {
             let _ = std::fs::remove_file(&path);
             let _ = std::fs::remove_file(&lock_path);
