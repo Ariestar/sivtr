@@ -90,3 +90,45 @@ fn report_keeps_metadata_private_and_binds_the_end_marker_by_token() {
     assert_eq!(records[0]["report_token"], first_token);
     assert_eq!(records[1]["report_token"], second_token);
 }
+
+#[test]
+fn report_write_errors_carry_context_without_command_metadata() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let home = dir.path().join("home");
+    let sivtr_home = dir.path().join("sivtr");
+    std::fs::create_dir_all(&home).expect("home dir");
+    std::fs::create_dir_all(&sivtr_home).expect("sivtr home");
+    // A file where the journal directory belongs makes the report write fail.
+    std::fs::write(sivtr_home.join("pty"), b"not a directory").expect("block pty dir");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_sivtr"))
+        .args([
+            "pty-proxy",
+            "report",
+            "--command-id",
+            "7",
+            "--command",
+            "echo secret-command",
+            "--prompt",
+            "secret-prompt",
+            "--cwd",
+            "/secret/cwd",
+            "--exit",
+            "7",
+        ])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("SIVTR_HOME", &sivtr_home)
+        .env("SIVTR_TERMINAL_ID", "pty_report_test")
+        .output()
+        .expect("run report");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("failed to write pty-proxy report"),
+        "missing report write context: {stderr}"
+    );
+    for secret in ["secret-command", "secret-prompt", "/secret/cwd"] {
+        assert!(!stderr.contains(secret), "error leaked {secret}: {stderr}");
+    }
+}
