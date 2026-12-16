@@ -107,14 +107,18 @@ fn report(
         echoed_input,
     };
     if no_marker {
-        crate::pty::append_pending_queued_at_start(&terminal_id, &pending)?;
+        crate::pty::append_pending_queued_at_start(&terminal_id, &pending)
+            .context("failed to write pty-proxy report")?;
         return Ok(());
     }
     let token = new_report_token()?;
-    crate::pty::append_pending_with_token(&terminal_id, &pending, &token)?;
+    crate::pty::append_pending_with_token(&terminal_id, &pending, &token)
+        .context("failed to write pty-proxy report")?;
     let mut stdout = std::io::stdout();
-    write!(stdout, "{}", end_marker(exit, &token))?;
-    stdout.flush()?;
+    write!(stdout, "{}", end_marker(exit, &token)).context("failed to write completion marker")?;
+    stdout
+        .flush()
+        .context("failed to flush completion marker")?;
     Ok(())
 }
 
