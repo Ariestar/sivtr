@@ -230,14 +230,8 @@ const FISH_MARKER_END: &str = "# <<< sivtr shell integration <<<";
 const FISH_HOOK: &str = r#"# >>> sivtr shell integration >>>
 set -gx SIVTR_TERMINAL_ID (set -q SIVTR_TERMINAL_ID; and echo $SIVTR_TERMINAL_ID; or echo $fish_pid)
 set -g __sivtr_native_marks 0
-set -l __sivtr_version_parts (string split '.' -- $version)
-set -l __sivtr_major $__sivtr_version_parts[1]
-if test "$__sivtr_major" -ge 4 2>/dev/null
+if status test-feature mark-prompt 1>/dev/null 2>/dev/null
     set __sivtr_native_marks 1
-    status test-feature mark-prompt 1>/dev/null 2>/dev/null
-    if test $status -eq 1
-        set __sivtr_native_marks 0
-    end
 end
 function __sivtr_preexec --on-event fish_preexec
     if set -q SIVTR_PTY_PROXY
