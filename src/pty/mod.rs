@@ -260,15 +260,59 @@ fn prune_stale_pending(dir: &Path, keep: &Path, now: SystemTime, max_age: Durati
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let expired = |modified: Option<SystemTime>| {
+        modified.is_some_and(|modified| {
+            now.duration_since(modified)
+                .is_ok_and(|age| age > max_age)
+        })
+    };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path == keep || path.extension().and_then(|ext| ext.to_str()) != Some("pending") {
+        if path == keep {
             continue;
         }
-        let age_limit = entry.metadata().and_then(|meta| meta.modified()).ok();
-        if !age_limit
-            .is_some_and(|modified| now.duration_since(modified).is_ok_and(|age| age > max_age))
-        {
+        let extension = path.extension().and_then(|ext| ext.to_str());
+        let is_owner_lock = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".pending.lock"));
+        if extension != Some("pending") && !is_owner_lock {
+            continue;
+        }
+        let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
+        if !expired(modified) {
+            continue;
+        }
+        if is_owner_lock {
+            // A lock whose journal is still present is handled with that
+            // journal (and may belong to a live session); only prune orphan
+            // lock files left behind by an interrupted cleanup.
+            let journal = path.with_extension("");
+            if journal == keep || journal.exists() {
+                continue;
+            }
+            let Ok(lock_file) = OpenOptions::new().read(true).write(true).open(&path) else {
+                continue;
+            };
+            let mut remove = false;
+            if fs2::FileExt::try_lock_exclusive(&lock_file).is_ok() {
+                let still_stale = std::fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .is_some_and(|modified| {
+                        now.duration_since(modified)
+                            .is_ok_and(|age| age > max_age)
+                    });
+                if still_stale {
+                    let _ = std::fs::remove_file(&path);
+                    remove = true;
+                }
+                let _ = fs2::FileExt::unlock(&lock_file);
+            }
+            drop(lock_file);
+            if remove {
+                let _ = std::fs::remove_file(&path);
+            }
             continue;
         }
 
@@ -276,7 +320,8 @@ fn prune_stale_pending(dir: &Path, keep: &Path, now: SystemTime, max_age: Durati
         // `append_pending_at_with` holds it shared while writing. Only take
         // the journal if we can acquire it exclusively (owner exited and no
         // writer is in flight), then re-check age under that lock.
-        let Ok(lock_file) = open_owner_lock(&owner_lock_path(&path)) else {
+        let lock_path = owner_lock_path(&path);
+        let Ok(lock_file) = open_owner_lock(&lock_path) else {
             continue;
         };
         if fs2::FileExt::try_lock_exclusive(&lock_file).is_err() {
@@ -285,12 +330,19 @@ fn prune_stale_pending(dir: &Path, keep: &Path, now: SystemTime, max_age: Durati
         let stale = std::fs::metadata(&path)
             .and_then(|meta| meta.modified())
             .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age > max_age);
+            .is_some_and(|modified| {
+                now.duration_since(modified)
+                    .is_ok_and(|age| age > max_age)
+            });
         if stale {
             let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&lock_path);
         }
         let _ = fs2::FileExt::unlock(&lock_file);
+        drop(lock_file);
+        if stale {
+            let _ = std::fs::remove_file(lock_path);
+        }
     }
 }
 
@@ -395,9 +447,17 @@ impl PendingQueue {
 
 impl Drop for PendingQueue {
     fn drop(&mut self) {
+        // Cleanup only when this queue owns its liveness lock; a queue that
+        // failed to acquire it must not unlink another session's files.
+        if self.owner.is_none() {
+            return;
+        }
         let lock_path = owner_lock_path(&self.path);
         let _ = std::fs::remove_file(&self.path);
-        // Release the lifetime lock only after the plaintext journal is gone.
+        // Unlink while still locked, then retry after release for platforms
+        // that refuse to delete an open file. The plaintext journal is gone
+        // before any lock is released.
+        let _ = std::fs::remove_file(&lock_path);
         self.owner.take();
         let _ = std::fs::remove_file(lock_path);
     }
@@ -452,7 +512,21 @@ impl PendingMatcher {
     fn finish(&mut self) -> Option<MatchedPending> {
         self.drain();
         self.bind_native();
-        let block = self.blocks.pop()?;
+        let Some(block) = self.blocks.pop() else {
+            // A `D` without an open block can still carry report metadata: a
+            // report-based shell writes one line right before every `D`,
+            // including the first prompt or after a dropped `C`. Consume that
+            // line so the next command keeps its own metadata. Native
+            // start-ordered entries belong to their own `C`, so leave them.
+            if let Some(index) = self
+                .buffered
+                .iter()
+                .position(|entry| !entry.queued_at_start)
+            {
+                let _ = self.buffered.remove(index);
+            }
+            return None;
+        };
         let metadata = match block.metadata {
             Some(metadata) => metadata,
             // A native block matches its own queued metadata; if that line is
@@ -986,6 +1060,10 @@ mod tests {
             !path.exists(),
             "the journal is removed with the proxy session"
         );
+        assert!(
+            !owner_lock_path(&path).exists(),
+            "the owner lock is removed with the proxy session"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1217,9 +1295,46 @@ mod tests {
         }
         let queue = PendingQueue::new(keep.clone());
         assert!(!old.exists(), "stale journal must be removed");
+        assert!(
+            !owner_lock_path(&old).exists(),
+            "a stale journal's owner lock must be removed with it"
+        );
         assert!(keep.exists(), "the active journal must be kept");
+        assert!(
+            owner_lock_path(&keep).exists(),
+            "the active journal's owner lock must be kept"
+        );
         assert!(fresh.exists(), "a recent journal must be kept");
         assert!(unrelated.exists(), "non-journal files must be left alone");
+        drop(queue);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stale_orphan_owner_locks_are_pruned() {
+        let (root, keep) = temp_queue("orphan-lock");
+        append_pending_at(&keep, &pending("active")).expect("seed active journal");
+        let orphan = root.join("gone.pending.lock");
+        let fresh = root.join("fresh.pending.lock");
+        for path in [&orphan, &fresh] {
+            std::fs::write(path, b"").expect("seed lock file");
+        }
+        let old_time = SystemTime::now()
+            .checked_sub(STALE_PENDING_AGE + Duration::from_secs(60))
+            .expect("old timestamp");
+        OpenOptions::new()
+            .write(true)
+            .open(&orphan)
+            .expect("open orphan lock")
+            .set_modified(old_time)
+            .expect("age orphan lock");
+
+        let queue = PendingQueue::new(keep.clone());
+        assert!(
+            !orphan.exists(),
+            "an old owner lock with no journal must be removed"
+        );
+        assert!(fresh.exists(), "a recent lock must be kept");
         drop(queue);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1562,6 +1677,52 @@ mod tests {
                 ("one".into(), "out-one".into(), Some(0)),
                 ("two".into(), "out-two".into(), Some(2)),
             ]
+        );
+        drop(matcher);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stray_report_end_does_not_swallow_the_next_command() {
+        let (root, path) = temp_queue("matcher-stray-report");
+        // A report-based shell queues metadata before every `D`, even the
+        // first prompt's empty command or a command whose `C` was lost.
+        append_pending_at_with(&path, &pending(""), false).expect("queue initial prompt");
+        append_pending_at_with(&path, &pending("echo next"), false).expect("queue real command");
+        let mut matcher = PendingMatcher::new(path);
+        let mut stream = Stream::default();
+        assert_eq!(
+            collect_paired(
+                &mut stream,
+                b"\x1b]133;D;0\x07\x1b]133;C\x07hello\x1b]133;D;0\x07",
+                &mut matcher,
+            ),
+            vec![("echo next".into(), "hello".into(), Some(0))]
+        );
+        assert!(matcher.take_error().is_none());
+        drop(matcher);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn repeated_stray_report_ends_stay_bounded() {
+        const ORPHANS: usize = 16;
+        let (root, path) = temp_queue("matcher-stray-bounded");
+        for index in 0..ORPHANS {
+            append_pending_at_with(&path, &pending(&format!("orphan-{index}")), false)
+                .expect("queue orphan");
+        }
+        append_pending_at_with(&path, &pending("after"), false).expect("queue real command");
+        let mut matcher = PendingMatcher::new(path);
+        let mut stream = Stream::default();
+        let mut bytes = Vec::new();
+        for _ in 0..ORPHANS {
+            bytes.extend_from_slice(b"\x1b]133;D;0\x07");
+        }
+        bytes.extend_from_slice(b"\x1b]133;C\x07ok\x1b]133;D;0\x07");
+        assert_eq!(
+            collect_paired(&mut stream, &bytes, &mut matcher),
+            vec![("after".into(), "ok".into(), Some(0))]
         );
         drop(matcher);
         let _ = std::fs::remove_dir_all(root);

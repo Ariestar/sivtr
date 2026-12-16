@@ -44,7 +44,7 @@ impl CommandHint {
     /// announced.
     pub fn matches(&self, command: &str) -> bool {
         if self.truncated {
-            command.as_bytes().starts_with(&self.command)
+            !self.command.is_empty() && command.as_bytes().starts_with(&self.command)
         } else {
             command.as_bytes() == self.command
         }
