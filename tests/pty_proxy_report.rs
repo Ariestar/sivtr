@@ -6,7 +6,7 @@ use std::process::Command;
 fn token_from_marker(stdout: &str) -> String {
     let marker_start = stdout
         .find("\x1b]133;D;")
-        .unwrap_or_else(|| panic!("missing end marker in {stdout:?}"));
+        .unwrap_or_else(|| panic!("missing end marker in report output"));
     let marker = &stdout[marker_start..];
     let field = marker
         .split("\x1b\\")
@@ -14,7 +14,7 @@ fn token_from_marker(stdout: &str) -> String {
         .expect("marker body")
         .split(';')
         .find_map(|field| field.strip_prefix("sivtr="))
-        .unwrap_or_else(|| panic!("missing token in {marker:?}"));
+        .unwrap_or_else(|| panic!("missing sivtr token in end marker"));
     field.to_string()
 }
 
@@ -48,11 +48,7 @@ fn report_keeps_metadata_private_and_binds_the_end_marker_by_token() {
             .env("SIVTR_TERMINAL_ID", "pty_report_test")
             .output()
             .expect("run report");
-        assert!(
-            output.status.success(),
-            "report failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert!(output.status.success(), "report command failed");
         String::from_utf8(output.stdout).expect("utf8 stdout")
     };
 
@@ -63,20 +59,32 @@ fn report_keeps_metadata_private_and_binds_the_end_marker_by_token() {
         "/secret/second",
         "9",
     );
-    assert!(first.contains("\x1b]133;D;3;sivtr="), "{first:?}");
-    assert!(second.contains("\x1b]133;D;9;sivtr="), "{second:?}");
+    assert!(
+        first.contains("\x1b]133;D;3;sivtr="),
+        "first report missing end marker"
+    );
+    assert!(
+        second.contains("\x1b]133;D;9;sivtr="),
+        "second report missing end marker"
+    );
     for output in [&first, &second] {
         assert!(
             !output.contains("secret"),
-            "terminal output leaked metadata: {output:?}"
+            "terminal output leaked metadata"
         );
     }
     let first_token = token_from_marker(&first);
     let second_token = token_from_marker(&second);
     assert_eq!(first_token.len(), 32);
     assert_eq!(second_token.len(), 32);
-    assert_ne!(first_token, second_token);
-    assert!(first_token.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(
+        first_token != second_token,
+        "report tokens must be distinct"
+    );
+    assert!(
+        first_token.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "report token must be hexadecimal"
+    );
 
     let journal = std::fs::read_to_string(sivtr_home.join("pty").join("pty_report_test.pending"))
         .expect("read pending journal");
@@ -85,10 +93,22 @@ fn report_keeps_metadata_private_and_binds_the_end_marker_by_token() {
         .map(|line| serde_json::from_str(line).expect("journal line"))
         .collect();
     assert_eq!(records.len(), 2);
-    assert_eq!(records[0]["command"], "echo secret-first");
-    assert_eq!(records[1]["command"], "echo secret-second");
-    assert_eq!(records[0]["report_token"], first_token);
-    assert_eq!(records[1]["report_token"], second_token);
+    assert!(
+        records[0]["command"] == "echo secret-first",
+        "first journal command mismatch"
+    );
+    assert!(
+        records[1]["command"] == "echo secret-second",
+        "second journal command mismatch"
+    );
+    assert!(
+        records[0]["report_token"] == first_token,
+        "first journal report token mismatch"
+    );
+    assert!(
+        records[1]["report_token"] == second_token,
+        "second journal report token mismatch"
+    );
 }
 
 #[test]
@@ -126,9 +146,16 @@ fn report_write_errors_carry_context_without_command_metadata() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("failed to write pty-proxy report"),
-        "missing report write context: {stderr}"
+        "missing report write context in stderr"
     );
-    for secret in ["secret-command", "secret-prompt", "/secret/cwd"] {
-        assert!(!stderr.contains(secret), "error leaked {secret}: {stderr}");
+    for (field, secret) in [
+        ("command", "secret-command"),
+        ("prompt", "secret-prompt"),
+        ("cwd", "/secret/cwd"),
+    ] {
+        assert!(
+            !stderr.contains(secret),
+            "report error leaked {field} metadata"
+        );
     }
 }
