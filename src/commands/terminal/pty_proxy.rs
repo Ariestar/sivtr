@@ -78,7 +78,9 @@ fn spawn_shell(program: &str, args: &[String]) -> Result<()> {
 ///
 /// The metadata is appended to the terminal's pending journal *before* the `D`
 /// marker reaches the pty: the marker is the proxy's cue to read the next entry,
-/// so writing first removes any race between the two processes. With `no_marker`,
+/// so writing first removes any race between the two processes. The marker
+/// carries a random token (never command metadata) so the proxy binds it to
+/// exactly this report even if an earlier `D` was lost. With `no_marker`,
 /// fish's own OSC 133 `C`/`D` markers bound the block and only the metadata
 /// needs to be prepared.
 fn report(
@@ -108,14 +110,50 @@ fn report(
         crate::pty::append_pending_queued_at_start(&terminal_id, &pending)?;
         return Ok(());
     }
-    crate::pty::append_pending(&terminal_id, &pending)?;
+    let token = new_report_token()?;
+    crate::pty::append_pending_with_token(&terminal_id, &pending, &token)?;
     let mut stdout = std::io::stdout();
-    write!(stdout, "\x1b]133;D;{exit}\x1b\\")?;
+    write!(stdout, "{}", end_marker(exit, &token))?;
     stdout.flush()?;
     Ok(())
+}
+
+fn end_marker(exit: i32, token: &str) -> String {
+    format!("\x1b]133;D;{exit};sivtr={token}\x1b\\")
+}
+
+fn new_report_token() -> Result<String> {
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).context("failed to generate a report token")?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut token = String::with_capacity(random.len() * 2);
+    for byte in random {
+        token.push(HEX[(byte >> 4) as usize] as char);
+        token.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    Ok(token)
 }
 
 fn non_empty(value: &str) -> Option<String> {
     let trimmed = value.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{end_marker, new_report_token};
+
+    #[test]
+    fn report_tokens_are_unique_random_hex_and_markers_carry_only_the_token() {
+        let first = new_report_token().expect("token");
+        let second = new_report_token().expect("token");
+        assert_eq!(first.len(), 32);
+        assert_eq!(second.len(), 32);
+        assert_ne!(first, second);
+        assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+
+        let marker = end_marker(7, &first);
+        assert_eq!(marker, format!("\x1b]133;D;7;sivtr={first}\x1b\\"));
+        assert!(!marker.contains("command"));
+    }
 }
