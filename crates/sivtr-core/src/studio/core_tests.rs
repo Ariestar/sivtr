@@ -5,6 +5,8 @@ use crate::record::MessageRole;
 use crate::session::{attachment_hash, Session, SessionEvent, SessionId};
 use rusqlite::Connection;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 fn seed_events(conn: &Connection, id: &str, events: Vec<SessionEvent>) -> String {
     let mut session =
@@ -548,4 +550,112 @@ fn capture_identity_tracks_replaced_attachment_links() {
         .collect();
     assert!(hashes.contains(&attachment_hash(b"first").as_str()));
     assert!(hashes.contains(&attachment_hash(b"second").as_str()));
+}
+
+#[test]
+fn selection_reads_body_and_attachments_from_one_snapshot() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("archive.db");
+    let conn = schema::open_at(&path).expect("archive");
+    let record = crate::test_fixtures::terminal_record("snapshot", 1, "snapshot", "old-output");
+    let session = Session::from_records(
+        SessionId::new("snapshot").expect("id"),
+        "claude",
+        vec![record],
+    );
+    let canonical = session_store::ingest(&conn, &session, None, SessionOrigin::Import)
+        .expect("seed session")
+        .to_string();
+    let row: i64 = conn
+        .query_row(
+            "SELECT id FROM sessions WHERE global_id=?1",
+            [canonical.as_str()],
+            |r| r.get(0),
+        )
+        .expect("session row");
+    let attachment = |data: &[u8], name: &str| StoredAttachment {
+        hash: attachment_hash(data),
+        media_type: "image/png".into(),
+        name: Some(name.into()),
+        at: None,
+        data: data.to_vec(),
+    };
+    session_log::replace_session_attachments(&conn, row, &[attachment(b"old-bytes", "old.png")])
+        .expect("attach old");
+    let old = session_store::load(&conn, &SessionId::new(&canonical).expect("id"))
+        .expect("load old")
+        .expect("old session");
+    let expected = store::snapshot_revision(&conn, row, &old.body).expect("old revision");
+
+    let new_bytes = b"new-bytes".to_vec();
+    let new_hash = attachment_hash(&new_bytes);
+    let mut replacement = Session::from_events(
+        SessionId::new("snapshot").expect("id"),
+        "claude",
+        vec![
+            SessionEvent::Message {
+                role: MessageRole::User,
+                text: "new-body".into(),
+                at: None,
+            },
+            SessionEvent::Attachment {
+                media_type: "image/png".into(),
+                name: Some("new.png".into()),
+                at: None,
+                hash: new_hash.clone(),
+                bytes: new_bytes.len() as u64,
+            },
+        ],
+    );
+    replacement.attachments.insert(new_hash, new_bytes);
+    let writer = schema::open_at(&path).expect("writer archive");
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_in = Arc::clone(&fired);
+    conn.create_scalar_function(
+        "sivtr_test_replace_snapshot",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+        move |context| {
+            let id: i64 = context.get(0)?;
+            if !fired_in.swap(true, Ordering::SeqCst) {
+                session_store::ingest(&writer, &replacement, None, SessionOrigin::Import).map_err(
+                    |error| {
+                        rusqlite::Error::UserFunctionError(Box::new(std::io::Error::other(
+                            format!("{error:#}"),
+                        )))
+                    },
+                )?;
+            }
+            Ok(id)
+        },
+    )
+    .expect("register snapshot replacement");
+    conn.execute_batch(
+        "CREATE TEMP VIEW sessions AS
+         SELECT sivtr_test_replace_snapshot(id) AS id, global_id FROM main.sessions;",
+    )
+    .expect("shadow sessions read");
+
+    let selected = op(
+        &conn,
+        json!({"op": "selection", "refs": [format!("session/{canonical}/1")]}),
+    );
+    assert!(
+        fired.load(Ordering::SeqCst),
+        "the concurrent replacement must run while selection holds its snapshot"
+    );
+    assert_eq!(
+        selected["items"][0]["revision"], expected,
+        "selection must hash the body and attachment descriptors from one snapshot"
+    );
+    let value = selected["items"][0]["value"].to_string();
+    assert!(value.contains("old-output"), "{value}");
+    assert!(!value.contains("new-body"), "{value}");
+    let current = session_log::load(&conn, &SessionId::new(&canonical).expect("id"))
+        .expect("reload")
+        .expect("current session");
+    assert!(
+        matches!(current.body, crate::session::SessionBody::Events { .. }),
+        "the concurrent replacement committed"
+    );
 }
