@@ -17,8 +17,9 @@
 //! JSON string so `SessionEvent` and `WorkRecord` values still deserialize.
 //!
 //! The AAD binds the item's source, origin revision, original index, kind,
-//! and pointer, so an envelope copied to another item or field no longer
-//! decrypts with the same key. Identity, discriminators, attachment
+//! record reference, and pointer, so an envelope copied to another item,
+//! part selection, or field no longer decrypts with the same key. Identity,
+//! discriminators, attachment
 //! addresses, enums, and timestamps are rejected. This is not whole-database
 //! encryption: older revisions, source session logs, and the archive still
 //! hold the plaintext, and no key material is stored here.
@@ -255,7 +256,14 @@ pub(super) fn validate_target(item: &Item, path: &str) -> Result<()> {
 fn field_aad(item: &Item, path: &str) -> String {
     format!(
         "sivtr-field-v1:{}",
-        json!([&item.source, &item.revision, item.index, &item.kind, path])
+        json!([
+            &item.source,
+            &item.revision,
+            item.index,
+            &item.kind,
+            item.record_ref.as_deref(),
+            path
+        ])
     )
 }
 
@@ -296,6 +304,9 @@ fn decrypt_field(envelope: &str, key: &[u8; 32], aad: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::{execute, ENVELOPE_PREFIX, HIDDEN};
+    use crate::archive::{schema, session_store, SessionOrigin};
+    use crate::record::MessageRole;
+    use crate::session::{Session, SessionId};
     use crate::studio::{
         edit::{apply, Edit, Item},
         store,
@@ -609,6 +620,118 @@ mod tests {
             serde_json::from_value(encrypted["items"][3]["value"].clone())
                 .expect("encrypted record still deserializes");
         assert!(record.title.starts_with(ENVELOPE_PREFIX));
+    }
+
+    #[test]
+    fn encrypted_record_fields_bind_part_selection_and_survive_value_edits() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        schema::init_schema(&conn).expect("schema");
+        let mut record = crate::test_fixtures::terminal_record("parts", 1, "parts", "unused");
+        record.parts = vec![
+            crate::test_fixtures::message_part(1, MessageRole::User, "first secret"),
+            crate::test_fixtures::message_part(2, MessageRole::Assistant, "second secret"),
+        ];
+        let session = Session::from_records(
+            SessionId::new("parts").expect("session id"),
+            "claude",
+            vec![record],
+        );
+        let canonical = session_store::ingest(&conn, &session, None, SessionOrigin::Import)
+            .expect("seed captured")
+            .to_string();
+        let select = |part: &str| {
+            crate::studio::execute(
+                &conn,
+                json!({"op": "selection", "refs": [format!("session/{canonical}/1/{part}")]}),
+            )
+            .expect("selection")
+        };
+        let path = "/parts/0/content/Text/content";
+        let first = select("p1");
+        assert_eq!(
+            first["items"][0]["record_ref"],
+            format!("session/{canonical}/1/p1")
+        );
+        let first_revision = first["revision"]
+            .as_str()
+            .expect("first revision")
+            .to_owned();
+        let encrypted = execute(
+            &conn,
+            request(
+                "field_encrypt",
+                &first_revision,
+                json!([{"index": 1, "path": path}]),
+                Some(KEY),
+            ),
+        )
+        .expect("encrypt part 1");
+        let envelope =
+            encrypted["items"][0]["value"]["parts"][0]["content"]["Text"]["content"].clone();
+        assert!(envelope
+            .as_str()
+            .is_some_and(|value| value.starts_with(ENVELOPE_PREFIX)));
+        let encrypted_revision = encrypted["revision"]
+            .as_str()
+            .expect("encrypted revision")
+            .to_owned();
+
+        // Changing another value on the same record keeps the AAD stable.
+        let edited = crate::studio::execute(
+            &conn,
+            json!({
+                "op": "edit",
+                "revision": encrypted_revision,
+                "edits": [{"action": "replace", "index": 1, "path": "/title", "value": "changed"}]
+            }),
+        )
+        .expect("edit another value");
+        let decrypted = execute(
+            &conn,
+            request(
+                "field_decrypt",
+                edited["revision"].as_str().expect("edited revision"),
+                json!([{"index": 1, "path": path}]),
+                Some(KEY),
+            ),
+        )
+        .expect("value changes keep the envelope decryptable");
+        assert_eq!(
+            decrypted["items"][0]["value"]["parts"][0]["content"]["Text"]["content"],
+            "first secret"
+        );
+
+        // The same record selected as p2 has the same origin source, revision,
+        // index, kind, and pointer, but a different immutable record_ref.
+        let second = select("p2");
+        assert_eq!(
+            second["items"][0]["record_ref"],
+            format!("session/{canonical}/1/p2")
+        );
+        let second_revision = second["revision"].as_str().expect("p2 revision");
+        let mut items = store::items(&conn, second_revision).expect("p2 items");
+        assert_eq!(items[0].revision, first["items"][0]["revision"]);
+        apply(
+            &mut items,
+            Edit::Replace {
+                index: 1,
+                path: path.into(),
+                value: envelope,
+            },
+        )
+        .expect("move envelope into p2 selection");
+        let moved = store::save(&conn, &items).expect("save moved envelope");
+        let error = execute(
+            &conn,
+            request(
+                "field_decrypt",
+                &moved,
+                json!([{"index": 1, "path": path}]),
+                Some(KEY),
+            ),
+        )
+        .expect_err("AAD must bind the part selection record_ref");
+        assert!(error.to_string().contains("decryption"), "{error}");
     }
 
     #[test]

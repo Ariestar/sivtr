@@ -194,6 +194,53 @@ pub(super) fn items(conn: &Connection, revision: &str) -> Result<Vec<Item>> {
         .collect()
 }
 
+fn attachment_descriptors(
+    conn: &Connection,
+    session_row: i64,
+) -> Result<Vec<AttachmentDescriptor>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.seq,a.hash,b.media_type,a.name,a.at,length(b.data)
+         FROM session_attachments a JOIN attachment_blobs b USING(hash)
+         WHERE a.session_row=?1 ORDER BY a.seq",
+    )?;
+    let rows = stmt.query_map([session_row], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, i64>(5)?,
+        ))
+    })?;
+    let mut descriptors = Vec::new();
+    for row in rows {
+        let (seq, hash, media_type, name, at, bytes) = row?;
+        descriptors.push(AttachmentDescriptor {
+            seq,
+            hash,
+            media_type,
+            name,
+            at,
+            bytes: u64::try_from(bytes).context("attachment byte count is negative")?,
+        });
+    }
+    Ok(descriptors)
+}
+
+/// Hash one stored source snapshot: body plus ordered attachment descriptors.
+/// Capture and selection both use this so whole-record selections share the
+/// captured record's provenance identity, including attachment changes.
+pub(super) fn snapshot_revision(
+    conn: &Connection,
+    session_row: i64,
+    body: &SessionBody,
+) -> Result<String> {
+    let attachments = attachment_descriptors(conn, session_row)?;
+    let snapshot = serde_json::to_vec(&(body, &attachments))?;
+    Ok(attachment_hash(&snapshot))
+}
+
 pub(super) fn capture(conn: &Connection, source: &str) -> Result<String> {
     let tx = conn
         .unchecked_transaction()
@@ -205,45 +252,8 @@ pub(super) fn capture(conn: &Connection, source: &str) -> Result<String> {
         r.get(0)
     })?;
     let body = crate::archive::session_store::replay(&tx, row)?;
-    let attachments = {
-        let mut stmt = tx.prepare(
-            "SELECT a.seq,a.hash,b.media_type,a.name,a.at,length(b.data)
-             FROM session_attachments a JOIN attachment_blobs b USING(hash)
-             WHERE a.session_row=?1 ORDER BY a.seq",
-        )?;
-        let rows = stmt.query_map([row], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, i64>(5)?,
-            ))
-        })?;
-        let mut descriptors = Vec::new();
-        for row in rows {
-            let (seq, hash, media_type, name, at, bytes) = row?;
-            descriptors.push(AttachmentDescriptor {
-                seq,
-                hash,
-                media_type,
-                name,
-                at,
-                bytes: u64::try_from(bytes).context("attachment byte count is negative")?,
-            });
-        }
-        descriptors
-    };
-    // The body alone does not change when captured-record attachment links are
-    // replaced, so the attachment descriptors are part of the snapshot id.
-    let snapshot = if attachments.is_empty() {
-        serde_json::to_vec(&body)?
-    } else {
-        serde_json::to_vec(&(&body, &attachments))?
-    };
-    let rev = attachment_hash(&snapshot);
-    let mut entries = Vec::with_capacity(body.len() + attachments.len());
+    let rev = snapshot_revision(&tx, row, &body)?;
+    let mut entries = Vec::new();
     let mut add = |kind: &str, record_ref: Option<String>, value: Value| {
         entries.push(Item {
             source: id.clone(),
