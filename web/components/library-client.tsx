@@ -2,16 +2,18 @@
 
 import { useMemo, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bot, ChevronLeft, ChevronRight, FileStack, FolderGit2, Search, X } from "lucide-react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { SessionTable } from "@/components/session-table";
 import { cloudStateIndex, sessionCloudState } from "@/lib/session-state";
+import { restoreLibrarySessions } from "@/lib/studio";
 import { fetchJson, workspaceKey, workspaceLabel } from "@/lib/utils";
-import type { CloudEnrichment, CloudStatus } from "@/lib/types";
-import type { SessionPage } from "@/lib/sivtr";
+import type { CloudEnrichment, CloudStatus, Session } from "@/lib/types";
+import type { SessionPage, SessionStateFilter } from "@/lib/sivtr";
 
 const SESSION_PAGE_SIZE = 50;
 const WORKSPACE_PAGE_SIZE = 20;
@@ -25,31 +27,53 @@ const SORTS: { value: SortKey; label: string }[] = [
   { value: "tokens", label: "Tokens" },
 ];
 
+const STATES: { value: SessionStateFilter; label: string }[] = [
+  { value: "active", label: "Active" },
+  { value: "archived", label: "Archived" },
+  { value: "trashed", label: "Trashed" },
+  { value: "all", label: "All states" },
+];
+
+function stateFromParam(value: string | null): SessionStateFilter {
+  return value === "archived" || value === "trashed" || value === "all" ? value : "active";
+}
+
 export function LibraryClient() {
   const params = useSearchParams();
   const router = useRouter();
+  const queryClient = useQueryClient();
   const [draft, setDraft] = useState(params.get("q") ?? "");
   const [query, setQuery] = useState(params.get("q") ?? "");
   const [workspace, setWorkspace] = useState(params.get("workspace") ? workspaceKey(params.get("workspace") as string) : "all");
   const [provider, setProvider] = useState(params.get("provider") ?? "all");
+  const [state, setState] = useState<SessionStateFilter>(stateFromParam(params.get("state")));
   const [workspaceFilter, setWorkspaceFilter] = useState("");
   const [workspacePage, setWorkspacePage] = useState(0);
   const [sort, setSort] = useState<SortKey>("recent");
   const [page, setPage] = useState(0);
 
   const pageQuery = useQuery<SessionPage>({
-    queryKey: ["library-sessions", query, workspace, provider, sort, page],
+    queryKey: ["library-sessions", query, workspace, provider, state, sort, page],
     queryFn: () => {
       const search = new URLSearchParams();
       if (query.trim()) search.set("q", query.trim());
       if (workspace !== "all") search.set("workspace", workspace);
       if (provider !== "all") search.set("provider", provider);
+      if (state !== "active") search.set("state", state);
       search.set("sort", sort);
       search.set("offset", String(page * SESSION_PAGE_SIZE));
       search.set("limit", String(SESSION_PAGE_SIZE));
       return fetchJson<SessionPage>(`/api/sessions?${search.toString()}`);
     },
     staleTime: 30_000,
+  });
+  const restore = useMutation({
+    mutationFn: (session: Session) => restoreLibrarySessions([session.id]),
+    onSuccess: (_result, session) => {
+      toast.success(`Restored ${session.title}`);
+      queryClient.invalidateQueries({ queryKey: ["library-sessions"] });
+    },
+    onError: (error) => toast.error(error instanceof Error ? error.message : "Restore failed"),
   });
   const cloud = useQuery<{ cloudStatus: CloudStatus | null }>({
     queryKey: ["cloud"],
@@ -110,6 +134,7 @@ export function LibraryClient() {
   const activeFilters = [
     workspace !== "all" ? { key: "workspace", label: selectedWorkspace?.label ?? workspace, clear: () => { setWorkspace("all"); setPage(0); updateQuery({ workspace: null }); } } : null,
     provider !== "all" ? { key: "provider", label: provider, clear: () => { setProvider("all"); setPage(0); updateQuery({ provider: null }); } } : null,
+    state !== "active" ? { key: "state", label: STATES.find((item) => item.value === state)?.label ?? state, clear: () => { setState("active"); setPage(0); updateQuery({ state: null }); } } : null,
     query.trim() ? { key: "query", label: `“${query.trim()}”`, clear: () => { setDraft(""); setQuery(""); setPage(0); updateQuery({ q: null }); } } : null,
   ].filter((item): item is { key: string; label: string; clear: () => void } => item !== null);
   const cloudReady = sessions.filter((session) => session.state === "synced").length;
@@ -151,6 +176,7 @@ export function LibraryClient() {
             <button type="submit" className="grid h-8 w-8 place-items-center rounded-md bg-accent text-accent-ink" aria-label="Search"><Search className="h-3.5 w-3.5" /></button>
           </form>
           <select name="provider" value={provider} onChange={(event) => { const value = event.target.value; setProvider(value); setPage(0); updateQuery({ provider: value === "all" ? null : value }); }} aria-label="Provider" className="h-8 w-28 rounded-md border border-rule bg-paper px-2 text-[10px]"><option value="all">All sources</option>{providers.map((name) => <option key={name} value={name}>{name}</option>)}</select>
+          <select name="state" value={state} onChange={(event) => { const value = stateFromParam(event.target.value); setState(value); setPage(0); updateQuery({ state: value === "active" ? null : value }); }} aria-label="Library state" className="h-8 w-28 rounded-md border border-rule bg-paper px-2 text-[10px]">{STATES.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>
           <select name="workspace" value={workspace} onChange={(event) => { chooseWorkspace(event.target.value); }} aria-label="Workspace" className="h-8 w-40 rounded-md border border-rule bg-paper px-2 text-[10px] xl:hidden"><option value="all">All workspaces</option>{workspaces.map((item) => <option key={item.key} value={item.key}>{item.label}</option>)}</select>
           <select name="sort" value={sort} onChange={(event) => { setSort(event.target.value as SortKey); setPage(0); }} aria-label="Sort sessions" className="h-8 w-24 rounded-md border border-rule bg-paper px-2 text-[10px]">{SORTS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>
         </div>
@@ -176,11 +202,16 @@ export function LibraryClient() {
         ) : (
           <>
             <div className="scroll-pane min-h-0 flex-1 overflow-y-auto">
-              <SessionTable sessions={sessions} empty={query ? "No matching sessions" : "No sessions"} />
+              <SessionTable
+                sessions={sessions}
+                empty={query ? "No matching sessions" : state === "active" ? "No sessions" : `No ${state} sessions`}
+                onRestore={(session) => restore.mutate(session)}
+                restoringId={restore.isPending ? restore.variables?.id ?? null : null}
+              />
               {total === 0 && activeFilters.length > 0 ? (
                 <div className="flex items-center justify-between border-t border-rule px-3 py-2 text-[11px] text-muted">
                   <span>No sessions match these filters.</span>
-                  <Button size="sm" variant="outline" onClick={() => { setWorkspace("all"); setProvider("all"); setDraft(""); setQuery(""); setPage(0); updateQuery({ workspace: null, provider: null, q: null }); }}>Clear filters</Button>
+                  <Button size="sm" variant="outline" onClick={() => { setWorkspace("all"); setProvider("all"); setState("active"); setDraft(""); setQuery(""); setPage(0); updateQuery({ workspace: null, provider: null, state: null, q: null }); }}>Clear filters</Button>
                 </div>
               ) : null}
             </div>

@@ -34,6 +34,7 @@ const STUDIO_OPS = [
   "restore",
   "pinned",
   "library_list",
+  "library_restore",
   "collection_list",
 ] as const;
 type StudioOp = (typeof STUDIO_OPS)[number];
@@ -65,6 +66,7 @@ const FIELDS: Record<StudioOp, readonly string[]> = {
   restore: ["checkpoint"],
   pinned: ["revision"],
   library_list: ["state", "query", "limit", "offset"],
+  library_restore: ["sessions"],
   collection_list: [],
 };
 const MAX_EDITS = 200;
@@ -77,6 +79,7 @@ const MAX_BUDGET_TOKENS = 1_000_000;
 const MAX_QUERY = 512;
 const MAX_LIBRARY_LIMIT = 1_000;
 const MAX_LIBRARY_OFFSET = 1_000_000;
+const MAX_SESSIONS = 500;
 const JSON_POINTER = /^(?:\/(?:[^~/]|~[01])*)+$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 
@@ -220,6 +223,14 @@ function parseRevisions(value: unknown): string[] {
   return value.map((revision, index) => revisionField(revision, `revisions[${index}]`));
 }
 
+function parseSessionRefs(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    fail("sessions must be a non-empty array");
+  }
+  if (value.length > MAX_SESSIONS) fail(`sessions is too long; expected at most ${MAX_SESSIONS}`);
+  return value.map((entry, index) => requiredString(entry, `sessions[${index}]`, 1_024));
+}
+
 function parseLabel(value: unknown): string {
   if (typeof value !== "string") fail("label must be a string");
   if (value.length > MAX_LABEL_BYTES) fail("label is too long");
@@ -317,14 +328,19 @@ function buildRequest(body: JsonObject): JsonObject {
     request.checkpoint = requiredString(body.checkpoint, "checkpoint", MAX_NAME);
   }
   if (operation === "library_list") {
-    if (body.state !== undefined) {
+    if (body.state !== undefined && body.state !== null) {
       if (!isLibraryState(body.state)) {
         fail(`Unsupported library state. Allowed: ${LIBRARY_STATES.join(", ")}`);
       }
       request.state = body.state;
     }
-    if (body.query !== undefined) {
-      request.query = requiredString(body.query, "query", MAX_QUERY);
+    if (body.query !== undefined && body.query !== null) {
+      if (typeof body.query !== "string") fail("query must be a string");
+      const query = body.query.trim();
+      if (query.length > MAX_QUERY) fail("query is too long");
+      if (/[\u0000-\u001f\u007f]/.test(query)) fail("query contains control characters");
+      // An empty query clears the text filter; omit it from the daemon request.
+      if (query) request.query = query;
     }
     if (body.limit !== undefined) {
       request.limit = boundedInteger(body.limit, "limit", 1, MAX_LIBRARY_LIMIT);
@@ -332,6 +348,9 @@ function buildRequest(body: JsonObject): JsonObject {
     if (body.offset !== undefined) {
       request.offset = boundedInteger(body.offset, "offset", 0, MAX_LIBRARY_OFFSET);
     }
+  }
+  if (operation === "library_restore") {
+    request.sessions = parseSessionRefs(body.sessions);
   }
   return request;
 }
@@ -381,6 +400,30 @@ function projectLibraryList(result: JsonObject): JsonObject {
     limit: numberOrZero(result.limit),
     items,
     counts,
+  };
+}
+
+function projectLibraryRestore(result: JsonObject): JsonObject {
+  const changed = Array.isArray(result.changed) ? result.changed : [];
+  const unchanged = Array.isArray(result.unchanged) ? result.unchanged : [];
+  const items = (entries: unknown[]) => entries.map((entry) => {
+    if (!isObject(entry) || typeof entry.session !== "string" || typeof entry.global_id !== "string") {
+      badResponse("The daemon returned an unexpected library restore item");
+    }
+    return {
+      session: stringOrEmpty(entry.session),
+      global_id: stringOrEmpty(entry.global_id),
+      ...(typeof entry.state === "string" ? { state: entry.state } : {}),
+      ...(typeof entry.before === "string" ? { before: entry.before } : {}),
+      ...(typeof entry.after === "string" ? { after: entry.after } : {}),
+    };
+  });
+  return {
+    op: "library_restore",
+    state: stringOrEmpty(result.state) || "active",
+    audit: typeof result.audit === "number" ? result.audit : null,
+    changed: items(changed),
+    unchanged: items(unchanged),
   };
 }
 
@@ -539,6 +582,11 @@ function normalizeResult(operation: StudioOp, result: unknown): unknown {
         badResponse("The daemon library response is missing its items");
       }
       return projectLibraryList(result);
+    case "library_restore":
+      if (!Array.isArray(result.changed) || !Array.isArray(result.unchanged)) {
+        badResponse("The daemon library restore response is missing its changes");
+      }
+      return projectLibraryRestore(result);
     case "collection_list":
       if (!Array.isArray(result.collections)) {
         badResponse("The daemon collection response is missing its collections");

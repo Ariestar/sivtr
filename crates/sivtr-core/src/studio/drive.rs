@@ -50,8 +50,9 @@
 //! | offline pin | `placement: pinned` (never offloaded) |
 //!
 //! Attachments are a privacy floor: an account-level `strip` always wins over
-//! a session-level `include`, and a session whose payloads are stripped is
-//! never offloaded.
+//! a session-level `include`. Under `strip`, an attachment-free text session
+//! may be offloaded after the cloud copy verifies; any local attachment
+//! reference (including zero-byte or dangling payloads) stays local.
 //!
 //! # Failure semantics
 //!
@@ -66,7 +67,8 @@
 //! - `drive_restore_version` fails when `expected` no longer matches the head
 //!   and reports the current head.
 //! - `drive_retention` / `drive_offload` refuse local-only, pinned,
-//!   non-evictable, attachment-stripped, unuploaded, or unverifiable copies.
+//!   non-evictable, `retention: forever`, attachment-bearing stripped,
+//!   unuploaded, or unverifiable copies.
 //! - `drive_gc` aborts when a published version object is unreadable instead
 //!   of deleting chunks an old version may need.
 //!
@@ -80,8 +82,8 @@
 //!   capability publication stays with the share flow.
 //! - Tag/workspace policy layers are not resolved yet; only session overrides
 //!   and account defaults participate.
-//! - `retention: forever` is stored, but GC already protects every published
-//!   version, so it does not change collection behavior today.
+//! - `retention: forever` blocks explicit offload, retention day overrides,
+//!   reclaim, and prune in addition to protecting published GC versions.
 //! - Library rekey does not rewrite published version objects, so an old
 //!   version may need to be re-published after a rekey.
 
@@ -1020,6 +1022,154 @@ mod tests {
             .expect("skipped")
             .iter()
             .any(|item| item["reason"] == "deleted in cloud"));
+    }
+
+    #[test]
+    fn retention_forever_blocks_explicit_offload_and_day_overrides() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        seed_session(&conn, "forever", "forever payload");
+        conn.execute(
+            "UPDATE sessions SET ended_at = '2020-01-01T00:00:00Z' WHERE provider = 'terminal'",
+            [],
+        )
+        .expect("age session");
+        let backend = MemoryBackend::new();
+        let env = env(&backend);
+        set_policy(
+            &conn,
+            &env,
+            "terminal/forever",
+            0,
+            json!({"placement":"evictable","retention":"forever"}),
+        );
+        run(&conn, &env, json!({"op":"drive_push"}));
+
+        let error = run_err(
+            &conn,
+            &env,
+            json!({"op":"drive_offload","session":"terminal/forever"}),
+        );
+        assert!(error.contains("forever"), "{error}");
+        let dry = run(
+            &conn,
+            &env,
+            json!({"op":"drive_retention","days":1,"apply":false}),
+        );
+        assert_eq!(dry["candidates"].as_u64(), Some(0), "{dry}");
+        let applied = run(
+            &conn,
+            &env,
+            json!({"op":"drive_retention","days":1,"apply":true}),
+        );
+        assert_eq!(applied["candidates"].as_u64(), Some(0), "{applied}");
+        assert_eq!(applied["offloaded"].as_u64(), Some(0), "{applied}");
+        assert!(
+            crate::archive::store::session_row_by_key(&conn, "terminal", "forever")
+                .expect("row")
+                .is_some(),
+            "retention forever must keep the local row"
+        );
+    }
+
+    #[test]
+    fn account_strip_allows_verified_text_offload_but_keeps_attachment_sessions() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        seed_session(&conn, "text-only", "text payload");
+        seed_attachment_session(&conn, "image", b"private image bytes");
+        let backend = MemoryBackend::new();
+        let mut env = env(&backend);
+        env.account_attachments = Attachments::Strip;
+        let pushed = run(&conn, &env, json!({"op":"drive_push"}));
+        assert_eq!(pushed["push"]["sessions_written"].as_u64(), Some(2));
+        let catalog = cloud::read_catalog(&backend, &KEY).expect("catalog");
+        assert!(catalog_entry(&catalog, "text-only").attachments.is_empty());
+        assert!(catalog_entry(&catalog, "image").attachments.is_empty());
+
+        let offloaded = run(
+            &conn,
+            &env,
+            json!({"op":"drive_offload","session":"terminal/text-only"}),
+        );
+        assert_eq!(offloaded["already_offloaded"].as_bool(), Some(false));
+        assert!(
+            crate::archive::store::offloaded_session(&conn, "terminal", "text-only")
+                .expect("tombstone")
+                .is_some()
+        );
+
+        let error = run_err(
+            &conn,
+            &env,
+            json!({"op":"drive_offload","session":"claude/image"}),
+        );
+        assert!(error.contains("attachments"), "{error}");
+        assert!(
+            crate::archive::store::session_row_by_key(&conn, "claude", "image")
+                .expect("row")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn zero_byte_and_dangling_attachment_references_block_offload_and_retention() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        seed_attachment_session(&conn, "zero", b"");
+        seed_session(&conn, "dangling", "dangling payload");
+        let dangling_row: i64 = conn
+            .query_row(
+                "SELECT id FROM sessions_native WHERE provider = 'terminal' AND session_id = 'dangling'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("dangling row");
+        conn.execute(
+            "INSERT INTO session_attachments (session_row, hash, seq, name, at)
+             VALUES (?1, 'missingblobhash', 1, 'missing.png', NULL)",
+            [dangling_row],
+        )
+        .expect("insert dangling attachment reference");
+        conn.execute(
+            "UPDATE sessions SET ended_at = '2020-01-01T00:00:00Z' WHERE provider = 'terminal'",
+            [],
+        )
+        .expect("age session");
+        let backend = MemoryBackend::new();
+        let env = env(&backend);
+        set_policy(
+            &conn,
+            &env,
+            "claude/zero",
+            0,
+            json!({"placement":"evictable","attachments":"strip","retention":"days:1"}),
+        );
+        set_policy(
+            &conn,
+            &env,
+            "terminal/dangling",
+            0,
+            json!({"placement":"evictable","attachments":"include","retention":"days:1"}),
+        );
+        run(&conn, &env, json!({"op":"drive_push"}));
+
+        for session in ["claude/zero", "terminal/dangling"] {
+            let error = run_err(&conn, &env, json!({"op":"drive_offload","session":session}));
+            assert!(error.contains("attachment"), "{session}: {error}");
+            let retention = run(&conn, &env, json!({"op":"drive_retention","apply":true}));
+            assert_eq!(retention["offloaded"].as_u64(), Some(0), "{retention}");
+        }
+        assert!(
+            crate::archive::store::session_row_by_key(&conn, "claude", "zero")
+                .expect("row")
+                .is_some()
+        );
+        assert!(
+            crate::archive::store::session_row_by_key(&conn, "terminal", "dangling")
+                .expect("row")
+                .is_some()
+        );
     }
 
     #[test]

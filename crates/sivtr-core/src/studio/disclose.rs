@@ -329,11 +329,14 @@ fn project(conn: &Connection, request: &DiscloseRequest) -> Result<Projection> {
 }
 
 /// Rebuild one record as a disclosure projection: new session/record identity,
-/// no source location, redacted text, renumbered parts and action ids.
+/// no source location or timing, redacted text, renumbered parts and action
+/// ids.
 ///
-/// A record whose body still carries the edit [`MASK`] placeholder gets its
-/// title rebuilt from the projected parts. The stored title is derived from
-/// the original body, so trusting it would repeat text the edit removed.
+/// A captured record's title is derived from its body, so after any body edit
+/// (mask, replace, field_hide, field_encrypt) the stored title may still hold
+/// the original text. Rebuild the title from the projected parts unless the
+/// title itself is an explicit hide/mask/encryption placeholder: an explicitly
+/// hidden title stays hidden instead of being restored from other content.
 fn project_record(record: WorkRecord, session: &str, index: usize) -> Result<WorkRecord> {
     let mut record = privacy::redact_record(&record)?;
     record.schema_version = RECORD_SCHEMA_VERSION;
@@ -344,18 +347,26 @@ fn project_record(record: WorkRecord, session: &str, index: usize) -> Result<Wor
         provider: None,
     };
     record.cwd = None;
+    record.time = WorkTime::default();
     for (position, part) in record.parts.iter_mut().enumerate() {
         part.seq = position + 1;
+        part.occurred_at = None;
         if let WorkPartBody::Action { id, .. } = &mut part.body {
             *id = format!("p{}", position + 1);
         }
     }
-    let parts = serde_json::to_value(&record.parts)
-        .context("failed to inspect a projected record for masked content")?;
-    if !record.title.contains(MASK) && value_contains_mask(&parts) {
+    if !title_is_explicitly_protected(&record.title) {
         record.title = title_from_parts(&record.parts);
     }
     Ok(record)
+}
+
+/// Titles that were explicitly masked, hidden, or encrypted are disclosure
+/// placeholders, not derived text; never replace them from projected content.
+fn title_is_explicitly_protected(title: &str) -> bool {
+    title.contains(MASK)
+        || title == super::field::HIDDEN
+        || title.starts_with(super::field::ENVELOPE_PREFIX)
 }
 
 /// Project one native event into a disclosure-safe record.
@@ -531,17 +542,6 @@ fn preview_text(text: &str) -> String {
         .collect()
 }
 
-/// Detect the edit kernel's placeholder anywhere in a serialized part tree,
-/// including JSON tool payloads and part labels.
-fn value_contains_mask(value: &Value) -> bool {
-    match value {
-        Value::String(text) => text.contains(MASK),
-        Value::Array(items) => items.iter().any(value_contains_mask),
-        Value::Object(object) => object.values().any(value_contains_mask),
-        Value::Null | Value::Bool(_) | Value::Number(_) => false,
-    }
-}
-
 fn event_kind<'a>(value: &'a Value, context: &str) -> Result<&'a str> {
     value
         .get("kind")
@@ -656,7 +656,7 @@ mod tests {
                     }),
                     output: vec![WorkContentBlock {
                         content: WorkContent::Text {
-                            content: "ok alice@example.com".to_string(),
+                            content: "ok ghp_aBcDeF0123456789ghij alice@example.com".to_string(),
                             ansi: None,
                         },
                         start_line: None,
@@ -751,7 +751,9 @@ mod tests {
         assert!(!encoded.contains("toolu_original"));
         assert!(!encoded.contains("/home/alice"));
         assert_eq!(output["record_count"].as_u64(), Some(1));
-        assert_eq!(output["redactions"].as_u64(), Some(1));
+        // The secret appears in the projected body and again in the title
+        // derived from it, so the preview counts both redactions.
+        assert_eq!(output["redactions"].as_u64(), Some(2));
         assert!(output["warnings"]
             .as_array()
             .expect("warnings")
@@ -818,7 +820,14 @@ mod tests {
     fn disclosure_renumbers_records_in_selection_order() {
         let conn = Connection::open_in_memory().expect("in-memory archive");
         let mut second = sample_record(9);
-        second.title = "second record".to_string();
+        second.title = "ignored stale title".to_string();
+        let WorkPartBody::Action { output, .. } = &mut second.parts[0].body else {
+            panic!("sample record must be an action");
+        };
+        output[0].content = WorkContent::Text {
+            content: "second record".to_string(),
+            ansi: None,
+        };
         let revision = save_revision(
             &conn,
             &[record_item(2, &sample_record(5)), record_item(4, &second)],
@@ -1124,6 +1133,201 @@ mod tests {
         let selected =
             selection(&conn, json!({"op":"disclose","revision":revision})).expect("selection");
         assert_eq!(selected.sessions[0].records[0].title, MASK);
+    }
+
+    #[test]
+    fn replaced_body_rebuilds_the_title_without_leaking_the_old_value() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        let mut record = sample_record(1);
+        record.title = "old secret command".to_string();
+        let WorkPartBody::Action { output, .. } = &mut record.parts[0].body else {
+            panic!("sample record must be an action");
+        };
+        output[0].content = WorkContent::Text {
+            content: "old secret output".to_string(),
+            ansi: None,
+        };
+        let mut items = vec![record_item(1, &record)];
+        apply(
+            &mut items,
+            Edit::Replace {
+                index: 1,
+                path: "/parts/0/output/0/content/Text/content".to_string(),
+                value: json!("replacement text"),
+            },
+        )
+        .expect("replace the body");
+        let revision = save_revision(&conn, &items);
+        let output = execute(
+            &conn,
+            json!({"op":"disclose","revision":revision.clone(),"export":true}),
+        )
+        .expect("disclose");
+        let projected: WorkRecord = serde_json::from_value(output["export"]["records"][0].clone())
+            .expect("projected record");
+        assert_eq!(projected.title, "replacement text");
+        let encoded_output = serde_json::to_string(&output).expect("encode preview");
+        assert!(!encoded_output.contains("old secret"), "{encoded_output}");
+        assert_eq!(output["records"][0]["title"], "replacement text");
+
+        let selected =
+            selection(&conn, json!({"op":"disclose","revision":revision})).expect("selection");
+        assert_eq!(selected.sessions[0].records[0].title, "replacement text");
+        let encoded_selection =
+            serde_json::to_string(&selected.sessions[0].records).expect("encode selection");
+        assert!(
+            !encoded_selection.contains("old secret"),
+            "{encoded_selection}"
+        );
+    }
+
+    #[test]
+    fn field_hidden_body_rebuilds_the_title_without_leaking_the_old_value() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        let mut record = sample_record(1);
+        record.title = "old secret command".to_string();
+        let WorkPartBody::Action { output, .. } = &mut record.parts[0].body else {
+            panic!("sample record must be an action");
+        };
+        output[0].content = WorkContent::Text {
+            content: "old secret output".to_string(),
+            ansi: None,
+        };
+        let base = save_revision(&conn, &[record_item(1, &record)]);
+        let hidden = crate::studio::field::execute(
+            &conn,
+            json!({
+                "op":"field_hide",
+                "revision":base,
+                "fields":[{"index":1,"path":"/parts/0/output/0/content/Text/content"}],
+            }),
+        )
+        .expect("hide the body field");
+        let revision = hidden["revision"]
+            .as_str()
+            .expect("hidden revision")
+            .to_string();
+        let output = execute(
+            &conn,
+            json!({"op":"disclose","revision":revision.clone(),"export":true}),
+        )
+        .expect("disclose");
+        let projected: WorkRecord = serde_json::from_value(output["export"]["records"][0].clone())
+            .expect("projected record");
+        assert_eq!(projected.title, "[hidden]");
+        let encoded_output = serde_json::to_string(&output).expect("encode preview");
+        assert!(!encoded_output.contains("old secret"), "{encoded_output}");
+        assert_eq!(output["records"][0]["title"], "[hidden]");
+
+        let selected =
+            selection(&conn, json!({"op":"disclose","revision":revision})).expect("selection");
+        assert_eq!(selected.sessions[0].records[0].title, "[hidden]");
+        let encoded_selection =
+            serde_json::to_string(&selected.sessions[0].records).expect("encode selection");
+        assert!(
+            !encoded_selection.contains("old secret"),
+            "{encoded_selection}"
+        );
+    }
+
+    #[test]
+    fn explicitly_masked_or_hidden_title_is_not_restored_from_parts() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        let mut record = sample_record(1);
+        record.title = "secret title".to_string();
+        let WorkPartBody::Action { output, .. } = &mut record.parts[0].body else {
+            panic!("sample record must be an action");
+        };
+        output[0].content = WorkContent::Text {
+            content: "visible body".to_string(),
+            ansi: None,
+        };
+
+        let mut masked_items = vec![record_item(1, &record)];
+        apply(
+            &mut masked_items,
+            Edit::Mask {
+                index: 1,
+                path: "/title".to_string(),
+            },
+        )
+        .expect("mask the title");
+        let masked_revision = save_revision(&conn, &masked_items);
+        let masked_output = execute(
+            &conn,
+            json!({"op":"disclose","revision":masked_revision.clone(),"export":true}),
+        )
+        .expect("disclose masked title");
+        let masked_record: WorkRecord =
+            serde_json::from_value(masked_output["export"]["records"][0].clone())
+                .expect("projected record");
+        assert_eq!(masked_record.title, MASK);
+        assert_eq!(masked_output["records"][0]["title"], MASK);
+        let masked_selection =
+            selection(&conn, json!({"op":"disclose","revision":masked_revision}))
+                .expect("selection");
+        assert_eq!(masked_selection.sessions[0].records[0].title, MASK);
+
+        let base = save_revision(&conn, &[record_item(1, &record)]);
+        let hidden = crate::studio::field::execute(
+            &conn,
+            json!({
+                "op":"field_hide",
+                "revision":base,
+                "fields":[{"index":1,"path":"/title"}],
+            }),
+        )
+        .expect("hide the title");
+        let hidden_revision = hidden["revision"]
+            .as_str()
+            .expect("hidden revision")
+            .to_string();
+        let hidden_output = execute(
+            &conn,
+            json!({"op":"disclose","revision":hidden_revision.clone(),"export":true}),
+        )
+        .expect("disclose hidden title");
+        let hidden_record: WorkRecord =
+            serde_json::from_value(hidden_output["export"]["records"][0].clone())
+                .expect("projected record");
+        assert_eq!(hidden_record.title, "[hidden]");
+        assert_eq!(hidden_output["records"][0]["title"], "[hidden]");
+        let hidden_selection =
+            selection(&conn, json!({"op":"disclose","revision":hidden_revision}))
+                .expect("selection");
+        assert_eq!(hidden_selection.sessions[0].records[0].title, "[hidden]");
+    }
+
+    #[test]
+    fn projection_strips_record_and_part_timestamps_from_export_and_selection() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        let revision = save_revision(&conn, &[record_item(1, &sample_record(1))]);
+        let output = execute(
+            &conn,
+            json!({"op":"disclose","revision":revision.clone(),"export":true}),
+        )
+        .expect("disclose");
+        let projected: WorkRecord = serde_json::from_value(output["export"]["records"][0].clone())
+            .expect("projected record");
+        assert_eq!(projected.time, WorkTime::default());
+        assert!(projected
+            .parts
+            .iter()
+            .all(|part| part.occurred_at.is_none()));
+        let encoded_output = serde_json::to_string(&output).expect("encode preview");
+        assert!(!encoded_output.contains("2026-12-14T00:00:00Z"));
+
+        let selected =
+            selection(&conn, json!({"op":"disclose","revision":revision})).expect("selection");
+        let selected_record = &selected.sessions[0].records[0];
+        assert_eq!(selected_record.time, WorkTime::default());
+        assert!(selected_record
+            .parts
+            .iter()
+            .all(|part| part.occurred_at.is_none()));
+        let encoded_selection =
+            serde_json::to_string(&selected.sessions[0].records).expect("encode selection");
+        assert!(!encoded_selection.contains("2026-12-14T00:00:00Z"));
     }
 
     #[test]
