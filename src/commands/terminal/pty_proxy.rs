@@ -76,10 +76,11 @@ fn spawn_shell(program: &str, args: &[String]) -> Result<()> {
 
 /// Hand one finished command to the proxy, then close its block.
 ///
-/// The metadata must be on disk *before* the `D` marker reaches the pty: the
-/// marker is the proxy's cue to read it, so writing first removes any race
-/// between the two processes. With `no_marker`, fish's own OSC 133 `C`/`D`
-/// markers bound the block and only the metadata needs to be prepared.
+/// The metadata is appended to the terminal's pending journal *before* the `D`
+/// marker reaches the pty: the marker is the proxy's cue to read the next entry,
+/// so writing first removes any race between the two processes. With `no_marker`,
+/// fish's own OSC 133 `C`/`D` markers bound the block and only the metadata
+/// needs to be prepared.
 fn report(
     command_id: &str,
     command: &str,
@@ -103,13 +104,7 @@ fn report(
         cwd: non_empty(cwd),
         echoed_input,
     };
-    let path = crate::pty::pending_path(&terminal_id);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    std::fs::write(&path, serde_json::to_string(&pending)?)
-        .with_context(|| format!("failed to write {}", path.display()))?;
+    crate::pty::append_pending(&terminal_id, &pending)?;
 
     if no_marker {
         return Ok(());

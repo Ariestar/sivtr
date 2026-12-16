@@ -318,6 +318,179 @@ fn init_retries_schema_creation_when_already_attached() {
 }
 
 #[test]
+fn capture_and_whole_selection_share_attachment_snapshot_identity() {
+    let conn = Connection::open_in_memory().expect("archive");
+    schema::init_schema(&conn).expect("schema");
+    let mut record = crate::test_fixtures::terminal_record("identity", 1, "identity", "unused");
+    record.parts = vec![
+        crate::test_fixtures::message_part(1, MessageRole::User, "first"),
+        crate::test_fixtures::message_part(2, MessageRole::Assistant, "second"),
+    ];
+    let session = Session::from_records(
+        SessionId::new("identity").expect("id"),
+        "claude",
+        vec![record],
+    );
+    let canonical = session_store::ingest(&conn, &session, None, SessionOrigin::Import)
+        .expect("seed captured")
+        .to_string();
+    let row: i64 = conn
+        .query_row(
+            "SELECT id FROM sessions WHERE global_id=?1",
+            [canonical.as_str()],
+            |r| r.get(0),
+        )
+        .expect("session row");
+    let attachment = |data: &[u8], name: &str| StoredAttachment {
+        hash: attachment_hash(data),
+        media_type: "image/png".into(),
+        name: Some(name.into()),
+        at: None,
+        data: data.to_vec(),
+    };
+    session_log::replace_session_attachments(&conn, row, &[attachment(b"first", "a.png")])
+        .expect("attach a");
+
+    let whole_ref = format!("session/{canonical}/1");
+    let captured = op(&conn, json!({"op": "capture", "source": canonical}));
+    let whole = op(
+        &conn,
+        json!({"op": "selection", "refs": [whole_ref.clone()]}),
+    );
+    let captured_revision = captured["revision"].as_str().expect("capture").to_owned();
+    let whole_revision = whole["revision"].as_str().expect("selection").to_owned();
+    let snapshot_revision = whole["items"][0]["revision"]
+        .as_str()
+        .expect("snapshot")
+        .to_owned();
+    assert_eq!(whole["items"][0]["kind"], "record");
+    assert_eq!(whole["items"][0]["record_ref"], whole_ref.as_str());
+    assert_eq!(whole["items"][0]["value"]["work_ref"], whole_ref.as_str());
+    assert_eq!(
+        whole["items"][0]["revision"], captured["items"][0]["revision"],
+        "whole selection shares the captured snapshot identity"
+    );
+
+    let intersect = op(
+        &conn,
+        json!({
+            "op": "set",
+            "left": &captured_revision,
+            "right": &whole_revision,
+            "operation": "intersect"
+        }),
+    );
+    let items = intersect["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "capture and whole selection intersect");
+    assert_eq!(items[0]["record_ref"], whole_ref.as_str());
+    assert_eq!(items[0]["value"]["work_ref"], whole_ref.as_str());
+
+    let union = op(
+        &conn,
+        json!({
+            "op": "set",
+            "left": &captured_revision,
+            "right": &whole_revision,
+            "operation": "union"
+        }),
+    );
+    let items = union["items"].as_array().expect("items");
+    assert_eq!(
+        items.len(),
+        2,
+        "the record deduplicates and the attachment remains"
+    );
+    assert_eq!(
+        items.iter().filter(|item| item["kind"] == "record").count(),
+        1
+    );
+    let hashes: Vec<&str> = items
+        .iter()
+        .filter_map(|item| item["value"]["hash"].as_str())
+        .collect();
+    assert_eq!(hashes, vec![attachment_hash(b"first").as_str()]);
+
+    let part_ref = format!("session/{canonical}/1/p2");
+    let part = op(&conn, json!({"op": "selection", "refs": [&part_ref]}));
+    let part_revision = part["revision"].as_str().expect("part").to_owned();
+    assert_eq!(part["items"][0]["record_ref"], part_ref.as_str());
+    assert_eq!(part["items"][0]["value"]["work_ref"], part_ref.as_str());
+    assert_eq!(part["items"][0]["revision"], snapshot_revision.as_str());
+    assert_eq!(
+        part["items"][0]["value"]["parts"]
+            .as_array()
+            .expect("parts")
+            .len(),
+        1
+    );
+    assert_eq!(part["items"][0]["value"]["parts"][0]["seq"], 2);
+    let part_intersect = op(
+        &conn,
+        json!({
+            "op": "set",
+            "left": &captured_revision,
+            "right": &part_revision,
+            "operation": "intersect"
+        }),
+    );
+    assert!(part_intersect["items"]
+        .as_array()
+        .expect("items")
+        .is_empty());
+    let part_union = op(
+        &conn,
+        json!({
+            "op": "set",
+            "left": &captured_revision,
+            "right": &part_revision,
+            "operation": "union"
+        }),
+    );
+    assert_eq!(
+        part_union["items"].as_array().expect("items").len(),
+        3,
+        "part selections keep a distinct record_ref from the whole record"
+    );
+
+    session_log::replace_session_attachments(&conn, row, &[attachment(b"second", "b.png")])
+        .expect("attach b");
+    let captured_after = op(&conn, json!({"op": "capture", "source": canonical}));
+    let whole_after = op(&conn, json!({"op": "selection", "refs": [&whole_ref]}));
+    assert_ne!(captured_after["revision"], captured_revision.as_str());
+    assert_ne!(
+        whole_after["items"][0]["revision"],
+        snapshot_revision.as_str(),
+        "replacing attachment links changes the selection snapshot identity"
+    );
+    assert_eq!(
+        captured_after["items"][0]["revision"],
+        whole_after["items"][0]["revision"]
+    );
+    let captured_after_revision = captured_after["revision"]
+        .as_str()
+        .expect("capture after")
+        .to_owned();
+    let whole_after_revision = whole_after["revision"]
+        .as_str()
+        .expect("selection after")
+        .to_owned();
+    let intersect_after = op(
+        &conn,
+        json!({
+            "op": "set",
+            "left": &captured_after_revision,
+            "right": &whole_after_revision,
+            "operation": "intersect"
+        }),
+    );
+    assert_eq!(
+        intersect_after["items"].as_array().expect("items").len(),
+        1,
+        "identity stays unified after attachment replacement"
+    );
+}
+
+#[test]
 fn capture_identity_tracks_replaced_attachment_links() {
     let conn = Connection::open_in_memory().expect("archive");
     schema::init_schema(&conn).expect("schema");
