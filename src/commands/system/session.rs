@@ -200,10 +200,18 @@ fn offload(source: &str, json: bool) -> Result<()> {
     let source = canonical_input(source)?;
     let (provider, session_id) = super::parse_provider_session_address(&source)?;
     let runtime = cloud_runtime(None, None)?;
-    let offloaded =
-        ops::session_offload(&runtime.settings, runtime.backend(), provider, session_id)?;
+    // Offload goes through the drive policy: local-only, offline-pinned, and
+    // attachment-stripped sessions keep their local copy.
+    let response = runtime.drive(serde_json::json!({
+        "op": "drive_offload",
+        "session": format!("{provider}/{session_id}"),
+    }))?;
+    let tombstone = response
+        .get("tombstone")
+        .cloned()
+        .with_context(|| format!("offload of {source} returned no tombstone"))?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&offloaded)?);
+        println!("{}", serde_json::to_string_pretty(&tombstone)?);
         return Ok(());
     }
     output::success(format!("offloaded {source} from the local archive"));
@@ -211,7 +219,7 @@ fn offload(source: &str, json: bool) -> Result<()> {
         "released",
         format!(
             "{} bytes of archive rows (native source untouched)",
-            offloaded.size_bytes
+            tombstone["size_bytes"].as_u64().unwrap_or(0)
         ),
     );
     output::detail(

@@ -4,17 +4,18 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use anyhow::{ensure, Context, Result};
-use chrono::Utc;
 use rusqlite::Connection;
 use serde::Serialize;
 
 use super::{
-    create_library_key, garbage_collect, load_library_key, load_settings, now_rfc3339,
+    create_library_key, device_id, garbage_collect, load_library_key, load_settings, now_rfc3339,
     read_catalog, recipient_public_key, reclaim_cache, register_public_key, save_settings,
-    settings_path, sync_pull, sync_push_excluding_with, verify_remote_session, CapabilityScope,
-    CloudBackend, CloudSettings, GcReport, SyncPullReport, SyncPushReport, SyncStatus, CATALOG_KEY,
+    settings_path, CapabilityScope, CloudBackend, CloudSettings, GcReport, SyncPullReport,
+    SyncPushReport, SyncStatus, CATALOG_KEY,
 };
 use crate::share::service::{load_or_create_recipient_key, recipient_key_path};
+use crate::studio::drive::syncops::{self, PushMode};
+use crate::studio::drive::{self, DriveEnv};
 
 #[derive(Debug, Serialize)]
 pub struct SyncNowReport {
@@ -152,6 +153,26 @@ pub fn init(settings: &CloudSettings, backend: &dyn CloudBackend, device_id: &st
     save_settings(settings)
 }
 
+pub(crate) fn drive_env<'a>(
+    backend: &'a dyn CloudBackend,
+    key: &[u8; 32],
+    device_id: &str,
+    remote: &str,
+    include_attachments: bool,
+    excluded_sessions: BTreeSet<(String, String)>,
+) -> DriveEnv<'a> {
+    DriveEnv {
+        backend,
+        key: *key,
+        device_id: device_id.to_string(),
+        remote: remote.to_string(),
+        account_attachments: crate::studio::drive::policy::Attachments::from_include(
+            include_attachments,
+        ),
+        excluded_sessions,
+    }
+}
+
 pub fn sync_now(
     conn: &mut Connection,
     backend: &dyn CloudBackend,
@@ -161,9 +182,25 @@ pub fn sync_now(
     include_attachments: bool,
     prune: bool,
 ) -> Result<SyncNowReport> {
-    let pushed =
-        sync_push_excluding_with(conn, backend, key, device_id, attached, include_attachments)?;
-    let pulled = sync_pull(conn, backend, key)?;
+    // Manual sync is the explicit override of auto-sync: it pushes every
+    // session that may upload, while local-only and attachment-strip still
+    // apply through the shared drive policy decision.
+    let env = drive_env(
+        backend,
+        key,
+        device_id,
+        "",
+        include_attachments,
+        attached.clone(),
+    );
+    let result = syncops::push(conn, &env, PushMode::All)?;
+    ensure!(
+        result.version_errors.is_empty(),
+        "catalog pushed, but version publication failed: {}",
+        result.version_errors.join("; ")
+    );
+    let pushed = result.push;
+    let pulled = syncops::pull(conn, &env, PushMode::All, None)?.pull;
     let reclaimed = if prune {
         Some(reclaim_cache(conn, backend, key, &CapabilityScope::All)?)
     } else {
@@ -176,6 +213,27 @@ pub fn sync_now(
     })
 }
 
+/// Run one Studio drive request against this home's archive and a caller-owned
+/// backend. Lets CLI, daemon, and web adapters share the drive policy path
+/// instead of re-implementing offload, restore, or status.
+pub fn drive_with_conn(
+    conn: &Connection,
+    settings: &CloudSettings,
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    request: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let env = drive_env(
+        backend,
+        key,
+        &device_id()?,
+        &settings.remote,
+        settings.include_attachments,
+        crate::share::attached::load_sessions()?,
+    );
+    drive::execute_with_env(conn, &env, request)
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct RetentionReport {
     pub candidates: usize,
@@ -185,7 +243,10 @@ pub struct RetentionReport {
 }
 
 /// Offload local sessions older than `days` after verifying their remote copy.
-/// With `apply == false`, only count candidates.
+/// With `apply == false`, only count candidates. The drive policy is the sole
+/// decision point: local-only, offline-pinned, non-evictable, and `forever`
+/// sessions are never reclaimed here; stripped text-only copies may be
+/// reclaimed while any local attachment keeps the session local.
 pub fn offload_older_than_days(
     settings: &CloudSettings,
     backend: &dyn CloudBackend,
@@ -193,51 +254,31 @@ pub fn offload_older_than_days(
     apply: bool,
 ) -> Result<RetentionReport> {
     ensure!(days > 0, "retention days must be positive");
-    let cutoff = Utc::now() - chrono::Duration::days(i64::try_from(days).unwrap_or(i64::MAX));
+    let days = u32::try_from(days).context("retention days are too large")?;
     let key = load_library_key(&settings.key_file)?;
     let conn = crate::archive::open()?;
-    let offloaded = crate::archive::store::offloaded_keys(&conn, None)?;
-    let mut report = RetentionReport::default();
-    for row in crate::archive::store::list_session_rows(&conn, None, None, None)? {
-        if offloaded.contains(&(row.provider.clone(), row.session_id.clone())) {
-            continue;
-        }
-        let timestamp = row.ended_at.as_deref().or(row.started_at.as_deref());
-        let Some(timestamp) = timestamp else {
-            continue;
-        };
-        let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(timestamp) else {
-            continue;
-        };
-        if timestamp.with_timezone(&Utc) >= cutoff {
-            continue;
-        }
-        report.candidates += 1;
-        if !apply {
-            continue;
-        }
-        let result = verify_remote_session(&conn, backend, &key, &row.provider, &row.session_id)
-            .and_then(|()| {
-                crate::archive::store::offload_session(&conn, &row.provider, &row.session_id)
-            });
-        match result {
-            Ok(_) => {
-                report.offloaded += 1;
-                super::audit::record_best_effort(
-                    "retention.offload",
-                    &format!("{}/{}", row.provider, row.session_id),
-                    Some(format!("older than {days}d")),
-                );
-            }
-            Err(error) => {
-                report.skipped += 1;
-                report
-                    .errors
-                    .push(format!("{}/{}: {error:#}", row.provider, row.session_id));
-            }
-        }
+    let env = drive_env(
+        backend,
+        &key,
+        &device_id()?,
+        &settings.remote,
+        settings.include_attachments,
+        crate::share::attached::load_sessions()?,
+    );
+    let view = syncops::retention(&conn, &env, Some(days), apply)?;
+    if apply && view.offloaded > 0 {
+        super::audit::record_best_effort(
+            "retention.offload",
+            &settings.remote,
+            Some(format!("{} session(s) older than {days}d", view.offloaded)),
+        );
     }
-    Ok(report)
+    Ok(RetentionReport {
+        candidates: view.candidates,
+        offloaded: view.offloaded,
+        skipped: view.skipped,
+        errors: view.errors,
+    })
 }
 
 pub fn gc(

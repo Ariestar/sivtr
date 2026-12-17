@@ -161,6 +161,15 @@ impl CloudRuntime {
         cloud::offload_older_than_days(&self.settings, self.backend(), days, apply)
     }
 
+    /// Run one Studio drive request (`drive_*`) against this configured
+    /// remote. Lifecycle commands use the same policy decision point as the
+    /// Studio entry instead of calling the raw offload helpers.
+    pub fn drive(&self, request: serde_json::Value) -> Result<serde_json::Value> {
+        let key = self.library_key()?;
+        let conn = sivtr_core::archive::open()?;
+        cloud::drive_with_conn(&conn, &self.settings, self.backend(), &key, request)
+    }
+
     pub fn delete_session(&self, provider: &str, session_id: &str) -> Result<bool> {
         let key = self.library_key()?;
         let conn = sivtr_core::archive::open()?;

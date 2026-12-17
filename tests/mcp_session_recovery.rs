@@ -160,6 +160,54 @@ impl Drop for McpServer {
 }
 
 #[test]
+fn cli_and_mcp_share_a_durable_view_without_mutating_history() {
+    use sivtr_core::archive::{schema, session_store, SessionOrigin};
+    use sivtr_core::session::{Session, SessionEvent, SessionId};
+    let home = tempfile::tempdir().expect("isolated studio home");
+    let conn = schema::open_at(&schema::db_path_in(home.path())).expect("create archive");
+    let source = Session::from_events(
+        SessionId::new("fixture").expect("valid id"),
+        "claude",
+        vec![SessionEvent::Message {
+            role: sivtr_core::record::MessageRole::User,
+            text: "original text".into(),
+            at: None,
+        }],
+    );
+    session_store::ingest(&conn, &source, None, SessionOrigin::Import).expect("seed archive");
+    drop(conn);
+    let cli = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_sivtr"))
+            .arg("studio")
+            .args(args)
+            .current_dir(home.path())
+            .env("SIVTR_HOME", home.path())
+            .output()
+            .expect("studio command");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).expect("studio response")
+    };
+    let base = cli(&["capture", "claude/fixture", "--name", "draft"]);
+    let mut server = McpServer::start(home.path());
+    let edited=server.call("sivtr_studio",json!({"request":{"op":"edit","revision":base["revision"],"name":"draft","expected":base["revision"],"edits":[{"action":"mask","index":1,"path":"/text"}]}}));
+    assert_eq!(edited["items"][0]["value"]["text"], "[masked]");
+    server.close();
+    assert_eq!(cli(&["views"])[0]["revision"], edited["revision"]);
+    let mut server = McpServer::start(home.path());
+    let original = server.call(
+        "sivtr_studio",
+        json!({"request":{"op":"undo","name":"draft","expected":edited["revision"]}}),
+    );
+    assert_eq!(original["items"], base["items"]);
+    server.close();
+    assert_eq!(cli(&["capture", "claude/fixture"]), base);
+}
+
+#[test]
 fn recover_cited_evidence_after_mcp_restart() {
     let data = tempfile::tempdir().expect("create isolated fixture directory");
     let fixture: WorkSet = serde_json::from_str(FIXTURE).expect("decode synthetic WorkSet");

@@ -249,6 +249,7 @@ fn capture_once() -> Result<CaptureOutcome> {
     }
     let config = sivtr_core::config::SivtrConfig::load()?;
     let mut cloud_synced = false;
+    let mut cloud_push_active = false;
     let mut push_incomplete = false;
     let mut backend: Option<Box<dyn sivtr_core::cloud::CloudBackend>> = None;
     let mut key = None;
@@ -268,15 +269,19 @@ fn capture_once() -> Result<CaptureOutcome> {
                         let mut push_completed = false;
                         let sync_result = (|| -> anyhow::Result<()> {
                             if config.capture.cloud_push {
-                                let attached = sivtr_core::share::attached::load_sessions()?;
-                                sivtr_core::cloud::sync_push_excluding_with(
+                                cloud_push_active = true;
+                                let result = sivtr_core::cloud::drive_with_conn(
                                     &conn,
+                                    &settings,
                                     opened.as_ref(),
                                     library_key,
-                                    &sivtr_core::cloud::device_id()?,
-                                    &attached,
-                                    settings.include_attachments,
+                                    serde_json::json!({"op":"drive_push","mode":"auto"}),
                                 )?;
+                                if let Some(errors) = result["version_errors"].as_array() {
+                                    warnings.extend(
+                                        errors.iter().map(|e| format!("cloud version: {e}")),
+                                    );
+                                }
                                 push_completed = true;
                             }
                             if config.capture.cloud_pull {
@@ -337,12 +342,17 @@ fn capture_once() -> Result<CaptureOutcome> {
         } else if push_incomplete {
             warnings.push("retention skipped: cloud push did not complete".to_string());
         } else {
+            // With cloud push active, automatic retention may remove only
+            // rows verified identical to their cloud replica. Sessions the
+            // push skipped (auto_sync off, tombstones, over-limit, conflicts)
+            // stay local; without cloud push the local cleanup semantics hold.
             let conn = sivtr_core::archive::open()?;
-            match sivtr_core::archive::ops::session_prune_with_conn(
+            match sivtr_core::archive::ops::session_prune_with_conn_with_cloud_copy(
                 &conn,
                 config.retention.days,
                 true,
                 config.retention.keep_starred,
+                cloud_push_active,
             ) {
                 Ok(report) if report.removed > 0 => crate::output::detail(
                     "retention",
@@ -439,6 +449,12 @@ async fn process_local(
         }),
         LocalRequest::Shutdown => return Ok((LocalResponse::Ok, true)),
         LocalRequest::WebStats => LocalResponse::WebStats(blocking(web_data::stats).await?),
+        LocalRequest::Studio { request } => LocalResponse::WebJson(
+            blocking(move || {
+                sivtr_core::studio::interactive(&sivtr_core::archive::open()?, request)
+            })
+            .await?,
+        ),
         LocalRequest::WebSessions(query) => {
             LocalResponse::WebSessions(blocking(move || web_data::sessions(&query)).await?)
         }

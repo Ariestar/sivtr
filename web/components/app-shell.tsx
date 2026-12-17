@@ -39,12 +39,13 @@ function titleFor(pathname: string) {
   const found = nav.find((item) => item.href === pathname);
   if (found) return found.label;
   if (pathname.startsWith("/sessions/")) return "Session";
+  if (pathname.startsWith("/studio")) return "Studio";
   return "Catalog";
 }
 
 function isActive(pathname: string, href: string) {
   if (href === "/") return pathname === "/";
-  if (href === "/library") return pathname.startsWith("/library") || pathname.startsWith("/sessions");
+  if (href === "/library") return pathname.startsWith("/library") || pathname.startsWith("/sessions") || pathname.startsWith("/studio");
   return pathname.startsWith(href);
 }
 

@@ -26,6 +26,7 @@ pub struct WebSessionRow {
     pub models: Option<String>,
     pub parent_session_id: Option<String>,
     pub relation: Option<String>,
+    pub library_state: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,15 +117,35 @@ pub fn stats(connection: &Connection) -> Result<WebLibraryStats> {
     })
 }
 
-const SESSION_SELECT: &str = "SELECT s.provider, s.session_id, s.source_path, s.title, s.cwd,
+fn session_select(connection: &Connection) -> Result<String> {
+    let has_library_state: bool = connection
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM sqlite_master
+                 WHERE type = 'table' AND name = 'studio_library_state'
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .context("failed to inspect the library state table")?;
+    let state = if has_library_state {
+        "COALESCE((SELECT l.state FROM studio_library_state l
+                   WHERE l.session_id = s.global_id), 'active')"
+    } else {
+        "'active'"
+    };
+    Ok(format!(
+        "SELECT s.provider, s.session_id, s.source_path, s.title, s.cwd,
             s.started_at, s.ended_at, s.record_count, s.project, s.starred, s.size,
             COALESCE(SUM(u.input_tokens), 0),
             COALESCE(SUM(u.output_tokens), 0),
             COALESCE(SUM(u.cache_read_tokens), 0),
             GROUP_CONCAT(DISTINCT u.model),
-            s.parent_global_id, s.relation
+            s.parent_global_id, s.relation, {state}
      FROM sessions_native s
-     LEFT JOIN usage_events u ON u.session_row = s.id";
+     LEFT JOIN usage_events u ON u.session_row = s.id"
+    ))
+}
 
 fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebSessionRow> {
     Ok(WebSessionRow {
@@ -145,6 +166,7 @@ fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebSessionRow> {
         models: row.get(14)?,
         parent_session_id: row.get(15)?,
         relation: row.get(16)?,
+        library_state: row.get(17)?,
     })
 }
 
@@ -191,6 +213,10 @@ pub struct WebSessionQuery {
     pub sort: WebSessionSort,
     pub offset: u32,
     pub limit: u32,
+    /// Library state filter. Missing means the default browse view, which
+    /// excludes archived and trashed sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<crate::archive::store::LibraryVisibility>,
 }
 
 const SESSION_FILTER: &str = "WHERE (?1 IS NULL
@@ -212,9 +238,14 @@ pub fn sessions(connection: &Connection, query: &WebSessionQuery) -> Result<WebS
         .as_deref()
         .map(|value| value.replace('\\', "/").to_lowercase());
     let provider = query.provider.as_deref();
+    let visibility = query.state.unwrap_or_default();
+    let filter = format!(
+        "{SESSION_FILTER}{}",
+        crate::archive::store::library_visibility_sql(connection, "s", visibility)?
+    );
     let total: i64 = connection
         .query_row(
-            &format!("SELECT COUNT(*) FROM sessions_native s {SESSION_FILTER}"),
+            &format!("SELECT COUNT(*) FROM sessions_native s {filter}"),
             rusqlite::params![needle, workspace, provider],
             |row| row.get(0),
         )
@@ -225,11 +256,12 @@ pub fn sessions(connection: &Connection, query: &WebSessionQuery) -> Result<WebS
         i64::from(query.limit.min(500))
     };
     let sql = format!(
-        "{SESSION_SELECT}
-         {SESSION_FILTER}
+        "{}
+         {filter}
          GROUP BY s.id
          ORDER BY {}
          LIMIT ?4 OFFSET ?5",
+        session_select(connection)?,
         query.sort.order_by()
     );
     let mut stmt = connection
@@ -241,7 +273,7 @@ pub fn sessions(connection: &Connection, query: &WebSessionQuery) -> Result<WebS
             session_row,
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let (workspaces, providers) = facets(connection)?;
+    let (workspaces, providers) = facets(connection, visibility)?;
     Ok(WebSessionPage {
         total: u64::try_from(total).unwrap_or_default(),
         rows,
@@ -250,16 +282,21 @@ pub fn sessions(connection: &Connection, query: &WebSessionQuery) -> Result<WebS
     })
 }
 
-fn facets(connection: &Connection) -> Result<(Vec<WebStatBucket>, Vec<WebStatBucket>)> {
+fn facets(
+    connection: &Connection,
+    visibility: crate::archive::store::LibraryVisibility,
+) -> Result<(Vec<WebStatBucket>, Vec<WebStatBucket>)> {
+    let visibility = crate::archive::store::library_visibility_sql(connection, "s", visibility)?;
     let workspaces = connection
-        .prepare(
-            "SELECT COALESCE(NULLIF(replace(cwd, '\\', '/'), ''), '—') AS key,
+        .prepare(&format!(
+            "SELECT COALESCE(NULLIF(replace(s.cwd, '\\', '/'), ''), '—') AS key,
                     COUNT(*) AS sessions,
-                    COALESCE(SUM(record_count), 0) AS records
-             FROM sessions_native
-             GROUP BY replace(cwd, '\\', '/')
-             ORDER BY sessions DESC, key ASC",
-        )?
+                    COALESCE(SUM(s.record_count), 0) AS records
+             FROM sessions_native s
+             WHERE 1 = 1 {visibility}
+             GROUP BY replace(s.cwd, '\\', '/')
+             ORDER BY sessions DESC, key ASC"
+        ))?
         .query_map([], |row| {
             Ok(WebStatBucket {
                 key: row.get(0)?,
@@ -269,13 +306,14 @@ fn facets(connection: &Connection) -> Result<(Vec<WebStatBucket>, Vec<WebStatBuc
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let providers = connection
-        .prepare(
-            "SELECT provider AS key, COUNT(*) AS sessions,
-                    COALESCE(SUM(record_count), 0) AS records
-             FROM sessions_native
-             GROUP BY provider
-             ORDER BY sessions DESC, key ASC",
-        )?
+        .prepare(&format!(
+            "SELECT s.provider AS key, COUNT(*) AS sessions,
+                    COALESCE(SUM(s.record_count), 0) AS records
+             FROM sessions_native s
+             WHERE 1 = 1 {visibility}
+             GROUP BY s.provider
+             ORDER BY sessions DESC, key ASC"
+        ))?
         .query_map([], |row| {
             Ok(WebStatBucket {
                 key: row.get(0)?,
@@ -296,9 +334,10 @@ pub fn session(
     connection
         .query_row(
             &format!(
-                "{SESSION_SELECT}
+                "{}
                  WHERE s.provider = ?1 AND s.session_id = ?2
-                 GROUP BY s.id"
+                 GROUP BY s.id",
+                session_select(connection)?
             ),
             rusqlite::params![provider, session_id],
             session_row,
@@ -552,6 +591,86 @@ mod tests {
         assert_eq!(one.provider, "codex");
         assert_eq!(one.session_id, "s2");
         assert!(session(&conn, "codex", "missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn session_rows_expose_library_states_and_filter_each_visibility() {
+        use crate::archive::store::LibraryVisibility;
+        let conn = Connection::open_in_memory().unwrap();
+        crate::archive::schema::init_schema(&conn).unwrap();
+        for native in ["active-one", "archived-one", "trashed-one"] {
+            let id = SessionId::new(native).unwrap();
+            let mut session = Session::from_events(
+                id,
+                "claude",
+                vec![SessionEvent::Message {
+                    role: crate::record::MessageRole::User,
+                    text: native.into(),
+                    at: None,
+                }],
+            );
+            session.source_path = Some(format!("{native}.jsonl"));
+            crate::archive::session_store::ingest(
+                &conn,
+                &session,
+                None,
+                crate::archive::SessionOrigin::Native,
+            )
+            .unwrap();
+        }
+        crate::studio::execute(
+            &conn,
+            serde_json::json!({
+                "op": "library_archive",
+                "sessions": ["claude/archived-one"],
+            }),
+        )
+        .unwrap();
+        crate::studio::execute(
+            &conn,
+            serde_json::json!({
+                "op": "library_trash",
+                "sessions": ["claude/trashed-one"],
+            }),
+        )
+        .unwrap();
+
+        let list = |state: Option<LibraryVisibility>| {
+            sessions(
+                &conn,
+                &WebSessionQuery {
+                    state,
+                    ..WebSessionQuery::default()
+                },
+            )
+            .unwrap()
+        };
+        let active = list(Some(LibraryVisibility::Active));
+        assert_eq!(active.total, 1);
+        assert_eq!(active.rows[0].session_id, "active-one");
+        assert_eq!(active.rows[0].library_state, "active");
+        let archived = list(Some(LibraryVisibility::Archived));
+        assert_eq!(archived.total, 1);
+        assert_eq!(archived.rows[0].session_id, "archived-one");
+        assert_eq!(archived.rows[0].library_state, "archived");
+        let trashed = list(Some(LibraryVisibility::Trashed));
+        assert_eq!(trashed.total, 1);
+        assert_eq!(trashed.rows[0].session_id, "trashed-one");
+        assert_eq!(trashed.rows[0].library_state, "trashed");
+        let all = list(Some(LibraryVisibility::All));
+        assert_eq!(all.total, 3);
+        assert_eq!(
+            all.rows
+                .iter()
+                .filter(|row| row.library_state == "active")
+                .count(),
+            1
+        );
+        assert_eq!(list(None).total, 1, "missing state defaults to active");
+        let archived_row = session(&conn, "claude", "archived-one")
+            .unwrap()
+            .expect("archived session");
+        assert_eq!(archived_row.library_state, "archived");
     }
 
     #[test]

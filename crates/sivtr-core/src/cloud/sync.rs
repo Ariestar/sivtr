@@ -1,6 +1,24 @@
 //! Push, pull, verification, and garbage collection.
 
+use anyhow::bail;
+
 use super::*;
+use crate::studio::drive::policy::{self as drive_policy, AccountPolicy, EffectivePolicy};
+
+/// Effective drive policies for every stored override, keyed by canonical id.
+/// Legacy push, pull, and status resolve through the same table so an explicit
+/// `drive_policy_set` row is never bypassed by an older command.
+fn drive_effective_map(
+    conn: &Connection,
+    account: AccountPolicy,
+) -> Result<HashMap<String, EffectivePolicy>> {
+    let mut policies = HashMap::new();
+    for stored in drive_policy::load_all_stored(conn)? {
+        let effective = drive_policy::resolve_stored(Some(&stored), account);
+        policies.insert(stored.canonical_id.clone(), effective);
+    }
+    Ok(policies)
+}
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncPushReport {
     pub generation: u64,
@@ -77,7 +95,7 @@ pub fn sync_push(
     sync_push_excluding_with(conn, backend, key, device_id, &BTreeSet::new(), false)
 }
 
-pub(crate) fn cache_cloud_hashes(conn: &Connection, updates: &[(store::SessionRow, String)]) {
+pub(crate) fn cache_cloud_hashes(conn: &Connection, updates: &[(store::SessionRow, String, bool)]) {
     if let Err(error) = store::store_cloud_hashes(conn, updates) {
         crate::diagnostics::warn(format!("failed to cache cloud content hashes: {error:#}"));
     }
@@ -227,35 +245,48 @@ pub(crate) fn session_metadata_equal(old: &SessionEntry, row: &store::SessionRow
         && usize::try_from(row.record_count).is_ok_and(|count| old.record_count == count)
 }
 
-pub(crate) fn mark_local_cloud_backed(
-    conn: &Connection,
-    sessions: &[SessionEntry],
-    include_attachments: bool,
-) -> Result<()> {
-    let remote: HashMap<(String, String), &str> = sessions
+pub(crate) fn mark_local_cloud_backed(conn: &Connection, sessions: &[SessionEntry]) -> Result<()> {
+    let remote: HashMap<(String, String), (&str, bool)> = sessions
         .iter()
         .map(|entry| {
             (
                 (entry.provider.clone(), entry.session_id.clone()),
-                entry.content_hash.as_str(),
+                (entry.content_hash.as_str(), !entry.attachments.is_empty()),
             )
         })
         .collect();
     let cache = store::cloud_hash_map(conn)?;
     let mut keys = Vec::new();
     for row in store::list_session_rows(conn, None, None, None)? {
-        let Some(remote_hash) = remote.get(&(row.provider.clone(), row.session_id.clone())) else {
+        let Some((remote_hash, include_attachments)) =
+            remote.get(&(row.provider.clone(), row.session_id.clone()))
+        else {
             continue;
         };
-        let local_hash = match store::cached_cloud_hash(&cache, &row) {
+        // A catalog entry carries attachments only when they were uploaded.
+        // The hash for that entry was computed without the attachment
+        // manifest when the list is empty, so the same per-entry flag applies
+        // to either a globally inclusive or a policy-stripped push.
+        let local_hash = match store::cached_cloud_hash(&cache, &row, *include_attachments) {
             Some(hash) => hash.to_owned(),
-            None => session_hash_for_row(conn, &row, include_attachments)?,
+            None => session_hash_for_row(conn, &row, *include_attachments)?,
         };
+        if crate::archive::session_log::session_has_attachments(conn, row.row_id)? {
+            // A text-only remote copy cannot restore this session fully, and
+            // a dangling local reference is never a verified replica. Do not
+            // mark the row cloud-backed, so retention/offload refuses to drop
+            // local attachments, including zero-byte or missing references.
+            if !*include_attachments
+                || !crate::archive::session_log::session_attachments_complete(conn, row.row_id)?
+            {
+                continue;
+            }
+        }
         if local_hash == *remote_hash {
             keys.push((row.provider, row.session_id, row.content_revision));
         }
     }
-    store::mark_cloud_backed(conn, &keys)?;
+    store::replace_cloud_backed(conn, &keys)?;
     Ok(())
 }
 
@@ -297,6 +328,95 @@ pub fn sync_push_excluding_with(
     excluded: &BTreeSet<(String, String)>,
     include_attachments: bool,
 ) -> Result<SyncPushReport> {
+    // The daemon's automatic push obeys the same stored policy as
+    // `drive_push`: local-only never uploads, auto-sync-off is skipped, and a
+    // stripped session uploads text only. Rows without an override keep the
+    // historical defaults (upload, include per account setting).
+    let account = AccountPolicy::from_include_attachments(include_attachments);
+    drive_policy::ensure_schema(conn)?;
+    // Snapshot archive rows and Studio policies together before selecting
+    // uploads. The immediate transaction blocks a concurrent fork from becoming
+    // visible between the two reads, so its LocalOnly reservation is always
+    // seen before its child row can be selected.
+    let (rows, policies) = {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .context("lock archive for cloud push selection")?;
+        let rows = store::list_session_rows(&tx, None, None, None)?;
+        let policies = drive_effective_map(&tx, account)?;
+        tx.commit()
+            .context("release cloud push selection snapshot")?;
+        (rows, policies)
+    };
+    sync_push_rows_with(
+        conn,
+        backend,
+        key,
+        device_id,
+        rows,
+        |row| {
+            !excluded.contains(&(row.provider.clone(), row.session_id.clone()))
+                && policies
+                    .get(&row.global_id)
+                    .is_none_or(|policy| policy.auto_upload())
+        },
+        |row| {
+            policies
+                .get(&row.global_id)
+                .map_or(include_attachments, |policy| policy.include_attachments())
+        },
+        false,
+    )
+}
+
+/// Push only rows the caller selects, with a per-row attachment decision.
+///
+/// `strict_tombstones` makes a catalog deletion authoritative: a local copy
+/// that still exists (even with different content) is never re-uploaded.
+/// Ordinary push keeps the historical rule that changed local content may
+/// recreate a deleted session.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_push_selected_with<F, G>(
+    conn: &Connection,
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    device_id: &str,
+    include: F,
+    include_attachments: G,
+    strict_tombstones: bool,
+) -> Result<SyncPushReport>
+where
+    F: Fn(&store::SessionRow) -> bool,
+    G: Fn(&store::SessionRow) -> bool,
+{
+    let rows = store::list_session_rows(conn, None, None, None)?;
+    sync_push_rows_with(
+        conn,
+        backend,
+        key,
+        device_id,
+        rows,
+        include,
+        include_attachments,
+        strict_tombstones,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_push_rows_with<F, G>(
+    conn: &Connection,
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    device_id: &str,
+    rows: Vec<store::SessionRow>,
+    include: F,
+    include_attachments: G,
+    strict_tombstones: bool,
+) -> Result<SyncPushReport>
+where
+    F: Fn(&store::SessionRow) -> bool,
+    G: Fn(&store::SessionRow) -> bool,
+{
     let _lock = acquire_cloud_lock(backend)?;
     let previous = read_catalog(backend, key)?;
     let mut sessions_by_key: BTreeMap<(String, String), SessionEntry> = previous
@@ -306,7 +426,6 @@ pub fn sync_push_excluding_with(
         .map(|entry| ((entry.provider.clone(), entry.session_id.clone()), entry))
         .collect();
     let cache = store::cloud_hash_map(conn)?;
-    let rows = store::list_session_rows(conn, None, None, None)?;
     let local_keys: HashSet<(String, String)> = rows
         .iter()
         .map(|row| (row.provider.clone(), row.session_id.clone()))
@@ -314,7 +433,7 @@ pub fn sync_push_excluding_with(
     let local_paths: HashMap<(String, String), (String, String)> = rows
         .iter()
         .filter(|row| !row.source_path.is_empty())
-        .filter(|row| !excluded.contains(&(row.provider.clone(), row.session_id.clone())))
+        .filter(|row| include(row))
         .map(|row| {
             (
                 (row.provider.clone(), row.source_path.clone()),
@@ -361,9 +480,13 @@ pub fn sync_push_excluding_with(
 
     for row in rows {
         let map_key = (row.provider.clone(), row.session_id.clone());
-        if excluded.contains(&map_key) {
+        if !include(&row) {
             continue;
         }
+        if strict_tombstones && tombstones.contains_key(&map_key) {
+            continue;
+        }
+        let include_attachments = include_attachments(&row);
         if include_attachments {
             let attachment_bytes =
                 crate::archive::session_log::session_attachment_bytes(conn, row.row_id)?;
@@ -379,11 +502,11 @@ pub fn sync_push_excluding_with(
             }
         }
         let old = sessions_by_key.get(&map_key).cloned();
-        let cached = store::cached_cloud_hash(&cache, &row)
+        let cached = store::cached_cloud_hash(&cache, &row, include_attachments)
             .map(str::to_owned)
             .filter(|_| {
                 old.as_ref()
-                    .is_some_and(|old| old.attachments.is_empty() != include_attachments)
+                    .is_some_and(|old| !old.attachments.is_empty() == include_attachments)
             });
         let mut content = None;
         let content_hash = match cached {
@@ -397,14 +520,14 @@ pub fn sync_push_excluding_with(
             _ => {
                 let loaded = load_session_content(conn, &row, include_attachments)?;
                 let hash = loaded.content_hash.clone();
-                cache_updates.push((row.clone(), hash.clone()));
+                cache_updates.push((row.clone(), hash.clone(), include_attachments));
                 content = Some(loaded);
                 hash
             }
         };
 
         if let Some(tombstone) = tombstones.get(&map_key) {
-            if tombstone.content_hash == content_hash {
+            if strict_tombstones || tombstone.content_hash == content_hash {
                 // The remote deletion is newer than this local copy; do not
                 // resurrect the session.
                 continue;
@@ -415,6 +538,20 @@ pub fn sync_push_excluding_with(
         let content_matches_old = old
             .as_ref()
             .is_some_and(|old| old.content_hash == content_hash);
+        // Compare while holding the catalog lock. A second device must not
+        // overwrite a head it never pulled, even during a manual sync.
+        if strict_tombstones && !content_matches_old {
+            if let Some(remote) = &old {
+                let head = drive_policy::head(conn, &row.global_id)?;
+                if !head.is_some_and(|(hash, _)| hash == remote.content_hash) {
+                    crate::diagnostics::warn(format!(
+                        "{}/{} has a different cloud head; pull and resolve before pushing",
+                        row.provider, row.session_id
+                    ));
+                    continue;
+                }
+            }
+        }
         if content_matches_old
             && session_metadata_equal(
                 old.as_ref().context("cached cloud session disappeared")?,
@@ -483,7 +620,7 @@ pub fn sync_push_excluding_with(
     cache_cloud_hashes(conn, &cache_updates);
 
     if previous.generation > 0 && sessions_written == 0 && removed_keys.is_empty() {
-        mark_local_cloud_backed(conn, &previous.sessions, include_attachments)?;
+        mark_local_cloud_backed(conn, &previous.sessions)?;
         return Ok(SyncPushReport {
             generation: previous.generation,
             sessions_total: previous.sessions.len(),
@@ -534,7 +671,7 @@ pub fn sync_push_excluding_with(
     )?;
     let envelope = encrypt(&plaintext, key, &manifest_aad())?;
     backend.put(CATALOG_KEY, &envelope)?;
-    mark_local_cloud_backed(conn, &manifest.sessions, include_attachments).with_context(|| {
+    mark_local_cloud_backed(conn, &manifest.sessions).with_context(|| {
         "catalog publication succeeded but the local cloud-backed marker update failed"
     })?;
 
@@ -571,17 +708,25 @@ pub fn sync_pull_scope(
 
     let offloaded = store::offloaded_keys(conn, None)?;
     let ignored = store::ignored_keys(conn)?;
-    let entries = sessions_in_scope(&manifest, scope)
-        .into_iter()
-        .filter(|entry| {
-            let key = (entry.provider.clone(), entry.session_id.clone());
-            !offloaded.contains(&key) && !ignored.contains(&key)
-        })
-        .map(|entry| {
-            let key = session_key(key, &entry.provider, &entry.session_id);
-            (entry, key)
-        })
-        .collect();
+    // Automatic pull skips sessions an explicit policy keeps off automatic
+    // sync; an explicit `drive_pull` with mode `all` is the manual override.
+    let policies = drive_effective_map(conn, AccountPolicy::default())?;
+    let mut entries = Vec::new();
+    for entry in sessions_in_scope(&manifest, scope) {
+        let map_key = (entry.provider.clone(), entry.session_id.clone());
+        if offloaded.contains(&map_key) || ignored.contains(&map_key) {
+            continue;
+        }
+        let canonical_id = crate::record::global_session_id_for(&entry.provider, &entry.session_id);
+        if policies
+            .get(&canonical_id)
+            .is_some_and(|policy| !policy.auto_upload())
+        {
+            continue;
+        }
+        let session_key = session_key(key, &entry.provider, &entry.session_id);
+        entries.push((entry, session_key));
+    }
     pull_entries(conn, backend, manifest.generation, entries)
 }
 
@@ -612,6 +757,48 @@ pub fn sync_pull_session(
     ensure!(
         !entries.is_empty(),
         "session {provider}/{session_id} was not found in the cloud catalog"
+    );
+    pull_entries(conn, backend, manifest.generation, entries)
+}
+
+/// Pull exactly the selected `(provider, session_id)` entries. Used by
+/// per-session policy and selective sync; the caller owns the policy
+/// decisions. Conflicts are reported and never overwrite local content.
+pub fn sync_pull_selected(
+    conn: &Connection,
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    selected: &BTreeSet<(String, String)>,
+) -> Result<SyncPullReport> {
+    let manifest = read_catalog(backend, key)?;
+    ensure!(
+        manifest.generation > 0,
+        "no cloud catalog exists at this remote"
+    );
+    if selected.is_empty() {
+        return Ok(SyncPullReport {
+            generation: manifest.generation,
+            sessions_added: 0,
+            sessions_unchanged: 0,
+            records_added: 0,
+            conflicts: Vec::new(),
+            conflict_details: Vec::new(),
+        });
+    }
+    let entries: Vec<(SessionEntry, [u8; 32])> = manifest
+        .sessions
+        .iter()
+        .filter(|entry| selected.contains(&(entry.provider.clone(), entry.session_id.clone())))
+        .map(|entry| {
+            let session_key = session_key(key, &entry.provider, &entry.session_id);
+            (entry.clone(), session_key)
+        })
+        .collect();
+    ensure!(
+        entries.len() == selected.len(),
+        "cloud catalog is missing {} of {} selected session(s); run `sivtr sync now` or refresh the catalog",
+        selected.len() - entries.len(),
+        selected.len()
     );
     pull_entries(conn, backend, manifest.generation, entries)
 }
@@ -663,7 +850,14 @@ pub fn take_remote_session(
     if entry.starred {
         store::set_session_starred(conn, provider, session_id, true)?;
     }
-    store::store_cloud_hashes(conn, &[(row, entry.content_hash.clone())])?;
+    store::store_cloud_hashes(
+        conn,
+        &[(
+            row,
+            entry.content_hash.clone(),
+            !entry.attachments.is_empty(),
+        )],
+    )?;
     Ok(SyncPullReport {
         generation: manifest.generation,
         sessions_added: 1,
@@ -741,10 +935,33 @@ pub fn verify_remote_session(
         })?;
     let row = store::session_row_by_key(conn, provider, session_id)?
         .with_context(|| format!("session {provider}/{session_id} is not in the local archive"))?;
+    let has_local_attachments =
+        crate::archive::session_log::session_has_attachments(conn, row.row_id)?;
+    // Older offload entry points (CLI/web/daemon session lifecycle) call this
+    // verifier without consulting drive policy. An explicit stored override
+    // still blocks them; rows without an override keep the historical rule.
+    let (stored, effective) =
+        drive_policy::effective(conn, &row.global_id, AccountPolicy::default())?;
+    if stored.is_some() {
+        if let Some(reason) = effective.offload_block(has_local_attachments) {
+            bail!("session {provider}/{session_id} {reason}");
+        }
+    }
+    let include_attachments = !entry.attachments.is_empty();
     ensure!(
-        session_hash_for_row(conn, &row, !entry.attachments.is_empty())? == entry.content_hash,
+        session_hash_for_row(conn, &row, include_attachments)? == entry.content_hash,
         "session {provider}/{session_id} has local changes not uploaded; run `sivtr sync now` first"
     );
+    if has_local_attachments {
+        ensure!(
+            crate::archive::session_log::session_attachments_complete(conn, row.row_id)?,
+            "session {provider}/{session_id} has attachment references without stored payloads; refusing to offload"
+        );
+        ensure!(
+            include_attachments,
+            "session {provider}/{session_id} has attachment payloads that are not in the cloud copy; refusing to offload"
+        );
+    }
     let session_key = session_key(key, provider, session_id);
     let scope_id = chunk_scope(&session_key, session_id);
     for chunk in &entry.chunks {
@@ -806,12 +1023,13 @@ fn pull_entries_replacing(
     for (entry, entry_key) in &entries {
         let map_key = (entry.provider.clone(), entry.session_id.clone());
         let replace_session = replace.contains(&map_key);
+        let include_attachments = !entry.attachments.is_empty();
         if let Some(row) = local_rows.get(&map_key) {
-            let local_hash = match store::cached_cloud_hash(&cache, row) {
+            let local_hash = match store::cached_cloud_hash(&cache, row, include_attachments) {
                 Some(hash) => hash.to_owned(),
                 None => {
-                    let hash = session_hash_for_row(conn, row, !entry.attachments.is_empty())?;
-                    cache_updates.push((row.clone(), hash.clone()));
+                    let hash = session_hash_for_row(conn, row, include_attachments)?;
+                    cache_updates.push((row.clone(), hash.clone(), include_attachments));
                     hash
                 }
             };
@@ -910,7 +1128,7 @@ fn pull_entries_replacing(
                 &attachments,
             )?;
         }
-        cache_updates.push((row.clone(), entry.content_hash.clone()));
+        cache_updates.push((row.clone(), entry.content_hash.clone(), include_attachments));
         local_rows.insert(map_key, row);
         if !entry.source_path.is_empty() {
             local_paths.insert(path_key, (entry.provider.clone(), entry.session_id.clone()));
@@ -974,6 +1192,30 @@ pub fn rekey(
     new_key: &[u8; 32],
 ) -> Result<RekeyOutcome> {
     let _lock = acquire_cloud_lock(backend)?;
+    // Version history and studio replicas are encrypted with the current
+    // library key and keyed by material derived from it. Rewriting only the
+    // catalog and chunks would leave those objects undecryptable, so refuse
+    // instead of silently orphaning or losing them.
+    ensure!(
+        backend.list(super::versions::VERSION_PREFIX)?.is_empty(),
+        "cloud version history exists under `{}`; rekey would leave those objects \
+         undecryptable. Remove the published versions or keep the current key.",
+        super::versions::VERSION_PREFIX
+    );
+    ensure!(
+        backend.list(crate::studio::replica::PREFIX)?.is_empty(),
+        "encrypted studio replicas exist under `{}`; rekey would orphan \
+         them. Remove or re-push them under the current key first.",
+        crate::studio::replica::PREFIX
+    );
+    ensure!(
+        backend
+            .list(crate::studio::replica::SNAPSHOT_PREFIX)?
+            .is_empty(),
+        "encrypted studio replica metadata exists under `{}`; rekey would \
+         orphan those snapshots. Remove them or keep the current key.",
+        crate::studio::replica::SNAPSHOT_PREFIX
+    );
     let catalog = read_catalog(backend, old_key)?;
     let previous_catalog = backend.get(CATALOG_KEY)?;
     let mut chunks_uploaded = 0usize;
@@ -1098,6 +1340,7 @@ pub fn reclaim_cache(
         .map(|entry| ((entry.provider.clone(), entry.session_id.clone()), entry))
         .collect();
     let mut candidates = Vec::new();
+    let policies = drive_effective_map(conn, AccountPolicy::default())?;
     for row in store::list_session_rows(conn, None, None, None)? {
         let map_key = (row.provider.clone(), row.session_id.clone());
         if keep.contains(&map_key) {
@@ -1106,6 +1349,41 @@ pub fn reclaim_cache(
         let Some(entry) = manifest.get(&map_key) else {
             continue;
         };
+        let has_local_attachments =
+            crate::archive::session_log::session_has_attachments(conn, row.row_id)?;
+        // An explicit policy keeps the local copy: reuse the same eligibility
+        // rule as retention and explicit offload.
+        if policies
+            .get(&row.global_id)
+            .is_some_and(|policy| !policy.may_offload(has_local_attachments))
+        {
+            continue;
+        }
+        let include_attachments = !entry.attachments.is_empty();
+        let local_hash = session_hash_for_row(conn, &row, include_attachments)?;
+        if local_hash != entry.content_hash {
+            crate::diagnostics::warn(format!(
+                "reclaim kept {}/{}: local changes are not in the cloud copy",
+                row.provider, row.session_id
+            ));
+            continue;
+        }
+        if has_local_attachments {
+            if !include_attachments {
+                crate::diagnostics::warn(format!(
+                    "reclaim kept {}/{}: attachment payloads are not in the cloud copy",
+                    row.provider, row.session_id
+                ));
+                continue;
+            }
+            if !crate::archive::session_log::session_attachments_complete(conn, row.row_id)? {
+                crate::diagnostics::warn(format!(
+                    "reclaim kept {}/{}: attachment references are incomplete",
+                    row.provider, row.session_id
+                ));
+                continue;
+            }
+        }
         let session_key = session_key(key, &entry.provider, &entry.session_id);
         let scope_id = chunk_scope(&session_key, &entry.session_id);
         for chunk in &entry.chunks {
@@ -1242,6 +1520,10 @@ pub fn sync_status_with(
         .map(|entry| ((entry.provider.as_str(), entry.session_id.as_str()), entry))
         .collect();
     let cache = store::cloud_hash_map(conn)?;
+    let policies = drive_effective_map(
+        conn,
+        AccountPolicy::from_include_attachments(include_attachments),
+    )?;
     let mut missing = Vec::new();
     let mut changed = Vec::new();
     let mut local_sessions = 0usize;
@@ -1250,15 +1532,22 @@ pub fn sync_status_with(
     for row in store::list_session_rows(conn, None, None, None)? {
         local_sessions += 1;
         let label = format!("{}/{}", row.provider, row.session_id);
+        let effective = policies.get(&row.global_id);
         let Some(entry) = remote.get(&(row.provider.as_str(), row.session_id.as_str())) else {
-            missing.push(label);
+            // A local-only or auto-sync-off session is intentionally absent
+            // from the cloud; that is policy, not a missing upload.
+            if effective.is_none_or(|policy| policy.auto_upload()) {
+                missing.push(label);
+            }
             continue;
         };
-        let content_hash = match store::cached_cloud_hash(&cache, &row) {
+        let include_attachments =
+            effective.map_or(include_attachments, |policy| policy.include_attachments());
+        let content_hash = match store::cached_cloud_hash(&cache, &row, include_attachments) {
             Some(hash) => hash.to_owned(),
             None => {
                 let hash = session_hash_for_row(conn, &row, include_attachments)?;
-                cache_updates.push((row.clone(), hash.clone()));
+                cache_updates.push((row.clone(), hash.clone(), include_attachments));
                 hash
             }
         };
@@ -1350,6 +1639,13 @@ pub fn garbage_collect(
         let session_key = session_key(key, &entry.provider, &entry.session_id);
         referenced.extend(chunk_keys_for_entry(entry, &session_key)?);
     }
+    // Published version history stays readable: every version manifest and
+    // every chunk an older copy references is protected. A corrupt manifest
+    // aborts collection instead of deleting data an old version needs.
+    referenced.extend(
+        super::versions::protected_object_keys(backend, key)
+            .context("refusing to garbage collect because version history is unreadable")?,
+    );
 
     let now = SystemTime::now();
     let mut report = GcReport {

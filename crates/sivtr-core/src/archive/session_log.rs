@@ -140,6 +140,34 @@ pub fn session_attachment_bytes(conn: &Connection, session_row: i64) -> Result<u
     Ok(u64::try_from(bytes).unwrap_or_default())
 }
 
+/// True when one session references any attachment, including a zero-byte
+/// payload or a dangling link whose blob is missing.
+pub fn session_has_attachments(conn: &Connection, session_row: i64) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_attachments WHERE session_row = ?1)",
+        [session_row],
+        |row| row.get(0),
+    )
+    .context("failed to check the session attachments")
+}
+
+/// True when every referenced attachment has a stored blob. A zero-byte blob
+/// is complete; a dangling session reference is not.
+pub fn session_attachments_complete(conn: &Connection, session_row: i64) -> Result<bool> {
+    let missing: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM session_attachments a
+                 LEFT JOIN attachment_blobs b ON b.hash = a.hash
+                 WHERE a.session_row = ?1 AND b.hash IS NULL
+             )",
+            [session_row],
+            |row| row.get(0),
+        )
+        .context("failed to check the session attachment payloads")?;
+    Ok(!missing)
+}
+
 /// Replace one session's attachment links and store any new blobs.
 ///
 /// The session body is untouched; callers use this after restoring a shared
@@ -366,14 +394,37 @@ fn session_from_row(conn: &Connection, row: SessionMetaRow) -> Result<crate::ses
     Ok(session)
 }
 
+/// Run `f` inside one archive read snapshot.
+///
+/// A savepoint joins an enclosing transaction instead of opening a nested
+/// one, so callers can combine several archive reads on one snapshot.
+pub(crate) fn read_snapshot<T>(conn: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    static SNAPSHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let savepoint = format!(
+        "sivtr_read_snapshot_{}",
+        SNAPSHOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    conn.execute_batch(&format!("SAVEPOINT {savepoint}"))
+        .context("failed to open the archive read snapshot")?;
+    let result = f();
+    conn.execute_batch(&format!("RELEASE {savepoint}"))
+        .context("failed to close the archive read snapshot")?;
+    result
+}
+
+/// Load one archived session inside a caller-owned read snapshot.
+///
+/// Unlike [`load`], this does not open its own transaction. Callers that need
+/// related rows from the same snapshot open one with [`read_snapshot`] first.
+pub(crate) fn load_in_snapshot(
+    conn: &Connection,
+    session_id: &SessionId,
+) -> Result<Option<crate::session::Session>> {
+    load_inner(conn, session_id)
+}
+
 pub fn load(conn: &Connection, session_id: &SessionId) -> Result<Option<crate::session::Session>> {
-    let tx = conn
-        .unchecked_transaction()
-        .context("failed to start the session load snapshot")?;
-    let session = load_inner(&tx, session_id);
-    tx.commit()
-        .context("failed to close the session load snapshot")?;
-    session
+    read_snapshot(conn, || load_in_snapshot(conn, session_id))
 }
 
 fn load_inner(
