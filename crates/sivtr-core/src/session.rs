@@ -13,6 +13,7 @@ pub use entry::{
     render_entry_ansi, render_input, save_state, LoadedEntry, SessionEntry, SessionState,
 };
 pub use native_link::NativeLink;
+pub(crate) use project::block_from_event;
 pub use project::project;
 pub use transcript::{
     attachment_hash, EventSeq, PermissionDecision, Session, SessionBody, SessionEvent, SessionId,

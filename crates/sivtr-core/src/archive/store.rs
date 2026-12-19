@@ -498,7 +498,7 @@ fn rebind_records(records: &[WorkRecord], canonical: &str) -> Vec<WorkRecord> {
         .iter()
         .map(|record| {
             let mut record = record.clone();
-            record.work_ref.path.session = canonical.to_string();
+            record.work_ref.path.set_session(canonical);
             record
         })
         .collect()
@@ -1124,7 +1124,7 @@ fn projected_session_records(conn: &Connection, session_row: i64) -> Result<Vec<
     // happened to hash. Older archives stored refs under a truncated id, so
     // rebinding here keeps reads consistent without a migration.
     for record in &mut records {
-        record.work_ref.path.session = global_id.clone();
+        record.work_ref.path.set_session(global_id.clone());
     }
     Ok(records)
 }
@@ -1230,7 +1230,7 @@ pub fn load_captured_records_page(
             let payload = payload.context("failed to read a captured record")?;
             let mut record: WorkRecord =
                 serde_json::from_slice(&payload).context("failed to decode a captured record")?;
-            record.work_ref.path.session = global.clone();
+            record.work_ref.path.set_session(global.clone());
             records.push(strip_record(record, mode));
         }
         Ok(Some(records))

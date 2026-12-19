@@ -522,6 +522,17 @@ pub fn load_workspace_source_window(
         if !reference.is_local() {
             anyhow::bail!("remote aliases are not valid inside a served source");
         }
+        if reference.path.thread_parts().is_some() {
+            let conn = crate::archive::open()?;
+            let (records, anchors) = crate::thread::records_for_ref(&conn, &reference)?;
+            return Ok(SourceQueryResult {
+                records,
+                anchors,
+                skipped: Vec::new(),
+                matches: Vec::new(),
+                truncated: false,
+            });
+        }
         let path = source.split_once(':').map_or(source, |(_, rest)| rest);
         let raw_session = path.split('/').nth(1).unwrap_or_default();
         let raw_provider = path.split('/').next().unwrap_or_default();
@@ -561,6 +572,43 @@ pub fn load_workspace_source_window(
     }
 
     let selector: WorkRefSelector = source.parse()?;
+    if let WorkRefSelector::Thread {
+        thread,
+        version,
+        turn,
+    } = &selector
+    {
+        let conn = crate::archive::open()?;
+        let (records, anchors) = match thread {
+            Some(thread_id) => {
+                let reference = crate::record::WorkRef::thread_turn(
+                    thread_id.clone(),
+                    version.clone(),
+                    turn.clone().unwrap_or_default(),
+                );
+                if turn.is_none() {
+                    let thread_obj = crate::thread::store::get_thread(&conn, thread_id)?;
+                    let reference = crate::record::WorkRef::thread_version(
+                        thread_id.clone(),
+                        version
+                            .clone()
+                            .unwrap_or_else(|| thread_obj.head_version.clone()),
+                    );
+                    crate::thread::records_for_ref(&conn, &reference)?
+                } else {
+                    crate::thread::records_for_ref(&conn, &reference)?
+                }
+            }
+            None => crate::thread::all_head_records(&conn)?,
+        };
+        return Ok(SourceQueryResult {
+            records,
+            anchors,
+            skipped: Vec::new(),
+            matches: Vec::new(),
+            truncated: false,
+        });
+    }
     if let WorkRefSelector::Agent {
         provider: Some(provider),
         session: Some(session),
@@ -603,7 +651,7 @@ pub fn load_workspace_source_window(
         WorkRefSelector::Terminal { session, .. }
         | WorkRefSelector::Agent { session, .. }
         | WorkRefSelector::Session { session, .. } => session.as_deref(),
-        WorkRefSelector::Memory => None,
+        WorkRefSelector::Thread { .. } | WorkRefSelector::Memory => None,
     };
     let mut loaded = result.records;
     if let Some(exact_session) = exact.take() {
@@ -856,6 +904,10 @@ fn select_share_records(
     (kept, anchors)
 }
 
+fn matched_or_original(mapped: Result<Vec<WorkRef>>, original: &[WorkRef]) -> Vec<WorkRef> {
+    mapped.unwrap_or_else(|_| original.to_vec())
+}
+
 pub fn run_on_share(
     root: &Path,
     source: &str,
@@ -872,7 +924,28 @@ pub fn run_on_share(
         }
         Err(error) => return Err(error),
     };
-    let (records, anchors) = match selection {
+    let mapped_selection: Option<Vec<WorkRef>> = match selection {
+        Some(selection)
+            if result
+                .anchors
+                .iter()
+                .any(|anchor| anchor.path.thread_parts().is_some()) =>
+        {
+            let mapped = crate::archive::open().and_then(|conn| {
+                selection
+                    .iter()
+                    .map(|anchor| {
+                        Ok(crate::thread::map_legacy_ref(&conn, anchor)?
+                            .unwrap_or_else(|| anchor.clone()))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            });
+            Some(matched_or_original(mapped, selection))
+        }
+        Some(selection) => Some(selection.to_vec()),
+        None => None,
+    };
+    let (records, anchors) = match mapped_selection.as_deref() {
         Some(selection) => select_share_records(result.records, selection),
         None => (result.records, result.anchors),
     };

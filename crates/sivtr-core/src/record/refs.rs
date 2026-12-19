@@ -30,16 +30,24 @@ impl WorkScope {
     }
 }
 
-/// Scope-local logical path: `session/<global-id>/<index>`.
+/// Scope-local logical path.
 ///
-/// The global id is derived from the provider-native session id, so a path
-/// carries no provider of its own. Provider and native id live on the record's
-/// session metadata; two providers that reuse one native id still get
-/// different paths.
+/// The primary product address is `thread/<thread-id>[@<version-id>][/<turn-id>]`.
+/// Legacy capture addresses remain `session/<global-id>/<index>` (the global id
+/// is derived from the provider-native session id, so a path carries no provider
+/// of its own); provider and native id live on the record's session metadata.
+/// Both variants live in one path type so there is no parallel URI system.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct WorkPath {
-    pub session: String,
-    pub index: usize,
+pub enum WorkPath {
+    Session {
+        session: String,
+        index: usize,
+    },
+    Thread {
+        thread: String,
+        version: Option<String>,
+        turn: Option<String>,
+    },
 }
 
 /// Stable, provider-neutral session key for a native session id.
@@ -76,12 +84,76 @@ pub fn global_session_id_for(provider: &str, session: &str) -> String {
 }
 
 impl WorkPath {
+    pub fn session_path(session: impl Into<String>, index: usize) -> Self {
+        Self::Session {
+            session: session.into(),
+            index,
+        }
+    }
+
+    pub fn thread(thread: impl Into<String>) -> Self {
+        Self::Thread {
+            thread: thread.into(),
+            version: None,
+            turn: None,
+        }
+    }
+
+    pub fn thread_version(thread: impl Into<String>, version: impl Into<String>) -> Self {
+        Self::Thread {
+            thread: thread.into(),
+            version: Some(version.into()),
+            turn: None,
+        }
+    }
+
+    pub fn thread_turn(
+        thread: impl Into<String>,
+        version: Option<impl Into<String>>,
+        turn: impl Into<String>,
+    ) -> Self {
+        Self::Thread {
+            thread: thread.into(),
+            version: version.map(Into::into),
+            turn: Some(turn.into()),
+        }
+    }
+
+    pub fn is_thread(&self) -> bool {
+        matches!(self, Self::Thread { .. })
+    }
+
+    /// Capture stream / thread identity. Thread paths return the thread id so
+    /// callers that group by stream keep one bucket per Thread.
     pub fn session(&self) -> &str {
-        &self.session
+        match self {
+            Self::Session { session, .. } => session,
+            Self::Thread { thread, .. } => thread,
+        }
     }
 
     pub fn index(&self) -> usize {
-        self.index
+        match self {
+            Self::Session { index, .. } => *index,
+            Self::Thread { .. } => 0,
+        }
+    }
+
+    pub fn set_session(&mut self, value: impl Into<String>) {
+        if let Self::Session { session, .. } = self {
+            *session = value.into();
+        }
+    }
+
+    pub fn thread_parts(&self) -> Option<(&str, Option<&str>, Option<&str>)> {
+        match self {
+            Self::Thread {
+                thread,
+                version,
+                turn,
+            } => Some((thread, version.as_deref(), turn.as_deref())),
+            Self::Session { .. } => None,
+        }
     }
 
     /// Query namespace of a source discriminator: `terminal` for `None`
@@ -92,20 +164,47 @@ impl WorkPath {
         provider.map_or("terminal", |provider| provider.command_name())
     }
 
-    /// Session-stream path: `session/<global-id>`.
+    /// Session-stream path: `session/<global-id>` or `thread/<thread-id>`.
     pub fn stream_path(&self) -> String {
-        format!("session/{}", self.session())
+        match self {
+            Self::Session { .. } => format!("session/{}", self.session()),
+            Self::Thread { thread, .. } => format!("thread/{thread}"),
+        }
     }
 
-    /// Whether two paths address the same session stream.
+    /// Whether two paths address the same session or Thread stream.
     pub fn same_stream(&self, other: &Self) -> bool {
-        self.session == other.session
+        match (self, other) {
+            (Self::Session { session: left, .. }, Self::Session { session: right, .. }) => {
+                left == right
+            }
+            (Self::Thread { thread: left, .. }, Self::Thread { thread: right, .. }) => {
+                left == right
+            }
+            _ => false,
+        }
     }
 }
 
 impl fmt::Display for WorkPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "session/{}/{}", self.session, self.index)
+        match self {
+            Self::Session { session, index } => write!(f, "session/{session}/{index}"),
+            Self::Thread {
+                thread,
+                version,
+                turn,
+            } => {
+                write!(f, "thread/{thread}")?;
+                if let Some(version) = version {
+                    write!(f, "@{version}")?;
+                }
+                if let Some(turn) = turn {
+                    write!(f, "/{turn}")?;
+                }
+                Ok(())
+            }
+        }
     }
 }
 
@@ -140,6 +239,12 @@ pub enum WorkRefSelector {
         session: Option<String>,
         records: Option<Vec<usize>>,
     },
+    /// Thread selector (`thread`, `thread/<thread-id>[@<version>][/<turn>]`).
+    Thread {
+        thread: Option<String>,
+        version: Option<String>,
+        turn: Option<String>,
+    },
     /// The whole workspace: terminal plus every agent provider.
     Memory,
 }
@@ -162,13 +267,14 @@ impl WorkRefSelector {
                 session, records, ..
             } => session.is_none() && records.is_none(),
             Self::Session { session, records } => session.is_none() && records.is_none(),
+            Self::Thread { thread, .. } => thread.is_none(),
             Self::Memory => true,
         }
     }
 
     pub fn providers(&self) -> Vec<AgentProvider> {
         match self {
-            Self::Terminal { .. } => Vec::new(),
+            Self::Terminal { .. } | Self::Thread { .. } => Vec::new(),
             Self::Agent {
                 provider: Some(provider),
                 ..
@@ -209,6 +315,7 @@ impl WorkRefSelector {
                 (session, records)
             }
             Self::Session { session, records } => (session, records),
+            Self::Thread { .. } => return false,
             Self::Memory => unreachable!("memory returned above"),
         };
 
@@ -236,7 +343,7 @@ impl WorkRef {
         let session = session.into();
         Self {
             scope: WorkScope::Local,
-            path: WorkPath {
+            path: WorkPath::Session {
                 session: global_session_id(None, &session),
                 index,
             },
@@ -253,10 +360,38 @@ impl WorkRef {
         let session = session.into();
         Self {
             scope: WorkScope::Local,
-            path: WorkPath {
+            path: WorkPath::Session {
                 session: global_session_id(Some(&provider), &session),
                 index,
             },
+            at: WorkAt::Whole,
+        }
+    }
+
+    pub fn thread(thread: impl Into<String>) -> Self {
+        Self {
+            scope: WorkScope::Local,
+            path: WorkPath::thread(thread),
+            at: WorkAt::Whole,
+        }
+    }
+
+    pub fn thread_version(thread: impl Into<String>, version: impl Into<String>) -> Self {
+        Self {
+            scope: WorkScope::Local,
+            path: WorkPath::thread_version(thread, version),
+            at: WorkAt::Whole,
+        }
+    }
+
+    pub fn thread_turn(
+        thread: impl Into<String>,
+        version: Option<impl Into<String>>,
+        turn: impl Into<String>,
+    ) -> Self {
+        Self {
+            scope: WorkScope::Local,
+            path: WorkPath::thread_turn(thread, version, turn),
             at: WorkAt::Whole,
         }
     }
@@ -384,6 +519,35 @@ impl FromStr for WorkRefSelector {
                 session,
                 records,
             }
+        } else if parts[0].eq_ignore_ascii_case("thread") {
+            let raw = parts.get(1).copied();
+            let (thread, version) = match raw {
+                Some(raw) => match raw.split_once('@') {
+                    Some((thread, version)) => {
+                        if thread.is_empty() || version.is_empty() {
+                            bail!("Invalid work ref selector `{value}`; empty thread selector segment");
+                        }
+                        (Some(thread.to_string()), Some(version.to_string()))
+                    }
+                    None => (Some(raw.to_string()), None),
+                },
+                None => (None, None),
+            };
+            if parts.len() > 2 && parts[2] == "*" {
+                // wildcard turn
+            }
+            let turn = parts
+                .get(2)
+                .filter(|part| **part != "*")
+                .map(|part| (*part).to_string());
+            if parts.len() > 3 {
+                bail!("Invalid work ref selector `{value}`; expected thread[/<thread>[@<version>][/<turn>]]");
+            }
+            WorkRefSelector::Thread {
+                thread,
+                version,
+                turn,
+            }
         } else if let Some(provider) = AgentProvider::parse(parts[0]) {
             WorkRefSelector::Agent {
                 provider: Some(provider),
@@ -445,6 +609,12 @@ fn parse_path_and_at(value: &str) -> Result<(WorkPath, WorkAt)> {
         .split('/')
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>();
+    if parts
+        .first()
+        .is_some_and(|part| part.eq_ignore_ascii_case("thread"))
+    {
+        return parse_thread_path_and_at(value, &parts);
+    }
     if !(3..=4).contains(&parts.len()) {
         bail!(
             "Invalid work ref `{value}`; expected session/<global-id>/<index>[/p<part>] or <provider>/<session>/<index>[/p<part>]"
@@ -476,7 +646,59 @@ fn parse_path_and_at(value: &str) -> Result<(WorkPath, WorkAt)> {
         global_session_id(Some(&provider), parts[1])
     };
 
-    Ok((WorkPath { session, index }, at))
+    Ok((WorkPath::Session { session, index }, at))
+}
+
+fn parse_thread_path_and_at(value: &str, parts: &[&str]) -> Result<(WorkPath, WorkAt)> {
+    if parts.len() < 2 || parts.len() > 4 {
+        bail!(
+            "Invalid work ref `{value}`; expected thread/<thread-id>[@<version-id>][/<turn-id>][/p<part>]"
+        );
+    }
+    let mut body = &parts[1..];
+    let mut at = WorkAt::Whole;
+    if body.len() >= 2 {
+        if let Some(last) = body.last() {
+            if last.starts_with('p')
+                && last.len() > 1
+                && last[1..].bytes().all(|b| b.is_ascii_digit())
+            {
+                at = WorkAt::Part(parse_part_index(last, value)?);
+                body = &body[..body.len() - 1];
+            }
+        }
+    }
+    if body.is_empty() || body.len() > 2 {
+        bail!(
+            "Invalid work ref `{value}`; expected thread/<thread-id>[@<version-id>][/<turn-id>][/p<part>]"
+        );
+    }
+    let (thread, version) = match body[0].split_once('@') {
+        Some((thread, version)) => {
+            if thread.is_empty() || version.is_empty() {
+                bail!("Invalid work ref `{value}`; thread and version ids must not be empty");
+            }
+            if version.contains('@') {
+                bail!("Invalid work ref `{value}`; thread ref takes at most one `@version`");
+            }
+            (thread.to_string(), Some(version.to_string()))
+        }
+        None => (body[0].to_string(), None),
+    };
+    let turn = body.get(1).map(|turn| (*turn).to_string());
+    if let Some(turn) = &turn {
+        if turn.is_empty() {
+            bail!("Invalid work ref `{value}`; turn id must not be empty");
+        }
+    }
+    Ok((
+        WorkPath::Thread {
+            thread,
+            version,
+            turn,
+        },
+        at,
+    ))
 }
 
 /// Normalize a scope name: `name`, `device/workspace`, or `group/member/share`
@@ -609,6 +831,32 @@ mod tests {
     }
 
     #[test]
+    fn parses_and_renders_thread_refs() {
+        let head: WorkRef = "thread/t1".parse().unwrap();
+        assert_eq!(head.to_string(), "thread/t1");
+        assert_eq!(head.path.thread_parts(), Some(("t1", None, None)));
+        let snapshot: WorkRef = "thread/t1@v1".parse().unwrap();
+        assert_eq!(snapshot.to_string(), "thread/t1@v1");
+        assert_eq!(snapshot.path.thread_parts(), Some(("t1", Some("v1"), None)));
+        let turn: WorkRef = "thread/t1@v1/turn-7/p2".parse().unwrap();
+        assert_eq!(turn.to_string(), "thread/t1@v1/turn-7/p2");
+        assert_eq!(turn.at, WorkAt::Part(2));
+        assert_eq!(
+            turn.path.thread_parts(),
+            Some(("t1", Some("v1"), Some("turn-7")))
+        );
+        let scoped: WorkRef = "desk:thread/t1@v1/turn-7".parse().unwrap();
+        assert_eq!(scoped.scope, WorkScope::Named("desk".into()));
+        assert_eq!(scoped.to_string(), "desk:thread/t1@v1/turn-7");
+        assert!("thread/".parse::<WorkRef>().is_err());
+        assert!("thread/t1@".parse::<WorkRef>().is_err());
+        let selector: WorkRefSelector = "thread".parse().unwrap();
+        assert!(selector.unconstrained());
+        let selector: WorkRefSelector = "thread/t1".parse().unwrap();
+        assert!(!selector.unconstrained());
+    }
+
+    #[test]
     fn parses_and_renders_terminal_refs() {
         let reference: WorkRef = crate::record::WorkRef::terminal("current", 3)
             .to_string()
@@ -618,7 +866,7 @@ mod tests {
             reference,
             WorkRef {
                 scope: WorkScope::Local,
-                path: WorkPath {
+                path: WorkPath::Session {
                     session: key(None, "current"),
                     index: 3,
                 },
@@ -663,7 +911,7 @@ mod tests {
             reference,
             WorkRef {
                 scope: WorkScope::Local,
-                path: WorkPath {
+                path: WorkPath::Session {
                     session: key(Some(AgentProvider::Pi), "abcdef12"),
                     index: 2,
                 },
@@ -737,7 +985,7 @@ mod tests {
     fn named_refs_serialize_as_display_form() {
         let reference = WorkRef {
             scope: WorkScope::Named("desk".to_string()),
-            path: WorkPath {
+            path: WorkPath::Session {
                 session: key(None, "session_42"),
                 index: 3,
             },

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 
-pub(super) fn init(conn: &Connection) -> Result<()> {
+pub(crate) fn init(conn: &Connection) -> Result<()> {
     let attached: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_database_list WHERE name='studio')",
         [],
@@ -77,7 +77,63 @@ struct AttachmentDescriptor {
     bytes: u64,
 }
 
-pub(super) fn put_blob(conn: &Connection, bytes: &[u8]) -> Result<String> {
+/// Store one JSON turn/item value in the shared content-addressed cell store.
+pub(crate) fn put_cell(conn: &Connection, value: &Value) -> Result<String> {
+    let payload = serde_json::to_vec(value)?;
+    let hash = crate::session::attachment_hash(&payload);
+    conn.execute(
+        "INSERT INTO studio.cells(hash,payload) VALUES (?1,?2) ON CONFLICT(hash) DO NOTHING",
+        params![&hash, &payload],
+    )?;
+    Ok(hash)
+}
+
+/// Read and hash-verify the raw stored cell bytes.
+pub(crate) fn cell_payload(conn: &Connection, hash: &str) -> Result<Vec<u8>> {
+    let payload: Vec<u8> = conn
+        .query_row(
+            "SELECT payload FROM studio.cells WHERE hash=?1",
+            [hash],
+            |row| row.get(0),
+        )
+        .context("missing thread turn content")?;
+    ensure!(
+        crate::session::attachment_hash(&payload) == hash,
+        "corrupt thread turn content"
+    );
+    Ok(payload)
+}
+
+/// Store already-serialized cell bytes after verifying their content hash.
+pub(crate) fn put_cell_bytes(conn: &Connection, hash: &str, payload: &[u8]) -> Result<()> {
+    ensure!(
+        crate::session::attachment_hash(payload) == hash,
+        "corrupt thread turn content for `{hash}`"
+    );
+    conn.execute(
+        "INSERT INTO studio.cells(hash,payload) VALUES (?1,?2) ON CONFLICT(hash) DO NOTHING",
+        params![hash, payload],
+    )?;
+    Ok(())
+}
+
+/// Read and hash-verify one stored cell JSON value.
+pub(crate) fn get_cell(conn: &Connection, hash: &str) -> Result<Value> {
+    let payload: Vec<u8> = conn
+        .query_row(
+            "SELECT payload FROM studio.cells WHERE hash=?1",
+            [hash],
+            |row| row.get(0),
+        )
+        .context("missing thread turn content")?;
+    ensure!(
+        crate::session::attachment_hash(&payload) == hash,
+        "corrupt thread turn content"
+    );
+    serde_json::from_slice(&payload).context("decode thread turn content")
+}
+
+pub(crate) fn put_blob(conn: &Connection, bytes: &[u8]) -> Result<String> {
     let hash = attachment_hash(bytes);
     conn.execute(
         "INSERT INTO studio.blobs(hash,data) VALUES (?1,?2) ON CONFLICT(hash) DO UPDATE SET touched=unixepoch()",
@@ -86,7 +142,7 @@ pub(super) fn put_blob(conn: &Connection, bytes: &[u8]) -> Result<String> {
     Ok(hash)
 }
 
-pub(super) fn blob(conn: &Connection, hash: &str) -> Result<Vec<u8>> {
+pub(crate) fn blob(conn: &Connection, hash: &str) -> Result<Vec<u8>> {
     let data: Vec<u8> = conn
         .query_row("SELECT data FROM studio.blobs WHERE hash=?1", [hash], |r| {
             r.get(0)
@@ -138,7 +194,7 @@ pub(super) fn preview_hash(items: &[Item]) -> Result<String> {
     Ok(prepare(items)?.hash)
 }
 
-pub(super) fn revision_exists(conn: &Connection, revision: &str) -> Result<bool> {
+pub(crate) fn revision_exists(conn: &Connection, revision: &str) -> Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM studio.revisions WHERE hash=?1)",
         [revision],
@@ -149,7 +205,7 @@ pub(super) fn revision_exists(conn: &Connection, revision: &str) -> Result<bool>
 
 /// Save a revision inside a caller-owned transaction so lineage and head moves
 /// commit or roll back with the immutable content.
-pub(super) fn save_in_tx(tx: &rusqlite::Transaction<'_>, items: &[Item]) -> Result<(String, bool)> {
+pub(crate) fn save_in_tx(tx: &rusqlite::Transaction<'_>, items: &[Item]) -> Result<(String, bool)> {
     let prepared = prepare(items)?;
     {
         let mut write =
@@ -192,7 +248,7 @@ pub(super) fn save_in_tx(tx: &rusqlite::Transaction<'_>, items: &[Item]) -> Resu
     Ok((prepared.hash, inserted > 0))
 }
 
-pub(super) fn save(conn: &Connection, items: &[Item]) -> Result<String> {
+pub(crate) fn save(conn: &Connection, items: &[Item]) -> Result<String> {
     let tx = conn.unchecked_transaction().context("begin revision")?;
     let (hash, _) = save_in_tx(&tx, items)?;
     tx.commit().context("persist revision")?;
@@ -238,7 +294,7 @@ pub(super) fn manifest(conn: &Connection, revision: &str) -> Result<Vec<Entry>> 
     serde_json::from_slice(&bytes).context("decode revision manifest")
 }
 
-pub(super) fn items(conn: &Connection, revision: &str) -> Result<Vec<Item>> {
+pub(crate) fn items(conn: &Connection, revision: &str) -> Result<Vec<Item>> {
     let manifest = manifest(conn, revision)?;
     let mut read = conn.prepare("SELECT payload FROM studio.cells WHERE hash=?1")?;
     manifest
@@ -310,7 +366,7 @@ pub(super) fn snapshot_revision(
     Ok(attachment_hash(&snapshot))
 }
 
-pub(super) fn capture(conn: &Connection, source: &str) -> Result<String> {
+pub(crate) fn capture(conn: &Connection, source: &str) -> Result<String> {
     let tx = conn
         .unchecked_transaction()
         .context("open archive snapshot")?;

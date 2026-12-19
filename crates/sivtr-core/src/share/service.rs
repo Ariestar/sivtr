@@ -873,6 +873,58 @@ fn format_expiry(value: DateTime<Utc>) -> String {
     value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// Publish one frozen Thread Version selection as a device capability. The
+/// capability scope is a Version snapshot; recipient attachment hydrates the
+/// disclosed records without touching the recipient's Thread head.
+pub fn create_device_snapshot_share(
+    backend: &dyn CloudBackend,
+    library_key: &[u8; 32],
+    recipient: &str,
+    selection: &ShareSelection,
+    id: Option<&str>,
+    expires_at: Option<DateTime<Utc>>,
+) -> Result<String> {
+    ensure_active_expiry(expires_at)?;
+    let recipient_key = cloud::load_public_key(backend, recipient)?;
+    let id = id.map(str::to_string).unwrap_or_else(|| random_id("cap-"));
+    ensure!(
+        !id.starts_with("cap-web-"),
+        "the `cap-web-` prefix is reserved for hosted links"
+    );
+    let capability = cloud::create_selection_capability(
+        backend,
+        library_key,
+        &recipient_key,
+        selection,
+        &id,
+        expires_at,
+    )?;
+    let content_hash = cloud::selection_digest(selection)?;
+    let record_count: usize = selection
+        .sessions
+        .iter()
+        .map(|session| session.records.len())
+        .sum();
+    let audit_detail =
+        format!("fixed version snapshot, {record_count} records, digest {content_hash}");
+    persist_device_share(
+        backend,
+        DeviceShareDraft {
+            id: &capability.id,
+            scope: &selection.scope.label(),
+            recipient,
+            expires_at,
+            source: ShareSource::Scope(selection.scope.clone()),
+            revision: capability.revision,
+            capability_created_at: capability.created_at.clone(),
+            content_hash: Some(content_hash),
+            audit_detail,
+            include_attachments: selection.include_attachments,
+        },
+    )?;
+    Ok(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

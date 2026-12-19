@@ -11,7 +11,7 @@ mod library;
 mod portable;
 pub mod replica;
 mod run;
-mod store;
+pub(crate) mod store;
 #[cfg(test)]
 mod tests;
 /// Local Web daemon adapter; keeps MCP on [`interactive`].
@@ -606,7 +606,7 @@ fn persist_derived_in_tx(
     Ok(revision)
 }
 
-pub(super) fn validate_typed_item(item: &edit::Item) -> Result<()> {
+pub(crate) fn validate_typed_item(item: &edit::Item) -> Result<()> {
     match item.kind.as_str() {
         "event" => {
             crate::session::SessionEvent::deserialize(&item.value)
