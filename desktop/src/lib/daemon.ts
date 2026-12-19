@@ -32,3 +32,10 @@ export function studioRequest<T>(request: Record<string, unknown>): Promise<T> {
 export function studioCloudRequest<T>(request: Record<string, unknown>): Promise<T> {
   return daemonRequest<T>({ StudioCloud: { request } });
 }
+
+/**
+ * Sends one Thread model operation over the daemon's Thread request envelope.
+ */
+export function threadRequest<T>(request: Record<string, unknown>): Promise<T> {
+  return daemonRequest<T>({ Thread: { request } });
+}

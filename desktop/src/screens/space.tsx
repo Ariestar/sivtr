@@ -1,0 +1,803 @@
+import type { InputRef } from "nsh";
+import {
+  computed,
+  effect,
+  linkedSignal,
+  resource,
+  signal,
+  Text,
+  untracked,
+  View,
+  windowSize,
+} from "nsh";
+import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
+import {
+  newThreadRequested,
+  refreshSpaces,
+  requestThreadRefresh,
+  spaces,
+  spacesError,
+  spacesLoaded,
+  syncBusy,
+  syncError,
+  syncNow,
+  syncResult,
+  syncSummary,
+  threadRefreshVersion,
+  threadSearchFocusRequest,
+} from "../app/thread-state";
+import { navigate, route, type SpaceView } from "../app/router";
+import { errorTextOr } from "../console/common";
+import { THREAD_PAGE_SIZE, shortHash } from "../console/thread-model";
+import {
+  listThreads,
+  threadCall,
+  type Space,
+  type ThreadSummary,
+} from "../lib/thread";
+import { cn } from "../lib/utils";
+import { Badge } from "../ui/badge";
+import { Button, IconButton } from "../ui/button";
+import { DetailRow, SectionTitle } from "../console/controls";
+import { ConfirmDialog, Modal } from "../ui/dialog";
+import { EmptyState, ErrorState, Skeleton } from "../ui/empty-state";
+import { Icon } from "../ui/icon";
+import { TextInput } from "../ui/input";
+import { ScrollArea } from "../ui/scroll";
+import { Select } from "../ui/select";
+import { Segmented, Tabs } from "../ui/tabs";
+import { toast } from "../ui/toast";
+import { ThreadDetailScreen } from "./thread-detail";
+
+function shortError(error: unknown, fallback: string): string {
+  return errorTextOr(error, fallback).replace(/^Request failed \(\d+\):?\s*/, "");
+}
+
+function ThreadRow(props: {
+  thread: ThreadSummary;
+  selected: boolean;
+  onPress: () => void;
+}) {
+  const thread = () => props.thread;
+  return (
+    <View
+      testID={`thread-row-${thread().id}`}
+      role="button"
+      accessibilityLabel={thread().title}
+      accessibilityState={{ selected: props.selected }}
+      onPress={props.onPress}
+      class={cn(
+        "gap-1 border-b border-rule px-3 py-2.5 active:opacity-85",
+        props.selected ? "bg-selection" : "hover:bg-surface",
+      )}
+    >
+      <View class="flex-row items-center gap-2">
+        <Text
+          class={cn(
+            "min-w-0 flex-1 shrink truncate text-[13px]",
+            props.selected ? "font-semibold text-ink" : "font-medium text-ink",
+          )}
+        >
+          {thread().title || "Untitled Thread"}
+        </Text>
+        <If when={thread().binding !== null && thread().binding !== undefined}>
+          <Badge variant="verified" label="bound" />
+        </If>
+        <If when={thread().archived}>
+          <Badge variant="warning" label="archived" />
+        </If>
+        <If when={thread().deleted}>
+          <Badge variant="danger" label="deleted" />
+        </If>
+      </View>
+      <View class="flex-row flex-wrap items-center gap-2">
+        <Text class="font-mono text-[10px] text-muted">{shortHash(thread().head_version, 8)}</Text>
+        <Text class="text-[10px] text-muted">{thread().turn_count ?? 0} Turn(s)</Text>
+        <Text class="text-[10px] text-muted">{thread().sync_state}</Text>
+        <If when={Boolean(thread().project)}>
+          <Text class="min-w-0 shrink truncate text-[10px] text-muted">{thread().project}</Text>
+        </If>
+        <If when={thread().labels.length > 0}>
+          <Text class="min-w-0 shrink truncate text-[10px] text-muted">
+            {thread().labels.join(" · ")}
+          </Text>
+        </If>
+      </View>
+    </View>
+  );
+}
+
+function ThreadsWorkspace(props: { spaceId: string }) {
+  let searchInput: InputRef | undefined;
+  let handledFocus = 0;
+  const draftQuery = signal("");
+  const query = signal("");
+  const listWidth = signal(330);
+  const moreState = signal<{ key: string; threads: ThreadSummary[] }>({ key: "", threads: [] });
+  const moreBusy = signal(false);
+  const newModal = signal(false);
+  const newTitle = signal("");
+  const newText = signal("");
+  const newBusy = signal(false);
+  let handledNewRequest = 0;
+
+  const listKey = computed(
+    () => `${props.spaceId}:${query()}:${threadRefreshVersion()}`,
+  );
+  const pageResource = resource(listKey, async () =>
+    listThreads({
+      space: props.spaceId,
+      query: query().trim() || undefined,
+      offset: 0,
+      limit: THREAD_PAGE_SIZE,
+    }),
+  );
+  const firstThreads = computed(() => pageResource()?.threads ?? []);
+  const total = computed(() => pageResource()?.total ?? 0);
+  const threads = computed(() => {
+    const key = listKey();
+    const more = moreState();
+    return more.key === key ? [...firstThreads(), ...more.threads] : firstThreads();
+  });
+  const selectedId = computed(() => {
+    const current = route();
+    if (current.name === "space" && current.threadId) return current.threadId;
+    return threads()[0]?.id;
+  });
+  const routeThreadId = computed(() => {
+    const current = route();
+    return current.name === "space" ? current.threadId : undefined;
+  });
+
+  effect(() => {
+    const request = threadSearchFocusRequest();
+    if (request === 0 || request === handledFocus) return;
+    handledFocus = request;
+    queueMicrotask(() => searchInput?.focus());
+  });
+
+  effect(() => {
+    const request = newThreadRequested();
+    if (request === 0 || request === handledNewRequest) return;
+    handledNewRequest = request;
+    newTitle.set("");
+    newText.set("");
+    newModal.set(true);
+  });
+
+  function submitSearch() {
+    query.set(draftQuery());
+  }
+
+  async function loadMoreThreads() {
+    const loaded = threads().length;
+    if (moreBusy() || loaded >= total()) return;
+    moreBusy.set(true);
+    const key = listKey();
+    try {
+      const page = await listThreads({
+        space: props.spaceId,
+        query: query().trim() || undefined,
+        offset: loaded,
+        limit: THREAD_PAGE_SIZE,
+      });
+      if (listKey() !== key) return;
+      moreState.update((prior) => {
+        const base = prior.key === key ? prior.threads : [];
+        const existing = new Set([...firstThreads().map((thread) => thread.id), ...base.map((thread) => thread.id)]);
+        return {
+          key,
+          threads: [...base, ...(page.threads ?? []).filter((thread) => !existing.has(thread.id))],
+        };
+      });
+    } catch (error) {
+      toast.error(shortError(error, "Could not load more Threads"));
+    } finally {
+      moreBusy.set(false);
+    }
+  }
+
+  async function createThread() {
+    const title = newTitle().trim();
+    const text = newText().trim();
+    if (!title && !text) {
+      toast.info("Enter a title or initial prompt");
+      return;
+    }
+    if (newBusy()) return;
+    newBusy.set(true);
+    try {
+      const result = await threadCall<{ thread: ThreadSummary }>({
+        op: "thread_create",
+        space: props.spaceId,
+        title: title || undefined,
+        text: text || undefined,
+      });
+      const created = result.thread;
+      newModal.set(false);
+      newTitle.set("");
+      newText.set("");
+      toast.success("Thread created with initial Version");
+      requestThreadRefresh();
+      await refreshSpaces();
+      if (created?.id) {
+        navigate({
+          name: "space",
+          spaceId: props.spaceId,
+          view: "threads",
+          threadId: created.id,
+          tab: "timeline",
+        });
+      }
+    } catch (error) {
+      toast.error(shortError(error, "Could not create Thread"));
+    } finally {
+      newBusy.set(false);
+    }
+  }
+
+  function renderListPane() {
+    const loading = pageResource() === undefined && pageResource.error() === undefined;
+    return (
+      <View class="flex-1 min-h-0 min-w-0 flex-col bg-background" testID="thread-list-pane">
+        <View class="shrink-0 gap-2 border-b border-rule px-3 py-2.5">
+          <View class="flex-row items-center justify-between gap-2">
+            <View class="min-w-0 flex-row items-baseline gap-2">
+              <Text class="text-[13px] font-semibold text-ink">Threads</Text>
+              <Text class="text-[11px] tabular-nums text-muted" testID="thread-list-total">
+                {total()}
+              </Text>
+            </View>
+            <Button
+              variant="primary"
+              size="sm"
+              testID="new-thread"
+              onPress={() => {
+                newTitle.set("");
+                newText.set("");
+                newModal.set(true);
+              }}
+            >
+              <Icon name="Plus" size={12} tone="accent-ink" />
+              <Text class="text-[12px] font-medium">New Thread</Text>
+            </Button>
+          </View>
+          <View class="relative">
+            <TextInput
+              ref={(node) => {
+                searchInput = node;
+              }}
+              value={draftQuery()}
+              onChange={draftQuery.set}
+              onSubmit={() => submitSearch()}
+              placeholder="Search Threads"
+              accessibilityLabel="Search Threads"
+              testID="thread-search"
+              class="pl-8 pr-8"
+            />
+            <View class="pointer-events-none absolute left-2.5 top-0 h-8 flex-row items-center">
+              <Icon name="Search" size={14} tone="muted" />
+            </View>
+            <If when={draftQuery().length > 0 || query().length > 0}>
+              <View class="absolute right-1 top-0 h-8 flex-row items-center">
+                <IconButton
+                  icon="X"
+                  label="Clear search"
+                  testID="thread-search-clear"
+                  variant="ghost"
+                  class="h-7 w-7"
+                  onPress={() => {
+                    draftQuery.set("");
+                    query.set("");
+                  }}
+                />
+              </View>
+            </If>
+          </View>
+        </View>
+
+        <If when={loading}>
+          <View class="gap-2 p-3">
+            <Skeleton class="h-12 w-full" />
+            <Skeleton class="h-12 w-full" />
+            <Skeleton class="h-12 w-full" />
+          </View>
+        </If>
+        <If when={pageResource.error() !== undefined && pageResource() === undefined}>
+          <ErrorState
+            message={shortError(pageResource.error(), "Could not load Threads")}
+            onRetry={() => requestThreadRefresh()}
+          />
+        </If>
+        <If when={pageResource() !== undefined}>
+          <ScrollArea class="min-h-0 flex-1" contentClass="gap-0" testID="thread-list-scroll">
+            <View role="listbox" accessibilityLabel="Threads" testID="thread-list">
+              <Each of={threads()} key={(thread) => thread.id}>
+                {(thread) => (
+                  <ThreadRow
+                    thread={thread()}
+                    selected={selectedId() === thread().id}
+                    onPress={() =>
+                      navigate({
+                        name: "space",
+                        spaceId: props.spaceId,
+                        view: "threads",
+                        threadId: thread().id,
+                        tab: "timeline",
+                      })
+                    }
+                  />
+                )}
+              </Each>
+            </View>
+            <If when={threads().length === 0}>
+              <EmptyState
+                icon="FileStack"
+                title={query().trim() ? "No Threads match" : "No Threads yet"}
+                description={
+                  query().trim()
+                    ? "Try a different search or clear the filter."
+                    : "Create a Thread from a prompt, capture source, or composed Versions."
+                }
+              />
+            </If>
+            <View class="flex-row items-center justify-between gap-3 border-t border-rule px-3 py-2.5">
+              <Text class="text-[11px] tabular-nums text-muted" testID="thread-list-count">
+                Showing {threads().length} of {total()} Thread(s)
+              </Text>
+              <If when={threads().length < total()}>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  testID="load-more-threads"
+                  disabled={moreBusy()}
+                  busy={moreBusy()}
+                  onPress={() => {
+                    void loadMoreThreads();
+                  }}
+                >
+                  <Text class="text-[12px] font-medium">Load more threads</Text>
+                </Button>
+              </If>
+            </View>
+          </ScrollArea>
+        </If>
+      </View>
+    );
+  }
+
+  const wide = () => windowSize().width >= 1100;
+  const narrow = () => windowSize().width < 900;
+  const showDetailOnly = () => narrow() && Boolean(routeThreadId());
+
+  return (
+    <View class="flex-1 min-h-0 min-w-0 flex-col" testID="threads-workspace">
+      <If when={showDetailOnly()}>
+        <View class="h-10 shrink-0 flex-row items-center gap-2 border-b border-rule px-3">
+          <Button
+            variant="ghost"
+            size="sm"
+            testID="thread-back"
+            onPress={() => navigate({ name: "space", spaceId: props.spaceId, view: "threads" })}
+          >
+            <Icon name="ArrowLeft" size={13} tone="muted" />
+            <Text class="text-[12px] font-medium">Threads</Text>
+          </Button>
+        </View>
+      </If>
+      <If when={wide()} else={<View class="flex-1 min-h-0 min-w-0">{showDetailOnly() ? (routeThreadId() ? <ThreadDetailScreen threadId={routeThreadId() ?? ""} spaceId={props.spaceId} /> : null) : renderListPane()}</View>}>
+        <ResizablePanelGroup
+          axis="horizontal"
+          class="flex-1 min-h-0 min-w-0"
+          handleClass="bg-rule"
+          handleThumbClass="h-5 w-[3px] rounded-full bg-muted opacity-0 group-hover:opacity-40 transition"
+          handleAccessibilityLabel="Resize Thread list"
+        >
+          <ResizablePanel
+            size={listWidth()}
+            minSize={260}
+            maxSize={460}
+            onResize={({ size }) => listWidth.set(size)}
+          >
+            {renderListPane()}
+          </ResizablePanel>
+          <ResizablePanel minSize={420}>
+            <View class="flex-1 min-h-0 min-w-0 bg-background">
+              <If
+                when={selectedId() !== undefined}
+                else={
+                  <EmptyState
+                    icon="FileStack"
+                    title="Select a Thread"
+                    description="Pick a Thread on the left to inspect its Turns, Versions and binding."
+                  />
+                }
+              >
+                <If when={selectedId() !== undefined}>
+                  <ThreadDetailScreen threadId={selectedId() ?? ""} spaceId={props.spaceId} />
+                </If>
+              </If>
+            </View>
+          </ResizablePanel>
+        </ResizablePanelGroup>
+      </If>
+
+      <Modal
+        open={newModal()}
+        title="New Thread"
+        description="Create a Thread with a first Turn and immutable initial Version."
+        onOpenChange={newModal.set}
+        footer={
+          <View class="flex-row gap-2">
+            <Button variant="outline" onPress={() => newModal.set(false)}>
+              <Text class="text-[13px] font-medium">Cancel</Text>
+            </Button>
+            <Button
+              variant="primary"
+              testID="new-thread-submit"
+              disabled={newBusy()}
+              busy={newBusy()}
+              onPress={() => {
+                void createThread();
+              }}
+            >
+              <Text class="text-[13px] font-medium">Create Thread</Text>
+            </Button>
+          </View>
+        }
+      >
+        <View class="gap-2.5">
+          <View class="gap-1">
+            <Text class="text-[12px] font-medium text-ink">Title</Text>
+            <TextInput
+              testID="new-thread-title"
+              accessibilityLabel="New Thread title"
+              placeholder="Untitled Thread"
+              value={newTitle()}
+              onChange={newTitle.set}
+            />
+          </View>
+          <View class="gap-1">
+            <Text class="text-[12px] font-medium text-ink">Initial prompt / work</Text>
+            <TextInput
+              testID="new-thread-text"
+              accessibilityLabel="Initial prompt"
+              multiline
+              placeholder="What is this Thread about?"
+              value={newText()}
+              onChange={newText.set}
+            />
+          </View>
+        </View>
+      </Modal>
+    </View>
+  );
+}
+
+function ReplicaPanel(props: { spaceId: string }) {
+  const result = () => syncResult();
+  const error = () => syncError();
+  const threads = () => {
+    const current = syncResult();
+    return current?.threads ?? current?.pull?.threads ?? current?.push?.threads ?? [];
+  };
+  return (
+    <ScrollArea class="min-h-0 flex-1" contentClass="gap-4 p-4" testID="space-replica">
+      <View class="gap-1.5 rounded-md border border-rule bg-surface px-3 py-2.5">
+        <View class="flex-row items-center gap-2">
+          <Icon name="Cloud" size={14} tone="muted" />
+          <Text class="text-[13px] font-semibold text-ink">Space replica state</Text>
+        </View>
+        <Text class="text-[12px] leading-5 text-muted">
+          Cloud-backed Spaces replicate Thread metadata, Version DAG manifests, Turn bodies, cells, blobs, labels and tombstones. Runtime bindings, leases and local paths never sync. Offline divergence forks a Thread — it never uses last-writer-wins.
+        </Text>
+        <Text class="text-[11px] text-muted">
+          Space {props.spaceId} · {syncSummary()}
+        </Text>
+      </View>
+      <View class="flex-row flex-wrap items-center gap-2">
+        <Button
+          variant="primary"
+          size="sm"
+          testID="replica-sync"
+          disabled={syncBusy()}
+          busy={syncBusy()}
+          onPress={() => {
+            void syncNow("both");
+          }}
+        >
+          <Icon name="RefreshCw" size={13} tone="accent-ink" />
+          <Text class="text-[12px] font-medium">Sync now</Text>
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          testID="replica-push"
+          disabled={syncBusy()}
+          onPress={() => {
+            void syncNow("push");
+          }}
+        >
+          <Icon name="Upload" size={13} tone="ink" />
+          <Text class="text-[12px] font-medium">Push local Versions</Text>
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          testID="replica-pull"
+          disabled={syncBusy()}
+          onPress={() => {
+            void syncNow("pull");
+          }}
+        >
+          <Icon name="Download" size={13} tone="ink" />
+          <Text class="text-[12px] font-medium">Pull remote graph</Text>
+        </Button>
+      </View>
+      <If when={error() !== null}>
+        <View class="gap-1.5 rounded-md border border-danger/30 bg-danger/10 px-3 py-2.5" testID="replica-error">
+          <Text class="text-[12px] font-semibold text-danger">Replica unavailable</Text>
+          <Text class="text-[12px] leading-5 text-ink">{error()}</Text>
+          <Text class="text-[11px] text-muted">
+            Configure a cloud remote and library key in Settings. Local-only Spaces skip replication as an explicit privacy exception.
+          </Text>
+          <View class="flex-row">
+            <Button variant="outline" size="sm" onPress={() => navigate({ name: "settings" })}>
+              <Text class="text-[12px] font-medium">Open cloud settings</Text>
+            </Button>
+          </View>
+        </View>
+      </If>
+      <If when={result() !== null}>
+        <View class="gap-2 rounded-lg border border-rule bg-card p-3" testID="replica-result">
+          <Text class="text-[13px] font-semibold text-ink">Last sync</Text>
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Badge variant="default" label={`generation ${result()?.push?.generation ?? result()?.generation ?? 0}`} />
+            <Badge variant="verified" label={`added ${result()?.pull?.added ?? result()?.added ?? 0}`} />
+            <Badge variant="default" label={`fast-forwarded ${result()?.pull?.fast_forwarded ?? result()?.fast_forwarded ?? 0}`} />
+            <Badge variant="warning" label={`forked ${result()?.pull?.forked ?? result()?.forked ?? 0}`} />
+          </View>
+          <Each of={threads()} key={(entry) => `${entry.thread}-${entry.status}`}>
+            {(entry) => (
+              <View class="flex-row flex-wrap items-center gap-2 border-b border-rule/60 py-1.5 last:border-b-0">
+                <Text class="font-mono text-[11px] text-ink">{shortHash(entry().thread, 12)}</Text>
+                <Badge variant="default" label={entry().status} />
+                <If when={Boolean(entry().reason)}>
+                  <Text class="text-[11px] text-muted">{entry().reason}</Text>
+                </If>
+                <If when={Boolean(entry().fork_thread)}>
+                  <Text class="font-mono text-[10px] text-warn">
+                    fork {shortHash(entry().fork_thread, 10)}
+                  </Text>
+                </If>
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
+      <View class="gap-2 rounded-lg border border-rule bg-card p-3">
+        <Text class="text-[13px] font-semibold text-ink">Replication rules</Text>
+        <DetailRow label="Payload" value="Threads, Versions, Turns, cells, blobs, labels, tombstones" />
+        <DetailRow label="Excluded" value="Bindings, leases, cwd, local paths, process state" />
+        <DetailRow label="Head updates" value="Compare-and-swap / fast-forward only" />
+        <DetailRow label="Divergence" value="Fork Thread + merge candidate (no LWW)" />
+        <DetailRow label="Local-only" value="Explicit privacy exception; never uploaded" />
+      </View>
+    </ScrollArea>
+  );
+}
+
+function SpaceSettingsPanel(props: { space: Space }) {
+  const policyDraft = linkedSignal<Space["policy"]>(() => props.space.policy);
+  const saving = signal(false);
+  const name = computed(() => props.space.name);
+  const isTeam = computed(() => props.space.kind === "team");
+
+  async function savePolicy(next: Space["policy"]) {
+    if (saving()) return;
+    saving.set(true);
+    try {
+      await threadCall({
+        op: "space_set_policy",
+        space: props.space.id,
+        policy: next,
+      });
+      toast.success(`Space policy saved: ${next}`);
+      await refreshSpaces();
+    } catch (error) {
+      toast.error(shortError(error, "Could not save Space policy"));
+    } finally {
+      saving.set(false);
+    }
+  }
+
+  return (
+    <ScrollArea class="min-h-0 flex-1" contentClass="gap-4 p-4" testID="space-settings">
+      <View class="gap-2 rounded-lg border border-rule bg-card p-3">
+        <SectionTitle>Space policy</SectionTitle>
+        <Text class="text-[12px] leading-5 text-muted">
+          {name()} is a {isTeam() ? "team" : "personal"} Space. Cloud-backed Spaces sync by default; local-only is the explicit privacy exception that prevents upload.
+        </Text>
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Segmented
+            accessibilityLabel="Space replication policy"
+            items={[
+              { value: "cloud-backed", label: "Cloud-backed" },
+              { value: "local-only", label: "Local-only" },
+            ]}
+            value={policyDraft()}
+            onChange={(value) => policyDraft.set(value === "local-only" ? "local-only" : "cloud-backed")}
+          />
+          <Button
+            variant="primary"
+            size="sm"
+            testID="space-policy-save"
+            disabled={saving() || policyDraft() === props.space.policy}
+            busy={saving()}
+            onPress={() => {
+              void savePolicy(policyDraft());
+            }}
+          >
+            <Text class="text-[12px] font-medium">Save policy</Text>
+          </Button>
+          <Text class="font-mono text-[11px] text-muted">
+            current {props.space.policy}
+          </Text>
+        </View>
+      </View>
+
+      <View class="gap-2 rounded-lg border border-rule bg-card p-3">
+        <SectionTitle>Members &amp; roles</SectionTitle>
+        <If when={isTeam()}>
+          <DetailRow label="Team group" value={props.space.team_group ?? props.space.id} />
+          <DetailRow label="Owner" value="group owner · grant + roster authority" />
+          <DetailRow label="Members" value="group members · granted read on contributed Spaces" />
+          <Text class="text-[11px] leading-5 text-muted">
+            Team membership reuses the group/grant/mount roster; there is no duplicate team database or Thread copy.
+          </Text>
+        </If>
+        <If when={!isTeam()}>
+          <DetailRow label="Members" value="1 · this device profile" />
+          <DetailRow label="Role" value="Owner" />
+          <Text class="text-[11px] leading-5 text-muted">
+            Personal Space. Create or join a team group to share live replica access through the existing group/grant/mount model.
+          </Text>
+        </If>
+      </View>
+
+      <View class="gap-2 rounded-lg border border-rule bg-card p-3">
+        <SectionTitle>Cloud sync &amp; replica</SectionTitle>
+        <DetailRow label="Replica state" value={syncSummary()} />
+        <DetailRow label="Policy" value={props.space.policy} />
+        <DetailRow label="Remote" value={syncResult()?.remote ?? syncResult()?.pull?.remote ?? syncResult()?.push?.remote ?? "configure with sivtr sync init"} />
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            testID="space-settings-replica"
+            onPress={() => navigate({ name: "space", spaceId: props.space.id, view: "replica" })}
+          >
+            <Icon name="Cloud" size={13} tone="ink" />
+            <Text class="text-[12px] font-medium">Open Replica</Text>
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            testID="space-settings-sync"
+            disabled={syncBusy()}
+            busy={syncBusy()}
+            onPress={() => {
+              void syncNow("both");
+            }}
+          >
+            <Text class="text-[12px] font-medium">Sync now</Text>
+          </Button>
+        </View>
+      </View>
+
+      <View class="gap-2 rounded-lg border border-rule bg-card p-3">
+        <SectionTitle>Retention</SectionTitle>
+        <Text class="text-[12px] leading-5 text-muted">
+          Archived and deleted Threads keep reversible tombstones. Content garbage collection runs only after no Version, share or replica reference remains. Retention windows are applied by the Space replica policy.
+        </Text>
+      </View>
+
+      <View class="gap-2 rounded-lg border border-rule bg-card p-3">
+        <SectionTitle>Keys</SectionTitle>
+        <Text class="text-[12px] leading-5 text-muted">
+          The library key encrypts cloud graph objects (Versions, Turns, cells, blobs) and capability payloads. S3 credentials stay in the OS keychain; local-only Spaces never upload bytes.
+        </Text>
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            testID="space-settings-keys"
+            onPress={() => navigate({ name: "settings" })}
+          >
+            <Icon name="KeyRound" size={13} tone="ink" />
+            <Text class="text-[12px] font-medium">Open keys &amp; credentials</Text>
+          </Button>
+        </View>
+      </View>
+    </ScrollArea>
+  );
+}
+
+export function SpaceScreen() {
+  const current = () => {
+    const value = route();
+    return value.name === "space" ? value : { name: "space" as const, spaceId: "personal", view: "threads" as SpaceView };
+  };
+  const spaceId = () => current().spaceId;
+  const view = (): SpaceView => current().view ?? "threads";
+  const space = computed<Space | undefined>(() => spaces().find((item) => item.id === spaceId()));
+  const displaySpace = computed<Space>(() => {
+    const found = space();
+    if (found) return found;
+    return {
+      id: spaceId(),
+      name: spaceId() === "personal" ? "Personal" : spaceId(),
+      kind: "personal",
+      policy: "local-only",
+      created_at: "",
+    };
+  });
+
+  return (
+    <View class="flex-1 min-h-0 min-w-0 flex-col bg-background" testID="space-screen">
+      <View class="h-12 shrink-0 flex-row items-center gap-2 border-b border-rule bg-background px-3">
+        <View class="min-w-0 flex-1 shrink flex-row items-baseline gap-2">
+          <Text class="min-w-0 shrink truncate text-[13px] font-semibold text-ink" testID="route-title">
+            {displaySpace().name}
+          </Text>
+          <Text class="min-w-0 shrink truncate text-[11px] text-muted">
+            {displaySpace().kind === "team" ? "Team Space" : "Personal Space"} · {displaySpace().policy}
+          </Text>
+        </View>
+        <Text class="font-mono text-[10px] text-muted" testID="space-policy-badge">
+          {displaySpace().id}
+        </Text>
+        <View class="flex-row items-center gap-1.5">
+          <IconButton
+            icon="RefreshCw"
+            label="Sync Space replica"
+            testID="space-sync-chip"
+            class="h-8 w-8"
+            iconSize={14}
+            onPress={() => {
+              void syncNow("both");
+            }}
+          />
+        </View>
+      </View>
+
+      <Tabs
+        class="shrink-0 px-3"
+        items={[
+          { value: "threads", label: "Threads" },
+          { value: "replica", label: "Replica" },
+          { value: "workspace-settings", label: "Space settings" },
+        ]}
+        value={view()}
+        onChange={(value) =>
+          navigate({
+            name: "space",
+            spaceId: spaceId(),
+            view: value as SpaceView,
+          })
+        }
+        accessibilityLabel="Space views"
+      />
+
+      <If when={view() === "threads"}>
+        <ThreadsWorkspace spaceId={spaceId()} />
+      </If>
+      <If when={view() === "replica"}>
+        <ReplicaPanel spaceId={spaceId()} />
+      </If>
+      <If when={view() === "workspace-settings"}>
+        <SpaceSettingsPanel space={displaySpace()} />
+      </If>
+    </View>
+  );
+}

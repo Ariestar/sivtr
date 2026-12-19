@@ -7,6 +7,7 @@ import { jsonResponse } from "./http";
 import { setApiTransport } from "../lib/utils";
 import { handleSessionsGet } from "./sessions-route";
 import { handleStudioPost } from "./studio-route";
+import { handleThreadPost } from "./thread-route";
 import { handleStudioCloudPost } from "./studio-cloud-route";
 import {
   handleCloudCatalogGet,
@@ -104,6 +105,7 @@ export async function apiFetch(input: string | URL | Request, init?: RequestInit
   if (path === "/api/sync" && method === "POST") return handleSyncPost();
   if (path === "/api/system" && method === "GET") return handleSystemGet();
   if (path === "/api/studio" && method === "POST") return handleStudioPost(request);
+  if (path === "/api/thread" && method === "POST") return handleThreadPost(request);
   if (path === "/api/studio/cloud" && method === "POST") return handleStudioCloudPost(request);
   return jsonResponse({ error: "Not found" }, 404);
 }
