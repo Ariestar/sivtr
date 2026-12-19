@@ -107,6 +107,7 @@ fn terms(query: &str) -> Vec<String> {
 pub fn search(conn: &Connection, fields: &Map<String, Value>) -> Result<Value> {
     let query = optional_str(fields, "query")?
         .or(optional_str(fields, "text")?)
+        .or(optional_str(fields, "q")?)
         .unwrap_or_default();
     let space = optional_str(fields, "space")?;
     let thread_filter = optional_str(fields, "thread")?;

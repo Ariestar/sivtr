@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 
+use crate::acp::AcpProcess;
 use crate::record::WorkRef;
 
 use super::model::*;
@@ -66,6 +67,12 @@ pub fn execute(conn: &Connection, request: Value) -> Result<Value> {
             let mut value = ops::thread_show(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
+        }
+        "thread_live_create" => live_create(conn, &fields, &op),
+        "thread_create" | "thread_new" | "create" | "new" | "thread_import" | "import"
+            if ops::optional_bool(&fields, "live", false)? =>
+        {
+            live_create(conn, &fields, &op)
         }
         "thread_create" | "thread_new" | "create" | "new" | "thread_import" | "import" => {
             let mut value = ops::thread_create(conn, &fields)?;
@@ -180,15 +187,24 @@ pub fn execute(conn: &Connection, request: Value) -> Result<Value> {
             Ok(value)
         }
         "thread_continue" | "continue" => {
-            // Core executes planning only; CLI/daemon adapters call
-            // `binding::continue_with_driver` with an explicit ACP driver.
-            let mut value = binding::continue_plan_json(conn, &fields)?;
-            value["op"] = json!(op);
-            value["execution"] = json!("plan_only");
-            value["note"] = json!(
-                "use `sivtr thread continue --execute` on the target node to launch ACP; core planning never spawns processes"
-            );
-            Ok(value)
+            if ops::optional_bool(&fields, "execute", false)? {
+                let (cmd_value, cwd) = validate_command_target(&fields)?;
+                let argv = parse_command_argv(&cmd_value)?;
+                let mut process = AcpProcess::spawn(&argv, Some(std::path::Path::new(&cwd)))
+                    .context("failed to start ACP agent")?;
+                let mut value = binding::continue_with_driver(conn, &fields, &mut process)?;
+                value["op"] = json!(op);
+                value["execution"] = json!("executed");
+                Ok(value)
+            } else {
+                let mut value = binding::continue_plan_json(conn, &fields)?;
+                value["op"] = json!(op);
+                value["execution"] = json!("plan_only");
+                value["note"] = json!(
+                    "use `sivtr thread continue --execute` on the target node to launch ACP; core planning never spawns processes"
+                );
+                Ok(value)
+            }
         }
         "thread_sync" | "sync" => sync::execute(conn, &Value::Object(fields)),
         other => Err(error(
@@ -196,6 +212,57 @@ pub fn execute(conn: &Connection, request: Value) -> Result<Value> {
             format!("unknown thread operation `{other}`"),
         )),
     }
+}
+
+fn parse_command_argv(value: &Value) -> Result<Vec<String>> {
+    let argv: Vec<String> = match value {
+        Value::Array(items) => items
+            .iter()
+            .map(|item| {
+                item.as_str().map(str::to_string).ok_or_else(|| {
+                    error(
+                        ThreadErrorCode::ExecutionRejected,
+                        "`command` entries must be strings",
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Value::String(text) => text.split_whitespace().map(str::to_string).collect(),
+        _ => {
+            return Err(error(
+                ThreadErrorCode::ExecutionRejected,
+                "`command` must be an argv array or command string",
+            ))
+        }
+    };
+    if argv.is_empty() {
+        return Err(error(
+            ThreadErrorCode::ExecutionRejected,
+            "`command` must not be empty",
+        ));
+    }
+    Ok(argv)
+}
+
+fn validate_command_target(fields: &Map<String, Value>) -> Result<(Value, String)> {
+    let (_, cwd) = binding::validate_execution_target(fields)?;
+    let command = fields.get("command").cloned().ok_or_else(|| {
+        error(
+            ThreadErrorCode::ExecutionRejected,
+            "execution requires an explicit `command` argv array",
+        )
+    })?;
+    Ok((command, cwd))
+}
+
+fn live_create(conn: &Connection, fields: &Map<String, Value>, op: &str) -> Result<Value> {
+    let (cmd_value, cwd) = validate_command_target(fields)?;
+    let argv = parse_command_argv(&cmd_value)?;
+    let mut process = AcpProcess::spawn(&argv, Some(std::path::Path::new(&cwd)))
+        .context("failed to start ACP agent")?;
+    let mut value = binding::create_live_with_driver(conn, fields, &mut process)?;
+    value["op"] = json!(op);
+    Ok(value)
 }
 
 fn resolve_request(conn: &Connection, fields: &Map<String, Value>) -> Result<Value> {

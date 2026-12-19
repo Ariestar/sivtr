@@ -537,6 +537,30 @@ fn selector_version(
     _fields: &Map<String, Value>,
     source: &Value,
 ) -> Result<(Option<String>, Option<String>, Version)> {
+    if let Some(raw) = source.as_str() {
+        let raw = raw.trim();
+        ensure!(!raw.is_empty(), "source selector must not be empty");
+        if let Some((thread, version, _)) = parse_thread_locator(raw)? {
+            let version_id = version.unwrap_or_else(|| {
+                store::get_thread(conn, &thread)
+                    .map(|thread| thread.head_version)
+                    .unwrap_or_default()
+            });
+            let version = store::read_version(conn, &version_id)?;
+            return Ok((Some(thread), Some(version_id), version));
+        }
+        if let Some(version_id) = raw.strip_prefix("version:") {
+            let version = store::read_version(conn, version_id)?;
+            return Ok((None, Some(version_id.to_string()), version));
+        }
+        if store::version_exists(conn, raw)? {
+            let version = store::read_version(conn, raw)?;
+            return Ok((None, Some(raw.to_string()), version));
+        }
+        let thread = store::get_thread(conn, raw)?;
+        let version = store::read_version(conn, &thread.head_version)?;
+        return Ok((Some(thread.id.clone()), Some(thread.head_version), version));
+    }
     let object = source
         .as_object()
         .ok_or_else(|| error(ThreadErrorCode::InvalidRequest, "source must be an object"))?;

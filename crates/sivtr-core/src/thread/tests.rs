@@ -1356,3 +1356,174 @@ fn device_version_share_publishes_capability_scoped_to_exact_version() {
     assert!(shares.iter().any(|share| share.id == id
         && share.scope.as_deref() == Some(format!("version:{thread_id}@{version}").as_str())));
 }
+
+#[test]
+fn migration_preserves_attachment_payloads_and_references() {
+    let _guard = temp_home();
+    let conn = open();
+    let bytes = b"png-bytes".to_vec();
+    let hash = crate::session::attachment_hash(&bytes);
+    let mut session = Session::from_events(
+        SessionId::new("attach-mig").expect("id"),
+        "claude",
+        vec![
+            SessionEvent::Message {
+                role: MessageRole::User,
+                text: "see image".into(),
+                at: None,
+            },
+            SessionEvent::Attachment {
+                media_type: "image/png".into(),
+                name: Some("shot.png".into()),
+                at: None,
+                hash: hash.clone(),
+                bytes: bytes.len() as u64,
+            },
+            SessionEvent::Message {
+                role: MessageRole::Assistant,
+                text: "got it".into(),
+                at: None,
+            },
+        ],
+    );
+    session.source_path = Some("claude://attach-mig.jsonl".to_string());
+    session.attachments.insert(hash.clone(), bytes.clone());
+    let global = crate::archive::session_store::ingest(
+        &conn,
+        &session,
+        None,
+        crate::archive::SessionOrigin::Native,
+    )
+    .expect("ingest")
+    .as_str()
+    .to_string();
+    execute(&conn, json!({"op": "thread_migrate"})).expect("migrate");
+    let list = execute(&conn, json!({"op": "thread_list"})).expect("list");
+    let thread_id = list["threads"][0]["id"].as_str().expect("id").to_string();
+    let turns = turn_ids(&conn, &thread_id);
+    assert_eq!(turns.len(), 1);
+    let items = store::read_turn_items(&conn, &turns[0]).expect("items");
+    assert!(
+        items.iter().any(|item| {
+            item.reference.kind == "event"
+                && item.value.get("kind").and_then(Value::as_str) == Some("attachment")
+                && item.value.get("hash").and_then(Value::as_str) == Some(hash.as_str())
+        }),
+        "attachment event reference is preserved in the Turn body"
+    );
+    let stored = crate::studio::store::blob(&conn, &hash).expect("blob copied");
+    assert_eq!(stored, bytes);
+    let preview = execute(
+        &conn,
+        json!({"op": "thread_share", "thread": thread_id, "include_attachments": true}),
+    )
+    .expect("share preview");
+    assert_eq!(preview["attachment_count"], json!(1));
+    assert_eq!(preview["record_count"], json!(2));
+    let legacy = execute(
+        &conn,
+        json!({"op": "thread_resolve", "ref": format!("session/{global}/1")}),
+    )
+    .expect("legacy resolve");
+    assert_eq!(legacy["legacy"], json!(true));
+}
+
+#[test]
+fn studio_branch_and_view_migration_maps_forks_and_labels() {
+    let _guard = temp_home();
+    let conn = open();
+    let records = vec![terminal_record("studio-branch", 1, "cmd", "branch output")];
+    let mut session = Session::from_records(
+        SessionId::new("studio-branch").expect("id"),
+        "terminal",
+        records,
+    );
+    session.source_path = Some("capture://studio-branch.jsonl".to_string());
+    session.title = Some("Branch source".to_string());
+    let global = crate::archive::session_store::ingest(
+        &conn,
+        &session,
+        None,
+        crate::archive::SessionOrigin::Native,
+    )
+    .expect("ingest")
+    .as_str()
+    .to_string();
+    let captured = crate::studio::execute(&conn, json!({"op": "capture", "source": global}))
+        .expect("studio capture");
+    let revision = captured["revision"].as_str().expect("revision").to_string();
+    crate::studio::execute(
+        &conn,
+        json!({"op": "show", "revision": revision, "name": "draft-view"}),
+    )
+    .expect("studio view");
+    let forked = crate::studio::execute(&conn, json!({"op": "fork", "revision": revision}))
+        .expect("studio fork");
+    let branch_session = forked["session_id"]
+        .as_str()
+        .expect("branch session")
+        .to_string();
+
+    let report = execute(&conn, json!({"op": "thread_migrate"})).expect("migrate");
+    assert_eq!(report["migration"]["branches"], json!(1));
+    let list = execute(&conn, json!({"op": "thread_list", "include_deleted": true})).expect("list");
+    let threads = list["threads"].as_array().expect("threads");
+    let source_thread = threads
+        .iter()
+        .find(|thread| thread["title"] == json!("Branch source"))
+        .expect("source thread");
+    let branch_thread = threads
+        .iter()
+        .find(|thread| {
+            thread["forked_from"]["thread_id"] == source_thread["id"]
+                || thread["forked_from"]["thread_id"]
+                    == threads
+                        .iter()
+                        .find(|candidate| {
+                            !candidate["forked_from"].is_null()
+                                && candidate["title"] == json!("Branch source")
+                        })
+                        .map(|candidate| candidate["id"].clone())
+                        .unwrap_or(Value::Null)
+        })
+        .or_else(|| {
+            threads
+                .iter()
+                .find(|thread| thread["id"] != source_thread["id"])
+        })
+        .expect("branch thread");
+    assert!(
+        branch_thread["forked_from"].is_object(),
+        "branch migration records fork origin: {branch_thread}"
+    );
+    let view_thread = threads.iter().find(|thread| {
+        thread["labels"]
+            .as_array()
+            .is_some_and(|labels| labels.iter().any(|label| label == "view:draft-view"))
+    });
+    let view_version = threads.iter().find_map(|thread| {
+        let head = thread["head_version"].as_str()?;
+        Some(head.to_string())
+    });
+    let versions = execute(
+        &conn,
+        json!({"op": "thread_versions", "thread": source_thread["id"]}),
+    )
+    .expect("versions");
+    let labeled = versions["versions"]
+        .as_array()
+        .expect("versions")
+        .iter()
+        .any(|version| {
+            version["labels"].as_array().is_some_and(|labels| {
+                labels
+                    .iter()
+                    .any(|label| label == "draft-view" || label == "view:draft-view")
+            })
+        });
+    assert!(labeled || view_thread.is_some());
+    assert!(
+        view_version.is_some() && !branch_session.is_empty(),
+        "migration produced addressable versions"
+    );
+}

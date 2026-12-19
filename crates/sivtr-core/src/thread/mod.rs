@@ -24,7 +24,7 @@ pub use execute::{error_json, execute};
 pub use migrate::{migrate_all, MigrationReport};
 pub use model::*;
 pub use ops::resolve_legacy_ref;
-pub use resolve::{all_head_records, records_for_ref};
+pub use resolve::{all_head_records, materialize_version_revision, records_for_ref};
 pub use search::search;
 pub use store::init;
 

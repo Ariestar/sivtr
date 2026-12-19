@@ -7,7 +7,7 @@ use crate::record::{
     WorkPartBody, WorkRecord, WorkRef, WorkSessionRef, WorkTarget, WorkTime, RECORD_SCHEMA_VERSION,
 };
 use crate::session::{project, Session, SessionEvent};
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use rusqlite::Connection;
 
 use super::model::*;
@@ -362,4 +362,47 @@ pub fn resolve_ref(
     reference: &WorkRef,
 ) -> Result<(Version, Turn, Vec<super::ops::StoreItem>)> {
     resolve_thread_ref(conn, reference)
+}
+
+/// Materialize a Thread Version's Turns into a Studio revision over the same
+/// content-addressed cells, so Studio-based surfaces (the TUI version overlay)
+/// can inspect/diff/fork Thread Versions through their existing operations.
+pub fn materialize_version_revision(conn: &Connection, version_id: &str) -> Result<String> {
+    store::init(conn)?;
+    let version = store::read_version(conn, version_id)?;
+    let mut items = Vec::new();
+    for turn_id in &version.turns {
+        let turn = store::read_turn(conn, turn_id)?;
+        for item in store::read_turn_items(conn, turn_id)? {
+            let source = if item.reference.source.is_empty() {
+                turn.provenance.capture_source.clone().unwrap_or_else(|| {
+                    format!(
+                        "thread/{}",
+                        turn.provenance.source_id.clone().unwrap_or_default()
+                    )
+                })
+            } else {
+                item.reference.source
+            };
+            let revision = if item.reference.source_revision.is_empty() {
+                version.id.clone()
+            } else {
+                item.reference.source_revision
+            };
+            items.push(crate::studio::edit::Item {
+                source,
+                revision,
+                index: item.reference.index.max(1),
+                kind: item.reference.kind,
+                record_ref: item.reference.record_ref,
+                value: item.value,
+            });
+        }
+    }
+    ensure!(
+        !items.is_empty(),
+        "version `{version_id}` has no content to materialize"
+    );
+    crate::studio::store::save(conn, &items)
+        .with_context(|| format!("materialize version `{version_id}` as a Studio revision"))
 }
