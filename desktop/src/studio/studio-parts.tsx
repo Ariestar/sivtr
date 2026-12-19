@@ -39,6 +39,13 @@ export function ToolbarDivider() {
   return <View class="mx-0.5 h-4 w-px shrink-0 bg-rule" accessibilityElementsHidden={true} />;
 }
 
+/** Normal-case section label used instead of mono uppercase micro-labels. */
+export function SectionLabel(props: { children?: JSX.Element; class?: string }) {
+  return (
+    <Text class={cn("text-[12px] font-medium text-muted", props.class)}>{props.children}</Text>
+  );
+}
+
 /** Accessible console checkbox without native look dependencies. */
 export function CheckBox(props: {
   checked: boolean;

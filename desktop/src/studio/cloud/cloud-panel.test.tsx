@@ -166,14 +166,14 @@ test("frozen draft preview, upload plan, and confirmed upload keep exact preview
   });
 
   await app.waitFor("text:Cloud drive");
-  await app.waitFor("text:CONFIGURED");
+  await app.waitFor("text:Configured");
   await app.waitFor("text:Frozen Cloud draft");
   expect(app.texts()).toContain("file:///tmp/cloud");
-  await app.waitFor("text:LOCAL + CLOUD");
+  await app.waitFor("text:Local + cloud");
 
   await app.press("text:Preview exact frozen revision");
   await app.waitFor("text:First item");
-  expect(app.texts()).toContain("CURRENT DRAFT REVISION");
+  expect(app.texts()).toContain("Current draft revision");
   await app.press("text:Preview upload plan");
   await app.waitFor("text:Upload plan preview");
   await app.press("text:Upload frozen revision…");
@@ -201,7 +201,7 @@ test("unconfigured cloud never reports fake success and disables upload planning
   });
 
   await app.waitFor("text:Cloud drive");
-  await app.waitFor("text:NOT CONFIGURED");
+  await app.waitFor("text:Not configured");
   await app.waitFor("text:Frozen Cloud draft");
   await app.waitFor("text:Organization sync");
   const text = app.texts().join("\n");
@@ -303,7 +303,7 @@ test("session drive policy save and version restore require explicit confirmatio
   await app.waitFor("text:Session cloud drive");
   await app.press("text:Policy");
   await app.waitFor("text:Policy · claude/demo");
-  expect(app.texts()).toContain("EXPECTED REVISION 4");
+  expect(app.texts()).toContain("expected revision 4");
   await app.press("text:Review policy change…");
   await app.waitFor("text:Change this session's cloud policy?");
   await app.press("text:Save policy");
@@ -379,8 +379,8 @@ test("organization sync opt-in defaults comments off and warns on explicit opt-i
   });
 
   await app.waitFor("text:Organization sync");
-  await app.waitFor("text:DISABLED");
-  await app.waitFor("text:COMMENTS LOCAL");
+  await app.waitFor("text:Disabled");
+  await app.waitFor("text:Comments local");
   await app.press("text:Enable organization sync…");
   await app.waitFor("text:Enable organization sync?");
   expect(app.texts().join(" ")).toContain("Private comments are not uploaded by default");
@@ -397,7 +397,7 @@ test("organization sync opt-in defaults comments off and warns on explicit opt-i
   );
   await app.press("text:Enable organization sync");
   await app.waitFor("text:Organization sync enabled. Private comments: included (opt-in).");
-  await app.waitFor("text:COMMENTS OPTED IN");
+  await app.waitFor("text:Comments opted in");
   const enable = requests.find(
     (entry) => entry.op === "replica_org_enable" && entry.confirm === true,
   );
@@ -521,10 +521,10 @@ test("organization preview push, conflict resolution and collection rename use f
   });
 
   await app.waitFor("text:Organization sync");
-  await app.waitFor("text:ENABLED");
-  await app.waitFor("text:2 CONFLICT(S)");
+  await app.waitFor("text:Enabled");
+  await app.waitFor("text:2 conflict(s)");
   await app.press("text:Preview");
-  await app.waitFor("text:PREVIEW ONLY · NOT WRITTEN");
+  await app.waitFor("text:Preview only · not written");
   await app.press("text:Confirm push & merge…");
   await app.waitFor("text:Push and merge organization sync?");
   await app.press("text:Confirm push and merge");

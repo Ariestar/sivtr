@@ -18,10 +18,9 @@ import {
 } from "../lib/studio-editor";
 import { cn } from "../lib/utils";
 import { Badge } from "../ui/badge";
-import { Button } from "../ui/button";
+import { Button, IconButton } from "../ui/button";
 import { TextInput } from "../ui/input";
 import { Icon } from "../ui/icon";
-import { Panel, PanelHeader } from "../ui/panel";
 import { StudioClipboardBar } from "./studio-clipboard-bar";
 import { StudioItemList } from "./studio-item-list";
 import { CheckBox, Disclosure, Tip, ToolbarDivider } from "./studio-parts";
@@ -68,6 +67,7 @@ export type StudioSessionStageProps = {
   libraryBusy: boolean;
   onLoadLibrary: () => void;
   onAnnounce: (message: string) => void;
+  class?: string;
 };
 
 function destinationLabel(destination: StudioDestination): string {
@@ -141,44 +141,50 @@ export function StudioSessionStage(props: StudioSessionStageProps) {
   }
 
   return (
-    <Panel class="min-w-0" testID="studio-session-stage">
-      <PanelHeader
-        icon="Layers"
-        title="Working draft"
-        meta={`${destinationLabel(props.draft.destination)} · ${props.panes.length + 1} pane(s)`}
-        actions={
-          <Tip text="Open another captured session beside this draft">
-            <Button
-              size="sm"
-              variant="outline"
-              accessibilityLabel="Add session"
-              onPress={() => addOpen.update((open) => !open)}
-            >
-              <Icon name="Plus" size={14} tone="ink" />
-              <Text class="text-xs font-medium">Add session</Text>
-            </Button>
-          </Tip>
-        }
-      />
+    <View
+      class={cn("min-w-0 min-h-0 flex-col bg-background", props.class)}
+      testID="studio-session-stage"
+    >
+      <View class="h-10 shrink-0 flex-row items-center gap-2 border-b border-rule px-3">
+        <Icon name="Layers" size={14} tone="muted" />
+        <Text class="shrink-0 text-[13px] font-semibold text-ink">Working draft</Text>
+        <Text class="hidden shrink-0 text-[11px] text-muted sm:inline">
+          {`${destinationLabel(props.draft.destination)} · ${props.panes.length + 1} pane(s)`}
+        </Text>
+        <Tip text={props.draft.source} class="min-w-0 flex-1 flex-row items-center">
+          <Text class="min-w-0 flex-1 shrink truncate font-mono text-[11px] text-muted">
+            {props.draft.source || "—"}
+          </Text>
+        </Tip>
+        <Text class="hidden shrink-0 font-mono text-[11px] tabular-nums text-muted md:inline">
+          {`${props.draft.items.length} items · ${revisionLabel(props.draft.revision)}`}
+        </Text>
+        <Tip text="Open another captured session beside this draft">
+          <Button
+            size="sm"
+            variant="ghost"
+            accessibilityLabel="Add session"
+            onPress={() => addOpen.update((open) => !open)}
+          >
+            <Icon name="Plus" size={13} tone="ink" />
+            <Text class="text-[12px] font-medium">Add session</Text>
+          </Button>
+        </Tip>
+      </View>
 
       <If when={addOpen()}>
-        <View class="gap-3 border-b border-rule bg-surface/40 px-4 py-3" testID="studio-add-session">
-          <View class="flex-row flex-wrap items-end gap-2">
-            <View class="min-w-0 flex-1 shrink gap-1">
-              <Text class="text-[11px] leading-5 text-muted">
-                Add another session pane (provider/sessionId or canonical source)
-              </Text>
-              <TextInput
-                value={sessionInput()}
-                onChange={(value) => sessionInput.set(value)}
-                onSubmit={() => {
-                  void submitSessionInput();
-                }}
-                placeholder="provider/sessionId"
-                accessibilityLabel="Session source to open side by side"
-                class="h-8 font-mono text-[11px]"
-              />
-            </View>
+        <View class="shrink-0 gap-2 border-b border-rule bg-surface/40 px-3 py-2" testID="studio-add-session">
+          <View class="flex-row flex-wrap items-center gap-2">
+            <TextInput
+              value={sessionInput()}
+              onChange={(value) => sessionInput.set(value)}
+              onSubmit={() => {
+                void submitSessionInput();
+              }}
+              placeholder="provider/sessionId"
+              accessibilityLabel="Session source to open side by side"
+              class="h-7 min-w-[180px] flex-1 font-mono text-[11px]"
+            />
             <Button
               size="sm"
               variant="outline"
@@ -187,12 +193,12 @@ export function StudioSessionStage(props: StudioSessionStageProps) {
                 void submitSessionInput();
               }}
             >
-              <Icon name="Plus" size={14} tone="ink" />
-              <Text class="text-xs font-medium">Add pane</Text>
+              <Icon name="Plus" size={13} tone="ink" />
+              <Text class="text-[12px] font-medium">Add pane</Text>
             </Button>
             <Button
               size="sm"
-              variant="outline"
+              variant="ghost"
               disabled={props.busy || props.libraryBusy}
               accessibilityLabel="Load real sessions"
               onPress={() => {
@@ -203,32 +209,34 @@ export function StudioSessionStage(props: StudioSessionStageProps) {
             >
               <Icon
                 name="RefreshCw"
-                size={14}
+                size={13}
                 tone="ink"
                 class={props.libraryBusy ? "animate-spin" : undefined}
               />
-              <Text class="text-xs font-medium">Load real sessions</Text>
+              <Text class="text-[12px] font-medium">Load real sessions</Text>
             </Button>
           </View>
           <If when={showLibrary()}>
-            <View class="gap-2 border-t border-rule pt-3" testID="studio-library-sessions">
+            <View class="gap-1.5 border-t border-rule/70 pt-2" testID="studio-library-sessions">
               <View class="flex-row items-center gap-2">
-                <Text class="text-[11px] font-medium text-ink">Real library sessions</Text>
+                <Text class="text-[12px] font-medium text-ink">Real library sessions</Text>
                 <Button
                   size="sm"
                   variant="ghost"
-                  class="ml-auto h-7"
+                  class="ml-auto h-6"
                   disabled={props.libraryBusy}
                   onPress={props.onLoadLibrary}
                 >
-                  <Icon name="RefreshCw" size={12} tone="ink" />
-                  <Text class="text-xs font-medium">Refresh list</Text>
+                  <Icon name="RefreshCw" size={12} tone="muted" />
+                  <Text class="text-[12px] font-medium">Refresh list</Text>
                 </Button>
               </View>
               <If when={props.libraryError}>
-                <Text class="text-[11px] leading-5 text-danger" role="alert">
-                  {props.libraryError}
-                </Text>
+                {(error) => (
+                  <Text class="text-[11px] leading-5 text-danger" role="alert">
+                    {error()}
+                  </Text>
+                )}
               </If>
               <If
                 when={props.librarySessions.length > 0}
@@ -240,16 +248,19 @@ export function StudioSessionStage(props: StudioSessionStageProps) {
                   </Text>
                 }
               >
-                <Scroll class="max-h-44 shrink-0 border-y border-rule" contentClass="grow">
-                  <Each of={props.librarySessions.slice(0, 40)} key={(session) => `${session.global_id || session.session}-${session.session_id}`}>
+                <Scroll class="max-h-40 shrink-0 border-t border-rule" contentClass="grow">
+                  <Each
+                    of={props.librarySessions.slice(0, 40)}
+                    key={(session) => `${session.global_id || session.session}-${session.session_id}`}
+                  >
                     {(session) => {
                       const reference = () =>
                         session().session
                         || [session().provider, session().session_id].filter(Boolean).join("/");
                       return (
-                        <View class="flex-row items-center gap-3 border-b border-rule py-2 last:border-b-0">
+                        <View class="flex-row items-center gap-3 border-b border-rule py-1.5 last:border-b-0">
                           <View class="min-w-0 flex-1 shrink gap-0.5">
-                            <Text class="truncate text-xs font-medium text-ink">
+                            <Text class="truncate text-[12px] font-medium text-ink">
                               {session().title || session().session_id || reference()}
                             </Text>
                             <Text class="truncate font-mono text-[11px] text-muted">
@@ -261,14 +272,14 @@ export function StudioSessionStage(props: StudioSessionStageProps) {
                             else={
                               <Button
                                 size="sm"
-                                variant="outline"
+                                variant="ghost"
                                 class="h-7"
                                 disabled={props.busy || adding() || !reference()}
                                 onPress={() => {
                                   void addFromLibrary(session());
                                 }}
                               >
-                                <Text class="text-xs font-medium">Add pane</Text>
+                                <Text class="text-[12px] font-medium">Add pane</Text>
                               </Button>
                             }
                           >
@@ -289,29 +300,16 @@ export function StudioSessionStage(props: StudioSessionStageProps) {
         </View>
       </If>
 
-      <View class={cn("grid grid-cols-1", props.panes.length > 0 && "xl:grid-cols-2")}>
-        <View class={cn("min-w-0 bg-card", paneCellBorder(0))} accessibilityLabel="Active draft items">
-          <View class="flex-row flex-wrap items-center gap-2 border-b border-rule px-3 py-2">
-            <Badge class="border-ink bg-ink">
-              <Text class="font-mono text-[10px] uppercase leading-4 tracking-[0.06em] text-paper">Draft</Text>
-            </Badge>
-            <Text class="text-[13px] font-semibold text-ink">
-              {`${destinationLabel(props.draft.destination)} draft`}
-            </Text>
-            <Tip text={props.draft.source} class="min-w-0 max-w-full shrink flex-row">
-              <Text class="min-w-0 max-w-full shrink truncate font-mono text-[11px] text-muted">
-                {props.draft.source || "—"}
-              </Text>
-            </Tip>
-            <Text class="ml-auto shrink-0 font-mono text-[11px] tabular-nums text-muted">
-              {`${props.draft.items.length} items · ${revisionLabel(props.draft.revision)}`}
-            </Text>
-          </View>
-          <View class="flex-row flex-wrap items-center gap-1 border-b border-rule bg-surface/40 px-3 py-1.5">
+      <View class={cn("grid min-h-0 flex-1 grid-cols-1", props.panes.length > 0 && "xl:grid-cols-2")}>
+        <View
+          class={cn("min-w-0 min-h-0 flex-col bg-background", paneCellBorder(0))}
+          accessibilityLabel="Active draft items"
+        >
+          <View class="flex-row flex-wrap items-center gap-1 border-b border-rule bg-surface/30 px-2 py-1">
             <Button
               size="sm"
               variant="ghost"
-              class="h-7"
+              class="h-6 px-1.5"
               disabled={props.draft.items.length === 0}
               onPress={() =>
                 props.onDraftStateChange({
@@ -320,21 +318,21 @@ export function StudioSessionStage(props: StudioSessionStageProps) {
                 })
               }
             >
-              <Text class="text-xs font-medium">All</Text>
+              <Text class="text-[12px] font-medium">All</Text>
             </Button>
             <Button
               size="sm"
               variant="ghost"
-              class="h-7"
+              class="h-6 px-1.5"
               disabled={selected().length === 0}
               onPress={() => props.onDraftStateChange({ selected: [], focus: props.draft.focus })}
             >
-              <Text class="text-xs font-medium">None</Text>
+              <Text class="text-[12px] font-medium">None</Text>
             </Button>
             <Button
               size="sm"
               variant="ghost"
-              class="h-7"
+              class="h-6 px-1.5"
               disabled={props.draft.items.length === 0}
               onPress={() =>
                 props.onDraftStateChange({
@@ -343,51 +341,51 @@ export function StudioSessionStage(props: StudioSessionStageProps) {
                 })
               }
             >
-              <Text class="text-xs font-medium">Invert</Text>
+              <Text class="text-[12px] font-medium">Invert</Text>
             </Button>
             <ToolbarDivider />
             <Tip text="Keep only the selected items in a new derived draft revision">
               <Button
                 size="sm"
                 variant="outline"
-                class="h-7"
+                class="h-6"
                 disabled={props.busy || selected().length === 0}
                 onPress={props.onDraftKeep}
               >
-                <Text class="text-xs font-medium">Keep selected</Text>
+                <Text class="text-[12px] font-medium">Keep selected</Text>
               </Button>
             </Tip>
             <Tip text="Exclude the selected items from the draft; captured sources stay unchanged">
               <Button
                 size="sm"
                 variant="outline"
-                class="h-7"
+                class="h-6"
                 disabled={props.busy || selected().length === 0}
                 onPress={props.onDraftExclude}
               >
-                <Text class="text-xs font-medium">Exclude selected</Text>
+                <Text class="text-[12px] font-medium">Exclude selected</Text>
               </Button>
             </Tip>
             <Tip text="Move the focused item up (Alt+Up or drag handle)">
-              <Button
-                size="sm"
-                variant="outline"
-                class="h-7 w-7 px-0"
-                accessibilityLabel="Move focused item up"
+              <IconButton
+                icon="ArrowUp"
+                label="Move focused item up"
+                variant="ghost"
+                class="h-6 w-6"
+                iconSize={13}
                 disabled={props.busy || props.draft.focus <= 0}
                 onPress={() => {
                   if (props.draft.focus > 0) props.onDraftReorder(props.draft.focus + 1, props.draft.focus);
                 }}
-              >
-                <Icon name="ArrowUp" size={14} tone="ink" />
-              </Button>
+              />
             </Tip>
             <Tip text="Move the focused item down (Alt+Down or drag handle)">
-              <Button
-                size="sm"
-                variant="outline"
-                class="h-7 w-7 px-0"
-                accessibilityLabel="Move focused item down"
+              <IconButton
+                icon="ArrowDown"
+                label="Move focused item down"
+                variant="ghost"
+                class="h-6 w-6"
+                iconSize={13}
                 disabled={
                   props.busy || props.draft.focus < 0 || props.draft.focus >= props.draft.items.length - 1
                 }
@@ -396,33 +394,31 @@ export function StudioSessionStage(props: StudioSessionStageProps) {
                     props.onDraftReorder(props.draft.focus + 1, props.draft.focus + 2);
                   }
                 }}
-              >
-                <Icon name="ArrowDown" size={14} tone="ink" />
-              </Button>
+              />
             </Tip>
             <ToolbarDivider />
             <Tip text="Copy references to the internal clipboard">
               <Button
                 size="sm"
-                variant="outline"
-                class="h-7"
+                variant="ghost"
+                class="h-6"
                 disabled={props.busy || selected().length === 0}
                 onPress={props.onDraftCopy}
               >
-                <Icon name="Copy" size={14} tone="ink" />
-                <Text class="text-xs font-medium">Copy</Text>
+                <Icon name="Copy" size={13} tone="ink" />
+                <Text class="text-[12px] font-medium">Copy</Text>
               </Button>
             </Tip>
             <Tip text="Copy references to the internal clipboard, then exclude them from this draft only. The captured source revision is never modified.">
               <Button
                 size="sm"
-                variant="outline"
-                class="h-7"
+                variant="ghost"
+                class="h-6"
                 disabled={props.busy || selected().length === 0}
                 onPress={props.onDraftCut}
               >
-                <Icon name="Scissors" size={14} tone="ink" />
-                <Text class="text-xs font-medium">Cut</Text>
+                <Icon name="Scissors" size={13} tone="ink" />
+                <Text class="text-[12px] font-medium">Cut</Text>
               </Button>
             </Tip>
             <Tip
@@ -438,8 +434,11 @@ export function StudioSessionStage(props: StudioSessionStageProps) {
                 <Text class="text-[11px] text-muted">Link tool pairs</Text>
               </View>
             </Tip>
-            <Text class="font-mono text-[11px] tabular-nums text-muted">{`${selected().length} selected`}</Text>
+            <Text class="shrink-0 font-mono text-[11px] tabular-nums text-muted">
+              {`${selected().length} selected`}
+            </Text>
           </View>
+
           <StudioItemList
             items={props.draft.items}
             selected={selected()}
@@ -452,20 +451,29 @@ export function StudioSessionStage(props: StudioSessionStageProps) {
             linkPairs={props.linkPairs}
             label={`${destinationLabel(props.draft.destination)} draft items`}
             emptyMessage="This revision has no items. Capture a session with captured events or records first."
-            class="max-h-80"
+            class="min-h-0 flex-1"
             onStateChange={props.onDraftStateChange}
             onReorder={props.onDraftReorder}
             onExcludeSelected={props.onDraftExclude}
             onAnnounce={props.onAnnounce}
           />
-          <StudioPanePreview item={focusedItem()} />
+          <Disclosure
+            label="Focused item preview"
+            header={
+              <Text class="text-[11px] font-medium text-muted">Focused item preview</Text>
+            }
+            class="shrink-0 border-t border-rule px-3 py-1.5"
+            contentClass="mt-1"
+          >
+            <StudioPanePreview item={focusedItem()} />
+          </Disclosure>
           <Disclosure
             label="Selection & keyboard help"
             header={
-              <Text class="text-[11px] font-medium text-ink/80">Selection & keyboard help</Text>
+              <Text class="text-[11px] font-medium text-muted">Selection & keyboard help</Text>
             }
-            class="border-t border-rule px-3 py-2"
-            contentClass="mt-1"
+            class="shrink-0 border-t border-rule px-3 py-1.5"
+            contentClass="mt-1 pb-1"
           >
             <Text class="text-[11px] leading-5 text-muted">
               Click or drag to select a range, Shift+click/Shift+arrows to extend. Arrow keys or j/k move focus, Space
@@ -495,9 +503,9 @@ export function StudioSessionStage(props: StudioSessionStageProps) {
       </View>
 
       <If when={props.panes.length > 0}>
-        <View class="flex-row items-start gap-1 border-t border-rule px-4 py-2">
-          <Icon name="X" size={12} tone="muted" class="mt-1" />
-          <Text class="min-w-0 flex-1 text-[11px] leading-5 text-muted">
+        <View class="shrink-0 flex-row items-start gap-1 border-t border-rule px-3 py-1.5">
+          <Icon name="X" size={11} tone="muted" class="mt-1" />
+          <Text class="min-w-0 flex-1 text-[11px] leading-4 text-muted">
             Closing a session pane only removes it from this view. Captured revisions stay addressable and drafts are
             unaffected.
           </Text>
@@ -514,6 +522,6 @@ export function StudioSessionStage(props: StudioSessionStageProps) {
         onPaste={props.onPaste}
         onClear={props.onClearClipboard}
       />
-    </Panel>
+    </View>
   );
 }

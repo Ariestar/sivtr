@@ -107,7 +107,7 @@ function AttachmentRefsBlock(props: { state: RefsState }) {
               when={props.state.state === "ok" && props.state.result.refs.length === 0}
               else={
                 <If when={props.state.state === "ok" && props.state.result.refs.length > 0}>
-                  <Scroll class="max-h-40 shrink-0 border-y border-rule" contentClass="grow">
+                  <Scroll class="max-h-40 shrink-0 border-t border-rule" contentClass="grow">
                     <Each
                       of={props.state.state === "ok" ? props.state.result.refs.slice(0, 30) : []}
                       key={(ref, index) => `${ref.revision}-${ref.source}-${ref.index}-${index}`}
@@ -506,7 +506,7 @@ export function StudioAttachmentsPanel(props: StudioAttachmentsPanelProps) {
       </If>
 
       <View class="gap-2 border-t border-rule pt-3">
-        <Text class="text-xs font-medium text-ink">Add attachment from this device</Text>
+        <Text class="text-[13px] font-semibold text-ink">Add attachment from this device</Text>
         <Text class="text-[11px] leading-5 text-muted">
           {`No path is typed or sent: pick a file (max ${formatBytes(MAX_ATTACHMENT_BYTES)}). The app reads it locally, computes its SHA-256, and submits base64 data; the daemon stores it as one new attachment reference.`}
         </Text>
@@ -573,7 +573,7 @@ export function StudioAttachmentsPanel(props: StudioAttachmentsPanelProps) {
 
       <View class="gap-2 border-t border-rule pt-3">
         <View class="flex-row flex-wrap items-center gap-2">
-          <Text class="text-xs font-medium text-ink">Attachment references</Text>
+          <Text class="text-[13px] font-semibold text-ink">Attachment references</Text>
           <If when={attachments().length > 0}>
             <View class="ml-auto flex-row items-center gap-3">
               <View class="flex-row items-center gap-1.5">
@@ -641,7 +641,7 @@ export function StudioAttachmentsPanel(props: StudioAttachmentsPanelProps) {
             </If>
           }
         >
-          <Scroll class="max-h-64 shrink-0 border-y border-rule" contentClass="grow">
+          <Scroll class="max-h-64 shrink-0 border-t border-rule" contentClass="grow">
             <Each of={attachments()} key={(attachment) => attachmentKey(attachment)}>
               {(attachment) => {
                 const key = () => attachmentKey(attachment());
@@ -687,7 +687,7 @@ export function StudioAttachmentsPanel(props: StudioAttachmentsPanelProps) {
           </Scroll>
         </If>
         <If when={!listLoading() && attachments().length === 0}>
-          <View class="border-y border-rule px-3 py-6">
+          <View class="border-t border-rule px-3 py-6">
             <Text class="text-center text-xs text-muted">No attachment references in this revision.</Text>
           </View>
         </If>

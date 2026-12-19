@@ -21,8 +21,7 @@ import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { TextInput } from "../ui/input";
 import { Icon } from "../ui/icon";
-import { PanelLabel } from "../ui/panel";
-import { CheckBox, Disclosure, ErrorNote, Tip } from "./studio-parts";
+import { CheckBox, Disclosure, ErrorNote, SectionLabel, Tip } from "./studio-parts";
 
 export type StudioInspectorProps = {
   item: StudioItem | null;
@@ -178,13 +177,13 @@ export function StudioInspector(props: StudioInspectorProps) {
         {(item) => (
           <View class="gap-4">
             <View class="flex-row items-center justify-between gap-2">
-              <PanelLabel>Metadata</PanelLabel>
+              <SectionLabel>Metadata</SectionLabel>
               <Text class="font-mono text-[11px] tabular-nums text-muted">
                 {`item ${props.position} / ${props.itemCount}`}
               </Text>
             </View>
 
-            <View class="border-y border-rule">
+            <View class="border-t border-rule">
               <MetaRow label="display position" value={`#${props.position} (1-based)`} mono />
               <MetaRow label="title" value={itemDisplayTitle(item())} />
               <MetaRow label="item index" value={String(item().index)} mono />
@@ -221,14 +220,14 @@ export function StudioInspector(props: StudioInspectorProps) {
               <If
                 when={fields().length > 0}
                 else={
-                  <View class="border-y border-rule py-3">
-                    <Text class="text-[11px] leading-5 text-muted">
+                  <View class="border-t border-rule py-3">
+                    <Text class="text-[12px] leading-5 text-muted">
                       No editable string fields were found in this item. Its structure and metadata stay protected.
                     </Text>
                   </View>
                 }
               >
-                <Scroll class="max-h-64 shrink-0 border-y border-rule" contentClass="grow">
+                <Scroll class="max-h-64 shrink-0 border-t border-rule" contentClass="grow">
                   <Each of={fields()} key={(field) => field.path}>
                     {(field) => {
                       const protection = () => classifyFieldValue(field().text);
@@ -260,7 +259,7 @@ export function StudioInspector(props: StudioInspectorProps) {
                                 <Tip text="Masked with [masked] by an edit">
                                   <Badge class="gap-0.5">
                                     <Icon name="EyeOff" size={10} tone="muted" />
-                                    <Text class="font-mono text-[10px] leading-4 text-muted">masked</Text>
+                                    <Text class="text-[11px] leading-4 text-muted">masked</Text>
                                   </Badge>
                                 </Tip>
                               </If>
@@ -268,7 +267,7 @@ export function StudioInspector(props: StudioInspectorProps) {
                                 <Tip text="Hidden with [hidden] by field_hide">
                                   <Badge variant="warning" class="gap-0.5">
                                     <Icon name="Ban" size={10} tone="warn" />
-                                    <Text class="font-mono text-[10px] leading-4 text-warn">hidden</Text>
+                                    <Text class="text-[11px] leading-4 text-warn">hidden</Text>
                                   </Badge>
                                 </Tip>
                               </If>
@@ -276,7 +275,7 @@ export function StudioInspector(props: StudioInspectorProps) {
                                 <Tip text="Encrypted envelope (sivtr-field-v1); the key is not stored">
                                   <Badge class="gap-0.5 border-accent/40 bg-accent/10">
                                     <Icon name="Lock" size={10} tone="ink" />
-                                    <Text class="font-mono text-[10px] leading-4 text-accent">encrypted</Text>
+                                    <Text class="text-[11px] leading-4 text-accent">encrypted</Text>
                                   </Badge>
                                 </Tip>
                               </If>

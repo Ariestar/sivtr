@@ -13,7 +13,7 @@ import {
 } from "../lib/studio-editor";
 import { cn } from "../lib/utils";
 import { Badge } from "../ui/badge";
-import { Button } from "../ui/button";
+import { Button, IconButton } from "../ui/button";
 import { Icon } from "../ui/icon";
 import { StudioItemList } from "./studio-item-list";
 import { Tip } from "./studio-parts";
@@ -36,25 +36,25 @@ export function StudioPanePreview(props: { item: StudioItem | null }) {
     <If
       when={props.item}
       else={
-        <View class="border-t border-rule px-3 py-3">
-          <Text class="text-[11px] leading-5 text-muted">
-            Select or focus an item in this pane to preview its text beside the other sessions.
+        <View class="border-t border-rule px-3 py-2">
+          <Text class="text-[11px] leading-4 text-muted">
+            Select an item in this pane to preview its text beside the other sessions.
           </Text>
         </View>
       }
     >
       {(item) => (
         <View class="border-t border-rule">
-          <View class="flex-row flex-wrap items-center gap-2 border-b border-rule/70 bg-surface/40 px-3 py-1.5">
+          <View class="flex-row flex-wrap items-center gap-2 bg-surface/30 px-3 py-1">
             <Icon name="Eye" size={12} tone="muted" />
-            <Text class="min-w-0 flex-1 shrink truncate text-xs font-medium text-ink">
+            <Text class="min-w-0 flex-1 shrink truncate text-[12px] font-medium text-ink">
               {itemDisplayTitle(item())}
             </Text>
             <Text class="shrink-0 font-mono text-[11px] text-muted">
               {`${item().kind} · origin #${item().index}`}
             </Text>
           </View>
-          <Scroll class="max-h-40 shrink-0 bg-surface/30" contentClass="px-3 py-2">
+          <Scroll class="max-h-28 shrink-0" contentClass="px-3 py-1.5">
             <Text class="font-mono text-[11px] leading-5 text-ink/85">
               {panePreviewText(item())}
             </Text>
@@ -91,11 +91,11 @@ export function StudioSourcePaneCard(props: StudioSourcePaneCardProps) {
 
   return (
     <View
-      class={cn("min-w-0 bg-card", props.className)}
+      class={cn("min-w-0 min-h-0 flex-col bg-background", props.className)}
       accessibilityLabel={`Session pane ${props.pane.source}`}
       testID={`studio-pane-${props.pane.source}`}
     >
-      <View class="flex-row flex-wrap items-center gap-2 border-b border-rule px-3 py-2">
+      <View class="flex-row flex-wrap items-center gap-2 border-b border-rule px-3 py-1.5">
         <Badge label="Session" />
         <Tip text={props.pane.source} class="min-w-0 flex-1 shrink flex-row">
           <Text class="min-w-0 flex-1 shrink truncate font-mono text-[11px] text-ink">
@@ -106,50 +106,48 @@ export function StudioSourcePaneCard(props: StudioSourcePaneCardProps) {
           {revisionLabel(props.pane.revision)}
         </Text>
         <Tip text="Close this session pane; captured revisions stay untouched">
-          <View
-            class="h-6 w-6 shrink-0 flex-row items-center justify-center rounded-sm active:opacity-70"
-            role="button"
-            accessibilityLabel={`Close session pane ${props.pane.source}`}
+          <IconButton
+            icon="X"
+            label={`Close session pane ${props.pane.source}`}
+            variant="ghost"
+            class="h-6 w-6"
+            iconSize={13}
             disabled={props.busy}
-            onPress={() => {
-              if (!props.busy) props.onRemove();
-            }}
-          >
-            <Icon name="X" size={14} tone="muted" />
-          </View>
+            onPress={props.onRemove}
+          />
         </Tip>
       </View>
-      <View class="flex-row flex-wrap items-center gap-1 border-b border-rule bg-surface/40 px-3 py-1.5">
+      <View class="flex-row flex-wrap items-center gap-1 border-b border-rule bg-surface/30 px-3 py-1">
         <Text class="font-mono text-[11px] tabular-nums text-muted">
           {`${props.pane.items.length} item(s) · ${selected().length} selected`}
         </Text>
-        <View class="ml-auto flex-row flex-wrap items-center gap-1">
+        <View class="ml-auto flex-row flex-wrap items-center gap-0.5">
           <Button
             size="sm"
             variant="ghost"
-            class="h-7"
+            class="h-6 px-1.5"
             disabled={props.pane.items.length === 0}
             onPress={() => setSelection(allPositions(props.pane.items.length))}
           >
-            <Text class="text-xs font-medium">All</Text>
+            <Text class="text-[12px] font-medium">All</Text>
           </Button>
           <Button
             size="sm"
             variant="ghost"
-            class="h-7"
+            class="h-6 px-1.5"
             disabled={selected().length === 0}
             onPress={() => setSelection([])}
           >
-            <Text class="text-xs font-medium">None</Text>
+            <Text class="text-[12px] font-medium">None</Text>
           </Button>
           <Button
             size="sm"
             variant="ghost"
-            class="h-7"
+            class="h-6 px-1.5"
             disabled={props.pane.items.length === 0}
             onPress={() => setSelection(invertSelection(selected(), props.pane.items.length))}
           >
-            <Text class="text-xs font-medium">Invert</Text>
+            <Text class="text-[12px] font-medium">Invert</Text>
           </Button>
         </View>
       </View>
@@ -162,36 +160,36 @@ export function StudioSourcePaneCard(props: StudioSourcePaneCardProps) {
         busy={props.busy}
         label={`Session ${props.pane.source} items`}
         emptyMessage="This captured session has no items."
-        class="max-h-72"
+        class="min-h-0 flex-1"
         onStateChange={(state) => props.onSelectionChange(state.selected, state.focus)}
       />
       <StudioPanePreview item={focusedItem()} />
-      <View class="flex-row flex-wrap items-center gap-1 border-t border-rule px-3 py-2">
+      <View class="flex-row flex-wrap items-center gap-1 border-t border-rule px-3 py-1.5">
         <Button
           size="sm"
-          variant="outline"
-          class="h-7"
+          variant="ghost"
+          class="h-6"
           disabled={props.busy || selected().length === 0}
           onPress={props.onCopy}
         >
-          <Icon name="Copy" size={14} tone="ink" />
-          <Text class="text-xs font-medium">Copy selection</Text>
+          <Icon name="Copy" size={12} tone="ink" />
+          <Text class="text-[12px] font-medium">Copy selection</Text>
         </Button>
         <Tip text="Add this whole captured revision to the compose queue">
           <Button
             size="sm"
             variant="ghost"
-            class="h-7"
+            class="h-6"
             disabled={props.busy || props.pane.items.length === 0}
             onPress={props.onAddToCompose}
           >
-            <Icon name="Layers" size={14} tone="ink" />
-            <Text class="text-xs font-medium">Add to compose</Text>
+            <Icon name="Layers" size={12} tone="ink" />
+            <Text class="text-[12px] font-medium">Add to compose</Text>
           </Button>
         </Tip>
         <Text
           class={cn(
-            "ml-auto text-[11px] leading-4 text-muted",
+            "ml-auto min-w-0 flex-1 text-right text-[11px] leading-4 text-muted",
             selected().length === 0 && "opacity-70",
           )}
         >

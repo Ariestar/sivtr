@@ -23,7 +23,6 @@ import { cn } from "../../lib/utils";
 import { Button } from "../../ui/button";
 import { Icon } from "../../ui/icon";
 import { TextInput } from "../../ui/input";
-import { Panel, PanelHeader } from "../../ui/panel";
 import { Select, type SelectOption } from "../../ui/select";
 import { blockedRows, listSummary, orgPreviewDetails, orgStatusDetails } from "./model";
 import {
@@ -34,6 +33,7 @@ import {
   CloudDetails,
   CloudError,
   CloudNotice,
+  CloudSection,
   Tip,
   cloudErrorMessage,
   type CloudConfirmSpec,
@@ -107,7 +107,7 @@ function ConflictCandidateRow(props: {
             class="h-7"
             onPress={() => props.onChoose(props.candidate)}
           >
-            <Text class="text-xs font-medium">Choose this candidate…</Text>
+            <Text class="text-[12px] font-medium">Choose this candidate…</Text>
           </Button>
         </If>
         <If when={collision()}>
@@ -118,7 +118,7 @@ function ConflictCandidateRow(props: {
             onPress={() => props.onAction(props.candidate, "set")}
             disabled={renameDisabled()}
           >
-            <Text class="text-xs font-medium">Rename this collection…</Text>
+            <Text class="text-[12px] font-medium">Rename this collection…</Text>
           </Button>
         </If>
         <If when={collision()}>
@@ -128,7 +128,7 @@ function ConflictCandidateRow(props: {
             class="h-7"
             onPress={() => props.onAction(props.candidate, "delete")}
           >
-            <Text class="text-xs font-medium">Remove this collection…</Text>
+            <Text class="text-[12px] font-medium">Remove this collection…</Text>
           </Button>
         </If>
       </View>
@@ -487,14 +487,14 @@ export function StudioCloudOrg(props: {
   return (
     <View class="min-w-0">
       <If when={props.configured === false}>
-        <Panel testID="studio-cloud-org">
-          <PanelHeader
-            icon="GitMerge"
-            title="Organization sync"
-            actions={<CloudChip tone="warn" label="Not configured" />}
-          />
-          <View class="gap-2 p-4">
-            <Text class="text-xs leading-5 text-muted">
+        <CloudSection
+          icon="GitMerge"
+          title="Organization sync"
+          testID="studio-cloud-org"
+          actions={<CloudChip tone="warn" label="Not configured" />}
+        >
+          <View class="gap-2">
+            <Text class="text-[12px] leading-5 text-muted">
               {"Cloud sync is not configured on this device, so organization sync cannot be previewed or toggled. Configure "}
               <Text class="font-mono">cloud.toml</Text>
               {" with "}
@@ -502,16 +502,16 @@ export function StudioCloudOrg(props: {
               {"; nothing was enabled or uploaded."}
             </Text>
           </View>
-        </Panel>
+        </CloudSection>
       </If>
 
       <If when={props.configured !== false}>
-        <Panel testID="studio-cloud-org">
-          <PanelHeader
-            icon="GitMerge"
-            title="Organization sync"
-            actions={
-              <View class="flex-row flex-wrap items-center gap-2">
+        <CloudSection
+          icon="GitMerge"
+          title="Organization sync"
+          testID="studio-cloud-org"
+          actions={
+            <View class="flex-row flex-wrap items-center gap-2">
                 <If when={status()}>
                   {(current) => (
                     <View class="flex-row flex-wrap items-center gap-1.5">
@@ -536,14 +536,14 @@ export function StudioCloudOrg(props: {
                   onPress={() => void loadStatus()}
                   disabled={busy() || props.configured !== true}
                 >
-                  <Icon name="RefreshCw" size={12} tone="ink" />
-                  <Text class="text-xs font-medium">Refresh</Text>
+                  <Icon name="RefreshCw" size={12} tone="muted" />
+                  <Text class="text-[12px] font-medium">Refresh</Text>
                 </Button>
               </View>
             }
-          />
-          <View class="gap-4 p-4">
-            <Text class="text-xs leading-5 text-muted">
+        >
+          <View class="gap-4">
+            <Text class="text-[12px] leading-5 text-muted">
               Opt-in cross-device sync of views, checkpoints, annotations, and library organization. Off by default;
               every push, pull, and resolution requires confirmation and re-validates the preview. Local-only sessions
               and attachment-stripped revisions are blocked, never uploaded.
@@ -580,7 +580,7 @@ export function StudioCloudOrg(props: {
                           onPress={() => requestToggle(false)}
                           disabled={busy()}
                         >
-                          <Text class="text-xs font-medium">Disable organization sync…</Text>
+                          <Text class="text-[12px] font-medium">Disable organization sync…</Text>
                         </Button>
                       </If>
                       <If when={!entry().enabled}>
@@ -595,7 +595,7 @@ export function StudioCloudOrg(props: {
                             onPress={() => requestToggle(true)}
                             disabled={busy()}
                           >
-                            <Text class="text-xs font-medium">Enable organization sync…</Text>
+                            <Text class="text-[12px] font-medium">Enable organization sync…</Text>
                           </Button>
                         </View>
                       </If>
@@ -604,7 +604,7 @@ export function StudioCloudOrg(props: {
 
                   <View class="gap-3 border-t border-rule pt-3">
                     <View class="flex-row flex-wrap items-center gap-2">
-                      <Text class="text-sm font-semibold text-ink">Sync preview</Text>
+                      <Text class="text-[14px] font-semibold text-ink">Sync preview</Text>
                       <Select
                         accessibilityLabel="Preview direction"
                         value={direction()}
@@ -623,7 +623,7 @@ export function StudioCloudOrg(props: {
                         onPress={() => void previewSync()}
                         disabled={busy() || props.configured !== true}
                       >
-                        <Text class="text-xs font-medium">Preview</Text>
+                        <Text class="text-[12px] font-medium">Preview</Text>
                       </Button>
                     </View>
                     <If
@@ -666,7 +666,7 @@ export function StudioCloudOrg(props: {
                                   onPress={() => requestRun(true)}
                                   disabled={busy() || !entry().enabled}
                                 >
-                                  <Text class="text-xs font-medium">{"Confirm push & merge…"}</Text>
+                                  <Text class="text-[12px] font-medium">{"Confirm push & merge…"}</Text>
                                 </Button>
                               </Tip>
                             </If>
@@ -683,7 +683,7 @@ export function StudioCloudOrg(props: {
                                   onPress={() => requestRun(false)}
                                   disabled={busy() || !entry().enabled}
                                 >
-                                  <Text class="text-xs font-medium">Confirm pull…</Text>
+                                  <Text class="text-[12px] font-medium">Confirm pull…</Text>
                                 </Button>
                               </Tip>
                             </If>
@@ -699,7 +699,7 @@ export function StudioCloudOrg(props: {
                   <View class="gap-3 border-t border-rule pt-3">
                     <View class="flex-row flex-wrap items-center gap-2">
                       <Icon name="ShieldAlert" size={14} tone="muted" />
-                      <Text class="text-sm font-semibold text-ink">Organization conflicts</Text>
+                      <Text class="text-[14px] font-semibold text-ink">Organization conflicts</Text>
                       <CloudChip
                         tone={entry().conflicts.length > 0 ? "danger" : "verified"}
                         label={
@@ -738,7 +738,7 @@ export function StudioCloudOrg(props: {
                                     {`Effective: ${conflict().effective.action}${conflict().effective.action === "set" ? ` · ${formatConflictValue(conflict().effective.value)}` : ""}`}
                                   </Text>
                                 </View>
-                                <View class="border-y border-rule">
+                                <View class="border-t border-rule">
                                   <Each
                                     of={conflictCandidates(conflict())}
                                     key={(candidate, candidateIndex) =>
@@ -776,7 +776,7 @@ export function StudioCloudOrg(props: {
             <If when={props.configured === true && status() === null && Boolean(error())}>
               <View>
                 <Button variant="outline" onPress={() => void loadStatus()} disabled={busy()}>
-                  <Text class="text-xs font-medium">Retry organization status</Text>
+                  <Text class="text-[12px] font-medium">Retry organization status</Text>
                 </Button>
               </View>
             </If>
@@ -787,7 +787,7 @@ export function StudioCloudOrg(props: {
             busy={busy()}
             onCancel={() => confirm.set(null)}
           />
-        </Panel>
+        </CloudSection>
       </If>
     </View>
   );

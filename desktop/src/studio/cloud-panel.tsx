@@ -2,7 +2,6 @@ import { resource, signal, Text, View } from "nsh";
 import { revisionLabel, studioCloudApi, type DriveStatusReport } from "../lib/studio-cloud";
 import { Button } from "../ui/button";
 import { Icon } from "../ui/icon";
-import { Panel, PanelHeader } from "../ui/panel";
 import { StudioCloudDrive } from "./cloud/drive";
 import { StudioCloudFrozen } from "./cloud/frozen";
 import { StudioCloudOrg } from "./cloud/org";
@@ -10,6 +9,7 @@ import {
   CloudBanner,
   CloudChip,
   CloudError,
+  CloudSection,
   cloudErrorMessage,
 } from "./cloud/ui";
 
@@ -46,31 +46,31 @@ export function StudioCloudPanel(props: { source: string; draftRevision: string 
 
   return (
     <View class="gap-4" testID="studio-cloud-panel">
-      <Panel testID="studio-cloud-header">
-        <PanelHeader
-          icon="Cloud"
-          title="Cloud drive"
-          actions={
-            <View class="flex-row items-center gap-2">
-              <CloudChip
-                tone={configured() === false ? "warn" : configured() ? "verified" : "muted"}
-                label={
-                  configured() === false
-                    ? "Not configured"
-                    : configured()
-                      ? "Configured"
-                      : "Checking"
-                }
-              />
-              <Button size="sm" variant="ghost" class="h-7" onPress={refreshAll}>
-                <Icon name="RefreshCw" size={12} tone="ink" />
-                <Text class="text-xs font-medium">Refresh cloud panels</Text>
-              </Button>
-            </View>
-          }
-        />
-        <View class="gap-2.5 p-4">
-          <Text class="text-xs leading-5 text-muted">
+      <CloudSection
+        icon="Cloud"
+        title="Cloud drive"
+        testID="studio-cloud-header"
+        actions={
+          <View class="flex-row items-center gap-2">
+            <CloudChip
+              tone={configured() === false ? "warn" : configured() ? "verified" : "muted"}
+              label={
+                configured() === false
+                  ? "Not configured"
+                  : configured()
+                    ? "Configured"
+                    : "Checking"
+              }
+            />
+            <Button size="sm" variant="ghost" class="h-7" onPress={refreshAll}>
+              <Icon name="RefreshCw" size={12} tone="muted" />
+              <Text class="text-[12px] font-medium">Refresh cloud panels</Text>
+            </Button>
+          </View>
+        }
+      >
+        <View class="gap-2.5">
+          <Text class="text-[12px] leading-5 text-muted">
             {`Studio Cloud draft ${revisionLabel(props.draftRevision)} · source `}
             <Text class="font-mono text-[11px]">{props.source || "—"}</Text>
             {". Uploads, pulls, version restores, policy changes, and organization sync writes each require an explicit confirmation and are checked against the exact preview and expected head."}
@@ -91,7 +91,7 @@ export function StudioCloudPanel(props: { source: string; draftRevision: string 
           </If>
           <CloudError message={error()} />
         </View>
-      </Panel>
+      </CloudSection>
 
       <StudioCloudFrozen
         draftRevision={props.draftRevision}

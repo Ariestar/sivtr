@@ -224,22 +224,22 @@ test("studio output and panel tabs render preview, reader, attachments, versions
   await app.press("id:studio-output-reader");
   let text = app.texts().join("\n");
   expect(text).toContain("Reads every item in order.");
-  expect(text).toContain("USER MESSAGE");
+  expect(text).toContain("User message");
 
   await app.press("id:studio-output-attachments");
   await app.waitFor("text:Add attachment from this device");
   expect(app.texts().join("\n")).toContain("Choose file");
 
   await app.press("id:studio-panel-marks");
-  expect(app.texts().join("\n")).toContain("ANNOTATIONS");
+  expect(app.texts().join("\n")).toContain("Annotations");
   expect(app.texts().join("\n")).toContain("Pin");
 
   await app.press("id:studio-panel-versions");
-  expect(app.texts().join("\n")).toContain("SAVED VIEWS");
-  expect(app.texts().join("\n")).toContain("CHECKPOINTS");
+  expect(app.texts().join("\n")).toContain("Saved views");
+  expect(app.texts().join("\n")).toContain("Checkpoints");
 
   await app.press("id:studio-panel-compose");
-  expect(app.texts().join("\n")).toContain("CONCATENATION QUEUE");
+  expect(app.texts().join("\n")).toContain("Concatenation queue");
   expect(app.texts().join("\n")).toContain("Add active draft");
 
   await app.press("id:studio-panel-context");
@@ -556,7 +556,7 @@ test("studio draft edits, save version CAS, field action dialog and share handof
   await app.waitFor("text:Share disclosure");
   expect(app.texts().join("\n")).toContain("Draft aaaaaaaaaaaa · Head —");
   await app.press("text:Preview disclosure");
-  await app.waitUntil(() => app.texts().join("\n").includes("PREVIEW DIGEST"));
+  await app.waitUntil(() => app.texts().join("\n").includes("Preview digest"));
   expect(app.texts().join("\n")).toContain(DIGEST);
   await app.press("id:share-confirm-checkbox");
   await app.waitFor("text:Copy command");

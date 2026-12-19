@@ -4,7 +4,7 @@ import { Tooltip } from "nsh/base";
 import { Badge } from "../../ui/badge";
 import { Button, GlyphButton } from "../../ui/button";
 import { Modal } from "../../ui/dialog";
-import { Icon } from "../../ui/icon";
+import { Icon, type IconName } from "../../ui/icon";
 import { cn } from "../../lib/utils";
 import type { CloudDetailRow } from "./model";
 
@@ -42,13 +42,14 @@ export function cloudErrorMessage(cause: unknown, fallback: string): string {
   return cause instanceof Error && cause.message ? cause.message : fallback;
 }
 
+/** Quiet status chip used in cloud section headers and rows (normal-case). */
 export function CloudChip(props: { tone: CloudTone; label: string; title?: string }) {
   return (
     <If
       when={props.title}
       else={
         <Badge variant={badgeVariant(props.tone)}>
-          <Text class="font-mono text-[10px] uppercase leading-4 tracking-[0.06em]">{props.label}</Text>
+          <Text class="text-[11px] leading-4">{props.label}</Text>
         </Badge>
       }
     >
@@ -56,17 +57,49 @@ export function CloudChip(props: { tone: CloudTone; label: string; title?: strin
         <View
           class="shrink-0 flex-row items-center"
           tooltip={
-            <Tooltip class="rounded-sm border border-rule bg-card px-2 py-1 shadow-overlay">
+            <Tooltip class="rounded-md border border-rule bg-popover px-2 py-1 shadow-overlay">
               <Text class="text-[11px] text-ink">{title()}</Text>
             </Tooltip>
           }
         >
           <Badge variant={badgeVariant(props.tone)}>
-            <Text class="font-mono text-[10px] uppercase leading-4 tracking-[0.06em]">{props.label}</Text>
+            <Text class="text-[11px] leading-4">{props.label}</Text>
           </Badge>
         </View>
       )}
     </If>
+  );
+}
+
+/** Flat cloud workspace section: heading row plus separated content. */
+export function CloudSection(props: {
+  icon?: IconName;
+  title: string;
+  meta?: string;
+  actions?: JSX.Element;
+  children?: JSX.Element;
+  testID?: string;
+  class?: string;
+  accessibilityLabel?: string;
+}) {
+  return (
+    <View
+      testID={props.testID}
+      accessibilityLabel={props.accessibilityLabel}
+      class={cn("min-w-0 border-t border-rule pt-4 first:border-t-0 first:pt-0", props.class)}
+    >
+      <View class="mb-2.5 flex-row flex-wrap items-center gap-2">
+        <If when={props.icon}>
+          {(icon) => <Icon name={icon()} size={14} tone="muted" />}
+        </If>
+        <Text class="text-[13px] font-semibold text-ink">{props.title}</Text>
+        <If when={props.meta}>
+          {(meta) => <Text class="font-mono text-[11px] tabular-nums text-muted">{meta()}</Text>}
+        </If>
+        <View class="ml-auto flex-row flex-wrap items-center gap-2">{props.actions}</View>
+      </View>
+      {props.children}
+    </View>
   );
 }
 
@@ -78,8 +111,8 @@ export function CloudError(props: { message: string | null }) {
           role="alert"
           class="flex-row items-start gap-2 border-l-2 border-danger bg-danger/5 px-2.5 py-1.5"
         >
-          <Icon name="Info" size={12} tone="danger" class="mt-0.5 shrink-0" />
-          <Text class="min-w-0 flex-1 text-[11px] leading-5 text-danger">{message()}</Text>
+          <Icon name="TriangleAlert" size={12} tone="danger" class="mt-0.5 shrink-0" />
+          <Text class="min-w-0 flex-1 text-[12px] leading-5 text-danger">{message()}</Text>
         </View>
       )}
     </If>
@@ -92,7 +125,7 @@ export function CloudNotice(props: { message: string | null; onDismiss?: () => v
       {(message) => (
         <View class="flex-row items-start gap-2 rounded-sm bg-surface px-2.5 py-1.5">
           <Icon name="Info" size={12} tone="muted" class="mt-0.5 shrink-0" />
-          <Text class="min-w-0 flex-1 text-[11px] leading-5 text-muted">{message()}</Text>
+          <Text class="min-w-0 flex-1 text-[12px] leading-5 text-muted">{message()}</Text>
           <If when={props.onDismiss}>
             <GlyphButton
               icon="X"
@@ -116,19 +149,29 @@ export function CloudBanner(props: {
   const toneClass = () => {
     switch (props.tone) {
       case "verified":
-        return "border-verified bg-verified/5 text-verified";
+        return "border-verified bg-verified/5";
       case "danger":
-        return "border-danger bg-danger/5 text-danger";
+        return "border-danger bg-danger/5";
       default:
-        return "border-warn bg-warn/5 text-warn";
+        return "border-warn bg-warn/5";
+    }
+  };
+  const textTone = () => {
+    switch (props.tone) {
+      case "verified":
+        return "text-verified";
+      case "danger":
+        return "text-danger";
+      default:
+        return "text-warn";
     }
   };
   return (
     <View
       role={props.role ?? "status"}
-      class={cn("min-w-0 border-l-2 px-2.5 py-1.5", props.class)}
+      class={cn("min-w-0 border-l-2 px-2.5 py-1.5", toneClass(), props.class)}
     >
-      <Text class={cn("min-w-0 text-[11px] leading-5", toneClass())}>
+      <Text class={cn("min-w-0 text-[12px] leading-5", textTone())}>
         {props.children}
       </Text>
     </View>
@@ -140,18 +183,18 @@ export function CloudDetails(props: { rows: CloudDetailRow[]; columns?: 2 | 3 })
     <If when={props.rows.length > 0}>
       <View
         class={cn(
-          "grid grid-cols-1 gap-x-3 gap-y-1.5 sm:grid-cols-2",
+          "grid grid-cols-1 gap-x-3 gap-y-2 sm:grid-cols-2",
           props.columns === 3 && "sm:grid-cols-3",
         )}
       >
         <Each of={props.rows} key={(row) => row.label}>
           {(row) => (
             <View class="min-w-0">
-              <Text class="text-[11px] leading-5 text-muted">{row().label}</Text>
+              <Text class="text-[11px] leading-4 text-muted">{row().label}</Text>
               <Text
                 class={cn(
-                  "min-w-0 text-[11px] leading-5 text-ink",
-                  row().mono !== false && "font-mono",
+                  "min-w-0 text-[12px] leading-5 text-ink",
+                  row().mono !== false && "font-mono text-[11px]",
                 )}
               >
                 {row().value}
@@ -169,7 +212,7 @@ export function Tip(props: { text: string; class?: string; children?: JSX.Elemen
     <View
       class={cn("shrink-0", props.class)}
       tooltip={
-        <Tooltip class="rounded-sm border border-rule bg-card px-2 py-1 shadow-overlay">
+        <Tooltip class="rounded-md border border-rule bg-popover px-2 py-1 shadow-overlay">
           <Text class="text-[11px] text-ink">{props.text}</Text>
         </Tooltip>
       }
@@ -207,7 +250,7 @@ export function CloudCheck(props: {
           <Icon name="Check" size={10} tone="accent-ink" />
         </If>
       </View>
-      <Text class="min-w-0 flex-1 text-[11px] leading-5 text-muted">{props.label}</Text>
+      <Text class="min-w-0 flex-1 text-[12px] leading-5 text-muted">{props.label}</Text>
     </View>
   );
 }
@@ -240,10 +283,10 @@ export function CloudConfirmDialog(props: {
           footer={
             <View class="flex-row gap-2">
               <Button variant="outline" disabled={props.busy} onPress={props.onCancel}>
-                <Text class="text-xs font-medium">Cancel</Text>
+                <Text class="text-[13px] font-medium">Cancel</Text>
               </Button>
               <Button variant="primary" disabled={props.busy} onPress={() => spec().onConfirm()}>
-                <Text class="text-xs font-medium">{spec().confirmLabel}</Text>
+                <Text class="text-[13px] font-medium">{spec().confirmLabel}</Text>
               </Button>
             </View>
           }

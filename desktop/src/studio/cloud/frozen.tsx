@@ -16,7 +16,6 @@ import {
 import { formatBytes } from "../../lib/utils";
 import { Button } from "../../ui/button";
 import { Icon } from "../../ui/icon";
-import { Panel, PanelHeader } from "../../ui/panel";
 import {
   PREVIEW_ITEM_LIMIT,
   frozenStaleMessage,
@@ -32,6 +31,7 @@ import {
   CloudDetails,
   CloudError,
   CloudNotice,
+  CloudSection,
   Tip,
   cloudErrorMessage,
   type CloudConfirmSpec,
@@ -263,28 +263,28 @@ export function StudioCloudFrozen(props: {
   }
 
   return (
-    <Panel testID="studio-cloud-frozen">
-      <PanelHeader
-        icon="Cloud"
-        title="Frozen Cloud draft"
-        actions={
-          <View class="flex-row items-center gap-2">
-            <CloudChip tone={frozenState().tone} label={frozenState().label} />
-            <Button
-              size="sm"
-              variant="ghost"
-              class="h-7"
-              onPress={() => void loadReplicas()}
-              disabled={busy() || props.configured !== true}
-            >
-              <Icon name="RefreshCw" size={12} tone="ink" />
-              <Text class="text-xs font-medium">Remote replicas</Text>
-            </Button>
-          </View>
-        }
-      />
-      <View class="gap-3 p-4">
-        <Text class="text-xs leading-5 text-muted">
+    <CloudSection
+      icon="Cloud"
+      title="Frozen Cloud draft"
+      testID="studio-cloud-frozen"
+      actions={
+        <View class="flex-row items-center gap-2">
+          <CloudChip tone={frozenState().tone} label={frozenState().label} />
+          <Button
+            size="sm"
+            variant="ghost"
+            class="h-7"
+            onPress={() => void loadReplicas()}
+            disabled={busy() || props.configured !== true}
+          >
+            <Icon name="RefreshCw" size={12} tone="muted" />
+            <Text class="text-[12px] font-medium">Remote replicas</Text>
+          </Button>
+        </View>
+      }
+    >
+      <View class="gap-3">
+        <Text class="text-[12px] leading-5 text-muted">
           The Cloud destination draft is an immutable content-addressed Studio revision. Uploading sends only the
           exact frozen revision you preview here; saving a view or editing the draft never uploads anything.
         </Text>
@@ -302,7 +302,7 @@ export function StudioCloudFrozen(props: {
             disabled={busy() || !props.draftRevision}
           >
             <Icon name="Eye" size={14} tone="ink" />
-            <Text class="text-xs font-medium">Preview exact frozen revision</Text>
+            <Text class="text-[12px] font-medium">Preview exact frozen revision</Text>
           </Button>
         </View>
 
@@ -320,7 +320,7 @@ export function StudioCloudFrozen(props: {
         <If
           when={localPreview()}
           else={
-            <View class="border-y border-rule px-2 py-5">
+            <View class="border-t border-rule px-2 py-5">
               <Text class="text-center text-xs text-muted">
                 Preview the exact frozen revision before planning an upload. The preview comes from the local studio
                 store; it does not contact the cloud.
@@ -331,7 +331,7 @@ export function StudioCloudFrozen(props: {
           {(preview) => (
             <View class="gap-2 border-t border-rule pt-3">
               <View class="flex-row flex-wrap items-center gap-2">
-                <Text class="text-xs font-medium text-ink">Exact frozen version preview</Text>
+                <Text class="text-[13px] font-medium text-ink">Exact frozen version preview</Text>
                 <CloudChip
                   tone={previewCurrent() ? "verified" : "warn"}
                   label={previewCurrent() ? "Current draft revision" : "Stale preview"}
@@ -348,7 +348,7 @@ export function StudioCloudFrozen(props: {
               <If
                 when={preview().items.length === 0}
                 else={
-                  <View class="border-y border-rule">
+                  <View class="border-t border-rule">
                     <Each
                       of={preview().items.slice(0, PREVIEW_ITEM_LIMIT)}
                       key={(item, index) => `${item.revision}-${item.index}-${index}`}
@@ -357,7 +357,7 @@ export function StudioCloudFrozen(props: {
                         <View class="gap-1.5 border-b border-rule py-2 last:border-b-0">
                           <View class="flex-row flex-wrap items-center gap-1.5">
                             <Text class="font-mono text-[11px] text-muted">{`#${index() + 1}`}</Text>
-                            <Text class="min-w-0 flex-1 truncate text-xs font-medium text-ink">
+                            <Text class="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">
                               {studioItemTitle(item())}
                             </Text>
                             <Text class="shrink-0 font-mono text-[11px] text-muted">{item().kind}</Text>
@@ -393,7 +393,7 @@ export function StudioCloudFrozen(props: {
               disabled={busy() || !previewCurrent() || props.configured !== true}
             >
               <Icon name="Upload" size={14} tone="ink" />
-              <Text class="text-xs font-medium">Preview upload plan</Text>
+              <Text class="text-[12px] font-medium">Preview upload plan</Text>
             </Button>
           </Tip>
           <If when={currentPlan()}>
@@ -405,7 +405,7 @@ export function StudioCloudFrozen(props: {
                 disabled={busy() || props.configured !== true}
               >
                 <Icon name="Upload" size={14} tone="accent-ink" />
-                <Text class="text-xs font-medium">Upload frozen revision…</Text>
+                <Text class="text-[12px] font-medium">Upload frozen revision…</Text>
               </Button>
             )}
           </If>
@@ -422,7 +422,7 @@ export function StudioCloudFrozen(props: {
           {(current) => (
             <View class="gap-2 border-t border-rule pt-3">
               <View class="flex-row flex-wrap items-center gap-2">
-                <Text class="text-xs font-medium text-ink">Upload plan preview</Text>
+                <Text class="text-[13px] font-medium text-ink">Upload plan preview</Text>
                 <CloudChip tone="warn" label="Not uploaded" />
                 <Text class="ml-auto font-mono text-[11px] text-muted">{revisionLabel(current().revision)}</Text>
               </View>
@@ -437,7 +437,7 @@ export function StudioCloudFrozen(props: {
 
         <View class="gap-2 border-t border-rule pt-3">
           <View class="flex-row flex-wrap items-center gap-2">
-            <Text class="text-xs font-medium text-ink">Remote frozen replicas</Text>
+            <Text class="text-[13px] font-medium text-ink">Remote frozen replicas</Text>
             <If when={props.configured === true ? replicaRemote() : null}>
               {(remote) => (
                 <Text class="min-w-0 font-mono text-[11px] text-muted">{remote()}</Text>
@@ -449,7 +449,7 @@ export function StudioCloudFrozen(props: {
             {(message) => <Text class="text-[11px] leading-5 text-muted">{message()}</Text>}
           </If>
           <If when={replicaRows().length > 0}>
-            <View class="border-y border-rule">
+            <View class="border-t border-rule">
               <Each of={replicaRows()} key={(row) => row.revision}>
                 {(row) => (
                   <View class="flex-row flex-wrap items-center gap-2 border-b border-rule py-2 last:border-b-0">
@@ -473,7 +473,7 @@ export function StudioCloudFrozen(props: {
                         onPress={() => requestPull(row())}
                         disabled={busy()}
                       >
-                        <Text class="text-xs font-medium">Pull…</Text>
+                        <Text class="text-[12px] font-medium">Pull…</Text>
                       </Button>
                     </If>
                     <If when={row().revision === props.draftRevision}>
@@ -492,6 +492,6 @@ export function StudioCloudFrozen(props: {
         busy={busy()}
         onCancel={() => confirm.set(null)}
       />
-    </Panel>
+    </CloudSection>
   );
 }

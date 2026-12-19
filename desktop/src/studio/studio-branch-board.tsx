@@ -55,11 +55,10 @@ import { Badge } from "../ui/badge";
 import { Button, IconButton } from "../ui/button";
 import { TextInput } from "../ui/input";
 import { Icon } from "../ui/icon";
-import { Panel, PanelHeader, PanelLabel } from "../ui/panel";
 import { Select } from "../ui/select";
 import { StudioDiffView } from "./studio-diff-view";
 import { StudioItemList } from "./studio-item-list";
-import { ErrorNote, NoticeNote, Tip, WarnNote } from "./studio-parts";
+import { ErrorNote, NoticeNote, SectionLabel, Tip, WarnNote } from "./studio-parts";
 import { defaultMergeInsertAt, errorMessage } from "./studio-workbench-state";
 
 export type StudioBranchBoardProps = {
@@ -715,35 +714,34 @@ export function StudioBranchBoard(props: StudioBranchBoardProps) {
   }
 
   return (
-    <Panel testID="studio-branch-board" accessibilityLabel="Branch management">
-      <PanelHeader
-        icon="GitFork"
-        title="Branches"
-        meta={
-          graph()
+    <View testID="studio-branch-board" accessibilityLabel="Branch management" class="min-w-0">
+      <View class="flex-row flex-wrap items-center gap-2 border-b border-rule pb-3">
+        <Icon name="GitFork" size={15} tone="muted" />
+        <Text class="text-[15px] font-semibold text-ink">Branches</Text>
+        <Text class="font-mono text-[11px] tabular-nums text-muted">
+          {graph()
             ? `${graph()?.node_count ?? 0} node(s) · ${graph()?.edge_count ?? 0} edge(s)`
-            : "lineage not loaded"
-        }
-        actions={
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={graphBusy()}
-            onPress={() => {
-              void loadGraphState();
-            }}
-            accessibilityLabel="Refresh graph"
-          >
-            <Icon
-              name={graphBusy() ? "LoaderCircle" : "RefreshCw"}
-              size={14}
-              tone="ink"
-              class={graphBusy() ? "animate-spin" : undefined}
-            />
-            <Text class="text-xs font-medium">Refresh graph</Text>
-          </Button>
-        }
-      />
+            : "lineage not loaded"}
+        </Text>
+        <Button
+          size="sm"
+          variant="ghost"
+          class="ml-auto"
+          disabled={graphBusy()}
+          onPress={() => {
+            void loadGraphState();
+          }}
+          accessibilityLabel="Refresh graph"
+        >
+          <Icon
+            name={graphBusy() ? "LoaderCircle" : "RefreshCw"}
+            size={13}
+            tone="muted"
+            class={graphBusy() ? "animate-spin" : undefined}
+          />
+          <Text class="text-[12px] font-medium">Refresh graph</Text>
+        </Button>
+      </View>
       <View
         role="status"
         accessibilityLiveRegion="polite"
@@ -751,11 +749,11 @@ export function StudioBranchBoard(props: StudioBranchBoardProps) {
         testID="studio-branch-announce"
       />
 
-      <View>
-        <View class="gap-3 p-4" accessibilityLabel="Branch lineage graph">
+      <View class="gap-5 pt-3">
+        <View class="gap-3" accessibilityLabel="Branch lineage graph">
           <View class="flex-row flex-wrap items-center gap-2">
             <Icon name="ListTree" size={14} tone="muted" />
-            <Text class="text-sm font-semibold text-ink">Lineage graph</Text>
+            <Text class="text-[14px] font-semibold text-ink">Lineage graph</Text>
             <If
               when={graphFocus()}
               else={<Text class="text-[11px] text-muted">All components</Text>}
@@ -763,7 +761,7 @@ export function StudioBranchBoard(props: StudioBranchBoardProps) {
               {(focus) => (
                 <Tip text={`Focused component: ${focus()}`}>
                   <Badge class="gap-1">
-                    <Text class="font-mono text-[10px] uppercase leading-4 tracking-[0.06em] text-muted">
+                    <Text class="text-[11px] leading-4 text-muted">
                       {`Focused: ${focus()}`}
                     </Text>
                   </Badge>
@@ -814,7 +812,7 @@ export function StudioBranchBoard(props: StudioBranchBoardProps) {
               </View>
             </If>
             <If when={graph() && (graph()?.nodes.length ?? 0) === 0}>
-              <View class="border-y border-rule px-3 py-5">
+              <View class="border-t border-rule px-3 py-5">
                 <Text class="text-center text-xs leading-5 text-muted">
                   No lineage nodes yet. Capture a session revision, save a named view, or create a local branch from the
                   workbench to start the branch graph.
@@ -868,7 +866,7 @@ export function StudioBranchBoard(props: StudioBranchBoardProps) {
                       onPress={() => {
                         graphListRef?.focus();
                       }}
-                      class="max-h-72 shrink-0 border-y border-rule bg-card focus-visible:ring-2 focus-visible:ring-accent"
+                      class="max-h-72 shrink-0 border-t border-rule bg-card focus-visible:ring-2 focus-visible:ring-accent"
                       contentClass="grow"
                     >
                       <Each of={visibleNodes()} key={(node) => node.id}>
@@ -949,14 +947,14 @@ export function StudioBranchBoard(props: StudioBranchBoardProps) {
                         : "All nodes are visible."}
                     </Text>
 
-                    <PanelLabel>
+                    <SectionLabel>
                       {`Edges (${currentLayout().edges.length}${currentLayout().hiddenEdges > 0 ? ` of ${currentLayout().totalEdges}` : ""})`}
-                    </PanelLabel>
+                    </SectionLabel>
                     <If
                       when={currentLayout().edges.length > 0}
                       else={<Text class="text-[11px] text-muted">No visible edges in this window.</Text>}
                     >
-                      <Scroll class="max-h-36 shrink-0 border-y border-rule" contentClass="grow">
+                      <Scroll class="max-h-36 shrink-0 border-t border-rule" contentClass="grow">
                         <Each
                           of={currentLayout().edges}
                           key={(edge, index) => `${edge.from}-${edge.to}-${edge.relation}-${index}`}
@@ -1191,12 +1189,12 @@ export function StudioBranchBoard(props: StudioBranchBoardProps) {
           </View>
         </View>
 
-        <View class="grid grid-cols-1 gap-4 p-4 xl:grid-cols-2">
+        <View class="grid grid-cols-1 gap-4 border-t border-rule pt-4 xl:grid-cols-2">
           {/* Compare */}
           <View class="min-w-0 gap-3" accessibilityLabel="Compare branches">
             <View class="flex-row flex-wrap items-center gap-2">
               <Icon name="GitCompare" size={14} tone="muted" />
-              <Text class="text-sm font-semibold text-ink">Compare branches</Text>
+              <Text class="text-[14px] font-semibold text-ink">Compare branches</Text>
               <Button
                 size="sm"
                 variant="outline"
@@ -1223,7 +1221,7 @@ export function StudioBranchBoard(props: StudioBranchBoardProps) {
                     return (
                       <View class="min-w-0 gap-1 rounded-sm bg-surface px-2.5 py-2">
                         <View class="flex-row items-center gap-1">
-                          <PanelLabel>{side()}</PanelLabel>
+                          <SectionLabel>{side()}</SectionLabel>
                           <IconButton
                             icon="X"
                             label={`Clear ${side()} compare selection`}
@@ -1305,7 +1303,7 @@ export function StudioBranchBoard(props: StudioBranchBoardProps) {
                     </If>
                     <View class="flex-row flex-wrap items-center gap-1.5">
                       <Badge class="border-ink bg-ink">
-                        <Text class="font-mono text-[10px] uppercase leading-4 tracking-[0.06em] text-paper">
+                        <Text class="text-[11px] leading-4 text-paper">
                           {current().relationship}
                         </Text>
                       </Badge>
@@ -1457,7 +1455,7 @@ export function StudioBranchBoard(props: StudioBranchBoardProps) {
           <View class="min-w-0 gap-3 xl:border-l xl:border-rule xl:pl-4" accessibilityLabel="Selective merge">
             <View class="flex-row flex-wrap items-center gap-2">
               <Icon name="GitMerge" size={14} tone="muted" />
-              <Text class="text-sm font-semibold text-ink">Selective merge</Text>
+              <Text class="text-[14px] font-semibold text-ink">Selective merge</Text>
               <Text class="ml-auto font-mono text-[11px] tabular-nums text-muted">
                 {`base ${revisionLabel(props.draftRevision)} · ${props.draftItems.length} item(s)`}
               </Text>
@@ -1545,7 +1543,7 @@ export function StudioBranchBoard(props: StudioBranchBoardProps) {
                     busy={mergeBusy() || donorBusy()}
                     label={`Donor turns in revision ${revisionLabel(donorRevision())}`}
                     emptyMessage="This donor revision has no turns to merge."
-                    class="max-h-56 border-y border-rule"
+                    class="max-h-56 border-t border-rule"
                     onStateChange={(state) => {
                       mergeSelected.set(normalizeSelection(state.selected, donorItems().length));
                       mergeFocus.set(state.focus);
@@ -1642,9 +1640,7 @@ export function StudioBranchBoard(props: StudioBranchBoardProps) {
                   <View class="gap-2 border-t border-rule pt-3">
                     <View class="flex-row flex-wrap items-center gap-1.5">
                       <Badge class="border-ink">
-                        <Text class="font-mono text-[10px] uppercase leading-4 tracking-[0.06em] text-ink">
-                          Preview only
-                        </Text>
+                        <Text class="text-[11px] leading-4 text-ink">Preview only</Text>
                       </Badge>
                       <Text class="text-[11px] leading-5 text-muted">nothing written</Text>
                       <Text class="ml-auto font-mono text-[11px] tabular-nums text-ink">
@@ -1826,13 +1822,13 @@ export function StudioBranchBoard(props: StudioBranchBoardProps) {
           ref={(element: ViewRef) => {
             workspacePanelNode = element;
           }}
-          class="gap-3 p-4"
+          class="gap-3 border-t border-rule pt-4"
           accessibilityLabel="Workspace checkpoint links"
           testID="studio-workspace-panel"
         >
           <View class="flex-row flex-wrap items-center gap-2">
             <Icon name="FolderGit2" size={14} tone="muted" />
-            <Text class="text-sm font-semibold text-ink">Workspace checkpoints</Text>
+            <Text class="text-[14px] font-semibold text-ink">Workspace checkpoints</Text>
             <Text class="font-mono text-[11px] tabular-nums text-muted">
               {`${workspaceLinks() === null ? "not loaded" : `${workspaceCount()} link(s)`} · ${workspaceScope() === "all" ? "all links" : "filtered by target"}`}
             </Text>
@@ -1954,7 +1950,7 @@ export function StudioBranchBoard(props: StudioBranchBoardProps) {
               <If
                 when={(workspaceLinks()?.length ?? 0) > 0}
                 else={
-                  <View class="border-y border-rule px-3 py-5">
+                  <View class="border-t border-rule px-3 py-5">
                     <Text class="text-center text-xs leading-5 text-muted">
                       No workspace checkpoint links were returned for this view. Link an existing checkpoint above or
                       switch to List all; restore remains unavailable here.
@@ -1962,7 +1958,7 @@ export function StudioBranchBoard(props: StudioBranchBoardProps) {
                   </View>
                 }
               >
-                <View class="border-y border-rule">
+                <View class="border-t border-rule">
                   <Each
                     of={workspaceLinks() ?? []}
                     key={(link, index) => `${link.checkpoint}-${link.target.kind}-${link.target.id}-${index}`}
@@ -2025,6 +2021,6 @@ export function StudioBranchBoard(props: StudioBranchBoardProps) {
           </View>
         </View>
       </View>
-    </Panel>
+    </View>
   );
 }

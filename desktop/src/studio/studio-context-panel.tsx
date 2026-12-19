@@ -39,7 +39,7 @@ export function StudioContextPanel(props: StudioContextPanelProps) {
     <View class="gap-3" testID="studio-context-panel">
       <View class="flex-row flex-wrap items-center gap-2">
         <Badge variant="warning" label="Not sent" />
-        <Text class="font-mono text-[11px] text-muted">Context preview</Text>
+        <Text class="text-[13px] font-medium text-ink">Context preview</Text>
       </View>
       <Text class="text-[11px] leading-5 text-muted">
         Renders the active draft as rebuild context with an optional token budget. Read-only: no model runs, no
@@ -69,7 +69,7 @@ export function StudioContextPanel(props: StudioContextPanelProps) {
       <If
         when={props.contextPreview}
         else={
-          <View class="border-y border-rule py-5">
+          <View class="border-t border-rule py-5">
             <Text class="text-center text-xs text-muted">
               No context preview yet. Previewing estimates tokens for the current draft revision.
             </Text>

@@ -20,10 +20,10 @@ import {
   type PolicyDraft,
 } from "../../lib/studio-cloud";
 import { cn, formatBytes } from "../../lib/utils";
+import { SectionLabel } from "../studio-parts";
 import { Button } from "../../ui/button";
 import { Icon } from "../../ui/icon";
 import { TextInput } from "../../ui/input";
-import { Panel, PanelHeader, PanelLabel } from "../../ui/panel";
 import { Select, type SelectOption } from "../../ui/select";
 import {
   SESSION_LIMIT,
@@ -40,6 +40,7 @@ import {
   CloudDetails,
   CloudError,
   CloudNotice,
+  CloudSection,
   Tip,
   cloudErrorMessage,
   type CloudConfirmSpec,
@@ -357,37 +358,37 @@ export function StudioCloudDrive(props: {
   }
 
   return (
-    <Panel testID="studio-cloud-drive">
-      <PanelHeader
-        icon="Cloud"
-        title="Session cloud drive"
-        actions={
-          <View class="flex-row items-center gap-2">
-            <CloudChip
-              tone={props.configured === false ? "warn" : cloudConfigured() ? "verified" : "muted"}
-              label={
-                props.configured === false
-                  ? "Not configured"
-                  : cloudConfigured()
-                    ? "Cloud configured"
-                    : "Local policy only"
-              }
-            />
-            <Button
-              size="sm"
-              variant="ghost"
-              class="h-7"
-              onPress={() => void refreshAll()}
-              disabled={busy()}
-            >
-              <Icon name="RefreshCw" size={12} tone="ink" />
-              <Text class="text-xs font-medium">Refresh status</Text>
-            </Button>
-          </View>
-        }
-      />
-      <View class="gap-3 p-4">
-        <Text class="text-xs leading-5 text-muted">
+    <CloudSection
+      icon="Cloud"
+      title="Session cloud drive"
+      testID="studio-cloud-drive"
+      actions={
+        <View class="flex-row items-center gap-2">
+          <CloudChip
+            tone={props.configured === false ? "warn" : cloudConfigured() ? "verified" : "muted"}
+            label={
+              props.configured === false
+                ? "Not configured"
+                : cloudConfigured()
+                  ? "Cloud configured"
+                  : "Local policy only"
+            }
+          />
+          <Button
+            size="sm"
+            variant="ghost"
+            class="h-7"
+            onPress={() => void refreshAll()}
+            disabled={busy()}
+          >
+            <Icon name="RefreshCw" size={12} tone="muted" />
+            <Text class="text-[12px] font-medium">Refresh status</Text>
+          </Button>
+        </View>
+      }
+    >
+      <View class="gap-3">
+        <Text class="text-[12px] leading-5 text-muted">
           Per-session states come from the drive policy decision point. Local-only sessions never upload; switching
           an existing synced session to local-only does not delete the cloud copy.
         </Text>
@@ -476,7 +477,7 @@ export function StudioCloudDrive(props: {
             <View class="gap-3 border-t border-rule pt-3">
               <View class="flex-row flex-wrap items-center gap-2">
                 <Icon name="Settings2" size={14} tone="muted" />
-                <Text class="text-sm font-semibold text-ink">
+                <Text class="text-[14px] font-semibold text-ink">
                   {`Policy · ${edit().view.provider}/${edit().view.session_id}`}
                 </Text>
                 <CloudChip tone="muted" label={`expected revision ${edit().view.revision}`} />
@@ -490,7 +491,7 @@ export function StudioCloudDrive(props: {
                   }}
                   disabled={busy()}
                 >
-                  <Text class="text-xs font-medium">Close</Text>
+                  <Text class="text-[12px] font-medium">Close</Text>
                 </Button>
               </View>
               <Text class="font-mono text-[11px] text-muted">{edit().view.canonical_id}</Text>
@@ -593,7 +594,7 @@ export function StudioCloudDrive(props: {
               <CloudError message={policyError()} />
               <View class="flex-row flex-wrap items-center gap-2">
                 <Button variant="primary" onPress={requestPolicySave} disabled={busy()}>
-                  <Text class="text-xs font-medium">Review policy change…</Text>
+                  <Text class="text-[12px] font-medium">Review policy change…</Text>
                 </Button>
                 <Text class="min-w-0 text-[11px] leading-5 text-muted">
                   Nothing changes until you confirm the reviewed diff.
@@ -608,7 +609,7 @@ export function StudioCloudDrive(props: {
             <View class="gap-3 border-t border-rule pt-3">
               <View class="flex-row flex-wrap items-center gap-2">
                 <Icon name="History" size={14} tone="muted" />
-                <Text class="text-sm font-semibold text-ink">
+                <Text class="text-[14px] font-semibold text-ink">
                   {`Cloud history · ${entry().view.provider}/${entry().view.session_id}`}
                 </Text>
                 <View class="ml-auto flex-row items-center gap-1">
@@ -620,7 +621,7 @@ export function StudioCloudDrive(props: {
                     disabled={busy()}
                   >
                     <Icon name="RefreshCw" size={12} tone="ink" />
-                    <Text class="text-xs font-medium">Refresh history</Text>
+                    <Text class="text-[12px] font-medium">Refresh history</Text>
                   </Button>
                   <Button
                     size="sm"
@@ -629,7 +630,7 @@ export function StudioCloudDrive(props: {
                     onPress={() => history.set(null)}
                     disabled={busy()}
                   >
-                    <Text class="text-xs font-medium">Close</Text>
+                    <Text class="text-[12px] font-medium">Close</Text>
                   </Button>
                 </View>
               </View>
@@ -644,7 +645,7 @@ export function StudioCloudDrive(props: {
               <If
                 when={entry().view.versions.length === 0}
                 else={
-                  <View class="border-y border-rule">
+                  <View class="border-t border-rule">
                     <Each of={entry().view.versions} key={(version) => version.content_hash}>
                       {(version) => (
                         <View
@@ -690,7 +691,7 @@ export function StudioCloudDrive(props: {
                   </View>
                 }
               >
-                <View class="border-y border-rule px-2 py-5">
+                <View class="border-t border-rule px-2 py-5">
                   <Text class="text-center text-xs text-muted">
                     No frozen cloud versions exist for this session yet. Version history is published by trusted CLI
                     pushes when the session policy enables versioning.
@@ -704,7 +705,7 @@ export function StudioCloudDrive(props: {
                     onPress={requestRestore}
                     disabled={busy() || !selectedVersion() || !cloudConfigured()}
                   >
-                    <Text class="text-xs font-medium">Restore selected as local-only branch…</Text>
+                    <Text class="text-[12px] font-medium">Restore selected as local-only branch…</Text>
                   </Button>
                 </Tip>
                 <Text class="min-w-0 text-[11px] leading-5 text-muted">
@@ -716,7 +717,7 @@ export function StudioCloudDrive(props: {
         </If>
 
         <If when={report() !== null && visibleSessions().length === 0}>
-          <View class="border-y border-rule px-2 py-5">
+          <View class="border-t border-rule px-2 py-5">
             <Text class="text-center text-xs text-muted">
               No sessions are tracked by the drive policy yet.
             </Text>
@@ -726,12 +727,12 @@ export function StudioCloudDrive(props: {
         <If when={visibleSessions().length > 0}>
           <View class="gap-2 border-t border-rule pt-3">
             <View class="flex-row items-center justify-between gap-2">
-              <PanelLabel>Sessions</PanelLabel>
+              <SectionLabel>Sessions</SectionLabel>
               <Text class="font-mono text-[11px] text-muted">
                 {`showing ${visibleSessions().length} of ${sessionTotal()}`}
               </Text>
             </View>
-            <View class="border-y border-rule">
+            <View class="border-t border-rule">
               <Each of={visibleSessions()} key={(row) => row.canonical_id}>
                 {(row) => {
                   const stateInfo = () => driveStateInfo(row().state);
@@ -764,7 +765,7 @@ export function StudioCloudDrive(props: {
                             onPress={() => void openPolicy(row().canonical_id)}
                             disabled={busy()}
                           >
-                            <Text class="text-xs font-medium">Policy</Text>
+                            <Text class="text-[12px] font-medium">Policy</Text>
                           </Button>
                           <Tip
                             text={
@@ -780,7 +781,7 @@ export function StudioCloudDrive(props: {
                               onPress={() => void openHistory(row().canonical_id)}
                               disabled={busy() || !cloudConfigured()}
                             >
-                              <Text class="text-xs font-medium">History</Text>
+                              <Text class="text-[12px] font-medium">History</Text>
                             </Button>
                           </Tip>
                           <If when={canPull()}>
@@ -791,7 +792,7 @@ export function StudioCloudDrive(props: {
                               onPress={() => requestPullSession(row())}
                               disabled={busy()}
                             >
-                              <Text class="text-xs font-medium">Pull…</Text>
+                              <Text class="text-[12px] font-medium">Pull…</Text>
                             </Button>
                           </If>
                         </View>
@@ -816,6 +817,6 @@ export function StudioCloudDrive(props: {
         busy={busy()}
         onCancel={() => confirm.set(null)}
       />
-    </Panel>
+    </CloudSection>
   );
 }

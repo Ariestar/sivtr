@@ -6,7 +6,6 @@ import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { EmptyState, Skeleton } from "../ui/empty-state";
 import { Icon } from "../ui/icon";
-import { Panel, PanelBody, PanelHeader } from "../ui/panel";
 
 const WORKFLOW = [
   {
@@ -35,7 +34,7 @@ function LandingRow(props: { session: Session }) {
   const title = () => props.session.title || props.session.id;
   return (
     <View
-      class="flex-row flex-wrap items-center gap-x-4 gap-y-2 border-b border-rule px-4 py-3 last:border-b-0 hover:bg-surface/60"
+      class="flex-row flex-wrap items-center gap-x-4 gap-y-2 border-b border-rule px-1 py-2.5 last:border-b-0 hover:bg-surface/60"
       accessibilityLabel={title()}
     >
       <View class="min-w-0 flex-1 shrink gap-0.5">
@@ -71,7 +70,7 @@ function LandingRow(props: { session: Session }) {
         accessibilityLabel={`Open ${title()} in Studio`}
         onPress={() => navigate({ name: "studio", source: props.session.id })}
       >
-        <Text class="text-xs font-medium">Open in Studio</Text>
+        <Text class="text-[12px] font-medium">Open in Studio</Text>
       </Button>
     </View>
   );
@@ -83,51 +82,49 @@ export function StudioLanding() {
   const total = () => recent()?.total;
 
   return (
-    <View class="gap-4" testID="studio-landing">
-      <Panel>
-        <PanelHeader icon="Clapperboard" title="Session Studio" meta="local workspace" />
-        <PanelBody class="gap-4 p-4">
-          <Text class="max-w-2xl text-[13px] leading-5 text-muted">
-            Turn any captured session into a local working draft. Shape it for Branch, Cloud, or Share without changing
-            the original capture — editing stays local, and no provider is launched.
+    <View class="mx-auto w-full max-w-[980px] gap-6" testID="studio-landing">
+      <View class="gap-1.5">
+        <View class="flex-row items-center gap-2">
+          <Icon name="Clapperboard" size={17} tone="ink" />
+          <Text role="header" accessibilityLevel={1} class="text-[20px] font-semibold text-ink">
+            Session Studio
           </Text>
-          <View class="grid grid-cols-1 border-y border-rule sm:grid-cols-3">
-            <Each of={WORKFLOW} key={(entry) => entry.step}>
-              {(entry, index) => (
-                <View
-                  class={
-                    index() > 0
-                      ? "min-w-0 flex-1 gap-0.5 border-t border-rule px-3 py-3 sm:border-t-0 sm:border-l sm:border-rule"
-                      : "min-w-0 flex-1 gap-0.5 px-3 py-3"
-                  }
-                >
-                  <Text class="font-mono text-[11px] tabular-nums text-muted">{entry().step}</Text>
-                  <Text class="mt-0.5 text-[13px] font-medium text-ink">{entry().title}</Text>
-                  <Text class="mt-0.5 text-[11px] leading-5 text-muted">{entry().description}</Text>
-                </View>
-              )}
-            </Each>
-          </View>
-          <View class="flex-row items-center gap-1.5">
-            <Icon name="ShieldCheck" size={14} tone="muted" />
-            <Text class="min-w-0 flex-1 text-[11px] leading-5 text-muted">
-              Local editing only · captured sources stay unchanged · no provider launch or automatic upload.
-            </Text>
-          </View>
-        </PanelBody>
-      </Panel>
+          <Text class="text-[11px] text-muted">local workspace</Text>
+        </View>
+        <Text class="max-w-2xl text-[13px] leading-5 text-muted">
+          Turn any captured session into a local working draft. Shape it for Branch, Cloud, or Share without changing
+          the original capture — editing stays local, and no provider is launched.
+        </Text>
+      </View>
 
-      <Panel>
-        <PanelHeader
-          icon="Database"
-          title="Recent sessions"
-          meta={total() !== undefined ? `${total()} total` : undefined}
-          actions={
-            <Button variant="outline" size="sm" onPress={() => navigate({ name: "library" })}>
-              <Text class="text-xs font-medium">Browse library</Text>
-            </Button>
-          }
-        />
+      <View class="grid grid-cols-1 gap-4 border-y border-rule py-4 sm:grid-cols-3">
+        <Each of={WORKFLOW} key={(entry) => entry.step}>
+          {(entry) => (
+            <View class="min-w-0 gap-0.5">
+              <Text class="font-mono text-[11px] tabular-nums text-muted">{entry().step}</Text>
+              <Text class="text-[13px] font-medium text-ink">{entry().title}</Text>
+              <Text class="text-[12px] leading-5 text-muted">{entry().description}</Text>
+            </View>
+          )}
+        </Each>
+      </View>
+
+      <View class="gap-2">
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Icon name="Database" size={14} tone="muted" />
+          <Text class="text-[13px] font-semibold text-ink">Recent sessions</Text>
+          <Text class="text-[11px] tabular-nums text-muted">
+            {total() !== undefined ? `${total()} total` : ""}
+          </Text>
+          <Button
+            variant="ghost"
+            size="sm"
+            class="ml-auto"
+            onPress={() => navigate({ name: "library" })}
+          >
+            <Text class="text-[12px] font-medium">Browse library</Text>
+          </Button>
+        </View>
         <If
           when={recent.error()}
           else={
@@ -137,7 +134,7 @@ export function StudioLanding() {
                 <View accessibilityLabel="Loading recent sessions">
                   <Each of={[0, 1, 2, 3]} key={(row) => row}>
                     {(row) => (
-                      <View class="flex-row items-center gap-4 border-b border-rule px-4 py-3 last:border-b-0">
+                      <View class="flex-row items-center gap-4 border-b border-rule px-1 py-3 last:border-b-0">
                         <View class="min-w-0 flex-1 gap-1.5">
                           <Skeleton width="50%" height={14} />
                           <Skeleton width="33%" height={10} />
@@ -159,7 +156,7 @@ export function StudioLanding() {
                       description="Capture terminal or agent sessions, then return here to open one in Studio."
                       action={
                         <Button variant="outline" size="sm" onPress={() => navigate({ name: "library" })}>
-                          <Text class="text-xs font-medium">Browse library</Text>
+                          <Text class="text-[12px] font-medium">Browse library</Text>
                         </Button>
                       }
                     />
@@ -176,16 +173,23 @@ export function StudioLanding() {
           }
         >
           {(error) => (
-            <View class="flex-row flex-wrap items-center gap-3 px-4 py-6" role="alert">
-              <Text class="min-w-0 flex-1 text-xs text-danger">{errorText(error())}</Text>
+            <View class="flex-row flex-wrap items-center gap-3 border-b border-rule px-1 py-5" role="alert">
+              <Text class="min-w-0 flex-1 text-[12px] text-danger">{errorText(error())}</Text>
               <Button variant="outline" size="sm" onPress={recent.refetch}>
-                <Icon name="RefreshCw" size={14} tone="ink" />
-                <Text class="text-xs font-medium">Retry</Text>
+                <Icon name="RefreshCw" size={12} tone="ink" />
+                <Text class="text-[12px] font-medium">Retry</Text>
               </Button>
             </View>
           )}
         </If>
-      </Panel>
+      </View>
+
+      <View class="flex-row items-center gap-1.5">
+        <Icon name="ShieldCheck" size={13} tone="muted" />
+        <Text class="min-w-0 flex-1 text-[11px] leading-4 text-muted">
+          Local editing only · captured sources stay unchanged · no provider launch or automatic upload.
+        </Text>
+      </View>
     </View>
   );
 }

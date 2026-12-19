@@ -39,14 +39,14 @@ export function StudioPreview(props: StudioPreviewProps) {
       <View class="flex-row flex-wrap items-center gap-2">
         <View class="flex-row items-center gap-1.5">
           <Icon name="Eye" size={14} tone="muted" />
-          <Text class="text-xs font-medium text-ink">Preview</Text>
+          <Text class="text-[13px] font-medium text-ink">Preview</Text>
         </View>
         <Badge variant="warning" label="Not sent" />
         <Text class="ml-auto shrink-0 font-mono text-[11px] tabular-nums text-muted">
           {`${revisionLabel(props.revision)} · ${props.items.length} item(s)`}
         </Text>
       </View>
-      <Text class="text-xs leading-5 text-muted">{DESTINATION_PREVIEW[props.destination]}</Text>
+      <Text class="text-[12px] leading-5 text-muted">{DESTINATION_PREVIEW[props.destination]}</Text>
       <Text class="font-mono text-[11px] leading-5 text-muted">
         Projection of the daemon-returned items below. The original source revision stays unchanged, and this preview is
         not export bytes.
@@ -54,18 +54,18 @@ export function StudioPreview(props: StudioPreviewProps) {
       <If
         when={previewItems().length > 0}
         else={
-          <View class="border-y border-rule px-3 py-6">
+          <View class="border-t border-rule px-3 py-6">
             <Text class="text-center text-xs text-muted">Nothing to preview.</Text>
           </View>
         }
       >
-        <View class="border-y border-rule">
+        <View class="border-t border-rule">
           <Each of={previewItems()} key={(item, index) => `${index}-${item.revision}-${item.index}`}>
             {(item, index) => (
               <View class="gap-1.5 border-b border-rule py-3 last:border-b-0">
                 <View class="flex-row flex-wrap items-center gap-2">
                   <Text class="font-mono text-[11px] tabular-nums text-muted">{`#${index() + 1}`}</Text>
-                  <Text class="min-w-0 flex-1 shrink truncate text-xs font-medium text-ink">
+                  <Text class="min-w-0 flex-1 shrink truncate text-[13px] font-medium text-ink">
                     {itemDisplayTitle(item())}
                   </Text>
                   <Text class="shrink-0 font-mono text-[11px] text-muted">

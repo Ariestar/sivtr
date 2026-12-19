@@ -14,7 +14,6 @@ import { formatBytes } from "../lib/utils";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Icon } from "../ui/icon";
-import { Panel, PanelHeader } from "../ui/panel";
 import { Select } from "../ui/select";
 import { CheckBox, WarnNote } from "./studio-parts";
 
@@ -65,7 +64,7 @@ function ShareRecordRow(props: { record: StudioDisclosure["records"][number]; de
             <Each of={props.detail?.parts ?? []} key={(part, index) => `${part.label}-${index}`}>
               {(part) => (
                 <View class="gap-1">
-                  <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
+                  <Text class="text-[11px] font-medium text-muted">
                     {part().label}
                   </Text>
                   <If when={part().input}>
@@ -191,21 +190,23 @@ export function StudioSharePanel(props: StudioSharePanelProps) {
   }
 
   return (
-    <Panel accessibilityLabel="Share draft" testID="studio-share-panel">
-      <PanelHeader
-        icon="ShieldCheck"
-        title="Share disclosure"
-        actions={
-          <View class="flex-row flex-wrap items-center gap-2">
-            <Badge variant="warning" label="Preview only" />
-            <Button size="sm" variant="outline" disabled={props.busy} onPress={previewAgain}>
-              <Icon name="Eye" size={14} tone="ink" />
-              <Text class="text-xs font-medium">Preview disclosure</Text>
-            </Button>
-          </View>
-        }
-      />
-      <View class="gap-3 p-4">
+    <View accessibilityLabel="Share draft" testID="studio-share-panel" class="min-w-0">
+      <View class="flex-row flex-wrap items-center gap-2 border-b border-rule pb-2">
+        <Icon name="ShieldCheck" size={14} tone="muted" />
+        <Text class="text-[13px] font-semibold text-ink">Share disclosure</Text>
+        <Badge variant="warning" label="Preview only" />
+        <Button
+          size="sm"
+          variant="outline"
+          class="ml-auto"
+          disabled={props.busy}
+          onPress={previewAgain}
+        >
+          <Icon name="Eye" size={13} tone="ink" />
+          <Text class="text-[12px] font-medium">Preview disclosure</Text>
+        </Button>
+      </View>
+      <View class="gap-3 pt-3">
         <Text class="text-xs leading-5 text-muted">
           {"Builds the redacted projection a fixed snapshot share would publish from this draft revision, with "}
           <Text class="font-mono">export:true</Text>
@@ -232,7 +233,7 @@ export function StudioSharePanel(props: StudioSharePanelProps) {
         <If
           when={props.disclosure}
           else={
-            <View class="border-y border-rule px-3 py-6">
+            <View class="border-t border-rule px-3 py-6">
               <Text class="text-center text-xs text-muted">
                 No disclosure preview yet. Previewing reads the local revision only.
               </Text>
@@ -242,9 +243,7 @@ export function StudioSharePanel(props: StudioSharePanelProps) {
           {(current) => (
             <View class="gap-3">
               <View class="rounded-sm bg-surface px-3 py-2">
-                <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
-                  Preview digest
-                </Text>
+                <Text class="text-[12px] font-medium text-muted">Preview digest</Text>
                 <Text class="mt-0.5 font-mono text-[11px] text-ink">
                   {current().result.digest}
                 </Text>
@@ -296,7 +295,7 @@ export function StudioSharePanel(props: StudioSharePanelProps) {
                   when={current().result.records.length > 0}
                   else={<Text class="text-xs text-muted">The projection has no records.</Text>}
                 >
-                  <View class="border-y border-rule">
+                  <View class="border-t border-rule">
                     <Each
                       of={current().result.records.slice(0, DISCLOSURE_RECORD_LIMIT)}
                       key={(record, index) => `${record.ref}-${index}`}
@@ -324,7 +323,7 @@ export function StudioSharePanel(props: StudioSharePanelProps) {
               >
                 <View class="gap-2 border-t border-rule pt-3">
                   <Text class="text-[13px] font-semibold text-ink">Attachments</Text>
-                  <View class="border-y border-rule">
+                  <View class="border-t border-rule">
                     <Each
                       of={current().result.attachments.slice(0, DISCLOSURE_RECORD_LIMIT)}
                       key={(attachment, index) => `${attachment.hash}-${index}`}
@@ -408,9 +407,7 @@ export function StudioSharePanel(props: StudioSharePanelProps) {
                     >
                       <View class="gap-2">
                         <View class="rounded-sm bg-surface px-3 py-2">
-                          <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
-                            Run in a trusted terminal
-                          </Text>
+                          <Text class="text-[12px] font-medium text-muted">Run in a trusted terminal</Text>
                           <Text class="mt-1 font-mono text-[11px] leading-5 text-ink">
                             {command() ?? ""}
                           </Text>
@@ -461,6 +458,6 @@ export function StudioSharePanel(props: StudioSharePanelProps) {
           )}
         </If>
       </View>
-    </Panel>
+    </View>
   );
 }

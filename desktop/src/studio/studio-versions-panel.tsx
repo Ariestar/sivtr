@@ -9,8 +9,7 @@ import {
 import { Button } from "../ui/button";
 import { TextInput } from "../ui/input";
 import { Icon } from "../ui/icon";
-import { PanelLabel } from "../ui/panel";
-import { ErrorNote, Tip } from "./studio-parts";
+import { ErrorNote, SectionLabel, Tip } from "./studio-parts";
 import { historyDetail } from "./studio-workbench-state";
 import { StudioDiffView } from "./studio-diff-view";
 
@@ -47,7 +46,7 @@ export function StudioVersionsPanel(props: StudioVersionsPanelProps) {
     <View class="gap-4" testID="studio-versions-panel">
       <View class="gap-2">
         <View class="flex-row items-center justify-between gap-2">
-          <PanelLabel>Saved views</PanelLabel>
+          <SectionLabel>Saved views</SectionLabel>
         </View>
         <If when={props.viewsError}>
           <ErrorNote message={props.viewsError ?? ""} class="border-0 bg-transparent px-0 py-0" />
@@ -60,7 +59,7 @@ export function StudioVersionsPanel(props: StudioVersionsPanelProps) {
             </Text>
           }
         >
-          <View class="border-y border-rule">
+          <View class="border-t border-rule">
             <Each of={props.views} key={(view) => view.name}>
               {(view) => (
                 <View class="flex-row items-center gap-2 border-b border-rule py-2 last:border-b-0">
@@ -98,7 +97,7 @@ export function StudioVersionsPanel(props: StudioVersionsPanelProps) {
 
       <View class="gap-2 border-t border-rule pt-3">
         <View class="flex-row flex-wrap items-center gap-2">
-          <PanelLabel>History</PanelLabel>
+          <SectionLabel>History</SectionLabel>
           <If when={props.historyName}>
             <Text class="min-w-0 flex-1 shrink truncate font-mono text-[11px] text-muted">
               {props.historyName}
@@ -127,7 +126,7 @@ export function StudioVersionsPanel(props: StudioVersionsPanelProps) {
             </Text>
           }
         >
-          <View class="border-y border-rule">
+          <View class="border-t border-rule">
             <Each of={props.history} key={(entry, index) => `${entry.revision}-${index}`}>
               {(entry) => (
                 <View
@@ -157,7 +156,7 @@ export function StudioVersionsPanel(props: StudioVersionsPanelProps) {
 
       <View class="gap-2 border-t border-rule pt-3">
         <View class="flex-row items-center gap-2">
-          <PanelLabel>Checkpoints</PanelLabel>
+          <SectionLabel>Checkpoints</SectionLabel>
           <Button
             size="sm"
             variant="ghost"
@@ -199,7 +198,7 @@ export function StudioVersionsPanel(props: StudioVersionsPanelProps) {
             </Text>
           }
         >
-          <View class="border-y border-rule">
+          <View class="border-t border-rule">
             <Each of={props.checkpoints} key={(checkpoint) => checkpoint.name}>
               {(checkpoint) => (
                 <View class="flex-row items-center gap-2 border-b border-rule py-2 last:border-b-0">
@@ -230,7 +229,7 @@ export function StudioVersionsPanel(props: StudioVersionsPanelProps) {
 
       <View class="gap-2 border-t border-rule pt-3">
         <View class="flex-row flex-wrap items-center gap-2">
-          <PanelLabel>Diff</PanelLabel>
+          <SectionLabel>Diff</SectionLabel>
           <Tip text={props.diffDisabledTitle} class="ml-auto shrink-0 flex-row">
             <Button
               variant="outline"

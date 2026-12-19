@@ -10,8 +10,7 @@ import { cn } from "../lib/utils";
 import { Button } from "../ui/button";
 import { TextInput } from "../ui/input";
 import { Icon, type IconName } from "../ui/icon";
-import { PanelLabel } from "../ui/panel";
-import { ErrorNote, Tip } from "./studio-parts";
+import { ErrorNote, SectionLabel, Tip } from "./studio-parts";
 
 export type StudioMarksPanelProps = {
   marks: StudioMark[];
@@ -46,7 +45,7 @@ export function StudioMarksPanel(props: StudioMarksPanelProps) {
   return (
     <View class="gap-4" testID="studio-marks-panel">
       <View class="flex-row items-center justify-between gap-2">
-        <PanelLabel>Annotations</PanelLabel>
+        <SectionLabel>Annotations</SectionLabel>
         <Text class="font-mono text-[11px] tabular-nums text-muted">{`${props.marks.length} mark(s)`}</Text>
       </View>
       <If when={props.marksError}>
@@ -122,7 +121,7 @@ export function StudioMarksPanel(props: StudioMarksPanelProps) {
       </If>
 
       <View class="gap-2 border-t border-rule pt-3">
-        <PanelLabel>Annotations on this revision</PanelLabel>
+        <SectionLabel>Annotations on this revision</SectionLabel>
         <If
           when={props.marks.length > 0}
           else={
@@ -131,7 +130,7 @@ export function StudioMarksPanel(props: StudioMarksPanelProps) {
             </Text>
           }
         >
-          <View class="border-y border-rule">
+          <View class="border-t border-rule">
             <Each of={props.marks} key={(mark, index) => `${mark.index}-${mark.kind}-${index}`}>
               {(mark) => (
                 <View

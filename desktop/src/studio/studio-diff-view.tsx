@@ -37,7 +37,7 @@ export function StudioDiffView(props: StudioDiffViewProps) {
         when={props.changes.length > 0}
         else={<Text class="text-xs text-muted">No changed items.</Text>}
       >
-        <View class="border-y border-rule">
+        <View class="border-t border-rule">
           <Each of={visible()} key={(entry) => entry.index}>
             {(entry) => (
               <View class="gap-1.5 border-b border-rule py-2 last:border-b-0">
@@ -68,7 +68,7 @@ export function StudioDiffView(props: StudioDiffViewProps) {
                       {(before) => (
                         <View class="min-w-0">
                           <Text class="text-[11px] leading-5 text-muted">
-                            <Text class="font-mono text-[10px] uppercase tracking-[0.06em]">before</Text>
+                            <Text class="text-[11px] text-muted">before</Text>
                             {" "}
                             <Text class="text-ink">{before().title}</Text>
                           </Text>
@@ -80,7 +80,7 @@ export function StudioDiffView(props: StudioDiffViewProps) {
                       {(after) => (
                         <View class="min-w-0">
                           <Text class="text-[11px] leading-5 text-muted">
-                            <Text class="font-mono text-[10px] uppercase tracking-[0.06em]">after</Text>
+                            <Text class="text-[11px] text-muted">after</Text>
                             {" "}
                             <Text class="text-ink">{after().title}</Text>
                           </Text>

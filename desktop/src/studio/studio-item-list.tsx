@@ -318,6 +318,7 @@ export function StudioItemList(props: StudioItemListProps) {
         ref={(node: ScrollRef) => {
           listRef = node;
         }}
+        testID="studio-item-list-scroll"
         focusable={true}
         role="group"
         accessibilityLabel={`${props.label}. Arrow keys move focus, Shift+arrow extends selection, Space toggles, a selects all, i inverts, x excludes.`}
@@ -328,7 +329,7 @@ export function StudioItemList(props: StudioItemListProps) {
         onPress={() => {
           listRef?.focus();
         }}
-        class={cn("max-h-[560px] shrink-0 focus-visible:ring-2 focus-visible:ring-accent", props.class)}
+        class={cn("min-h-0 focus-visible:ring-2 focus-visible:ring-accent", props.class)}
         contentClass="grow"
       >
         <Each of={props.items} key={(item, index) => `${index + 1}-${item.revision}-${item.index}`}>
@@ -420,7 +421,7 @@ export function StudioItemList(props: StudioItemListProps) {
                           <Tip text={pair()?.hint ?? "No paired item found."}>
                             <Badge class="mt-0.5 gap-0.5">
                               <Icon name="Unlink" size={10} tone="muted" />
-                              <Text class="font-mono text-[10px] leading-4 text-muted">Unpaired</Text>
+                              <Text class="font-mono text-[11px] leading-4 text-muted">Unpaired</Text>
                             </Badge>
                           </Tip>
                         }
@@ -430,7 +431,7 @@ export function StudioItemList(props: StudioItemListProps) {
                         >
                           <Badge class="mt-0.5 gap-0.5 border-accent/40 bg-accent/10">
                             <Icon name="Link2" size={10} tone="ink" />
-                            <Text class="font-mono text-[10px] leading-4 text-ink">
+                            <Text class="font-mono text-[11px] leading-4 text-ink">
                               {`${pair()?.role === "call" ? "Call" : "Result"} ↔ #${(pair()?.pairedPositions ?? []).join(", #")}`}
                             </Text>
                           </Badge>
@@ -453,7 +454,7 @@ export function StudioItemList(props: StudioItemListProps) {
                       </Tip>
                     </If>
                     <View class="min-w-0 flex-1 shrink gap-0.5">
-                      <Text class="truncate text-xs font-medium text-ink">{itemDisplayTitle(item())}</Text>
+                      <Text class="truncate text-[13px] font-medium text-ink">{itemDisplayTitle(item())}</Text>
                       <Text class="truncate font-mono text-[11px] text-muted">
                         {`${item().source || "—"} · origin #${item().index}`}
                       </Text>

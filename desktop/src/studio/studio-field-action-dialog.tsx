@@ -48,7 +48,7 @@ export function StudioFieldActionDialog(props: StudioFieldActionDialogProps) {
       footer={
         <View class="flex-row gap-2">
           <Button variant="outline" disabled={props.busy} onPress={props.onCancel}>
-            <Text class="text-xs font-medium">Cancel</Text>
+            <Text class="text-[13px] font-medium">Cancel</Text>
           </Button>
           <Button
             variant="primary"
@@ -56,7 +56,7 @@ export function StudioFieldActionDialog(props: StudioFieldActionDialogProps) {
             busy={props.busy}
             onPress={submit}
           >
-            <Text class="text-xs font-medium">{confirmLabel()}</Text>
+            <Text class="text-[13px] font-medium">{confirmLabel()}</Text>
           </Button>
         </View>
       }
@@ -88,7 +88,7 @@ export function StudioFieldActionDialog(props: StudioFieldActionDialogProps) {
               placeholder="64 hex characters"
               maxLength={64}
               class={cn(
-                "h-8 w-full min-w-0 rounded-md border border-rule bg-card px-2.5 font-mono text-xs text-ink placeholder:text-muted caret-accent focus:border-accent",
+                "h-8 w-full min-w-0 rounded-md border border-rule bg-card px-2.5 font-mono text-[12px] text-ink placeholder:text-muted caret-accent focus:border-accent",
               )}
             />
             <Text class="text-[11px] leading-5 text-muted">

@@ -6,7 +6,7 @@ import {
 } from "../lib/studio";
 import { Button, IconButton } from "../ui/button";
 import { TextInput } from "../ui/input";
-import { PanelLabel } from "../ui/panel";
+import { SectionLabel } from "./studio-parts";
 import type { ComposePart } from "./studio-workbench-state";
 
 export type StudioComposeOption = {
@@ -67,8 +67,8 @@ export function StudioComposePanel(props: StudioComposePanelProps) {
       </View>
       <If when={props.options.length > 0}>
         <View class="gap-1.5 border-t border-rule pt-3">
-          <PanelLabel>Open sessions side by side</PanelLabel>
-          <Scroll class="max-h-28 shrink-0 border-y border-rule" contentClass="grow">
+          <SectionLabel>Open sessions side by side</SectionLabel>
+          <Scroll class="max-h-28 shrink-0 border-t border-rule" contentClass="grow">
             <Each of={props.options} key={(option) => option.source}>
               {(option) => (
                 <View class="flex-row items-center gap-2 border-b border-rule py-2 last:border-b-0">
@@ -94,7 +94,7 @@ export function StudioComposePanel(props: StudioComposePanelProps) {
         </View>
       </If>
       <View class="gap-1.5 border-t border-rule pt-3">
-        <PanelLabel>Concatenation queue</PanelLabel>
+        <SectionLabel>Concatenation queue</SectionLabel>
         <If
           when={props.composeParts.length > 0}
           else={
@@ -103,7 +103,7 @@ export function StudioComposePanel(props: StudioComposePanelProps) {
             </Text>
           }
         >
-          <View class="border-y border-rule">
+          <View class="border-t border-rule">
             <Each of={props.composeParts} key={(part, index) => `${part.revision}-${index}`}>
               {(part, index) => (
                 <View class="flex-row items-center gap-1 border-b border-rule py-2 last:border-b-0">

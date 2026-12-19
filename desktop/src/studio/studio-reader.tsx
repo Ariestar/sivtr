@@ -42,26 +42,26 @@ function ReaderEntryRow(props: {
       <View class="flex-row flex-wrap items-center gap-2">
         <Text class="font-mono text-[11px] tabular-nums text-muted">{`#${props.entry.position}`}</Text>
         <Badge>
-          <Text class="font-mono text-[10px] uppercase leading-4 tracking-[0.06em] text-muted">
+          <Text class="text-[11px] leading-4 text-muted">
             {props.entry.roleLabel}
           </Text>
         </Badge>
-        <Text class="min-w-0 flex-1 shrink truncate text-xs font-medium text-ink">{props.entry.title}</Text>
+        <Text class="min-w-0 flex-1 shrink truncate text-[13px] font-medium text-ink">{props.entry.title}</Text>
         <If when={foldMark()}>
           <Badge>
-            <Text class="font-mono text-[10px] uppercase leading-4 tracking-[0.06em] text-muted">
+            <Text class="text-[11px] leading-4 text-muted">
               {hidden() ? "Folded" : "Folded · open"}
             </Text>
           </Badge>
         </If>
         <If when={pinned()}>
           <Badge class="border-accent/40 bg-accent/10">
-            <Text class="font-mono text-[10px] uppercase leading-4 tracking-[0.06em] text-accent">Pinned</Text>
+            <Text class="text-[11px] leading-4 text-accent">Pinned</Text>
           </Badge>
         </If>
         <If when={bookmarked()}>
           <Badge class="border-accent/40 bg-accent/10">
-            <Text class="font-mono text-[10px] uppercase leading-4 tracking-[0.06em] text-accent">Bookmarked</Text>
+            <Text class="text-[11px] leading-4 text-accent">Bookmarked</Text>
           </Badge>
         </If>
         <View class="ml-auto flex-row flex-wrap items-center gap-1">
@@ -144,7 +144,7 @@ function ReaderEntryRow(props: {
           when={props.entry.body}
           else={<Text class="text-xs text-muted">No readable text body for this item.</Text>}
         >
-          <Text class="text-xs leading-relaxed text-ink/90">
+          <Text class="text-[13px] leading-6 text-ink/90">
             {props.entry.body}
           </Text>
         </If>
@@ -217,7 +217,7 @@ export function StudioReader(props: StudioReaderProps) {
         Reads every item in order. Folding only changes this reading view: it never excludes items, edits the revision,
         or changes the preview.
       </Text>
-      <Scroll class="max-h-[520px] shrink-0 border-y border-rule" contentClass="grow">
+      <Scroll class="max-h-[520px] shrink-0 border-t border-rule" contentClass="grow">
         <If
           when={entries().length > 0}
           else={
