@@ -23,8 +23,8 @@
   "window": {
     "title": "sivtr",
     "defaultSize": {
-      "width": 1280,
-      "height": 820
+      "width": 1200,
+      "height": 720
     },
     "minSize": {
       "width": 360,

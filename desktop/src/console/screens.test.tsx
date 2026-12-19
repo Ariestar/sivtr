@@ -469,7 +469,7 @@ test("cloud disconnected state shows the setup command and retry", async () => {
   await app.waitFor("id:library-screen");
   await app.press("id:nav-cloud");
   await app.waitFor("text:This device is local-only");
-  expect(app.texts()).toContain("NOT CONNECTED");
+  expect(app.texts()).toContain("Not connected");
   expect(app.texts()).toContain(
     "sivtr sync init --remote file:///path/to/sivtr-cloud",
   );

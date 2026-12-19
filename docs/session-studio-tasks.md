@@ -188,6 +188,12 @@
 - 仓库检查：`git diff --check`、`cargo fmt --all -- --check` 通过。`cargo test --workspace` 编译通过并已通过 `sivtr` CLI 单测（597 passed / 1 ignored）及多项集成测试（cloud/daemon/MCP/PTY/share/studio 等 `test result: ok`），但在 `sivtr_core` 套件的既有长耗时测试（`share::service::tests::revoking_an_incoming_capability_only_detaches_it`、`workspace::tests::*` 等显示 `has been running for over 60 seconds`）处长时间无进展，约 11 分钟后主动停止，未取得完整 workspace 汇总；未观察到失败项。仅改动注释与测试环境变量表，无 Rust 行为变更。
 - 未验证边界：未在真实 NSH 窗口做逐屏人工视觉验收（由父任务/人工验收）；未验证打包产物在无仓库 `target` 且 PATH 无 `sivtr` 的机器上运行；真实 daemon/CLI 集成、Linux/macOS、真实 S3/真实外发、部署或发布仍未验证。
 
+## 验证记录（2026-12-19，原生桌面 UI 重构）
+
+- 原生外壳与资料库（提交 `966ad2a2`）：侧栏改为可调整宽度（默认 224，190–320）的原生侧栏，含 Library（All sessions/Archived/Trashed）、Workspaces/Providers 分面与页脚 Shares/Cloud/Settings；每屏 48px 工具栏与 `SyncStatus` 弹出面板；原生应用菜单、快捷键（`mod+k`/`mod+f`/`mod+b`/`mod+,`/`mod+1/2/3`/`mod+e`/`mod+shift+s`）与命令面板；OS 浅/深色。Library 在宽屏为三窗格工作区（列表 260–460 + 阅读器），Session 为独立路由/阅读器；Overview 移除，Studio 从会话/菜单/命令面板进入。界面与正文使用系统 UI 字体，IBM Plex Mono 仅用于标识、路径、计数、时间等数据。
+- Shares/Cloud/Settings 原生样式（本轮）：Shares 改为扁平列表 + 计数条 + 正常大小写表头/语义徽章，保留 Revoke/Detach、peer 只读与全部文案；Cloud 改为扁平状态头 + 摘要/Queue/Connection 分区与未连接引导（setup 命令/复制/重试），保留 `/api/sync` 与队列、覆盖率、内容/分块信息，状态徽章使用正常大小写（测试断言同步为 `Not connected`，原行为断言未削弱）；Settings 保留两栏分类导航并改为扁平分区 + 吸顶保存/状态栏，保留 Cloud、对象存储、S3 凭据（OS keychain、保存后清空掩码字段）、Capture & sync、Editor & hotkey、MCP & embedding、Local archive/卸载会话恢复与 Vacuum/Prune 确认；`console/controls.tsx` 的 FieldRow/DetailRow/CheckRow 同步为原生间距与控件样式。窗口默认尺寸改为 `1200x720`（最小 `360x600`），适配 1280x720/1280x800 逻辑显示区域；`DESIGN.md` 与 `desktop/README.md` 更新为原生桌面方向。
+- 校验：`nsh check` 通过（✓ Checked sivtr-native；✓ No type errors）；`nsh build` 通过（✓ Built App.tsx into `.nsh\out`，953.0 KB js / 3.8 MB bytecode / 83 assets）。`nsh test` 在本轮修改完成后完整套件 203 pass / 0 failed（无 unknown-class 或 `signal was written` 告警）；收尾时另一并行 Studio 改造正在修改 `desktop/src/studio/**`，完整套件中 `src/studio/studio-workbench.test.tsx` 暂时失败（均在本轮文件范围外），本轮相关的 `src/console/screens.test.tsx` 6/6 与 `App.test.tsx` 6/6 单独运行通过，待 Studio 改造合入后再重跑完整套件与人工截图验收。
+
 ## 发布门槛
 
 1. 仅有类型、计划、模拟 UI 或未接线 helper 不算交付；需能从真实入口操作并有可重复验证。

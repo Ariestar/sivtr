@@ -75,15 +75,15 @@ export function CheckRow(props: {
     >
       <View
         class={cn(
-          "h-4 w-4 shrink-0 flex-row items-center justify-center rounded-sm border",
-          props.checked ? "border-ink bg-ink" : "border-rule bg-card",
+          "h-4 w-4 shrink-0 flex-row items-center justify-center rounded-sm border transition-colors",
+          props.checked ? "border-accent bg-accent" : "border-rule bg-card",
         )}
       >
         <If when={props.checked}>
           <Icon name="Check" size={11} tone="accent-ink" />
         </If>
       </View>
-      <Text class="text-[13px] text-muted">{props.text ?? props.label}</Text>
+      <Text class="text-[13px] text-ink">{props.text ?? props.label}</Text>
     </View>
   );
 }
@@ -95,14 +95,16 @@ export function FieldRow(props: {
   children?: JSX.Element;
 }) {
   return (
-    <View class="grid grid-cols-1 gap-1.5 border-b border-rule px-4 py-3 last:border-b-0 sm:grid-cols-[172px_minmax(0,1fr)] sm:items-start sm:gap-4">
+    <View class="grid grid-cols-1 gap-1.5 border-b border-rule/70 py-3 last:border-b-0 sm:grid-cols-[180px_minmax(0,1fr)] sm:items-start sm:gap-4">
       <View class="min-w-0">
         <Text class="text-[13px] font-medium leading-5 text-ink">{props.label}</Text>
         <If when={props.help}>
-          {(help) => <Text class="mt-0.5 text-[11px] leading-4 text-muted">{help()}</Text>}
+          {(help) => (
+            <Text class="mt-0.5 text-[12px] leading-5 text-muted">{help()}</Text>
+          )}
         </If>
       </View>
-      <View class="min-w-0 max-w-md">{props.children}</View>
+      <View class="min-w-0 w-full max-w-lg">{props.children}</View>
     </View>
   );
 }
@@ -116,7 +118,7 @@ export function DetailRow(props: {
   return (
     <View
       class={cn(
-        "grid grid-cols-[100px_minmax(0,1fr)] items-start gap-3 border-b border-rule px-4 py-2.5 last:border-b-0 sm:grid-cols-[140px_minmax(0,1fr)]",
+        "grid grid-cols-[112px_minmax(0,1fr)] items-start gap-3 border-b border-rule/70 py-2.5 last:border-b-0 sm:grid-cols-[180px_minmax(0,1fr)]",
         props.class,
       )}
     >
@@ -126,7 +128,7 @@ export function DetailRow(props: {
   );
 }
 
-/** Small section heading used for card sub-headings. */
+/** Small normal-case section heading used for flat settings/cloud sections. */
 export function SectionTitle(props: { children?: JSX.Element }) {
   return <Text class="text-[13px] font-semibold text-ink">{props.children}</Text>;
 }
