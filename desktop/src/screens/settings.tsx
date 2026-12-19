@@ -257,7 +257,11 @@ export function SettingsScreen() {
     if (syncPending() || !status()) return;
     syncPending.set(true);
     try {
-      await fetchJson<Record<string, unknown>>("/api/sync", { method: "POST" });
+      await fetchJson<Record<string, unknown>>("/api/thread", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ op: "thread_sync", direction: "both" }),
+      });
       toast.success("Sync complete");
       await loadCloudState();
       refreshVersion.update((version) => version + 1);
