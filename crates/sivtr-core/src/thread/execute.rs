@@ -293,24 +293,10 @@ fn resolve_request(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
             "scope": parsed.scope.name().unwrap_or("local"),
         }));
     }
-    let migrated = ops::resolve_legacy_ref(conn, &parsed)?;
-    let (thread_id, version_id, turn_id) = migrated
-        .path
-        .thread_parts()
-        .context("resolved thread ref lost its path")?;
-    let thread = store::get_thread(conn, thread_id)?;
-    let version_obj = store::read_version(conn, version_id.unwrap_or(&thread.head_version))?;
-    let turn_obj = store::read_turn(conn, turn_id.unwrap_or_default())?;
-    Ok(json!({
-        "op": "thread_resolve",
-        "ref": migrated.to_string(),
-        "legacy_ref": raw,
-        "thread_id": thread_id,
-        "version_id": version_obj.id,
-        "turn_id": turn_obj.turn_id,
-        "provenance": turn_obj.provenance,
-        "legacy": true,
-    }))
+    Err(error(
+        ThreadErrorCode::InvalidRef,
+        format!("legacy session ref `{raw}` was removed; use thread/<id>@<version>/<turn>"),
+    ))
 }
 
 /// Encode a Thread error with its stable code for JSON transports.

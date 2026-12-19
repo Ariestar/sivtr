@@ -35,7 +35,7 @@ use super::nav::{
 };
 use super::panes::{ContentCtx, ContentPane, DialogueCtx, DialoguePane};
 use super::selection::{refresh_next_level, toggle_block_selection, toggle_row_selection};
-use super::studio::{self, OverlayOutcome};
+use super::versions::{self as version_panel, OverlayOutcome};
 use super::visual::{
     apply_workspace_mouse_scroll, handle_content_mouse_select, handle_visual_select_key,
     MouseSelectionStart, VisualContentContext, VisualSelectMode, MOUSE_SCROLL_LINES,
@@ -115,7 +115,7 @@ pub(crate) fn run(
     let mut mouse_down_select: Option<MouseSelectionStart> = None;
     let mut show_help = false;
     let mut show_diagnostics = false;
-    let mut studio_panel: Option<studio::StudioPanel> = None;
+    let mut studio_panel: Option<version_panel::VersionPanel> = None;
     let mut studio_conn: Option<rusqlite::Connection> = None;
     // First entry selected so the initial Down/j moves to the second line
     // instead of silently skipping the oldest warning.
@@ -491,7 +491,7 @@ pub(crate) fn run(
                     },
                 );
                 if let Some(panel) = studio_panel.as_ref() {
-                    studio::render_overlay(frame, panel);
+                    version_panel::render_overlay(frame, panel);
                 }
             })?;
             // Ratatui reveals the cursor after every frame. Keep it visible
@@ -536,7 +536,7 @@ pub(crate) fn run(
                 // Bracketed paste delivers the whole clipboard as one event;
                 // route it to the open text input (search, studio overlay, or line filter).
                 if let Some(panel) = studio_panel.as_mut() {
-                    studio::handle_paste(panel, &text);
+                    version_panel::handle_paste(panel, &text);
                 } else if show_search {
                     // Search terms match single lines: fold every line break
                     // into a space so a trailing newline (common when copying
@@ -573,7 +573,7 @@ pub(crate) fn run(
                             || line_filter_input_open
                             || studio_panel
                                 .as_ref()
-                                .is_some_and(studio::StudioPanel::is_text_editing),
+                                .is_some_and(version_panel::VersionPanel::is_text_editing),
                     )
                 {
                     continue;
@@ -590,13 +590,10 @@ pub(crate) fn run(
                         panel.show_error("the local archive is unavailable");
                         continue;
                     };
-                    let outcome = studio::handle_key(panel, conn, key, || {
-                        super::help::studio_target(&rows, focus, &sessions)
-                    });
+                    let outcome = version_panel::handle_key(panel, conn, key);
                     match outcome {
                         OverlayOutcome::Continue => {}
                         OverlayOutcome::Close => studio_panel = None,
-                        OverlayOutcome::Picker(result) => return Ok(*result),
                     }
                     continue;
                 }
@@ -781,17 +778,17 @@ pub(crate) fn run(
                 };
 
                 if let Some(action) = action {
-                    if action == WorkspaceHelpAction::OpenStudioVersions {
+                    if action == WorkspaceHelpAction::OpenThreadVersions {
                         show_help = false;
                         show_diagnostics = false;
                         show_search = false;
                         visual_select_mode = None;
                         let (panel, conn) = match sivtr_core::archive::open() {
                             Ok(conn) => {
-                                let panel = studio::StudioPanel::open(&conn);
+                                let panel = version_panel::VersionPanel::open(&conn);
                                 (panel, Some(conn))
                             }
-                            Err(error) => (studio::StudioPanel::failed(error), None),
+                            Err(error) => (version_panel::VersionPanel::failed(error), None),
                         };
                         studio_panel = Some(panel);
                         studio_conn = conn;
@@ -867,11 +864,6 @@ pub(crate) fn run(
                     )? {
                         HelpDispatch::Continue => {}
                         HelpDispatch::Picked(picked) => return Ok(PickerResult::Picked(picked)),
-                        HelpDispatch::Share(request) => return Ok(PickerResult::Share(request)),
-                        HelpDispatch::Lifecycle(request) => {
-                            return Ok(PickerResult::Lifecycle(request))
-                        }
-                        HelpDispatch::Studio(request) => return Ok(PickerResult::Studio(request)),
                         HelpDispatch::Refresh => {
                             let size = terminal.size()?;
                             let layout = workspace_layout(

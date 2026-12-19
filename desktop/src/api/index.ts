@@ -13,7 +13,6 @@ import {
   handleCredentialsDelete,
   handleCredentialsGet,
   handleCredentialsPost,
-  handleSessionRestorePost,
   handleStorageGet,
   handleStoragePost,
   handleSystemGet,
@@ -80,8 +79,6 @@ export async function apiFetch(input: string | URL | Request, init?: RequestInit
     if (method === "POST") return handleStoragePost(request);
   }
   if (path === "/api/system" && method === "GET") return handleSystemGet();
-  // Compatibility adapter used only by the app Settings offloaded-copy restore.
-  if (path === "/api/session/restore" && method === "POST") return handleSessionRestorePost(request);
   return jsonResponse({ error: "Not found" }, 404);
 }
 

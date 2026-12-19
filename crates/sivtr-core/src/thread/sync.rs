@@ -805,7 +805,6 @@ pub fn push(conn: &Connection, env: &ThreadSyncEnv<'_>) -> Result<Value> {
     store::init(conn)?;
     super::migrate::migrate_all(conn)?;
     let lock = cloud::acquire_cloud_lock(env.backend)?;
-    cloud::ensure_no_pending_rekey(env.backend)?;
     lock.ensure_held()?;
     let mut catalog = read_catalog(env)?;
     merge_local_version_labels(conn, &catalog)?;

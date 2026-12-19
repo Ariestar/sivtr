@@ -145,8 +145,9 @@ binding {
 - Provider logs, ACP `session/update` streams and terminal capture logs remain
   internal raw capture sources.
 - Importers normalize raw capture into Turns and create/extend Threads.
-- Legacy canonical session ids and `WorkRef` source addresses remain provenance
-  and compatibility adapters, not product navigation objects.
+- Legacy canonical session ids and `WorkRef` source addresses remain capture
+  provenance only, not product navigation objects; runtime resolution of
+  legacy session refs is removed.
 
 ## 3. Identity and addressing
 
@@ -162,8 +163,9 @@ scope:thread/...                                    # remote node / team / mount
 - Keep the existing `[scope:]path[/at]` grammar and no `://`.
 - Add a Thread path variant rather than a parallel URI system.
 - Search results and CLI/API/MCP outputs use Thread refs as primary anchors.
-- Legacy `claude/<session>/<index>`, `terminal/<session>/<index>` refs resolve as
-  capture provenance/compatibility refs.
+- Legacy `claude/<session>/<index>`, `terminal/<session>/<index>` refs are
+  preserved only as migration provenance; they are rejected as navigation
+  addresses (`invalid_ref`).
 - `WorkSet` selection stores stable Turn/Version references; positional display
   indices are never persisted as identity.
 
@@ -233,8 +235,8 @@ crates/sivtr-core/src/studio/       reusable revision/blob/disclosure/workspace 
 crates/sivtr-core/src/cloud/        Thread graph replication over existing backend
 crates/sivtr-core/src/share/        Version grants and team Space capabilities
 src/remote/                         independent node daemon: replica, capture, bindings, exec, IPC
-src/commands/                       CLI thread surface + legacy adapters
-src/mcp/                            MCP Thread tool + legacy studio adapter
+src/commands/                       CLI thread surface
+src/mcp/                            MCP Thread tool
 desktop/                            NSH client: Threads workspace, no duplicate domain logic
 deploy/cloudflare-share/            frozen snapshot renderer
 ```
@@ -246,8 +248,8 @@ deploy/cloudflare-share/            frozen snapshot renderer
 - One operation contract serves local IPC, remote protocol and CLI/MCP. Local-only
   execution fields (cwd, command, lease, provider launch) are rejected or routed
   to an explicit node target rather than sent to storage-only cloud.
-- New primary API surface is Thread-centric. Legacy session/studio routes are
-  adapters over Thread/Version/Turn and must not maintain dual writes.
+- New primary API surface is Thread-centric. No legacy session/studio routes,
+  adapters, fallback branches or dual writes remain.
 
 ## 7. Product surfaces
 
@@ -278,8 +280,9 @@ deploy/cloudflare-share/            frozen snapshot renderer
 - New `sivtr thread` surface for list/show/new/fork/append/merge/compose/split/
   edit/versions/restore/share/delete/sync; JSON output uses Thread refs.
 - `sivtr search` anchors results to Thread/Version/Turn.
-- `sivtr studio` and session-centric commands remain compatibility adapters
-  during migration, then delegate to the same Thread core.
+- Legacy `sivtr studio` and session-centric commands are removed; `sivtr thread`
+  is the only Thread/Version/Turn surface. `sivtr sync` keeps cloud config/admin
+  and `sivtr share` keeps peer workspace invites and capability admin.
 - Remote refs/scopes target nodes or Spaces without depending on desktop.
 
 ### 7.3 TUI and MCP
@@ -289,8 +292,8 @@ deploy/cloudflare-share/            frozen snapshot renderer
 - MCP exposes the same read/selection/version operations as core; no command
   execution, arbitrary file access, field keys, cloud mutation or publishing
   beyond existing allowlists.
-- Legacy `sivtr_studio` remains an adapter while new Thread operations are
-  exposed; both share one implementation.
+- Legacy `sivtr_studio`/`sivtr_session_*` tools are removed; MCP exposes only the
+  Thread read/selection/version allowlist over the same core.
 
 ## 8. Migration and compatibility
 
@@ -311,8 +314,9 @@ deploy/cloudflare-share/            frozen snapshot renderer
   - per-session drive policy becomes Space/Thread replication policy;
   - org sync merges Version/labels within the new graph;
   - snapshot shares point at exact Versions.
-- Legacy refs resolve through adapters and return provenance; old aliases never
-  create a second source of truth.
+- Legacy refs are recorded as migration provenance only and are rejected for
+  navigation; old aliases never create a second source of truth. Migration is a
+  one-way, idempotent operation, not a resident compatibility layer.
 - Migration must be restart-safe, reject corrupt/hash-mismatched inputs, and
   preserve attachment references and share targets.
 
@@ -331,7 +335,8 @@ deploy/cloudflare-share/            frozen snapshot renderer
 1. **M0 — Contracts and migration design**
    - Define Rust/TS types, invariants, URI path, error codes and schema.
    - Add failing contract tests for identity, CAS, fork zero-copy, merge
-     parents, binding invalidation, legacy ref resolution.
+     parents, binding invalidation, legacy provenance migration and legacy ref
+     rejection.
 2. **M1 — Core domain and migration**
    - Implement `sivtr-core::thread` storage/ops on the reusable revision engine.
    - Implement capture source -> Turn normalization for terminal/agent fixtures
@@ -340,7 +345,8 @@ deploy/cloudflare-share/            frozen snapshot renderer
 3. **M2 — Surfaces**
    - Add daemon Thread request envelope, CLI thread commands, MCP adapter and
      search/query ref output.
-   - Keep legacy session/studio adapters delegating to the same core.
+   - Remove legacy session/studio entry points; all surfaces call the Thread
+     core envelope only.
 4. **M3 — Runtime bindings**
    - Implement ACP/native binding metadata, leases, append capture and conflict
      detection; continue/replay through explicit node target with synthetic ACP
@@ -358,8 +364,8 @@ deploy/cloudflare-share/            frozen snapshot renderer
    - Update tests to cover shell, thread list/detail, fork/merge/history, share,
      cloud/sync, settings and migration states.
 7. **M6 — Cutover and verification**
-   - Remove duplicated session-centric user flows; keep only compatibility
-     adapters and update docs.
+   - Remove duplicated session-centric user flows and all legacy compatibility
+     adapters/fallback paths; keep only one-way data migration and update docs.
    - Run full gates and record actual results; do not claim unverified hosted or
      real-provider checks.
 
@@ -376,8 +382,8 @@ deploy/cloudflare-share/            frozen snapshot renderer
   - derived heads invalidate binding; external append divergence does not
     overwrite;
   - offline sync fast-forwards or forks/merges, never last-writer-wins;
-  - migration is idempotent, lossless for content/attachments/shares, and old
-    refs resolve;
+  - migration is idempotent, lossless for content/attachments/shares, and
+    legacy refs are preserved as provenance while rejected for navigation;
   - search/CLI/MCP/desktop/TUI outputs use Thread refs and no first item renders
     as `#2`.
 - Verification commands pass on the implementation branch:

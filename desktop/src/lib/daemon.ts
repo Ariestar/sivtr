@@ -19,21 +19,6 @@ export function daemonRequest<T>(request: unknown): Promise<T> {
 }
 
 /**
- * Sends a Session Studio operation. Callers must pass an explicitly built,
- * allowlisted request, never a raw client body.
- */
-export function studioRequest<T>(request: Record<string, unknown>): Promise<T> {
-  return daemonRequest<T>({ Studio: { request } });
-}
-
-/**
- * Sends one restricted Studio cloud-drive/organization-sync bridge request.
- */
-export function studioCloudRequest<T>(request: Record<string, unknown>): Promise<T> {
-  return daemonRequest<T>({ StudioCloud: { request } });
-}
-
-/**
  * Sends one Thread model operation over the daemon's Thread request envelope.
  */
 export function threadRequest<T>(request: Record<string, unknown>): Promise<T> {

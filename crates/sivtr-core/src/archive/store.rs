@@ -885,29 +885,6 @@ pub(crate) fn bump_search_revision(conn: &Connection, session_row: i64) -> Resul
     Ok(())
 }
 
-/// Invalidate ranked-query caches after a session's library visibility
-/// changes. The overlay is not part of the postings revision, so without this
-/// a cached ranking would keep serving a session the browse default now hides.
-pub(crate) fn bump_search_revision_for_global_id(conn: &Connection, global_id: &str) -> Result<()> {
-    let ids: Vec<i64> = {
-        let mut stmt = conn
-            .prepare("SELECT id FROM sessions_native WHERE global_id = ?1")
-            .context("failed to prepare the library revision lookup")?;
-        let rows = stmt
-            .query_map([global_id], |row| row.get::<_, i64>(0))
-            .context("failed to read the library revision lookup")?;
-        rows.collect::<std::result::Result<_, _>>()
-            .context("failed to read a library revision row")?
-    };
-    if ids.is_empty() {
-        bump_revision_key(conn, "search_revision")?;
-    }
-    for id in ids {
-        bump_search_revision(conn, id)?;
-    }
-    Ok(())
-}
-
 fn outcome_label(outcome: WorkOutcome) -> &'static str {
     match outcome {
         WorkOutcome::Success => "success",
@@ -2601,8 +2578,8 @@ pub fn remove_missing_sessions(
 ) -> Result<usize> {
     if source_paths.is_empty() {
         // An empty scan is ambiguous: the source root may be unmounted or
-        // temporarily unreadable. Keep the rows; `sivtr session prune`
-        // removes them when the removal is intentional.
+        // temporarily unreadable. Keep the rows; retention prune removes them
+        // when the removal is intentional.
         crate::diagnostics::warn(format!(
             "source scan for `{provider}` returned no files; keeping archived sessions"
         ));

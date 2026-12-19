@@ -168,7 +168,12 @@ impl WorkPath {
     pub fn stream_path(&self) -> String {
         match self {
             Self::Session { .. } => format!("session/{}", self.session()),
-            Self::Thread { thread, .. } => format!("thread/{thread}"),
+            Self::Thread {
+                thread, version, ..
+            } => match version {
+                Some(version) => format!("thread/{thread}@{version}"),
+                None => format!("thread/{thread}"),
+            },
         }
     }
 

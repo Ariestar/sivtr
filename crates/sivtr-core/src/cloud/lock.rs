@@ -105,3 +105,18 @@ pub(crate) fn release_cloud_lock(backend: &dyn CloudBackend, owner: &str) -> Res
     }
     Ok(())
 }
+
+/// Acquire the cloud lock and verify that the library key can read the
+/// current session catalog when one exists.
+pub(crate) fn acquire_library_write_lock<'a>(
+    backend: &'a dyn CloudBackend,
+    key: &[u8; 32],
+    _expected_generation: Option<u64>,
+) -> Result<(CloudLock<'a>, Catalog)> {
+    let lock = acquire_cloud_lock(backend)?;
+    let catalog = super::catalog::read_catalog_if_present(backend, key)
+        .context("cloud catalog cannot be decrypted with this library key")?
+        .unwrap_or_default();
+    lock.ensure_held()?;
+    Ok((lock, catalog))
+}

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use sivtr_core::origin::{Entry, Reach};
-use sivtr_core::query::{warn_skipped, LoadMode, NO_RECORD_FOR_SELECTOR};
+use sivtr_core::query::{LoadMode, NO_RECORD_FOR_SELECTOR};
 use sivtr_core::record::{expand_source, WorkRecord, WorkRef};
 use sivtr_core::search::Filter;
 
@@ -136,8 +136,6 @@ pub fn query(source: &str, filter: Filter, cwd: Option<&Path>) -> Result<WorkSet
         .map(Path::to_path_buf)
         .unwrap_or(std::env::current_dir().context("Failed to resolve current directory")?);
 
-    let resolved = sivtr_core::archive::session_store::resolve_reference(source)?;
-    let source = resolved.as_deref().unwrap_or(source);
     let sources = resolve_source(source, &cwd)?;
     let results = query_sources(&sources, filter.clone(), Some(&cwd))?;
     merge_and_apply(results, &cwd, filter)
@@ -410,53 +408,13 @@ fn local_load_mode(selector: &str, filter: &Filter) -> LoadMode {
     }
 }
 
-fn run_local(source: &str, root: &Path, filter: Filter, mode: LoadMode) -> Result<WorkSet> {
-    let mut set = run_local_raw(source, root, filter, mode)?;
-    sivtr_core::thread::map_workset_refs(&mut set)?;
-    Ok(set)
-}
-
-fn run_local_raw(source: &str, root: &Path, filter: Filter, mode: LoadMode) -> Result<WorkSet> {
-    if let Some((query, limit)) = filter.ranked_window() {
-        if selector_unconstrained(source) {
-            if let Some(result) =
-                sivtr_core::query::load_ranked_workspace(root, source, query, limit, mode)?
-            {
-                warn_skipped(&result.skipped);
-                let set =
-                    WorkSet::from_parts(root.display().to_string(), result.records, result.anchors)
-                        .with_evidence(result.matches, result.truncated);
-                return Ok(set);
-            }
-        }
+fn run_local(source: &str, root: &Path, filter: Filter, _mode: LoadMode) -> Result<WorkSet> {
+    let conn = sivtr_core::archive::open()?;
+    let (records, anchors) = sivtr_core::thread::query_records(&conn, source)?;
+    if records.is_empty() {
+        anyhow::bail!("{NO_RECORD_FOR_SELECTOR} `{source}`");
     }
-    if filter.projected_text_scan() && selector_unconstrained(source) {
-        if let Some(result) =
-            sivtr_core::query::load_workspace_source_projected(root, source, &filter)?
-        {
-            warn_skipped(&result.skipped);
-            return apply_loaded(
-                WorkSet::from_parts(root.display().to_string(), result.records, result.anchors),
-                filter,
-            );
-        }
-    }
-    // Whole-source recency queries take their window in SQLite; any pattern,
-    // ranking, part filter, or narrowed selector still needs the full load.
-    let window = filter
-        .newest_window()
-        .filter(|_| selector_unconstrained(source));
-    let result = sivtr_core::query::load_workspace_source_window(root, source, mode, window)?;
-    warn_skipped(&result.skipped);
-    // Filter the raw corpus first: building a WorkSet over every loaded anchor
-    // canonicalizes the whole corpus before the filter throws it away.
-    sivtr_core::workset::apply_filter(root.to_path_buf(), result.records, result.anchors, filter)
-}
-
-fn selector_unconstrained(source: &str) -> bool {
-    source
-        .parse::<sivtr_core::record::WorkRefSelector>()
-        .is_ok_and(|selector| selector.unconstrained())
+    sivtr_core::workset::apply_filter(root.to_path_buf(), records, anchors, filter)
 }
 
 fn apply_loaded(set: WorkSet, filter: Filter) -> Result<WorkSet> {

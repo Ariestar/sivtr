@@ -1030,46 +1030,6 @@ pub fn set_legacy_ref(
     Ok(())
 }
 
-pub struct LegacyRef {
-    pub thread_id: String,
-    pub version_id: String,
-    pub turn_id: String,
-}
-
-pub fn legacy_ref(
-    conn: &Connection,
-    session_id: &str,
-    record_index: u64,
-) -> Result<Option<LegacyRef>> {
-    conn.query_row(
-        "SELECT thread_id,version_id,turn_id FROM studio.thread_legacy_refs WHERE session_id=?1 AND record_index=?2",
-        params![session_id, i64::try_from(record_index)?],
-        |row| {
-            Ok(LegacyRef {
-                thread_id: row.get(0)?,
-                version_id: row.get(1)?,
-                turn_id: row.get(2)?,
-            })
-        },
-    )
-    .optional()
-    .context("read legacy ref mapping")
-}
-
-pub fn find_turn_by_source(
-    conn: &Connection,
-    capture_source: &str,
-    record_index: u64,
-) -> Result<Option<String>> {
-    conn.query_row(
-        "SELECT turn_id FROM studio.thread_legacy_refs WHERE session_id=?1 AND record_index=?2",
-        params![capture_source, i64::try_from(record_index)?],
-        |row| row.get(0),
-    )
-    .optional()
-    .context("resolve turn by source")
-}
-
 pub fn migration_record(
     conn: &Connection,
     source_kind: &str,

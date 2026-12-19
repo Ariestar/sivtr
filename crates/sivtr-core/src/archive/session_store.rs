@@ -17,7 +17,6 @@ pub use crate::archive::session_log::{
     load, load_for, load_session_attachments, load_with_attachments, replace_session_attachments,
     replay, session_attachment_bytes,
 };
-pub(crate) use crate::archive::session_log::{load_in_snapshot, read_snapshot};
 pub use crate::archive::session_native_link::{
     for_session as native_link, session_for_native, upsert as upsert_native_link,
 };

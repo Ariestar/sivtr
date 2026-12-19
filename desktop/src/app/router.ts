@@ -11,13 +11,6 @@ export type AppRoute =
       threadId?: string;
       tab?: ThreadTab;
     }
-  // Legacy route variants remain in the type only so unused legacy modules
-  // still type-check; the Thread shell never navigates to them.
-  | { name: "library"; workspace?: string; provider?: string }
-  | { name: "session"; id: string }
-  | { name: "studio"; source?: string }
-  | { name: "shares" }
-  | { name: "cloud" }
   | { name: "settings" };
 
 export type NavKey = "spaces" | "settings";
@@ -33,12 +26,6 @@ function routeKey(value: AppRoute): string {
   switch (value.name) {
     case "space":
       return `space:${value.spaceId}:${value.view ?? "threads"}:${value.threadId ?? ""}:${value.tab ?? "timeline"}`;
-    case "library":
-      return `library:${value.workspace ?? ""}:${value.provider ?? ""}`;
-    case "session":
-      return `session:${value.id}`;
-    case "studio":
-      return `studio:${value.source ?? ""}`;
     default:
       return value.name;
   }
@@ -69,16 +56,6 @@ export function routeTitle(current: AppRoute): string {
   switch (current.name) {
     case "space":
       return "Spaces";
-    case "library":
-      return "Library";
-    case "session":
-      return "Session";
-    case "studio":
-      return "Studio";
-    case "shares":
-      return "Shares";
-    case "cloud":
-      return "Cloud";
     case "settings":
       return "Settings";
   }

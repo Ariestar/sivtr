@@ -7,7 +7,7 @@ use crate::record::{
     WorkPartBody, WorkRecord, WorkRef, WorkSessionRef, WorkTarget, WorkTime, RECORD_SCHEMA_VERSION,
 };
 use crate::session::{project, Session, SessionEvent};
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use rusqlite::Connection;
 
 use super::model::*;
@@ -364,45 +364,101 @@ pub fn resolve_ref(
     resolve_thread_ref(conn, reference)
 }
 
-/// Materialize a Thread Version's Turns into a Studio revision over the same
-/// content-addressed cells, so Studio-based surfaces (the TUI version overlay)
-/// can inspect/diff/fork Thread Versions through their existing operations.
-pub fn materialize_version_revision(conn: &Connection, version_id: &str) -> Result<String> {
+/// Native Thread query for the shared search/show/Workset surface. Only Thread
+/// refs and provenance selectors are accepted; legacy session refs are removed.
+pub fn query_records(conn: &Connection, source: &str) -> Result<(Vec<WorkRecord>, Vec<WorkRef>)> {
     store::init(conn)?;
-    let version = store::read_version(conn, version_id)?;
-    let mut items = Vec::new();
-    for turn_id in &version.turns {
-        let turn = store::read_turn(conn, turn_id)?;
-        for item in store::read_turn_items(conn, turn_id)? {
-            let source = if item.reference.source.is_empty() {
-                turn.provenance.capture_source.clone().unwrap_or_else(|| {
-                    format!(
-                        "thread/{}",
-                        turn.provenance.source_id.clone().unwrap_or_default()
-                    )
-                })
-            } else {
-                item.reference.source
+    super::migrate::migrate_all(conn)?;
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err(error(
+            ThreadErrorCode::InvalidRequest,
+            "source selector must not be empty",
+        ));
+    }
+    if let Ok(reference) = trimmed.parse::<WorkRef>() {
+        if !reference.is_local() {
+            return Err(error(
+                ThreadErrorCode::ForbiddenScope,
+                "remote scopes are handled by the mount transport",
+            ));
+        }
+        if reference.path.thread_parts().is_some() {
+            return records_for_ref(conn, &reference);
+        }
+        return Err(error(
+            ThreadErrorCode::InvalidRef,
+            format!("legacy session ref `{trimmed}` was removed; use thread/<id> or thread/<id>@<version>/<turn>"),
+        ));
+    }
+    let selector: crate::record::WorkRefSelector = trimmed.parse().map_err(|_| {
+        error(
+            ThreadErrorCode::InvalidRef,
+            format!("invalid Thread source `{trimmed}`"),
+        )
+    })?;
+    match selector {
+        crate::record::WorkRefSelector::Session { .. } => Err(error(
+            ThreadErrorCode::InvalidRef,
+            "legacy `session/...` selectors were removed; use thread/<id> or thread/<id>@<version>/<turn>",
+        )),
+        crate::record::WorkRefSelector::Terminal {
+            session: Some(_), ..
+        }
+        | crate::record::WorkRefSelector::Agent {
+            session: Some(_), ..
+        } => Err(error(
+            ThreadErrorCode::InvalidRef,
+            "legacy session-narrowed selectors were removed; use thread/<id>",
+        )),
+        crate::record::WorkRefSelector::Thread {
+            thread,
+            version,
+            turn,
+        } => {
+            let Some(thread_id) = thread else {
+                return all_head_records(conn);
             };
-            let revision = if item.reference.source_revision.is_empty() {
-                version.id.clone()
-            } else {
-                item.reference.source_revision
+            let reference = match turn {
+                Some(turn_id) => WorkRef::thread_turn(thread_id, version, turn_id),
+                None => match version {
+                    Some(version_id) => WorkRef::thread_version(thread_id, version_id),
+                    None => WorkRef::thread(thread_id),
+                },
             };
-            items.push(crate::studio::edit::Item {
-                source,
-                revision,
-                index: item.reference.index.max(1),
-                kind: item.reference.kind,
-                record_ref: item.reference.record_ref,
-                value: item.value,
-            });
+            records_for_ref(conn, &reference)
+        }
+        crate::record::WorkRefSelector::Memory => all_head_records(conn),
+        crate::record::WorkRefSelector::Terminal { session: None, .. } => {
+            let (records, anchors) = all_head_records(conn)?;
+            filter_provider(records, anchors, None)
+        }
+        crate::record::WorkRefSelector::Agent {
+            provider, session: None, ..
+        } => {
+            let (records, anchors) = all_head_records(conn)?;
+            filter_provider(records, anchors, provider.as_ref())
         }
     }
-    ensure!(
-        !items.is_empty(),
-        "version `{version_id}` has no content to materialize"
-    );
-    crate::studio::store::save(conn, &items)
-        .with_context(|| format!("materialize version `{version_id}` as a Studio revision"))
+}
+
+fn filter_provider(
+    records: Vec<WorkRecord>,
+    anchors: Vec<WorkRef>,
+    provider: Option<&AgentProvider>,
+) -> Result<(Vec<WorkRecord>, Vec<WorkRef>)> {
+    let mut kept_records = Vec::new();
+    let mut kept_anchors = Vec::new();
+    for record in records {
+        let matches = match provider {
+            Some(provider) => record.provider().as_ref() == Some(provider),
+            None => record.provider().is_none(),
+        };
+        if matches {
+            kept_anchors.push(record.work_ref.whole());
+            kept_records.push(record);
+        }
+    }
+    let _ = anchors;
+    Ok((kept_records, kept_anchors))
 }

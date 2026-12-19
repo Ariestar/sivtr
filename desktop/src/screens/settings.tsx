@@ -1,7 +1,7 @@
 import type { JSX, ScrollRef } from "nsh";
 import { computed, resource, Scroll, signal, Text, untracked, View } from "nsh";
-import { loadCloudState, refreshVersion } from "../app/cloud-state";
-import { navigate } from "../app/router";
+import { requestThreadRefresh, threadRefreshVersion } from "../app/thread-state";
+import { currentSpaceId, navigate } from "../app/router";
 import { errorTextOr } from "../console/common";
 import {
   CheckRow,
@@ -20,19 +20,16 @@ import {
   credentialSourceText,
   credentialStatusLabel,
   isValidIntegerText,
-  offloadedRowId,
-  offloadedSessions,
   s3Target,
   type ConfirmAction,
   type CredentialForm,
   type CredentialStatus,
-  type OffloadedSession,
   type SettingsSectionKey,
   type StorageInfo,
   type SystemInfo,
 } from "../console/settings-model";
 import { defaultAppConfig, type AppConfig } from "../lib/app-config";
-import type { CloudStatus } from "../lib/types";
+import type { CloudStatus } from "../lib/sivtr";
 import { cn, fetchJson, formatBytes } from "../lib/utils";
 import { Button } from "../ui/button";
 import { ConfirmDialog } from "../ui/dialog";
@@ -109,15 +106,15 @@ export function SettingsScreen() {
   });
 
   const system = resource(
-    () => `settings-system:${refreshVersion()}`,
+    () => `settings-system:${threadRefreshVersion()}`,
     async () => fetchJson<SystemInfo>("/api/system"),
   );
   const storage = resource(
-    () => `settings-storage:${refreshVersion()}`,
+    () => `settings-storage:${threadRefreshVersion()}`,
     async () => fetchJson<StorageInfo>("/api/storage"),
   );
   const cloud = resource(
-    () => `settings-cloud:${refreshVersion()}`,
+    () => `settings-cloud:${threadRefreshVersion()}`,
     async () => fetchJson<{ cloudStatus: CloudStatus | null }>("/api/cloud"),
   );
 
@@ -172,7 +169,6 @@ export function SettingsScreen() {
       configured: credentials()?.configured === true,
     }),
   );
-  const offloaded = computed(() => offloadedSessions(storage()));
 
   // --- Navigation -----------------------------------------------------------
   const scroller = signal<ScrollRef | undefined>(undefined);
@@ -196,7 +192,6 @@ export function SettingsScreen() {
   const saveCredPending = signal(false);
   const deleteCredPending = signal(false);
   const storagePending = signal(false);
-  const restorePending = signal<string | null>(null);
   const confirmAction = signal<ConfirmAction | null>(null);
   const confirmCopy = computed(() => confirmCopyFor(confirmAction() ?? "vacuum"));
 
@@ -263,8 +258,7 @@ export function SettingsScreen() {
         body: JSON.stringify({ op: "thread_sync", direction: "both" }),
       });
       toast.success("Sync complete");
-      await loadCloudState();
-      refreshVersion.update((version) => version + 1);
+      requestThreadRefresh();
     } catch (error) {
       toast.error(errorTextOr(error, "Sync failed"));
     } finally {
@@ -348,26 +342,6 @@ export function SettingsScreen() {
     } finally {
       storagePending.set(false);
       confirmAction.set(null);
-    }
-  }
-
-  async function restoreOffloaded(session: OffloadedSession) {
-    if (restorePending() !== null) return;
-    const key = offloadedRowId(session);
-    restorePending.set(key);
-    try {
-      await fetchJson<{ output: unknown }>("/api/session/restore", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ provider: session.provider, sessionId: session.session_id }),
-      });
-      toast.success("Restored from cloud");
-      await loadCloudState();
-      refreshVersion.update((version) => version + 1);
-    } catch (error) {
-      toast.error(errorTextOr(error, "Restore failed"));
-    } finally {
-      restorePending.set(null);
     }
   }
 
@@ -482,9 +456,11 @@ export function SettingsScreen() {
                       <Button
                         size="sm"
                         variant="outline"
-                        onPress={() => navigate({ name: "cloud" })}
+                        onPress={() =>
+                          navigate({ name: "space", spaceId: currentSpaceId(), view: "replica" })
+                        }
                       >
-                        <Text class="text-[13px] font-medium">Open cloud</Text>
+                        <Text class="text-[13px] font-medium">Open replica</Text>
                       </Button>
                     </View>
                   </View>
@@ -880,82 +856,6 @@ export function SettingsScreen() {
                         <Icon name="Trash2" size={13} tone="ink" />
                         <Text class="text-[13px] font-medium">Prune caches</Text>
                       </Button>
-                    </View>
-                    <View class="border-t border-rule/70 pt-4">
-                      <View class="flex-row items-center justify-between gap-2 pb-2">
-                        <Text class="text-[13px] font-semibold text-ink">
-                          Offloaded sessions
-                        </Text>
-                        <Text class="font-mono text-[11px] tabular-nums text-muted">
-                          {offloaded().length}
-                        </Text>
-                      </View>
-                      <If
-                        when={storage.loading() && storage() === undefined}
-                        else={
-                          <If
-                            when={storage.error() !== undefined}
-                            else={
-                              <If
-                                when={offloaded().length === 0}
-                                else={
-                                  <View class="border-t border-rule/70">
-                                    <Each
-                                      of={offloaded()}
-                                      key={(session) => offloadedRowId(session)}
-                                    >
-                                      {(session) => (
-                                        <View class="flex-row items-center gap-3 border-b border-rule/70 py-2.5 last:border-b-0">
-                                          <View class="min-w-0 flex-1">
-                                            <Text class="truncate text-[13px] font-medium text-ink">
-                                              {session().title || "Untitled session"}
-                                            </Text>
-                                            <Text class="mt-0.5 truncate font-mono text-[11px] text-muted">
-                                              {offloadedRowId(session())}
-                                            </Text>
-                                          </View>
-                                          <Text class="shrink-0 font-mono text-[11px] tabular-nums text-muted">
-                                            {formatBytes(session().size_bytes)}
-                                          </Text>
-                                          <Button
-                                            size="sm"
-                                            variant="outline"
-                                            disabled={restorePending() !== null}
-                                            onPress={() => {
-                                              void restoreOffloaded(session());
-                                            }}
-                                          >
-                                            <Text class="text-[13px] font-medium">
-                                              {restorePending() === offloadedRowId(session())
-                                                ? "Restoring…"
-                                                : "Restore"}
-                                            </Text>
-                                          </Button>
-                                        </View>
-                                      )}
-                                    </Each>
-                                  </View>
-                                }
-                              >
-                                <Text class="text-[12px] leading-5 text-muted">
-                                  No sessions are offloaded. Sessions removed from the local archive while their cloud copy stays appear here.
-                                </Text>
-                              </If>
-                            }
-                          >
-                            <View class="flex-row items-center justify-between gap-3">
-                              <Text class="min-w-0 text-[12px] leading-5 text-danger">
-                                Could not load offloaded sessions.
-                              </Text>
-                              <Button size="sm" variant="outline" onPress={storage.refetch}>
-                                <Text class="text-[13px] font-medium">Retry</Text>
-                              </Button>
-                            </View>
-                          </If>
-                        }
-                      >
-                        <LoadingRows />
-                      </If>
                     </View>
                   </View>
                 </View>

@@ -10,10 +10,6 @@ pub use super::state::ShareInfo;
 pub use super::state::{
     GrantInfo, GroupInfo, GroupMemberInfo, GroupShareInfo, MountInfo, PeerInfo,
 };
-pub use sivtr_core::archive::web::{
-    WebLibraryStats, WebSessionPage, WebSessionQuery, WebSessionRow, WebSessionSort, WebStatBucket,
-    WebUsage,
-};
 
 pub const REMOTE_ALPN: &[u8] = b"sivtr/memory/1";
 pub const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
@@ -271,51 +267,13 @@ pub struct LocalEnvelope {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WebRecordBlob {
-    pub idx: i64,
-    #[serde(rename = "blob")]
-    pub blob_base64: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WebSessionRecords {
-    pub total: u64,
-    pub records: Vec<WebRecordBlob>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum LocalRequest {
     Status,
     Shutdown,
-    WebStats,
-    WebSessions(WebSessionQuery),
-    Studio {
-        request: serde_json::Value,
-    },
     /// Thread model operations (Spaces, Threads, Versions, Turns, bindings,
     /// shares and sync). Local control listener and trusted adapters only.
     Thread {
         request: serde_json::Value,
-    },
-    /// Restricted Studio cloud-drive and organization-sync bridge for the
-    /// local desktop console. Only the local control listener handles this
-    /// variant; remote peers and MCP clients cannot reach it.
-    StudioCloud {
-        request: serde_json::Value,
-    },
-    WebSession {
-        provider: String,
-        session_id: String,
-    },
-    WebSessionRecords {
-        provider: String,
-        session_id: String,
-        offset: u32,
-        limit: u32,
-    },
-    WebSessionAttachments {
-        provider: String,
-        session_id: String,
     },
     WebConfigRead,
     WebConfigWrite {
@@ -333,23 +291,6 @@ pub enum LocalRequest {
         remote: Option<String>,
         key_file: Option<String>,
     },
-    WebCloudCatalog {
-        query: Option<String>,
-        limit: usize,
-    },
-    WebCloudSync {
-        remote: Option<String>,
-        key_file: Option<String>,
-        prune: bool,
-    },
-    WebSessionOffload {
-        provider: String,
-        session_id: String,
-    },
-    WebSessionRestore {
-        provider: String,
-        session_id: String,
-    },
     WebCredentialsStatus {
         profile: String,
     },
@@ -361,26 +302,6 @@ pub enum LocalRequest {
     },
     WebCredentialsDelete {
         profile: String,
-    },
-    WebCapabilities,
-    WebCapabilityCreate {
-        scope: String,
-        recipient: String,
-        id: Option<String>,
-        expires_at: Option<String>,
-        #[serde(default = "sivtr_core::cloud::default_include_attachments")]
-        include_attachments: bool,
-    },
-    WebHostedShareCreate {
-        scope: String,
-        id: Option<String>,
-        expires_at: Option<String>,
-        #[serde(default = "sivtr_core::cloud::default_include_attachments")]
-        include_attachments: bool,
-    },
-    WebCapabilityRevoke {
-        id: String,
-        remote: Option<String>,
     },
     ShareAdd {
         workspace_key: String,
@@ -496,10 +417,6 @@ pub enum LocalRequest {
 pub enum LocalResponse {
     Ok,
     Status(DaemonStatus),
-    WebStats(WebLibraryStats),
-    WebSessions(WebSessionPage),
-    WebSession(Option<WebSessionRow>),
-    WebSessionRecords(Option<WebSessionRecords>),
     WebJson(serde_json::Value),
     Share(ShareInfo),
     Shares(Vec<ShareInfo>),

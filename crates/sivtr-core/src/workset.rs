@@ -123,32 +123,6 @@ impl WorkSet {
         set
     }
 
-    /// Rewrite every persisted reference (anchors, record refs, ranking
-    /// evidence) through `rewrite`, then re-canonicalize anchors. Used for the
-    /// Session -> Thread product cutover without changing selection order.
-    pub fn rewrite_refs(
-        &mut self,
-        mut rewrite: impl FnMut(&WorkRef) -> Result<Option<WorkRef>>,
-    ) -> Result<()> {
-        let mut remapped_anchors = Vec::with_capacity(self.anchors.len());
-        for anchor in &self.anchors {
-            remapped_anchors.push(rewrite(anchor)?.unwrap_or_else(|| anchor.clone()));
-        }
-        for record in &mut self.records {
-            if let Some(next) = rewrite(&record.work_ref)? {
-                record.work_ref = next.whole();
-            }
-        }
-        for hit in &mut self.matches {
-            if let Some(next) = rewrite(&hit.reference)? {
-                hit.reference = next;
-            }
-        }
-        self.anchors = remapped_anchors;
-        self.normalize_anchors();
-        Ok(())
-    }
-
     /// Ranking evidence for anchors produced by a search, when present.
     pub fn matches(&self) -> &[HitMeta] {
         &self.matches

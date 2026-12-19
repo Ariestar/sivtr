@@ -10,7 +10,6 @@ pub mod hotkey;
 pub mod import;
 pub mod mcp;
 pub mod quality;
-pub mod session;
 pub mod setup;
 pub mod skill;
 pub mod stats;

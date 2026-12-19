@@ -904,10 +904,6 @@ fn select_share_records(
     (kept, anchors)
 }
 
-fn matched_or_original(mapped: Result<Vec<WorkRef>>, original: &[WorkRef]) -> Vec<WorkRef> {
-    mapped.unwrap_or_else(|_| original.to_vec())
-}
-
 pub fn run_on_share(
     root: &Path,
     source: &str,
@@ -924,28 +920,7 @@ pub fn run_on_share(
         }
         Err(error) => return Err(error),
     };
-    let mapped_selection: Option<Vec<WorkRef>> = match selection {
-        Some(selection)
-            if result
-                .anchors
-                .iter()
-                .any(|anchor| anchor.path.thread_parts().is_some()) =>
-        {
-            let mapped = crate::archive::open().and_then(|conn| {
-                selection
-                    .iter()
-                    .map(|anchor| {
-                        Ok(crate::thread::map_legacy_ref(&conn, anchor)?
-                            .unwrap_or_else(|| anchor.clone()))
-                    })
-                    .collect::<Result<Vec<_>>>()
-            });
-            Some(matched_or_original(mapped, selection))
-        }
-        Some(selection) => Some(selection.to_vec()),
-        None => None,
-    };
-    let (records, anchors) = match mapped_selection.as_deref() {
+    let (records, anchors) = match selection {
         Some(selection) => select_share_records(result.records, selection),
         None => (result.records, result.anchors),
     };
@@ -1685,9 +1660,17 @@ mod tests {
             .unwrap();
         }
         crate::archive::store::mark_all_sources_synced(&conn, 3600).unwrap();
-        crate::studio::execute(
-            &conn,
-            serde_json::json!({ "op": "library_archive", "sessions": ["terminal/alpha"] }),
+        conn.execute_batch(
+            "CREATE TABLE studio_library_state (
+                 session_id TEXT PRIMARY KEY,
+                 state TEXT NOT NULL,
+                 updated_at TEXT NOT NULL DEFAULT ''
+             )",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO studio_library_state(session_id, state) VALUES (?1, 'archived')",
+            [crate::record::global_session_id_for("terminal", "alpha")],
         )
         .unwrap();
 

@@ -1095,37 +1095,6 @@ fn seed_by_global_id(conn: &Connection, global_id: &str) -> Result<Option<Sessio
         .find(|seed| seed.global_id == global_id))
 }
 
-/// Ensure one legacy session has been materialized and return its record-1
-/// legacy mapping. Used by legacy ref resolution after incremental imports.
-pub fn ensure_session(conn: &Connection, session: &str) -> Result<store::LegacyRef> {
-    store::init(conn)?;
-    let seed = if let Some(seed) = seed_by_global_id(conn, session)? {
-        seed
-    } else {
-        let row = crate::archive::session_store::SessionQuery::parse(session)?
-            .resolve_row(conn)?
-            .context("session not found")?;
-        let global_id: String = conn.query_row(
-            "SELECT global_id FROM main.sessions WHERE id=?1",
-            [row],
-            |row| row.get(0),
-        )?;
-        seed_by_global_id(conn, &global_id)?.context("session disappeared during migration")?
-    };
-    if store::migration_record(conn, "session", &seed.global_id)?.is_none() {
-        materialize_session(conn, &seed)?;
-    }
-    store::legacy_ref(conn, &seed.global_id, 1)?.ok_or_else(|| {
-        error(
-            ThreadErrorCode::NotFound,
-            format!(
-                "migrated session `{}` has no record mapping",
-                seed.global_id
-            ),
-        )
-    })
-}
-
 /// Import one capture source into a Thread. Existing migrated sources return
 /// their Thread (`created = false`) so import is idempotent.
 pub fn import_source(conn: &Connection, source: &str) -> Result<(Thread, bool)> {

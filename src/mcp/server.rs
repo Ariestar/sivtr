@@ -15,9 +15,8 @@ use rmcp::{
 use serde::Serialize;
 
 use super::types::{
-    ProviderStatus, SearchParams, SessionDeleteParams, SessionExportParams, SessionForkAtParams,
-    SessionForkParams, SessionImportParams, SessionResumeParams, ShowParams, StatsParams,
-    StatusParams, StatusResult, UsageParams, VarStatus, ZoomParams,
+    ProviderStatus, SearchParams, ShowParams, StatsParams, StatusParams, StatusResult, UsageParams,
+    VarStatus, ZoomParams,
 };
 
 #[derive(Clone)]
@@ -34,12 +33,6 @@ impl Default for SivtrMcp {
 }
 
 #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
-struct StudioParams {
-    /// Legacy Studio adapter request over the same revision/Thread core, for example {"op":"views"}.
-    request: serde_json::Value,
-}
-
-#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 struct ThreadParams {
     /// Thread model request, for example {"op":"thread_list"} or {"op":"thread_show","thread":"thread/<id>"}.
     request: serde_json::Value,
@@ -47,18 +40,14 @@ struct ThreadParams {
 
 #[tool_router]
 impl SivtrMcp {
-    #[tool(
-        description = "Local Studio operations on immutable revisions: capture, selection, show, edit, compose, views, history, undo, redo, inspect, diff, checkpoints, checkpoint, mark, marks, pinned, restore, fork, disclose, context, library_list, collection_list, branch_graph, branch_compare, branch_merge, and branch_workspace link/unlink/list. Never launches providers or commands, reads or writes arbitrary files or workspaces, restores workspaces, accesses field protection keys or attachment payloads, publishes, uses the network, or mutates library archive/trash/restore state."
-    )]
-    fn sivtr_studio(
-        &self,
-        Parameters(params): Parameters<StudioParams>,
-    ) -> Result<CallToolResult, McpError> {
-        ok_json(run_tool("studio", &params)?)
+    pub fn new() -> Self {
+        Self {
+            tool_router: Self::tool_router(),
+        }
     }
 
     #[tool(
-        description = "Thread model operations: list/show/spaces/search Threads, inspect Versions, resolve Thread and legacy capture refs, fork/merge/compose/split/edit/exclude/reorder/undo/restore Version manifests, and label/archive/delete Threads. Returns Thread/Version/Turn refs. Never launches providers or commands, reads arbitrary files, accesses field keys, mutates cloud/shares, or publishes."
+        description = "Thread model operations: list/show/spaces/search Threads, inspect Versions, resolve Thread refs, fork/merge/compose/split/edit/exclude/reorder/undo/restore Version manifests, and label/archive/delete Threads. Returns Thread/Version/Turn refs. Never launches providers or commands, reads arbitrary files, accesses field keys, mutates cloud/shares, or publishes."
     )]
     fn sivtr_thread(
         &self,
@@ -67,14 +56,8 @@ impl SivtrMcp {
         ok_json(run_tool("thread", &params)?)
     }
 
-    pub fn new() -> Self {
-        Self {
-            tool_router: Self::tool_router(),
-        }
-    }
-
     #[tool(
-        description = "Search local or mounted workspace memory (terminal + AI sessions). Defaults to source=memory (terminal + every agent provider in the current workspace) and latest=5 when neither latest nor limit is set. Excludes the host's current agent session by default; set exclude_current=false or pass current_session to change that. Prefer narrow queries. Returns refs, compact summaries, match evidence, and any sync warnings."
+        description = "Search local or mounted Thread space memory. Defaults to source=memory and latest=5 when neither latest nor limit is set. Returns Thread/Version/Turn refs, compact summaries, match evidence, and any sync warnings."
     )]
     fn sivtr_search(
         &self,
@@ -84,67 +67,7 @@ impl SivtrMcp {
     }
 
     #[tool(
-        description = "Delete a canonical session's archive row, events, and native links. Set scope=archive-and-native to remove linked native files too."
-    )]
-    fn sivtr_session_delete(
-        &self,
-        Parameters(params): Parameters<SessionDeleteParams>,
-    ) -> Result<CallToolResult, McpError> {
-        ok_json(run_tool("session_delete", &params)?)
-    }
-
-    #[tool(
-        description = "Export a canonical session to one provider's native store and record its native link. The caller supplies the native store root explicitly."
-    )]
-    fn sivtr_session_export(
-        &self,
-        Parameters(params): Parameters<SessionExportParams>,
-    ) -> Result<CallToolResult, McpError> {
-        ok_json(run_tool("session_export", &params)?)
-    }
-
-    #[tool(
-        description = "Fork an archived session into a new ACP agent session by replaying its event log. The source session is never modified; the caller supplies the agent command explicitly."
-    )]
-    fn sivtr_session_fork(
-        &self,
-        Parameters(params): Parameters<SessionForkParams>,
-    ) -> Result<CallToolResult, McpError> {
-        ok_json(run_tool("session_fork", &params)?)
-    }
-
-    #[tool(
-        description = "Fork a session at an event boundary into a new canonical session. The prefix is copied; the source timeline is never truncated."
-    )]
-    fn sivtr_session_fork_at(
-        &self,
-        Parameters(params): Parameters<SessionForkAtParams>,
-    ) -> Result<CallToolResult, McpError> {
-        ok_json(run_tool("session_fork_at", &params)?)
-    }
-
-    #[tool(
-        description = "Resume an ACP agent session and send one prompt. The caller supplies the agent command explicitly; sivtr does not guess or launch agents on its own."
-    )]
-    fn sivtr_session_resume(
-        &self,
-        Parameters(params): Parameters<SessionResumeParams>,
-    ) -> Result<CallToolResult, McpError> {
-        ok_json(run_tool("session_resume", &params)?)
-    }
-
-    #[tool(
-        description = "Import one native agent transcript file into the sivtr session event log. Returns the session id and event count; the source file is never modified."
-    )]
-    fn sivtr_session_import(
-        &self,
-        Parameters(params): Parameters<SessionImportParams>,
-    ) -> Result<CallToolResult, McpError> {
-        ok_json(run_tool("session_import", &params)?)
-    }
-
-    #[tool(
-        description = "Show exact content for a WorkRef or WorkSet handle (@last, @name, desk:terminal/...). Use after search to expand evidence. Full content is capped per item by max_chars (default 16384; 0 disables); truncated items carry total_chars."
+        description = "Show exact content for a Thread ref or WorkSet handle (@last, @name, thread/<id>@<version>/<turn>). Use after search to expand evidence. Full content is capped per item by max_chars (default 16384; 0 disables); truncated items carry total_chars."
     )]
     fn sivtr_show(
         &self,
@@ -154,7 +77,7 @@ impl SivtrMcp {
     }
 
     #[tool(
-        description = "Expand neighboring records around search hits (default source @last). Useful for handoff context."
+        description = "Expand neighboring Turns around Thread refs (default source @last). Useful for handoff context."
     )]
     fn sivtr_zoom(
         &self,
@@ -164,7 +87,7 @@ impl SivtrMcp {
     }
 
     #[tool(
-        description = "Filter/narrow an existing WorkSet or source. Defaults to @last. Prefer this over re-running broad searches."
+        description = "Filter/narrow an existing WorkSet or Thread source. Defaults to @last. Prefer this over re-running broad searches."
     )]
     fn sivtr_filter(
         &self,
@@ -183,9 +106,7 @@ impl SivtrMcp {
         ok_json(run_tool("status", &params)?)
     }
 
-    #[tool(
-        description = "Read token usage and exact model costs from the unified archive. Supports optional provider, session_id, and inclusive UTC day bounds; unknown model prices are reported as unpriced instead of guessed."
-    )]
+    #[tool(description = "Read token usage and exact model costs from the unified archive.")]
     fn sivtr_usage(
         &self,
         Parameters(params): Parameters<UsageParams>,
@@ -212,7 +133,7 @@ impl ServerHandler for SivtrMcp {
     fn get_info(&self) -> InitializeResult {
         let mut info = InitializeResult::default();
         info.instructions = Some(
-            "sivtr is local workspace memory for terminal output and AI sessions. \
+            "sivtr is local workspace Thread memory. Use sivtr_thread to inspect Threads, Versions and Turns; search returns Thread refs. \
 Search narrowly, expand with show/zoom, and treat results as evidence—verify current files and tests before claiming present state. \
 Search defaults to source=memory (terminal + every agent provider in this workspace) and latest=5 when neither latest nor limit is set. \
 Any warnings in a result mean history may be incomplete; say so instead of claiming absence. \

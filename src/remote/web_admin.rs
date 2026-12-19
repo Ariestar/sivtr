@@ -6,10 +6,28 @@ use sivtr_cloud::{
     web_credentials_delete, web_credentials_set, web_credentials_status, CloudRuntime,
 };
 use sivtr_core::archive::db_path;
-use sivtr_core::cloud::CapabilityScope;
-use sivtr_core::share::{self, attached};
 use sivtr_core::storage;
 use sivtr_core::workspace::home_dir;
+
+fn archive_stats() -> Value {
+    let path = db_path();
+    let Ok(connection) = sivtr_core::archive::open_read_only_at(&path) else {
+        return json!({"records": 0, "workspaces": 0});
+    };
+    let records = connection
+        .query_row("SELECT COUNT(*) FROM records", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap_or(0);
+    let workspaces = connection
+        .query_row(
+            "SELECT COUNT(DISTINCT cwd) FROM sessions_native WHERE cwd IS NOT NULL AND cwd != ''",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0);
+    json!({"records": records, "workspaces": workspaces})
+}
 
 pub fn system_info() -> Result<Value> {
     let home = home_dir();
@@ -57,7 +75,7 @@ pub fn system_info() -> Result<Value> {
             "s3Region": setting("s3_region"),
             "s3Endpoint": setting("s3_endpoint"),
         },
-        "stats": super::web_data::stats()?,
+        "stats": archive_stats(),
     }))
 }
 
@@ -95,49 +113,11 @@ pub fn storage_action(
     }
 }
 
-pub fn session_offload(provider: &str, session_id: &str) -> Result<Value> {
-    let runtime = CloudRuntime::with_overrides(None, None)?;
-    let report = sivtr_core::archive::ops::session_offload(
-        &runtime.settings,
-        runtime.backend(),
-        provider,
-        session_id,
-    )?;
-    Ok(serde_json::to_value(report)?)
-}
-
-pub fn session_restore(provider: &str, session_id: &str) -> Result<Value> {
-    let runtime = CloudRuntime::with_overrides(None, None)?;
-    let report = sivtr_core::archive::ops::session_restore(
-        &runtime.settings,
-        runtime.backend(),
-        provider,
-        session_id,
-    )?;
-    Ok(serde_json::to_value(report)?)
-}
-
-pub fn cloud_catalog(query: Option<&str>, limit: usize) -> Result<Value> {
-    let runtime = CloudRuntime::with_overrides(None, None)?;
-    let sessions =
-        sivtr_core::cloud::catalog_sessions(&runtime.settings, runtime.backend(), query, limit)?;
-    Ok(serde_json::to_value(sessions)?)
-}
-
 pub fn cloud_status(remote_override: Option<&str>, key_file: Option<&str>) -> Result<Value> {
     let Some(runtime) = CloudRuntime::optional(remote_override, key_file)? else {
         return Ok(Value::Null);
     };
-    Ok(serde_json::to_value(runtime.sync_status()?)?)
-}
-
-pub fn cloud_sync(
-    remote_override: Option<&str>,
-    key_file: Option<&str>,
-    prune: bool,
-) -> Result<Value> {
-    let runtime = CloudRuntime::with_overrides(remote_override, key_file)?;
-    Ok(serde_json::to_value(runtime.sync_now(prune)?)?)
+    crate::commands::system::cloud::thread_status(&runtime)
 }
 
 pub fn credentials_status(profile: &str) -> Result<Value> {
@@ -160,97 +140,4 @@ pub fn credentials_set(
 pub fn credentials_delete(profile: &str) -> Result<Value> {
     web_credentials_delete(profile)?;
     Ok(json!({ "profile": profile, "configured": false }))
-}
-
-pub fn capabilities() -> Result<Value> {
-    let mut shares: Vec<share::ShareSummary> = share::list_shares()?
-        .iter()
-        .map(share::ShareRecord::summary)
-        .collect();
-    shares.extend(share::attached::summaries()?);
-    shares.extend(
-        crate::remote::state::StateStore::open_default()?
-            .shares()?
-            .iter()
-            .map(crate::remote::state::ShareInfo::summary),
-    );
-    shares.sort_by(|left, right| right.created_at.cmp(&left.created_at));
-    Ok(serde_json::to_value(shares)?)
-}
-
-pub fn capability_create(
-    scope: &str,
-    recipient: &str,
-    id: Option<&str>,
-    expires_at: Option<&str>,
-    include_attachments: bool,
-) -> Result<Value> {
-    let parsed_scope = CapabilityScope::parse(scope)?;
-    let expires = expires_at.map(share::parse_share_expiry).transpose()?;
-    let created = crate::app::share::create(
-        crate::app::share::SelectionInput::Scope(parsed_scope),
-        crate::app::share::Delivery::Device(recipient.to_string()),
-        include_attachments,
-        expires,
-        id.map(str::to_string),
-    )?;
-    let crate::app::share::Created::Device(id) = created else {
-        anyhow::bail!("device share returned a hosted link");
-    };
-    Ok(json!({ "capability_id": id, "expires_at": expires_at }))
-}
-
-/// Create a hosted read-only web link from the desktop console. `scope` uses the same
-/// `all` / `session:<id>` / `provider:<name>` grammar as the CLI.
-pub fn hosted_share_create(
-    scope: &str,
-    id: Option<&str>,
-    expires_at: Option<&str>,
-    include_attachments: bool,
-) -> Result<Value> {
-    let parsed_scope = CapabilityScope::parse(scope)?;
-    let expires = expires_at.map(share::parse_share_expiry).transpose()?;
-    let created = crate::app::share::create(
-        crate::app::share::SelectionInput::Scope(parsed_scope),
-        crate::app::share::Delivery::Hosted,
-        include_attachments,
-        expires,
-        id.map(str::to_string),
-    )?;
-    let crate::app::share::Created::Hosted(share) = created else {
-        anyhow::bail!("hosted share returned a device capability");
-    };
-    Ok(json!({
-        "capability_id": share.id,
-        "url": share.url,
-        "mode": "hosted",
-        "expires_at": expires_at,
-    }))
-}
-
-pub fn capability_revoke(id: &str, remote_override: Option<&str>) -> Result<Value> {
-    if crate::remote::state::StateStore::open_default().is_ok_and(|store| store.share(id).is_ok()) {
-        anyhow::bail!(
-            "`{id}` is a peer workspace share; revoke its grant with `sivtr share grants` / `sivtr share revoke --peer`"
-        );
-    }
-    let report = if attached::is_attached(id) {
-        share::revoke_share(id, None)?
-    } else {
-        let runtime = if id.starts_with("cap-web-") {
-            None
-        } else {
-            let remote = match remote_override {
-                Some(remote) => Some(sivtr_cloud::normalize_remote(remote)?),
-                None => attached::attached_remote(id).ok().flatten(),
-            };
-            Some(CloudRuntime::for_share(remote.as_deref())?)
-        };
-        share::revoke_share(id, runtime.as_ref().map(CloudRuntime::backend))?
-    };
-    Ok(json!({
-        "revoked": id,
-        "mode": report.mode,
-        "local_cleanup_error": report.local_cleanup_error,
-    }))
 }

@@ -660,7 +660,7 @@ fn search_returns_thread_version_turn_refs_and_facets() {
 }
 
 #[test]
-fn legacy_session_migration_is_idempotent_and_old_refs_resolve() {
+fn legacy_session_migration_is_idempotent_and_old_refs_are_provenance_only() {
     let conn = open();
     let records = vec![
         terminal_record("legacy", 1, "one", "first output"),
@@ -698,19 +698,24 @@ fn legacy_session_migration_is_idempotent_and_old_refs_resolve() {
     let turns = turn_ids(&conn, thread_id);
     assert_eq!(turns.len(), 2);
 
+    // Legacy capture refs are preserved as migration provenance only; they
+    // are no longer resolved as navigation addresses.
     let legacy: WorkRef = format!("session/{global}/2").parse().expect("legacy ref");
-    let resolved = execute(
+    let error = execute(
         &conn,
         json!({"op": "thread_resolve", "ref": legacy.to_string()}),
     )
-    .expect("resolve legacy");
-    assert_eq!(resolved["legacy"], json!(true));
-    assert!(resolved["ref"]
-        .as_str()
-        .expect("ref")
-        .starts_with(&format!("thread/{thread_id}@")));
-    assert_eq!(resolved["provenance"]["capture_source"], json!(global));
-    assert_eq!(resolved["provenance"]["source_kind"], json!("terminal"));
+    .expect_err("legacy ref must not resolve");
+    assert_eq!(code_of(&error), Some(ThreadErrorCode::InvalidRef));
+    let mapped: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM studio.thread_legacy_refs
+             WHERE session_id=?1 AND thread_id=?2",
+            rusqlite::params![global, thread_id],
+            |row| row.get(0),
+        )
+        .expect("legacy provenance rows");
+    assert_eq!(mapped, 2, "migration keeps lossless legacy provenance");
 }
 
 #[test]
@@ -1070,7 +1075,7 @@ fn share_preview_uses_disclosure_redaction_and_version_scope() {
 }
 
 #[test]
-fn native_event_migration_groups_rounds_and_maps_legacy_refs() {
+fn native_event_migration_groups_rounds_and_rejects_legacy_refs() {
     let conn = open();
     let mut session = Session::from_events(
         SessionId::new("native-mig").expect("id"),
@@ -1150,15 +1155,19 @@ fn native_event_migration_groups_rounds_and_maps_legacy_refs() {
 
     for index in [1usize, 2] {
         let legacy = format!("session/{global}/{index}");
-        let resolved = execute(&conn, json!({"op": "thread_resolve", "ref": legacy}))
-            .expect("resolve legacy event ref");
-        assert_eq!(resolved["legacy"], json!(true));
-        assert_eq!(resolved["provenance"]["provider"], json!("codex"));
-        assert!(resolved["ref"]
-            .as_str()
-            .expect("ref")
-            .starts_with(&format!("thread/{thread_id}@")));
+        let error = execute(&conn, json!({"op": "thread_resolve", "ref": legacy}))
+            .expect_err("legacy event ref must not resolve");
+        assert_eq!(code_of(&error), Some(ThreadErrorCode::InvalidRef));
     }
+    let mapped: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM studio.thread_legacy_refs
+             WHERE session_id=?1 AND thread_id=?2",
+            rusqlite::params![global, thread_id],
+            |row| row.get(0),
+        )
+        .expect("legacy provenance rows");
+    assert_eq!(mapped, 2, "each migrated turn keeps its provenance row");
     let second_updates = execute(&conn, json!({"op": "thread_migrate"})).expect("idempotent");
     assert_eq!(second_updates["migration"]["sessions"], json!(0));
 }
@@ -1420,18 +1429,19 @@ fn migration_preserves_attachment_payloads_and_references() {
     .expect("share preview");
     assert_eq!(preview["attachment_count"], json!(1));
     assert_eq!(preview["record_count"], json!(2));
-    let legacy = execute(
+    let error = execute(
         &conn,
         json!({"op": "thread_resolve", "ref": format!("session/{global}/1")}),
     )
-    .expect("legacy resolve");
-    assert_eq!(legacy["legacy"], json!(true));
+    .expect_err("legacy resolve was removed");
+    assert_eq!(code_of(&error), Some(ThreadErrorCode::InvalidRef));
 }
 
 #[test]
 fn studio_branch_and_view_migration_maps_forks_and_labels() {
     let _guard = temp_home();
     let conn = open();
+    crate::studio::store::init(&conn).expect("studio store");
     let records = vec![terminal_record("studio-branch", 1, "cmd", "branch output")];
     let mut session = Session::from_records(
         SessionId::new("studio-branch").expect("id"),
@@ -1449,20 +1459,22 @@ fn studio_branch_and_view_migration_maps_forks_and_labels() {
     .expect("ingest")
     .as_str()
     .to_string();
-    let captured = crate::studio::execute(&conn, json!({"op": "capture", "source": global}))
-        .expect("studio capture");
-    let revision = captured["revision"].as_str().expect("revision").to_string();
-    crate::studio::execute(
-        &conn,
-        json!({"op": "show", "revision": revision, "name": "draft-view"}),
+    let revision = crate::studio::store::capture(&conn, &global).expect("capture revision");
+    conn.execute(
+        "INSERT INTO studio.heads(name,position) VALUES ('draft-view',1)",
+        [],
     )
-    .expect("studio view");
-    let forked = crate::studio::execute(&conn, json!({"op": "fork", "revision": revision}))
-        .expect("studio fork");
-    let branch_session = forked["session_id"]
-        .as_str()
-        .expect("branch session")
-        .to_string();
+    .expect("view head");
+    conn.execute(
+        "INSERT INTO studio.timeline(name,position,revision) VALUES ('draft-view',1,?1)",
+        [&revision],
+    )
+    .expect("view timeline");
+    conn.execute(
+        "INSERT INTO studio.branches(session,revision) VALUES ('branch-child',?1)",
+        [&revision],
+    )
+    .expect("branch row");
 
     let report = execute(&conn, json!({"op": "thread_migrate"})).expect("migrate");
     assert_eq!(report["migration"]["branches"], json!(1));
@@ -1475,36 +1487,15 @@ fn studio_branch_and_view_migration_maps_forks_and_labels() {
     let branch_thread = threads
         .iter()
         .find(|thread| {
-            thread["forked_from"]["thread_id"] == source_thread["id"]
-                || thread["forked_from"]["thread_id"]
-                    == threads
-                        .iter()
-                        .find(|candidate| {
-                            !candidate["forked_from"].is_null()
-                                && candidate["title"] == json!("Branch source")
-                        })
-                        .map(|candidate| candidate["id"].clone())
-                        .unwrap_or(Value::Null)
-        })
-        .or_else(|| {
-            threads
-                .iter()
-                .find(|thread| thread["id"] != source_thread["id"])
+            thread["labels"]
+                .as_array()
+                .is_some_and(|labels| labels.iter().any(|label| label == "studio-branch"))
         })
         .expect("branch thread");
-    assert!(
-        branch_thread["forked_from"].is_object(),
-        "branch migration records fork origin: {branch_thread}"
+    assert_eq!(
+        branch_thread["forked_from"]["thread_id"], source_thread["id"],
+        "branch migration records fork origin"
     );
-    let view_thread = threads.iter().find(|thread| {
-        thread["labels"]
-            .as_array()
-            .is_some_and(|labels| labels.iter().any(|label| label == "view:draft-view"))
-    });
-    let view_version = threads.iter().find_map(|thread| {
-        let head = thread["head_version"].as_str()?;
-        Some(head.to_string())
-    });
     let versions = execute(
         &conn,
         json!({"op": "thread_versions", "thread": source_thread["id"]}),
@@ -1521,9 +1512,5 @@ fn studio_branch_and_view_migration_maps_forks_and_labels() {
                     .any(|label| label == "draft-view" || label == "view:draft-view")
             })
         });
-    assert!(labeled || view_thread.is_some());
-    assert!(
-        view_version.is_some() && !branch_session.is_empty(),
-        "migration produced addressable versions"
-    );
+    assert!(labeled, "view migration labels the shared Version");
 }

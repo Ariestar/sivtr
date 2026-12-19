@@ -2030,60 +2030,6 @@ pub fn thread_delete(conn: &Connection, fields: &Map<String, Value>) -> Result<V
     }))
 }
 
-/// Resolve a legacy capture ref (`session/<global>/<index>`, provider refs) to
-/// its materialized Thread/Turn ref with provenance preserved.
-pub fn resolve_legacy_ref(conn: &Connection, legacy: &WorkRef) -> Result<WorkRef> {
-    ensure!(
-        legacy.is_local(),
-        "remote legacy refs must be resolved against their node scope"
-    );
-    if legacy.path.thread_parts().is_some() {
-        return Ok(legacy.clone());
-    }
-    super::migrate::migrate_all(conn)?;
-    let session_id = legacy.path.session();
-    let record_index = legacy.index() as u64;
-    let mapping = match store::legacy_ref(conn, session_id, record_index)? {
-        Some(mapping) => mapping,
-        None => {
-            // The session may have arrived after the last migration pass.
-            if let Ok(road) = super::migrate::ensure_session(conn, session_id) {
-                store::legacy_ref(conn, session_id, record_index)?.unwrap_or(road)
-            } else {
-                return Err(error(
-                    ThreadErrorCode::NotFound,
-                    format!("no thread mapping for legacy ref `{legacy}`"),
-                ));
-            }
-        }
-    };
-    let mut reference = WorkRef::thread_turn(
-        mapping.thread_id.clone(),
-        Some(mapping.version_id.clone()),
-        mapping.turn_id.clone(),
-    );
-    reference.scope = legacy.scope.clone();
-    reference.at = legacy.at;
-    Ok(reference)
-}
-
-/// Return canonical Thread refs for legacy refs, when a mapping exists.
-pub fn map_legacy_ref(conn: &Connection, legacy: &WorkRef) -> Result<Option<WorkRef>> {
-    if legacy.path.thread_parts().is_some() {
-        return Ok(Some(legacy.clone()));
-    }
-    super::migrate::migrate_all(conn)?;
-    let Some(mapping) = store::legacy_ref(conn, legacy.path.session(), legacy.index() as u64)?
-    else {
-        return Ok(None);
-    };
-    let mut reference =
-        WorkRef::thread_turn(mapping.thread_id, Some(mapping.version_id), mapping.turn_id);
-    reference.scope = legacy.scope.clone();
-    reference.at = legacy.at;
-    Ok(Some(reference))
-}
-
 /// Load the immutable body items for a Thread ref (whole turn or one part).
 pub fn resolve_thread_ref(
     conn: &Connection,

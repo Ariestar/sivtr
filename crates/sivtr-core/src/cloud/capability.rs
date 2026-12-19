@@ -371,7 +371,6 @@ pub fn unwrap_capability(
 
 pub fn revoke_capability(backend: &dyn CloudBackend, id: &str) -> Result<()> {
     let _lock = acquire_cloud_lock(backend)?;
-    ensure_no_pending_rekey(backend)?;
     backend.delete(&format!("caps/{id}.enc"))?;
     backend.delete(&capability_pin_key(id))?;
     Ok(())

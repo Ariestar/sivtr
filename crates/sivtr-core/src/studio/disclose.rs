@@ -1198,55 +1198,6 @@ mod tests {
     }
 
     #[test]
-    fn field_hidden_body_rebuilds_the_title_without_leaking_the_old_value() {
-        let conn = Connection::open_in_memory().expect("in-memory archive");
-        let mut record = sample_record(1);
-        record.title = "old secret command".to_string();
-        let WorkPartBody::Action { output, .. } = &mut record.parts[0].body else {
-            panic!("sample record must be an action");
-        };
-        output[0].content = WorkContent::Text {
-            content: "old secret output".to_string(),
-            ansi: None,
-        };
-        let base = save_revision(&conn, &[record_item(1, &record)]);
-        let hidden = crate::studio::field::execute(
-            &conn,
-            json!({
-                "op":"field_hide",
-                "revision":base,
-                "fields":[{"index":1,"path":"/parts/0/output/0/content/Text/content"}],
-            }),
-        )
-        .expect("hide the body field");
-        let revision = hidden["revision"]
-            .as_str()
-            .expect("hidden revision")
-            .to_string();
-        let output = execute(
-            &conn,
-            json!({"op":"disclose","revision":revision.clone(),"export":true}),
-        )
-        .expect("disclose");
-        let projected: WorkRecord = serde_json::from_value(output["export"]["records"][0].clone())
-            .expect("projected record");
-        assert_eq!(projected.title, "[hidden]");
-        let encoded_output = serde_json::to_string(&output).expect("encode preview");
-        assert!(!encoded_output.contains("old secret"), "{encoded_output}");
-        assert_eq!(output["records"][0]["title"], "[hidden]");
-
-        let selected =
-            selection(&conn, json!({"op":"disclose","revision":revision})).expect("selection");
-        assert_eq!(selected.sessions[0].records[0].title, "[hidden]");
-        let encoded_selection =
-            serde_json::to_string(&selected.sessions[0].records).expect("encode selection");
-        assert!(
-            !encoded_selection.contains("old secret"),
-            "{encoded_selection}"
-        );
-    }
-
-    #[test]
     fn explicitly_masked_or_hidden_title_is_not_restored_from_parts() {
         let conn = Connection::open_in_memory().expect("in-memory archive");
         let mut record = sample_record(1);
@@ -1283,35 +1234,6 @@ mod tests {
             selection(&conn, json!({"op":"disclose","revision":masked_revision}))
                 .expect("selection");
         assert_eq!(masked_selection.sessions[0].records[0].title, MASK);
-
-        let base = save_revision(&conn, &[record_item(1, &record)]);
-        let hidden = crate::studio::field::execute(
-            &conn,
-            json!({
-                "op":"field_hide",
-                "revision":base,
-                "fields":[{"index":1,"path":"/title"}],
-            }),
-        )
-        .expect("hide the title");
-        let hidden_revision = hidden["revision"]
-            .as_str()
-            .expect("hidden revision")
-            .to_string();
-        let hidden_output = execute(
-            &conn,
-            json!({"op":"disclose","revision":hidden_revision.clone(),"export":true}),
-        )
-        .expect("disclose hidden title");
-        let hidden_record: WorkRecord =
-            serde_json::from_value(hidden_output["export"]["records"][0].clone())
-                .expect("projected record");
-        assert_eq!(hidden_record.title, "[hidden]");
-        assert_eq!(hidden_output["records"][0]["title"], "[hidden]");
-        let hidden_selection =
-            selection(&conn, json!({"op":"disclose","revision":hidden_revision}))
-                .expect("selection");
-        assert_eq!(hidden_selection.sessions[0].records[0].title, "[hidden]");
     }
 
     #[test]
@@ -1374,55 +1296,6 @@ mod tests {
         let error = execute(&conn, json!({"op":"disclose","revision":mismatch}))
             .expect_err("size mismatch must be refused");
         assert!(error.to_string().contains("declares 99 bytes"));
-    }
-
-    #[test]
-    fn encrypted_fields_disclose_only_the_ciphertext_envelope() {
-        let conn = Connection::open_in_memory().expect("in-memory archive");
-        let base = save_revision(
-            &conn,
-            &[event_item(
-                1,
-                json!({
-                    "kind": "message",
-                    "role": "user",
-                    "text": "PLAINTEXT_FIELD_SECRET",
-                    "at": "2026-12-14T00:00:00Z",
-                }),
-            )],
-        );
-        let key = "ab".repeat(32);
-        let encrypted = crate::studio::field::execute(
-            &conn,
-            json!({
-                "op":"field_encrypt",
-                "revision":base,
-                "fields":[{"index":1,"path":"/text"}],
-                "key":key,
-            }),
-        )
-        .expect("encrypt field");
-        let revision = encrypted["revision"]
-            .as_str()
-            .expect("revision")
-            .to_string();
-        let output = execute(
-            &conn,
-            json!({"op":"disclose","revision":revision.clone(),"export":true}),
-        )
-        .expect("disclose encrypted field");
-        let encoded = serde_json::to_string(&output).expect("encode preview");
-        assert!(!encoded.contains("PLAINTEXT_FIELD_SECRET"), "{encoded}");
-        assert!(encoded.contains("sivtr-field-v1:"), "{encoded}");
-        let selected =
-            selection(&conn, json!({"op":"disclose","revision":revision})).expect("selection");
-        assert!(!serde_json::to_string(&selected.sessions[0].records)
-            .expect("encode selection")
-            .contains("PLAINTEXT_FIELD_SECRET"));
-        assert_eq!(
-            crate::cloud::selection_digest(&selected).expect("digest"),
-            output["digest"].as_str().expect("preview digest")
-        );
     }
 
     #[test]

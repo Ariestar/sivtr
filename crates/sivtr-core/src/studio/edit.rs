@@ -359,6 +359,7 @@ pub fn apply(items: &mut Vec<Item>, edit: Edit) -> Result<()> {
 /// instead of cloning the whole selection. The other actions delegate to
 /// [`apply`]. Callers must discard the selection if the surrounding request
 /// fails; [`apply`] remains the atomic entry point for a live selection.
+#[cfg(test)]
 pub(crate) fn apply_in_place(items: &mut Vec<Item>, edit: Edit) -> Result<()> {
     validate_items(items)?;
     match edit {

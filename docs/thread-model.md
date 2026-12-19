@@ -36,9 +36,10 @@ scope:thread/...
 ```
 
 Legacy capture refs (`session/<global>/<index>`, `<provider>/<session>/<index>`)
-resolve through the migration mapping and return the canonical Thread/Turn ref
-while retaining capture provenance on the Turn. They are compatibility adapters,
-not a second model.
+are no longer resolved as navigation addresses: `thread_resolve` rejects them
+with `invalid_ref`. Migration still records the lossless source mapping in
+`studio.thread_legacy_refs` and keeps capture provenance on the Turn, but there
+is no legacy-ref fallback path and no second product model.
 
 ## Operations
 
@@ -90,9 +91,10 @@ idempotent:
   Version. Captured terminal records become one Turn per record; captured agent
   records become logical-round Turns; native agent events are grouped by the
   same round boundaries as the legacy projection.
-- Legacy capture refs map to `(thread, version, turn)` in
+- Legacy capture refs are recorded as `(thread, version, turn)` provenance in
   `studio.thread_legacy_refs`; source content, provenance,
-  timestamps, models and attachment blobs are preserved.
+  timestamps, models and attachment blobs are preserved. Legacy refs are not
+  resolved at runtime (see Identity and refs).
 - Existing Studio revisions stay as the content store and become Version graphs;
   views become Thread heads and Version labels, branches become forked Threads,
   checkpoints become Version labels, marks become Version annotations, and
@@ -112,16 +114,28 @@ idempotent:
   Version and publish either a hosted frozen snapshot or a device capability
   scoped as `version:<thread>@<version>`.
 
-## Desktop and legacy adapters
+## Surfaces and removed legacy layer
 
 - The NSH desktop console is Spaces → Threads → Thread detail with Timeline,
   Versions/history, Studio edit mode, Share, Replica and Space settings views.
-  The old top-level Library/Studio/Cloud/Shares product silos are removed from
-  the shell, and the duplicate sidebar brand is gone.
-- Turn numbering starts at 1 and the Thread list/Turn timeline share offset-based
-  load-more pagination.
-- Legacy `sivtr studio` / session-centric CLI commands and the MCP
-  `sivtr_studio` tool remain explicit compatibility adapters over the revision
-  store; new MCP `sivtr_thread` exposes read/selection/version operations with an
-  allowlist (no process execution, arbitrary files, cloud mutation or
-  publishing).
+  The old top-level Library/Studio/Cloud/Shares product silos and the duplicate
+  sidebar brand are gone. Turn numbering starts at 1 and the Thread list/Turn
+  timeline share offset-based load-more pagination.
+- All active surfaces call the Thread core envelope: `sivtr thread`, daemon
+  `LocalRequest::Thread`, desktop `POST /api/thread` and MCP `sivtr_thread`
+  (read/selection/version allowlist only; no process execution, arbitrary
+  files, cloud mutation or publishing).
+- Removed compatibility entry points and fallback paths: `sivtr studio`,
+  `sivtr session`, legacy session CLI flows (session sync/retention/rekey/gc/
+  prune, hosted session share/refresh, TUI session share/export/fork/resume),
+  MCP `sivtr_studio` and `sivtr_session_*` tools, daemon Studio/StudioCloud and
+  session web endpoints, the core `studio::execute`/`interactive` dispatchers,
+  old Studio drive/replica/library/portable command modules, and legacy-ref
+  resolution/fallback branches.
+- `sivtr sync` keeps only Thread cloud configuration/admin (init/status/doctor/
+  key/credentials); `sivtr share` keeps peer workspace invites and capability
+  admin. Version share and Thread graph sync are `sivtr thread share` and
+  `sivtr thread sync`.
+- One-way data migration remains the only legacy boundary: archive sessions and
+  existing Studio tables are migrated into Threads/Versions/Turns on demand and
+  idempotently; no resident compatibility layer or dual-write remains.
