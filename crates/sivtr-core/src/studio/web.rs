@@ -1,7 +1,7 @@
-//! Trusted local Web adapter for Session Studio.
+//! Trusted local Web-protocol adapter for Session Studio.
 //!
-//! The Next.js Web route reaches the daemon over the same-user local control
-//! channel (`LocalRequest::Studio`). This is the single Web dispatcher: it
+//! The NSH desktop console reaches the daemon over the same-user local control
+//! channel (`LocalRequest::Studio`). This is the single local dispatcher: it
 //! owns one fixed operation allowlist and per-operation field allowlist that
 //! cover interactive Studio operations, reversible `library_restore`, field
 //! protection, attachment management, and branch operations (workspace
@@ -12,7 +12,7 @@
 //! forwarded only to the existing `field_encrypt`/`field_decrypt`
 //! implementation and is never stored, logged, or echoed here.
 //!
-//! `branch_merge` on the Web surface is preview-first: a preview request is
+//! `branch_merge` on the local surface is preview-first: a preview request is
 //! side-effect free, and an apply must carry the matching `preview_revision`
 //! from that preview. The dispatcher re-runs the preview and returns a
 //! conflict when it no longer matches, then executes the apply with its named

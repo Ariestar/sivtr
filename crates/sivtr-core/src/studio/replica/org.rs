@@ -3473,7 +3473,7 @@ fn resolve_authoritative_target(
     }
 }
 
-/// Restricted bridge validation: the web surface may resolve only by choosing
+/// Restricted bridge validation: the local desktop surface may resolve only by choosing
 /// a real active conflict candidate or by the constrained `collection_name`
 /// candidate delete/rename path above.
 pub fn validate_web_org_resolve(conn: &Connection, request: &Value) -> Result<()> {

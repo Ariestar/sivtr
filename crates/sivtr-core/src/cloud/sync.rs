@@ -1017,7 +1017,7 @@ pub fn verify_remote_session(
         .with_context(|| format!("session {provider}/{session_id} is not in the local archive"))?;
     let has_local_attachments =
         crate::archive::session_log::session_has_attachments(conn, row.row_id)?;
-    // Older offload entry points (CLI/web/daemon session lifecycle) call this
+    // Older offload entry points (CLI/desktop/daemon session lifecycle) call this
     // verifier; resolve the same effective policy so local-only sessions,
     // pins, forever retention, and attachment floors all block removal even
     // when they come from an inherited workspace/tag rule.

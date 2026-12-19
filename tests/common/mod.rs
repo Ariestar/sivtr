@@ -77,7 +77,6 @@ const SENSITIVE_ENV_VARS: &[&str] = &[
     "AWS_REGION",
     "SIVTR_S3_REGION",
     "SIVTR_S3_ENDPOINT",
-    "SIVTR_WEB_TENANTS",
     "CODEX_THREAD_ID",
 ];
 

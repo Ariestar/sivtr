@@ -3,7 +3,7 @@ title: Share session history
 description: Grant scoped read access to cloud sessions through capabilities and read-only web links.
 ---
 
-Sivtr shares cloud sessions through capabilities. A capability names a scope (`all`, one session, one provider, or a record-level selection), an expiry, and the recipient device allowed to read it. The web app and the CLI use the same capability model.
+Sivtr shares cloud sessions through capabilities. A capability names a scope (`all`, one session, one provider, or a record-level selection), an expiry, and the recipient device allowed to read it. The desktop console and the CLI use the same capability model.
 
 ## Create a hosted share
 
@@ -20,17 +20,17 @@ capability created: cap-xxxxxxxxxxxx
 url: https://sivtr.pages.dev/s/cap-web-xxxxxxxxxxxx
 ```
 
-Set `SIVTR_SHARE_BASE_URL` to the public share host when running the CLI. The web app renders the share origin from the same setting.
+Set `SIVTR_SHARE_BASE_URL` to the public share host when running the CLI or daemon. The desktop console creates hosted links through the local daemon, which renders the share origin from the same setting.
 
-The **Shares** page creates hosted links without a recipient device and lists every local share from `shares.json`, including hosted links created by the CLI or TUI. Revoking a hosted link deletes the remote object; device capabilities also disappear from the recipient on the next fetch.
+The desktop **Shares** page creates hosted links without a recipient device and lists every local share from `shares.json`, including hosted links created by the CLI or TUI. Revoking a hosted link deletes the remote object; device capabilities also disappear from the recipient on the next fetch.
 
-The link renders the scoped conversation with the same conversation view and design tokens as the web session page. Viewers install nothing and sign in nowhere. The share host decrypts the capability server-side with its managed key; do not put secrets in sessions you share.
+The link renders the scoped conversation with the same conversation grouping and light/dark tokens as the session page in the desktop console. Viewers install nothing and sign in nowhere. The share host decrypts the capability server-side with its managed key; do not put secrets in sessions you share.
 
 ## Share selected dialogues
 
 In the TUI, mark dialogues or content blocks with `Space` (or mark a range with `v`) and press `s`. Marks can span several sessions; one link carries exactly those records, and unselected records from the same sessions stay out of the payload. Without marks, `s` shares the whole focused session. CLI scopes and TUI marks are normalized into the same record-level selection before upload, so equivalent selections produce the same conversation.
 
-The public page groups records into the web conversation cards, with part labels for user, assistant, thinking, skill, tool, result, shell, and error, and the same light/dark surface, rule, text, and mono tokens as the session page in the web app.
+The public page groups records into conversation cards, with part labels for user, assistant, thinking, skill, tool, result, shell, and error, and the same light/dark surface, rule, text, and mono tokens as the session page in the desktop console.
 
 Cloud sync writes zstd-compressed catalogs and chunks. All devices that share a remote must run the same release: a mixed-version device cannot read a remote after another device has published with the new format. Existing settings stay read-only for push until you run `sivtr sync upgrade --yes`; do that only after every device is upgraded.
 
@@ -89,15 +89,15 @@ sivtr share revoke cap-xxxxxxxxxxxx
 
 Revocation deletes the capability object from the remote. Unknown, revoked, and expired capabilities return a rejection page with no session content.
 
-## Web UI
+## Desktop console
 
-The **Shares** page lists outgoing and incoming capabilities and lets you revoke them. The web session **Create** action defaults to a hosted web link; choose **Device capability** there to use the `--to` flow. Hosted links can also be created with the TUI `s` shortcut or `sivtr share create`. The TUI shortcut fixes a seven-day expiry; `sivtr share create` accepts `--expires` or creates a link without an expiry. The web Shares page disables **Revoke** for expired records, while `sivtr share revoke` can still delete an expired hosted link.
+The **Shares** page lists outgoing and incoming capabilities and lets you revoke them. The desktop session **Create share** dialog defaults to a hosted web link; choose **Device share** there to use the recipient flow. Hosted links can also be created with the TUI `s` shortcut or `sivtr share create`. The TUI shortcut fixes a seven-day expiry; `sivtr share create` accepts `--expires` or creates a link without an expiry. The desktop Shares page disables **Revoke** for expired records, while `sivtr share revoke` can still delete an expired hosted link.
 
 ## Safety defaults
 
 - Access is read-only.
 - Every capability has an explicit scope and optional expiry.
-- Revocation takes effect immediately for the web view.
+- Revocation takes effect immediately for the public web link.
 - The share host uses a managed key and performs server-side decryption; treat share links as bearer credentials until they expire or are revoked.
 - Local archive copies received through `share attach` stay local and are not updated after revocation.
 
@@ -116,18 +116,3 @@ The **Shares** page lists outgoing and incoming capabilities and lets you revoke
 | `sivtr sync now` | Push local sessions and refresh the cloud catalog |
 
 Exact syntax: [CLI Reference](/reference/cli/).
-
-## Multi-tenant web
-
-The local web app can serve several isolated homes from one deployment. Set
-`SIVTR_WEB_TENANTS` to a JSON object mapping opaque tokens to `SIVTR_HOME`
-paths:
-
-```bash
-SIVTR_WEB_TENANTS='{"token-a":"/srv/sivtr/alice","token-b":"/srv/sivtr/bob"}' bun run start
-```
-
-The middleware rejects requests without a known token, scopes every daemon
-request to that tenant's home, and starts a daemon with that `SIVTR_HOME`.
-Open `/?token=<token>` once to store the token in an HTTP-only cookie. With no
-`SIVTR_WEB_TENANTS`, the app keeps the single-user local behavior.

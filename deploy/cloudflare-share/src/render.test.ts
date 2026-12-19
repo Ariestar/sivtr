@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { renderShare, type SharedSession } from "./render";
-import { conversationHtml } from "../../../web/lib/conversation-view";
-import { sessionRecordFromDecoded } from "../../../web/lib/conversation";
+import { conversationHtml } from "./conversation-view";
+import { sessionRecordFromDecoded } from "./conversation";
 
 function message(seq: number, role: string, text: string) {
   return { seq, kind: "message", role, content: { Text: { content: text } } };
@@ -103,7 +103,7 @@ describe("public share renderer", () => {
     expect(html).not.toContain("unselected marker");
   });
 
-  test("the share page embeds the same conversation html the web view renders", () => {
+  test("the share page embeds the same conversation html the standalone view renders", () => {
     const sharing = renderShare([session]);
     const web = conversationHtml(
       session.records.map((record, index) =>

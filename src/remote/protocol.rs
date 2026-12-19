@@ -293,8 +293,8 @@ pub enum LocalRequest {
         request: serde_json::Value,
     },
     /// Restricted Studio cloud-drive and organization-sync bridge for the
-    /// local web app. Only the local control listener handles this variant;
-    /// remote peers and MCP clients cannot reach it.
+    /// local desktop console. Only the local control listener handles this
+    /// variant; remote peers and MCP clients cannot reach it.
     StudioCloud {
         request: serde_json::Value,
     },

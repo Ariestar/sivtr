@@ -1,15 +1,15 @@
 /**
- * Public share page shell. The conversation body itself is the shared
- * server-rendered component in `web/lib/conversation-view.ts`, consumed by the
- * web session page too.
+ * Public share page shell. The conversation body comes from the bundled
+ * server-rendered view in `conversation-view.ts`; the Worker keeps its own copy
+ * so hosted share pages stay self-contained from the native desktop console.
  */
-import { sessionRecordFromDecoded, type DecodedRecord } from "../../../web/lib/conversation";
+import { sessionRecordFromDecoded, type DecodedRecord } from "./conversation";
 import {
   conversationCss,
   conversationHtml,
   conversationScript,
-} from "../../../web/lib/conversation-view";
-import { shareTokenCss } from "../../../web/lib/design-tokens";
+} from "./conversation-view";
+import { shareTokenCss } from "./design-tokens";
 
 export type SharedAttachment = {
   media_type: string;
@@ -41,7 +41,7 @@ function escapeHtml(value: string): string {
 
 function recordIndex(record: DecodedRecord, fallback: number): number {
   const match = record.work_ref?.match(/\/(\d+)$/);
-  // WorkRef indices are 1-based; the web view renders idx + 1.
+  // WorkRef indices are 1-based; the conversation view renders idx + 1.
   return match ? Math.max(0, Number(match[1]) - 1) : fallback;
 }
 

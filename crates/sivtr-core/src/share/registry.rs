@@ -77,7 +77,7 @@ impl ShareDirection {
     }
 }
 
-/// One transport-neutral row for `share list` and the web console.
+/// One transport-neutral row for `share list` and the desktop console.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShareSummary {
     pub id: String,

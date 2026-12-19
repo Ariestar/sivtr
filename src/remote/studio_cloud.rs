@@ -1,6 +1,6 @@
-//! Restricted local bridge for Web Studio cloud drive and organization sync.
+//! Restricted local bridge for desktop Studio cloud drive and organization sync.
 //!
-//! The web app reaches this bridge through the daemon's local control
+//! The desktop console reaches this bridge through the daemon's local control
 //! listener only (`LocalRequest::StudioCloud`), never through the generic
 //! `interactive` Studio allowlist, MCP, or the peer wire protocol. The bridge
 //! reuses the configured cloud runtime (`cloud.toml` + library key) and
