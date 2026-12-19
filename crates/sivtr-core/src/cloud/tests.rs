@@ -899,6 +899,25 @@ fn garbage_collect_removes_orphaned_chunks() {
 }
 
 #[test]
+fn garbage_collect_preserves_studio_organization_sync_objects() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    seed_terminal_session(&conn, "gc-org", "org gc payload");
+    let backend = MemoryBackend::new();
+    let key = [105_u8; 32];
+    sync_push(&conn, &backend, &key, "device").expect("push");
+    let org_object = format!("replica/org/v1/{}.enc", "ac".repeat(32));
+    backend
+        .put(&org_object, b"encrypted organization sync")
+        .expect("seed organization sync object");
+    garbage_collect(&backend, &key, Duration::ZERO, false).expect("collect");
+    assert!(
+        backend.get(&org_object).expect("read org object").is_some(),
+        "organization sync objects are outside the chunk collector and stay protected"
+    );
+}
+
+#[test]
 fn catalog_search_spans_multiple_sessions() {
     let mut catalog = Catalog::default();
     catalog.sessions.push(SessionEntry {
@@ -2456,7 +2475,7 @@ fn legacy_retention_obeys_pinned_and_evictable_policies() {
 }
 
 #[test]
-fn rekey_refuses_published_version_history() {
+fn rekey_rewrites_published_version_history() {
     let conn = Connection::open_in_memory().expect("in-memory archive");
     init_schema(&conn).expect("archive schema");
     seed_terminal_session(&conn, "rekey-versioned", "version history payload");
@@ -2477,19 +2496,25 @@ fn rekey_refuses_published_version_history() {
     )
     .expect("publish version");
 
-    let error = rekey(&backend, &old_key, &new_key)
-        .err()
-        .expect("rekey must refuse");
-    let message = format!("{error:#}");
-    assert!(message.contains("version history"), "{message}");
-    assert!(
-        read_catalog(&backend, &old_key).is_ok(),
-        "the catalog must stay readable with the old key"
+    let outcome = rekey(&backend, &old_key, &new_key).expect("rekey version history");
+    assert_eq!(outcome.report.versions, 1);
+    assert!(read_catalog(&backend, &old_key).is_err());
+    assert_eq!(
+        read_catalog(&backend, &new_key)
+            .expect("new catalog")
+            .sessions
+            .len(),
+        1
     );
+    let loaded = load_version(&backend, &new_key, &canonical_id, &entry.content_hash)
+        .expect("version decrypts under the new key");
+    assert_eq!(loaded.manifest.entry.session_id, "rekey-versioned");
+    assert!(load_version(&backend, &old_key, &canonical_id, &entry.content_hash).is_err());
+    verify_remote(&backend, &new_key).expect("verify rekeyed library");
 }
 
 #[test]
-fn rekey_refuses_studio_replicas() {
+fn rekey_refuses_corrupt_studio_replica() {
     let conn = Connection::open_in_memory().expect("in-memory archive");
     init_schema(&conn).expect("archive schema");
     seed_terminal_session(&conn, "rekey-replica", "replica payload");
@@ -2503,15 +2528,17 @@ fn rekey_refuses_studio_replicas() {
             b"encrypted replica",
         )
         .expect("seed replica");
-    let error = rekey(&backend, &old_key, &new_key)
-        .err()
-        .expect("rekey must refuse");
+    let error = rekey(&backend, &old_key, &new_key).expect_err("rekey must refuse");
     let message = format!("{error:#}");
-    assert!(message.contains("replica"), "{message}");
+    assert!(message.contains("replica object"), "{message}");
+    assert!(
+        read_catalog(&backend, &old_key).is_ok(),
+        "the catalog must stay readable with the old key"
+    );
 }
 
 #[test]
-fn rekey_refuses_studio_metadata_snapshots() {
+fn rekey_refuses_corrupt_studio_metadata_snapshot() {
     let conn = Connection::open_in_memory().expect("in-memory archive");
     init_schema(&conn).expect("archive schema");
     seed_terminal_session(&conn, "rekey-snapshot", "snapshot payload");
@@ -2526,10 +2553,34 @@ fn rekey_refuses_studio_metadata_snapshots() {
         )
         .expect("seed metadata snapshot");
     let error = rekey(&backend, &old_key, &new_key)
-        .err()
-        .expect("rekey must refuse when only metadata snapshots remain");
+        .expect_err("rekey must refuse when only metadata snapshots remain");
     let message = format!("{error:#}");
-    assert!(message.contains("metadata"), "{message}");
+    assert!(message.contains("metadata snapshot"), "{message}");
+    assert!(
+        read_catalog(&backend, &old_key).is_ok(),
+        "the catalog must stay readable with the old key"
+    );
+}
+
+#[test]
+fn rekey_refuses_corrupt_studio_organization_sync_object() {
+    let conn = Connection::open_in_memory().expect("in-memory archive");
+    init_schema(&conn).expect("archive schema");
+    seed_terminal_session(&conn, "rekey-org", "organization sync payload");
+    let backend = MemoryBackend::new();
+    let old_key = [103_u8; 32];
+    let new_key = [104_u8; 32];
+    sync_push(&conn, &backend, &old_key, "device").expect("push");
+    backend
+        .put(
+            &format!("replica/org/v1/{}.enc", "ef".repeat(32)),
+            b"encrypted organization sync",
+        )
+        .expect("seed organization sync object");
+    let error = rekey(&backend, &old_key, &new_key)
+        .expect_err("rekey must refuse when organization sync objects exist");
+    let message = format!("{error:#}");
+    assert!(message.contains("organization sync object"), "{message}");
     assert!(
         read_catalog(&backend, &old_key).is_ok(),
         "the catalog must stay readable with the old key"

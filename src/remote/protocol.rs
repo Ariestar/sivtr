@@ -20,7 +20,7 @@ pub const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 /// Wire protocol version. Every request and response travels inside a
 /// [`RemoteEnvelope`] carrying this version; a daemon rejects any envelope
 /// whose version it does not speak instead of failing on an unknown variant.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 pub fn env_fingerprint() -> String {
     use std::collections::hash_map::DefaultHasher;
@@ -290,6 +290,12 @@ pub enum LocalRequest {
     WebStats,
     WebSessions(WebSessionQuery),
     Studio {
+        request: serde_json::Value,
+    },
+    /// Restricted Studio cloud-drive and organization-sync bridge for the
+    /// local web app. Only the local control listener handles this variant;
+    /// remote peers and MCP clients cannot reach it.
+    StudioCloud {
         request: serde_json::Value,
     },
     WebSession {

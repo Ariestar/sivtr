@@ -93,6 +93,13 @@ pub struct ShareSummary {
     pub revision: u64,
     pub updated_at: Option<String>,
     pub live: bool,
+    /// True for a hosted or local record that never rebuilds its payload from
+    /// the archive (for example a Studio snapshot).
+    #[serde(default)]
+    pub fixed_snapshot: bool,
+    /// Digest of the exact published selection when the transport records one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
     pub include_attachments: bool,
 }
 
@@ -155,17 +162,22 @@ impl ShareRecord {
     pub fn refreshable(&self) -> bool {
         self.source.is_some()
     }
-    /// `expired` once the recorded expiry has passed, `expiring` inside the
-    /// final day, `active` otherwise.
+    /// `expired` at and after the recorded expiry, `expiring` inside the final
+    /// day, `active` otherwise. The boundary matches the hosted service, which
+    /// stops serving at the exact expiry instant.
     pub fn status(&self) -> &'static str {
+        self.status_at(Utc::now())
+    }
+
+    pub fn status_at(&self, now: DateTime<Utc>) -> &'static str {
         match self
             .expires_at
             .as_deref()
             .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
         {
-            Some(expires_at) if expires_at.with_timezone(&Utc) <= Utc::now() => "expired",
+            Some(expires_at) if expires_at.with_timezone(&Utc) <= now => "expired",
             Some(expires_at)
-                if expires_at.with_timezone(&Utc) <= Utc::now() + chrono::Duration::hours(24) =>
+                if expires_at.with_timezone(&Utc) <= now + chrono::Duration::hours(24) =>
             {
                 "expiring"
             }
@@ -191,6 +203,8 @@ impl ShareRecord {
             revision: self.revision,
             updated_at: self.updated_at.clone(),
             live: self.refreshable(),
+            fixed_snapshot: !self.refreshable(),
+            content_hash: self.content_hash.clone(),
             include_attachments: self.include_attachments,
         }
     }
@@ -655,5 +669,40 @@ mod tests {
         let mut value = record("cap-web-old");
         value.expires_at = Some("2020-01-01T00:00:00Z".to_string());
         assert_eq!(value.status(), "expired");
+        let expiry = chrono::DateTime::parse_from_rfc3339("2030-01-02T03:04:05Z")
+            .expect("expiry")
+            .with_timezone(&chrono::Utc);
+        assert_eq!(
+            value.status_at(expiry - chrono::Duration::seconds(1)),
+            "expired"
+        );
+        value.expires_at = Some("2030-01-02T03:04:05Z".to_string());
+        assert_eq!(
+            value.status_at(expiry - chrono::Duration::seconds(1)),
+            "expiring"
+        );
+        assert_eq!(value.status_at(expiry), "expired");
+        assert_eq!(
+            value.status_at(expiry + chrono::Duration::seconds(1)),
+            "expired"
+        );
+    }
+
+    #[test]
+    fn summary_marks_fixed_snapshots_and_carries_the_digest() {
+        let mut value = record("cap-web-fixed");
+        value.source = None;
+        value.content_hash = Some("abc".to_string());
+        let summary = value.summary();
+        assert!(!summary.live);
+        assert!(summary.fixed_snapshot);
+        assert_eq!(summary.content_hash.as_deref(), Some("abc"));
+
+        value.source = Some(crate::cloud::ShareSource::Scope(
+            crate::cloud::CapabilityScope::All,
+        ));
+        let summary = value.summary();
+        assert!(summary.live);
+        assert!(!summary.fixed_snapshot);
     }
 }

@@ -3,21 +3,33 @@
 use anyhow::bail;
 
 use super::*;
-use crate::studio::drive::policy::{self as drive_policy, AccountPolicy, EffectivePolicy};
+use crate::studio::drive::policy::{
+    self as drive_policy, AccountPolicy, EffectivePolicy, PolicySnapshot,
+};
 
-/// Effective drive policies for every stored override, keyed by canonical id.
-/// Legacy push, pull, and status resolve through the same table so an explicit
-/// `drive_policy_set` row is never bypassed by an older command.
+/// Effective drive policies for every local session and stored override,
+/// keyed by canonical id. Legacy push, pull, reclaim, and status resolve
+/// through the same snapshot so explicit overrides and workspace/tag rules are
+/// never bypassed by an older command.
 fn drive_effective_map(
     conn: &Connection,
     account: AccountPolicy,
 ) -> Result<HashMap<String, EffectivePolicy>> {
-    let mut policies = HashMap::new();
-    for stored in drive_policy::load_all_stored(conn)? {
-        let effective = drive_policy::resolve_stored(Some(&stored), account);
-        policies.insert(stored.canonical_id.clone(), effective);
-    }
-    Ok(policies)
+    Ok(PolicySnapshot::load(conn, account)?
+        .effective_map()
+        .into_iter()
+        .collect())
+}
+
+fn drive_effective_map_for_rows(
+    conn: &Connection,
+    account: AccountPolicy,
+    rows: &[store::SessionRow],
+) -> Result<HashMap<String, EffectivePolicy>> {
+    Ok(PolicySnapshot::load_for_rows(conn, account, rows)?
+        .effective_map()
+        .into_iter()
+        .collect())
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncPushReport {
@@ -343,7 +355,7 @@ pub fn sync_push_excluding_with(
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
                 .context("lock archive for cloud push selection")?;
         let rows = store::list_session_rows(&tx, None, None, None)?;
-        let policies = drive_effective_map(&tx, account)?;
+        let policies = drive_effective_map_for_rows(&tx, account, &rows)?;
         tx.commit()
             .context("release cloud push selection snapshot")?;
         (rows, policies)
@@ -389,8 +401,9 @@ where
     F: Fn(&store::SessionRow) -> bool,
     G: Fn(&store::SessionRow) -> bool,
 {
+    let (lock, _catalog) = acquire_library_write_lock(backend, key, None)?;
     let rows = store::list_session_rows(conn, None, None, None)?;
-    sync_push_rows_with(
+    sync_push_rows_locked(
         conn,
         backend,
         key,
@@ -399,6 +412,39 @@ where
         include,
         include_attachments,
         strict_tombstones,
+        &lock,
+    )
+}
+
+/// Push selected rows while the caller already holds the validated cloud
+/// write lock. Used by drive push so catalog publication and version
+/// publication share one critical section instead of racing a rotation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_push_selected_with_locked<F, G>(
+    conn: &Connection,
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    device_id: &str,
+    include: F,
+    include_attachments: G,
+    strict_tombstones: bool,
+    lock: &CloudLock<'_>,
+) -> Result<SyncPushReport>
+where
+    F: Fn(&store::SessionRow) -> bool,
+    G: Fn(&store::SessionRow) -> bool,
+{
+    let rows = store::list_session_rows(conn, None, None, None)?;
+    sync_push_rows_locked(
+        conn,
+        backend,
+        key,
+        device_id,
+        rows,
+        include,
+        include_attachments,
+        strict_tombstones,
+        lock,
     )
 }
 
@@ -417,7 +463,38 @@ where
     F: Fn(&store::SessionRow) -> bool,
     G: Fn(&store::SessionRow) -> bool,
 {
-    let _lock = acquire_cloud_lock(backend)?;
+    let (lock, _catalog) = acquire_library_write_lock(backend, key, None)?;
+    sync_push_rows_locked(
+        conn,
+        backend,
+        key,
+        device_id,
+        rows,
+        include,
+        include_attachments,
+        strict_tombstones,
+        &lock,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_push_rows_locked<F, G>(
+    conn: &Connection,
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    device_id: &str,
+    rows: Vec<store::SessionRow>,
+    include: F,
+    include_attachments: G,
+    strict_tombstones: bool,
+    lock: &CloudLock<'_>,
+) -> Result<SyncPushReport>
+where
+    F: Fn(&store::SessionRow) -> bool,
+    G: Fn(&store::SessionRow) -> bool,
+{
+    validate_library_write_locked(backend, key, None)?;
+    lock.ensure_held()?;
     let previous = read_catalog(backend, key)?;
     let mut sessions_by_key: BTreeMap<(String, String), SessionEntry> = previous
         .sessions
@@ -575,6 +652,7 @@ where
                 None => load_session_content(conn, &row, include_attachments)?,
             };
             let session_key = session_key(key, &row.provider, &row.session_id);
+            lock.ensure_held()?;
             let chunks = upload_chunks(
                 backend,
                 &session_key,
@@ -670,6 +748,8 @@ where
         ChunkCodec::Zstd,
     )?;
     let envelope = encrypt(&plaintext, key, &manifest_aad())?;
+    validate_library_write_locked(backend, key, None)?;
+    lock.ensure_held()?;
     backend.put(CATALOG_KEY, &envelope)?;
     mark_local_cloud_backed(conn, &manifest.sessions).with_context(|| {
         "catalog publication succeeded but the local cloud-backed marker update failed"
@@ -877,8 +957,7 @@ pub fn delete_remote_session(
     provider: &str,
     session_id: &str,
 ) -> Result<bool> {
-    let _lock = acquire_cloud_lock(backend)?;
-    let mut catalog = read_catalog(backend, key)?;
+    let (lock, mut catalog) = acquire_library_write_lock(backend, key, None)?;
     let Some(entry) = catalog
         .sessions
         .iter()
@@ -903,6 +982,7 @@ pub fn delete_remote_session(
         ChunkCodec::Zstd,
     )?;
     let envelope = encrypt(&plaintext, key, &manifest_aad())?;
+    lock.ensure_held()?;
     backend.put(CATALOG_KEY, &envelope)?;
     conn.execute(
         "DELETE FROM sessions WHERE id IN
@@ -938,14 +1018,12 @@ pub fn verify_remote_session(
     let has_local_attachments =
         crate::archive::session_log::session_has_attachments(conn, row.row_id)?;
     // Older offload entry points (CLI/web/daemon session lifecycle) call this
-    // verifier without consulting drive policy. An explicit stored override
-    // still blocks them; rows without an override keep the historical rule.
-    let (stored, effective) =
-        drive_policy::effective(conn, &row.global_id, AccountPolicy::default())?;
-    if stored.is_some() {
-        if let Some(reason) = effective.offload_block(has_local_attachments) {
-            bail!("session {provider}/{session_id} {reason}");
-        }
+    // verifier; resolve the same effective policy so local-only sessions,
+    // pins, forever retention, and attachment floors all block removal even
+    // when they come from an inherited workspace/tag rule.
+    let (_, effective) = drive_policy::effective(conn, &row.global_id, AccountPolicy::default())?;
+    if let Some(reason) = effective.offload_block(has_local_attachments) {
+        bail!("session {provider}/{session_id} {reason}");
     }
     let include_attachments = !entry.attachments.is_empty();
     ensure!(
@@ -1167,152 +1245,12 @@ pub fn sync_pull_capability(
     pull_entries_replacing(conn, backend, 0, entries, &replace)
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct RekeyReport {
-    pub sessions: usize,
-    pub chunks_uploaded: usize,
-    pub chunks_reused: usize,
-    pub bytes_uploaded: u64,
-    pub generation: u64,
-}
-
-pub struct RekeyOutcome {
-    pub report: RekeyReport,
-    /// Previous encrypted catalog, for rollback if the caller cannot install
-    /// the new key file.
-    pub previous_catalog: Option<Vec<u8>>,
-}
-
-/// Re-encrypt every catalog session and chunk under `new_key`. The old catalog
-/// stays in place until the new catalog is published; the caller owns the key
-/// file swap and can roll back with [`restore_catalog`].
-pub fn rekey(
-    backend: &dyn CloudBackend,
-    old_key: &[u8; 32],
-    new_key: &[u8; 32],
-) -> Result<RekeyOutcome> {
-    let _lock = acquire_cloud_lock(backend)?;
-    // Version history and studio replicas are encrypted with the current
-    // library key and keyed by material derived from it. Rewriting only the
-    // catalog and chunks would leave those objects undecryptable, so refuse
-    // instead of silently orphaning or losing them.
-    ensure!(
-        backend.list(super::versions::VERSION_PREFIX)?.is_empty(),
-        "cloud version history exists under `{}`; rekey would leave those objects \
-         undecryptable. Remove the published versions or keep the current key.",
-        super::versions::VERSION_PREFIX
-    );
-    ensure!(
-        backend.list(crate::studio::replica::PREFIX)?.is_empty(),
-        "encrypted studio replicas exist under `{}`; rekey would orphan \
-         them. Remove or re-push them under the current key first.",
-        crate::studio::replica::PREFIX
-    );
-    ensure!(
-        backend
-            .list(crate::studio::replica::SNAPSHOT_PREFIX)?
-            .is_empty(),
-        "encrypted studio replica metadata exists under `{}`; rekey would \
-         orphan those snapshots. Remove them or keep the current key.",
-        crate::studio::replica::SNAPSHOT_PREFIX
-    );
-    let catalog = read_catalog(backend, old_key)?;
-    let previous_catalog = backend.get(CATALOG_KEY)?;
-    let mut chunks_uploaded = 0usize;
-    let mut chunks_reused = 0usize;
-    let mut bytes_uploaded = 0u64;
-    let mut entries = Vec::with_capacity(catalog.sessions.len());
-    let tombstones = catalog.tombstones.clone();
-
-    for mut entry in catalog.sessions {
-        let old_session_key = session_key(old_key, &entry.provider, &entry.session_id);
-        let new_session_key = session_key(new_key, &entry.provider, &entry.session_id);
-        let mut jsonl = Vec::new();
-        for chunk in &entry.chunks {
-            let object_key = chunk_key(
-                &chunk.hash,
-                &chunk_scope(&old_session_key, &entry.session_id),
-            )?;
-            let envelope = backend
-                .get(&object_key)?
-                .with_context(|| format!("cloud chunk {} is missing", chunk.hash))?;
-            jsonl.extend_from_slice(&decode_chunk(
-                &envelope,
-                &old_session_key,
-                &entry.session_id,
-                &chunk.hash,
-                ChunkCodec::Zstd,
-            )?);
-        }
-        let usage_json = serde_json::to_vec(&entry.usage_events)?;
-        ensure!(
-            session_hash_with(&jsonl, &usage_json, &attachment_manifest_for_entry(&entry)?,)
-                == entry.content_hash,
-            "cloud session {}/{} failed its content hash before rekey",
-            entry.provider,
-            entry.session_id
-        );
-        entry.chunks = upload_chunks(
-            backend,
-            &new_session_key,
-            &entry.session_id,
-            &jsonl,
-            &mut chunks_uploaded,
-            &mut chunks_reused,
-            &mut bytes_uploaded,
-        )?;
-        let session_id = entry.session_id.clone();
-        let old_scope = chunk_scope(&old_session_key, &session_id);
-        for attachment in &mut entry.attachments {
-            let stored = decode_attachment_payload(
-                &old_session_key,
-                &session_id,
-                attachment,
-                ChunkCodec::Zstd,
-                |hash| backend.get(&chunk_key(hash, &old_scope)?),
-            )?;
-            attachment.chunks = upload_chunks(
-                backend,
-                &new_session_key,
-                &session_id,
-                &stored.data,
-                &mut chunks_uploaded,
-                &mut chunks_reused,
-                &mut bytes_uploaded,
-            )?;
-        }
-        entries.push(entry);
-    }
-
-    let manifest = Catalog {
-        schema_version: SCHEMA_VERSION,
-        device_id: catalog.device_id,
-        generation: catalog.generation.saturating_add(1),
-        created_at: now_rfc3339(),
-        sessions: entries,
-        tombstones,
-    };
-    let plaintext = compress(
-        &serde_json::to_vec(&manifest).context("Failed to serialize rekeyed catalog")?,
-        ChunkCodec::Zstd,
-    )?;
-    let envelope = encrypt(&plaintext, new_key, &manifest_aad())?;
-    backend.put(CATALOG_KEY, &envelope)?;
-    Ok(RekeyOutcome {
-        report: RekeyReport {
-            sessions: manifest.sessions.len(),
-            chunks_uploaded,
-            chunks_reused,
-            bytes_uploaded,
-            generation: manifest.generation,
-        },
-        previous_catalog,
-    })
-}
-
 /// Restore the catalog captured before [`rekey`]. Used when the new key file
 /// cannot be installed.
 pub fn restore_catalog(backend: &dyn CloudBackend, previous: Option<&[u8]>) -> Result<()> {
+    let lock = acquire_cloud_lock(backend)?;
+    ensure_no_pending_rekey(backend)?;
+    lock.ensure_held()?;
     match previous {
         Some(bytes) => backend.put(CATALOG_KEY, bytes),
         None => backend.delete(CATALOG_KEY),
@@ -1340,8 +1278,9 @@ pub fn reclaim_cache(
         .map(|entry| ((entry.provider.clone(), entry.session_id.clone()), entry))
         .collect();
     let mut candidates = Vec::new();
-    let policies = drive_effective_map(conn, AccountPolicy::default())?;
-    for row in store::list_session_rows(conn, None, None, None)? {
+    let rows = store::list_session_rows(conn, None, None, None)?;
+    let policies = drive_effective_map_for_rows(conn, AccountPolicy::default(), &rows)?;
+    for row in rows {
         let map_key = (row.provider.clone(), row.session_id.clone());
         if keep.contains(&map_key) {
             continue;
@@ -1520,16 +1459,18 @@ pub fn sync_status_with(
         .map(|entry| ((entry.provider.as_str(), entry.session_id.as_str()), entry))
         .collect();
     let cache = store::cloud_hash_map(conn)?;
-    let policies = drive_effective_map(
+    let rows = store::list_session_rows(conn, None, None, None)?;
+    let policies = drive_effective_map_for_rows(
         conn,
         AccountPolicy::from_include_attachments(include_attachments),
+        &rows,
     )?;
     let mut missing = Vec::new();
     let mut changed = Vec::new();
     let mut local_sessions = 0usize;
     let mut cache_updates = Vec::new();
 
-    for row in store::list_session_rows(conn, None, None, None)? {
+    for row in rows {
         local_sessions += 1;
         let label = format!("{}/{}", row.provider, row.session_id);
         let effective = policies.get(&row.global_id);
@@ -1617,8 +1558,7 @@ pub fn garbage_collect(
     grace: Duration,
     dry_run: bool,
 ) -> Result<GcReport> {
-    let _lock = acquire_cloud_lock(backend)?;
-    let catalog = read_catalog(backend, key)?;
+    let (lock, catalog) = acquire_library_write_lock(backend, key, None)?;
     ensure!(
         catalog.generation > 0,
         "remote catalog is missing; refusing to garbage collect"
@@ -1676,6 +1616,7 @@ pub fn garbage_collect(
             continue;
         }
         if !dry_run {
+            lock.ensure_held()?;
             backend.delete(&object.key)?;
         }
         report.deleted += 1;
@@ -1773,7 +1714,7 @@ pub(crate) fn upload_chunks(
     Ok(chunks)
 }
 
-fn upload_attachments(
+pub(crate) fn upload_attachments(
     backend: &dyn CloudBackend,
     key: &[u8; 32],
     session_id: &str,

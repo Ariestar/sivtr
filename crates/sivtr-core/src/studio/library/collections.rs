@@ -311,6 +311,28 @@ fn compile_rules(stored: Vec<StoredRule>) -> Result<Vec<Rule>> {
         .collect()
 }
 
+/// Validate collection rules received from cross-device sync and return the
+/// canonical stored payload strings. Unknown fields, unsupported ops, and
+/// out-of-range values fail before anything is written.
+pub(super) fn validate_rules_for_sync(values: &[Value]) -> Result<Vec<String>> {
+    anyhow::ensure!(values.len() <= 64, "a collection accepts at most 64 rules");
+    let mut stored = Vec::with_capacity(values.len());
+    for (index, value) in values.iter().enumerate() {
+        let rule: StoredRule = serde_json::from_value(value.clone())
+            .with_context(|| format!("rule {} is invalid", index + 1))?;
+        stored.push(rule);
+    }
+    let _ = compile_rules(stored.clone())?;
+    stored
+        .iter()
+        .enumerate()
+        .map(|(index, rule)| {
+            serde_json::to_string(rule)
+                .with_context(|| format!("failed to encode rule {}", index + 1))
+        })
+        .collect()
+}
+
 fn compare(actual: i64, cmp: Cmp, expected: i64) -> bool {
     match cmp {
         Cmp::Eq => actual == expected,
@@ -604,7 +626,7 @@ fn explicit_count(conn: &Connection, collection_id: &str) -> Result<i64> {
     .context("failed to count explicit collection members")
 }
 
-fn validate_name(name: &str) -> Result<String> {
+pub(super) fn validate_name(name: &str) -> Result<String> {
     let name = name.trim();
     anyhow::ensure!(!name.is_empty(), "collection name must not be empty");
     anyhow::ensure!(
@@ -618,7 +640,7 @@ fn validate_name(name: &str) -> Result<String> {
     Ok(name.to_string())
 }
 
-fn validate_description(description: String) -> Result<String> {
+pub(super) fn validate_description(description: String) -> Result<String> {
     anyhow::ensure!(
         description.chars().count() <= 2000,
         "collection description is too long (maximum 2000 characters)"

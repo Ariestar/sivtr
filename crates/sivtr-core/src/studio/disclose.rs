@@ -196,7 +196,9 @@ fn project(conn: &Connection, request: &DiscloseRequest) -> Result<Projection> {
                         .as_deref()
                         .map(privacy::redact_text)
                         .transpose()?;
-                    let at = event.at.as_deref().map(privacy::redact_text).transpose()?;
+                    // Attachment timestamps are source metadata, like record and
+                    // part times; omit them from the disclosed projection.
+                    let at = None;
                     let key = (
                         event.hash.clone(),
                         event.media_type.clone(),
@@ -280,6 +282,18 @@ fn project(conn: &Connection, request: &DiscloseRequest) -> Result<Projection> {
             "bytes": encoded.len(),
         }));
     }
+    // The hosted share service rejects a decoded bundle over this limit, and
+    // the bundle carries the canonical JSONL records (one trailing newline per
+    // record) plus the included attachment payloads. Reject at preview time so
+    // a reviewed digest never names a payload that cannot be published.
+    let payload_bytes = record_bytes
+        .saturating_add(records.len() as u64)
+        .saturating_add(attachment_bytes);
+    ensure!(
+        payload_bytes <= MAX_ATTACHMENT_BUNDLE_BYTES,
+        "disclosure payload is {payload_bytes} bytes, over the {} MiB share limit; exclude attachments or narrow the revision",
+        MAX_ATTACHMENT_BUNDLE_BYTES / (1024 * 1024)
+    );
 
     let row = SessionRow {
         row_id: 0,
@@ -867,9 +881,11 @@ mod tests {
             .expect("preview with attachments");
         assert_eq!(output["attachment_count"].as_u64(), Some(1));
         assert_eq!(output["attachments"][0]["included"].as_bool(), Some(true));
+        assert!(output["attachments"][0]["at"].is_null());
         let selected = selection(&conn, json!({"op":"disclose","revision":revision.clone()}))
             .expect("selection with attachments");
         assert_eq!(selected.sessions[0].attachments.len(), 1);
+        assert_eq!(selected.sessions[0].attachments[0].at, None);
         assert_eq!(selected.sessions[0].attachments[0].data, data.to_vec());
 
         let excluded = selection(
@@ -1358,6 +1374,97 @@ mod tests {
         let error = execute(&conn, json!({"op":"disclose","revision":mismatch}))
             .expect_err("size mismatch must be refused");
         assert!(error.to_string().contains("declares 99 bytes"));
+    }
+
+    #[test]
+    fn encrypted_fields_disclose_only_the_ciphertext_envelope() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        let base = save_revision(
+            &conn,
+            &[event_item(
+                1,
+                json!({
+                    "kind": "message",
+                    "role": "user",
+                    "text": "PLAINTEXT_FIELD_SECRET",
+                    "at": "2026-12-14T00:00:00Z",
+                }),
+            )],
+        );
+        let key = "ab".repeat(32);
+        let encrypted = crate::studio::field::execute(
+            &conn,
+            json!({
+                "op":"field_encrypt",
+                "revision":base,
+                "fields":[{"index":1,"path":"/text"}],
+                "key":key,
+            }),
+        )
+        .expect("encrypt field");
+        let revision = encrypted["revision"]
+            .as_str()
+            .expect("revision")
+            .to_string();
+        let output = execute(
+            &conn,
+            json!({"op":"disclose","revision":revision.clone(),"export":true}),
+        )
+        .expect("disclose encrypted field");
+        let encoded = serde_json::to_string(&output).expect("encode preview");
+        assert!(!encoded.contains("PLAINTEXT_FIELD_SECRET"), "{encoded}");
+        assert!(encoded.contains("sivtr-field-v1:"), "{encoded}");
+        let selected =
+            selection(&conn, json!({"op":"disclose","revision":revision})).expect("selection");
+        assert!(!serde_json::to_string(&selected.sessions[0].records)
+            .expect("encode selection")
+            .contains("PLAINTEXT_FIELD_SECRET"));
+        assert_eq!(
+            crate::cloud::selection_digest(&selected).expect("digest"),
+            output["digest"].as_str().expect("preview digest")
+        );
+    }
+
+    #[test]
+    fn disclosure_refuses_attachments_over_the_hosted_limit() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        store::init(&conn).expect("initialize the revision store");
+        let payload = vec![b'x'; (MAX_ATTACHMENT_BUNDLE_BYTES as usize / 4) + 1];
+        let hash = store::put_blob(&conn, &payload).expect("store oversized attachment");
+        let mut items = vec![record_item(1, &sample_record(1))];
+        for index in 0..4 {
+            items.push(attachment_item(
+                2 + index,
+                &hash,
+                payload.len() as u64,
+                &format!("shot-{index}.png"),
+            ));
+        }
+        let revision = save_revision(&conn, &items);
+        let error = execute(
+            &conn,
+            json!({"op":"disclose","revision":revision.clone(),"include_attachments":true}),
+        )
+        .expect_err("over-limit attachments must be refused at preview");
+        let message = format!("{error:#}");
+        assert!(message.contains("over the 48 MiB share limit"), "{message}");
+        let error = selection(
+            &conn,
+            json!({"op":"disclose","revision":revision,"include_attachments":true}),
+        )
+        .expect_err("over-limit selection must be refused before publish");
+        assert!(format!("{error:#}").contains("over the 48 MiB share limit"));
+        // Excluding attachment payloads keeps the same records publishable.
+        let excluded = execute(
+            &conn,
+            json!({"op":"disclose","revision":save_revision(&conn, &items),"include_attachments":false}),
+        )
+        .expect("metadata-only preview stays within the limit");
+        assert_eq!(excluded["attachment_count"].as_u64(), Some(4));
+        assert_eq!(
+            excluded["attachments"][0]["included"].as_bool(),
+            Some(false)
+        );
     }
 
     #[test]

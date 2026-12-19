@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::writer::writer_for;
 use crate::agents::AgentProvider;
-use crate::archive::session_log::{load, load_for, load_with_attachments};
+use crate::archive::session_log::{
+    load, load_for, load_session_attachments, load_with_attachments, replace_session_attachments,
+    StoredAttachment,
+};
 use crate::archive::session_native_link::upsert as upsert_native_link;
 use crate::record::WorkRef;
 use crate::session::{EventSeq, NativeLink, Session, SessionBody, SessionId};
@@ -379,10 +382,99 @@ pub(crate) fn set_lineage(
     Ok(())
 }
 
+/// One local archive branch waiting to be persisted.
+///
+/// `attachments` carries links to copy after ingest for bodies that do not
+/// embed `SessionEvent::Attachment` records (cloud-restored captured rows).
+/// `studio_revision` records optional Studio provenance in `studio.branches`.
+pub(crate) struct ArchiveBranch<'a> {
+    pub session: &'a Session,
+    pub parent: Option<&'a SessionId>,
+    pub attachments: &'a [StoredAttachment],
+    pub studio_revision: Option<&'a str>,
+}
+
+/// Drive-policy target for a newly created local branch.
+pub(crate) fn local_branch_target(session: &Session) -> crate::studio::drive::policy::Target {
+    crate::studio::drive::policy::Target {
+        canonical_id: crate::record::global_session_id_for(&session.provider, session.id.as_str()),
+        provider: session.provider.clone(),
+        session_id: session.id.as_str().to_string(),
+        local: true,
+        offloaded: false,
+    }
+}
+
+/// Persist one local archive branch: reserve its local-only policy before the
+/// row can be seen by automatic sync, ingest it as `archive_fork`, copy
+/// attachment links, record lineage and optional Studio provenance, and roll
+/// back the child and reservation if any step fails. It never launches a
+/// provider process.
+pub(crate) fn create_archive_branch(
+    conn: &Connection,
+    branch: ArchiveBranch<'_>,
+) -> Result<SessionId> {
+    let target = local_branch_target(branch.session);
+    crate::studio::drive::policy::reserve_local(conn, &target)
+        .context("reserve local-only policy for new branch")?;
+    let mut child = None;
+    let outcome = (|| -> Result<SessionId> {
+        let ingested = crate::archive::session_store::ingest(
+            conn,
+            branch.session,
+            None,
+            crate::archive::SessionOrigin::ArchiveFork,
+        )?;
+        child = Some(ingested.clone());
+        if !branch.attachments.is_empty() {
+            let row = SessionQuery::Canonical(ingested.clone())
+                .resolve_row(conn)?
+                .context("new branch was not archived")?;
+            replace_session_attachments(conn, row, branch.attachments)
+                .context("copy branch attachment links")?;
+        }
+        if let Some(parent) = branch.parent {
+            set_lineage(conn, &ingested, parent, "fork")?;
+        }
+        if let Some(revision) = branch.studio_revision {
+            conn.execute(
+                "INSERT INTO studio.branches(session,revision) VALUES (?1,?2)",
+                rusqlite::params![ingested.as_str(), revision],
+            )
+            .context("record branch provenance")?;
+        }
+        Ok(ingested)
+    })();
+    match outcome {
+        Ok(child) => Ok(child),
+        Err(error) => match rollback_archive_branch(conn, child.as_ref(), &target) {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(error.context(format!("fork rollback failed: {cleanup:#}"))),
+        },
+    }
+}
+
+/// Undo a partially created archive branch: remove its archive row and the
+/// local-only reservation made before it could become visible.
+pub(crate) fn rollback_archive_branch(
+    conn: &Connection,
+    child: Option<&SessionId>,
+    target: &crate::studio::drive::policy::Target,
+) -> Result<()> {
+    if let Some(child) = child {
+        delete(conn, child, DeleteScope::Archive)
+            .context("remove partially created fork session")?;
+    }
+    crate::studio::drive::policy::release_reserved(conn, target)
+        .context("remove fork policy reservation")
+}
+
 /// Fork a session at an event boundary.
 ///
 /// The original timeline is never truncated: the new canonical session owns a
-/// copy of the prefix, which is the append-only form of rewind.
+/// copy of the prefix, which is the append-only form of rewind. Captured rows
+/// keep their attachment links because their records do not carry attachment
+/// events; provider and body semantics stay unchanged.
 ///
 /// # Errors
 ///
@@ -400,10 +492,11 @@ pub fn fork_at(conn: &Connection, session_id: &SessionId, at: EventSeq) -> Resul
         );
     }
     let id = SessionId::now_v7();
-    let body = match &source.body {
-        SessionBody::Events { events } => {
-            SessionBody::events(events.iter().take(count).cloned().collect())
-        }
+    let (body, attachments) = match &source.body {
+        SessionBody::Events { events } => (
+            SessionBody::events(events.iter().take(count).cloned().collect()),
+            Vec::new(),
+        ),
         SessionBody::Captured { records } => {
             let provider = AgentProvider::parse(&source.provider);
             let mut forked_records: Vec<_> = records.iter().take(count).cloned().collect();
@@ -417,20 +510,26 @@ pub fn fork_at(conn: &Connection, session_id: &SessionId, at: EventSeq) -> Resul
                 record.session.canonical_id = Some(id.as_str().to_string());
                 record.session.provider = provider.clone();
             }
-            SessionBody::captured(forked_records)
+            let row = SessionQuery::Canonical(source.id.clone())
+                .resolve_row(conn)?
+                .context("source session row is missing")?;
+            let attachments = load_session_attachments(conn, row)
+                .context("read source attachment links for fork")?;
+            (SessionBody::captured(forked_records), attachments)
         }
     };
     let mut forked = Session::new(id.clone(), &source.provider, body);
     forked.cwd = source.cwd;
     forked.title = source.title;
-    let child = crate::archive::session_store::ingest(
+    create_archive_branch(
         conn,
-        &forked,
-        None,
-        crate::archive::SessionOrigin::ArchiveFork,
-    )?;
-    set_lineage(conn, &child, &source.id, "fork")?;
-    Ok(child)
+        ArchiveBranch {
+            session: &forked,
+            parent: Some(&source.id),
+            attachments: &attachments,
+            studio_revision: None,
+        },
+    )
 }
 
 /// Resolve a user-facing `session/<id>[...]` reference to the legacy
@@ -654,6 +753,118 @@ mod tests {
         let copy = load(&conn, &forked).unwrap().expect("fork");
         assert_eq!(original.body.len(), 2);
         assert_eq!(copy.body.len(), 1);
+        assert_eq!(copy.provider, "claude");
+    }
+
+    #[test]
+    fn fork_at_copies_captured_attachments_and_reserves_local_policy() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::archive::schema::init_schema(&conn).unwrap();
+        let id = SessionId::new("0190f000-0000-7000-8000-000000000013").unwrap();
+        let session = crate::session::Session::from_records(
+            id.clone(),
+            "terminal",
+            vec![crate::test_fixtures::terminal_record(
+                "captured", 1, "captured", "body",
+            )],
+        );
+        let canonical = crate::archive::session_store::ingest(
+            &conn,
+            &session,
+            None,
+            crate::archive::SessionOrigin::Import,
+        )
+        .unwrap();
+        let source_row = SessionQuery::Canonical(canonical.clone())
+            .resolve_row(&conn)
+            .unwrap()
+            .expect("source row");
+        let bytes = b"captured-image";
+        let hash = crate::session::attachment_hash(bytes);
+        let attachment = StoredAttachment {
+            hash: hash.clone(),
+            media_type: "image/png".into(),
+            name: Some("shot.png".into()),
+            at: None,
+            data: bytes.to_vec(),
+        };
+        replace_session_attachments(&conn, source_row, std::slice::from_ref(&attachment)).unwrap();
+
+        let forked = fork_at(&conn, &canonical, EventSeq::new(1)).unwrap();
+        let child_row = SessionQuery::Canonical(forked.clone())
+            .resolve_row(&conn)
+            .unwrap()
+            .expect("fork row");
+        let copied = load_session_attachments(&conn, child_row).unwrap();
+        assert_eq!(copied.len(), 1);
+        assert_eq!(copied[0].hash, hash);
+        assert_eq!(copied[0].media_type, "image/png");
+        assert_eq!(copied[0].name.as_deref(), Some("shot.png"));
+        assert_eq!(copied[0].data, bytes);
+        assert_eq!(
+            load_session_attachments(&conn, source_row).unwrap().len(),
+            1,
+            "the parent keeps its attachment link"
+        );
+
+        let sync: String = conn
+            .query_row(
+                "SELECT sync_mode FROM studio.studio_drive_policies WHERE canonical_id=?1",
+                [forked.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(sync, "local-only");
+        let copy = load(&conn, &forked).unwrap().expect("fork");
+        assert_eq!(copy.provider, "terminal");
+        assert!(copy.body.as_records().is_some());
+    }
+
+    #[test]
+    fn fork_at_rolls_back_child_and_policy_when_ingest_fails() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::archive::schema::init_schema(&conn).unwrap();
+        let id = SessionId::new("0190f000-0000-7000-8000-000000000014").unwrap();
+        let session = crate::session::Session::from_events(
+            id.clone(),
+            "claude",
+            vec![SessionEvent::Message {
+                role: MessageRole::User,
+                text: "first".into(),
+                at: None,
+            }],
+        );
+        crate::archive::session_store::ingest(
+            &conn,
+            &session,
+            None,
+            crate::archive::SessionOrigin::Import,
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER block_archive_fork BEFORE INSERT ON sessions
+             WHEN NEW.provider='claude'
+             BEGIN SELECT RAISE(ABORT,'injected archive fork failure'); END;",
+        )
+        .unwrap();
+        let error = fork_at(&conn, &id, crate::session::EventSeq::new(1))
+            .expect_err("ingest failure must surface");
+        assert!(
+            format!("{error:#}").contains("injected archive fork failure"),
+            "{error:#}"
+        );
+        let sessions: i64 = conn
+            .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sessions, 1, "failed fork leaves no visible child");
+        let policies: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM studio.studio_drive_policies",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(policies, 0, "failed fork releases its policy reservation");
     }
 
     #[test]

@@ -27,6 +27,8 @@ const MAGIC = new TextEncoder().encode("SIVBKP01");
 const CAPABILITY_AAD = (id: string) => `sivtr-capability-v1:${id}`;
 const CHUNK_AAD = (sessionId: string, hash: string) => `sivtr-cloud-chunk-v1:${sessionId}:${hash}`;
 const SHARE_PREFIX = "shares/";
+const AUDIT_PREFIX = "audit/";
+const MAX_AUDIT_EVENTS = 1000;
 const MAX_CHUNK_BYTES = 8 * 1024 * 1024;
 // Keep in sync with sivtr-core's MAX_ATTACHMENT_BUNDLE_BYTES.
 const MAX_BUNDLE_BYTES = 48 * 1024 * 1024;
@@ -218,6 +220,72 @@ async function readJsonLimited(request: Request, limit: number): Promise<any> {
   return JSON.parse(new TextDecoder().decode(concat(...chunks)));
 }
 
+type ExpiryState = "none" | "active" | "expired" | "invalid";
+
+function expiryState(expiresAt: unknown, now: number): ExpiryState {
+  if (expiresAt === undefined || expiresAt === null || expiresAt === "") return "none";
+  if (typeof expiresAt !== "string") return "invalid";
+  const parsed = Date.parse(expiresAt);
+  if (!Number.isFinite(parsed)) return "invalid";
+  return now >= parsed ? "expired" : "active";
+}
+
+/**
+ * Whether the hosted page must refuse a share at `now`. Missing expiry never
+ * expires; malformed expiry fails closed; the exact expiry instant is expired,
+ * matching the local registry's `<= now` boundary.
+ */
+export function isExpired(expiresAt: unknown, now = Date.now()): boolean {
+  const state = expiryState(expiresAt, now);
+  return state === "expired" || state === "invalid";
+}
+
+async function collectKeys(env: Env, prefix: string): Promise<string[]> {
+  const keys: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await env.SHARES.list({ prefix, cursor });
+    for (const item of page.objects ?? []) keys.push(item.key);
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  return keys;
+}
+
+async function deleteAudit(env: Env, id: string): Promise<void> {
+  const keys = await collectKeys(env, `${AUDIT_PREFIX}${id}/`);
+  for (const key of keys) await env.SHARES.delete(key);
+}
+
+async function recordAccess(env: Env, id: string): Promise<void> {
+  const now = Date.now();
+  const key = `${AUDIT_PREFIX}${id}/${String(now).padStart(16, "0")}-${randomToken()}.json`;
+  await env.SHARES.put(
+    key,
+    JSON.stringify({ at: new Date(now).toISOString(), event: "page_view" }),
+  );
+}
+
+async function readAudit(
+  env: Env,
+  id: string,
+): Promise<{ events: { at: string; event: string }[]; truncated: boolean }> {
+  const keys = (await collectKeys(env, `${AUDIT_PREFIX}${id}/`)).sort();
+  const truncated = keys.length > MAX_AUDIT_EVENTS;
+  const selected = truncated ? keys.slice(keys.length - MAX_AUDIT_EVENTS) : keys;
+  const events: { at: string; event: string }[] = [];
+  for (const key of selected) {
+    const object = await env.SHARES.get(key);
+    if (!object) continue;
+    const value = JSON.parse(await object.text());
+    if (typeof value?.at !== "string" || typeof value?.event !== "string") {
+      throw new Error("invalid audit event");
+    }
+    events.push({ at: value.at, event: value.event });
+  }
+  events.sort((left, right) => left.at.localeCompare(right.at));
+  return { events, truncated };
+}
+
 export async function cleanupExpired(env: Env, now = Date.now()): Promise<number> {
   let cursor: string | undefined;
   let removed = 0;
@@ -226,16 +294,21 @@ export async function cleanupExpired(env: Env, now = Date.now()): Promise<number
     for (const item of page.objects ?? []) {
       const object = await env.SHARES.get(item.key);
       if (!object) continue;
+      let stored: any;
       try {
-        const stored = JSON.parse(await object.text());
-        const expiresAt = stored?.bundle?.capability?.expires_at;
-        if (expiresAt && now > Date.parse(expiresAt)) {
-          await env.SHARES.delete(item.key);
-          removed += 1;
-        }
+        stored = JSON.parse(await object.text());
       } catch {
         // A malformed bundle stays for manual inspection.
+        continue;
       }
+      const expiresAt = stored?.bundle?.capability?.expires_at;
+      if (expiryState(expiresAt, now) !== "expired") continue;
+      await env.SHARES.delete(item.key);
+      const id = item.key.startsWith(SHARE_PREFIX) && item.key.endsWith(".json")
+        ? item.key.slice(SHARE_PREFIX.length, -".json".length)
+        : "";
+      if (id) await deleteAudit(env, id);
+      removed += 1;
     }
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
@@ -286,6 +359,30 @@ export default {
         return new Response("share id already exists", { status: 409 });
       }
       return Response.json({ id, revoke_token: revokeToken });
+    }
+    const auditRoute = url.pathname.match(/^\/api\/shares\/(cap-web-[A-Za-z0-9_-]+)\/audit$/);
+    if (auditRoute && request.method === "GET") {
+      const key = `${SHARE_PREFIX}${auditRoute[1]}.json`;
+      const object = await env.SHARES.get(key);
+      if (!object) return new Response("Not found", { status: 404 });
+      const authorization = request.headers.get("authorization") ?? "";
+      const token = authorization.replace(/^Bearer\s+/i, "");
+      if (!token) return new Response("Forbidden", { status: 403 });
+      const stored = JSON.parse(await object.text());
+      if (stored.token_hash !== (await tokenHash(token))) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      try {
+        const { events, truncated } = await readAudit(env, auditRoute[1]);
+        return Response.json({
+          id: auditRoute[1],
+          origin: "server",
+          truncated,
+          events,
+        });
+      } catch {
+        return new Response("Audit log unreadable", { status: 500 });
+      }
     }
     const revoke = url.pathname.match(/^\/api\/shares\/(cap-web-[A-Za-z0-9_-]+)$/);
     if (revoke && request.method === "GET") {
@@ -357,6 +454,7 @@ export default {
         return new Response("Forbidden", { status: 403 });
       }
       await env.SHARES.delete(key);
+      await deleteAudit(env, revoke[1]);
       return Response.json({ id: revoke[1], revoked: true });
     }
     const page = url.pathname.match(/^\/s\/(cap-web-[A-Za-z0-9_-]+)$/);
@@ -367,7 +465,7 @@ export default {
         const stored = JSON.parse(await object.text());
         const bundle = stored.bundle;
         const expiresAt = bundle?.capability?.expires_at;
-        if (expiresAt && Date.now() > Date.parse(expiresAt)) {
+        if (isExpired(expiresAt)) {
           return new Response("Not found", { status: 404 });
         }
         const sessions = await openBundle(bundle, secretKey(env));
@@ -375,9 +473,13 @@ export default {
         if (request.method === "HEAD") {
           return new Response(null, { status: 200, headers: PAGE_HEADERS });
         }
-        return new Response(renderShare(sessions as SharedSession[], expiresAt), {
-          headers: PAGE_HEADERS,
-        });
+        const html = renderShare(sessions as SharedSession[], expiresAt);
+        try {
+          await recordAccess(env, page[1]);
+        } catch (error) {
+          console.error("failed to record share access", error);
+        }
+        return new Response(html, { headers: PAGE_HEADERS });
       } catch {
         return new Response("Not found", { status: 404 });
       }

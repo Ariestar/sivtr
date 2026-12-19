@@ -8,26 +8,28 @@
 //! The first form is a preview: it reads one immutable Studio revision through
 //! the disclosure projection and returns the selection digest plus the record
 //! and attachment summary. It never touches the share service or the share
-//! registry.
+//! registry, and it validates any requested lifetime without uploading.
 //!
 //! The second form performs the real hosted share, and only when `confirm` is
 //! `true` *and* `preview` names the digest of the exact selection about to be
 //! published. The payload is the same projection the preview described:
 //! synthetic session/record identity, no source paths or session metadata, and
-//! automatic credential redaction. The registry record is stored as a fixed
+//! automatic credential redaction; the published bundle also records the same
+//! digest in its `content_hash`. The registry record is stored as a fixed
 //! snapshot (`source: None`), so live refresh never rebuilds it from the local
 //! archive; `sivtr share revoke <id>` still works through the usual token.
 //!
-//! This module never starts the daemon. Attachment bytes stay bounded by the
-//! hosted share limit enforced in [`sivtr_core::studio::disclose`].
+//! This module never starts the daemon and never exposes the revoke token or
+//! share service key. Attachment and record bytes stay bounded by the hosted
+//! share limit enforced in [`sivtr_core::studio::disclose`].
 
 use anyhow::{bail, ensure, Context, Result};
-use chrono::{SecondsFormat, Utc};
+use chrono::SecondsFormat;
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sivtr_core::cloud::selection_digest;
-use sivtr_core::share::{self, ShareKind, ShareRecord, ShareStore};
+use sivtr_core::share;
 use sivtr_core::studio::{disclose, split_request};
 
 #[derive(Debug, Deserialize)]
@@ -65,6 +67,16 @@ pub fn execute(conn: &Connection, request: Value) -> Result<Value> {
         );
     }
 
+    let expires_at = request
+        .expires
+        .as_deref()
+        .map(share::parse_share_expiry)
+        .transpose()?;
+    share::ensure_active_expiry(expires_at)?;
+    let expires_at_text = expires_at
+        .as_ref()
+        .map(|value| value.to_rfc3339_opts(SecondsFormat::Millis, true));
+
     if !request.confirm {
         let mut preview = disclose::execute(conn, disclose_request(&request))?;
         let digest = preview
@@ -74,22 +86,31 @@ pub fn execute(conn: &Connection, request: Value) -> Result<Value> {
             .to_string();
         preview["op"] = json!("share_snapshot");
         preview["status"] = json!("preview");
+        preview["fixed_snapshot"] = json!(true);
+        preview["expires_at"] = json!(expires_at_text);
+        let mut rerun = json!({
+            "op": "share_snapshot",
+            "revision": &request.revision,
+            "include_attachments": request.include_attachments,
+            "confirm": true,
+            "preview": digest.clone(),
+        });
+        if let Some(expires) = request.expires.as_deref() {
+            rerun["expires"] = json!(expires);
+        }
         preview["confirmation"] = json!({
             "required": true,
             "preview": digest.clone(),
+            "revision": &request.revision,
+            "include_attachments": request.include_attachments,
+            "expires_at": expires_at_text,
             "inspect": {
                 "op": "disclose",
                 "revision": &request.revision,
                 "include_attachments": request.include_attachments,
                 "export": true,
             },
-            "rerun": {
-                "op": "share_snapshot",
-                "revision": &request.revision,
-                "include_attachments": request.include_attachments,
-                "confirm": true,
-                "preview": digest,
-            },
+            "rerun": rerun,
         });
         return Ok(preview);
     }
@@ -101,14 +122,6 @@ pub fn execute(conn: &Connection, request: Value) -> Result<Value> {
     let digest = selection_digest(&selection)?;
     check_confirmation(request.confirm, request.preview.as_deref(), &digest)?;
 
-    let expires_at = request
-        .expires
-        .as_deref()
-        .map(share::parse_share_expiry)
-        .transpose()?;
-    let expires_at_text = expires_at
-        .as_ref()
-        .map(|value| value.to_rfc3339_opts(SecondsFormat::Millis, true));
     let record_count: usize = selection
         .sessions
         .iter()
@@ -119,40 +132,11 @@ pub fn execute(conn: &Connection, request: Value) -> Result<Value> {
         .iter()
         .map(|session| session.attachments.len())
         .sum();
-
-    let created = share::hosted::create_hosted(&selection, expires_at, None)?;
-    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-    let record = ShareRecord {
-        id: created.id.clone(),
-        kind: ShareKind::Hosted,
-        scope: Some(selection.scope.label()),
-        recipient: None,
-        url: Some(created.url.clone()),
-        service: Some(created.service.clone()),
-        revoke_token: Some(created.revoke_token.clone()),
-        size_bytes: Some(created.bytes),
-        created_at: now.clone(),
-        expires_at: expires_at_text.clone(),
-        // A Studio share is a fixed snapshot. Leaving `source` empty keeps the
-        // daemon's live refresh from rebuilding it against the local archive.
-        source: None,
-        include_attachments: selection.include_attachments,
-        revision: created.revision,
-        updated_at: Some(now),
-        capability_created_at: None,
-        pending_revision: None,
-        pending_content_hash: None,
-        content_hash: Some(digest.clone()),
-    };
-    ShareStore::open()
-        .persist_hosted(&record)
-        .context("hosted share was uploaded but the local share registry rejected it")?;
-    sivtr_core::cloud::audit::record_best_effort(
-        "share.studio_snapshot",
-        &created.id,
-        Some(format!(
-            "{record_count} records, {attachment_count} attachments, digest {digest}"
-        )),
+    let (created, published_digest) = share::create_hosted_snapshot(&selection, expires_at)
+        .context("failed to publish the fixed snapshot share")?;
+    ensure!(
+        published_digest == digest,
+        "published snapshot digest changed while confirming; run the preview again"
     );
 
     Ok(json!({
@@ -161,8 +145,10 @@ pub fn execute(conn: &Connection, request: Value) -> Result<Value> {
         "id": &created.id,
         "url": &created.url,
         "bytes": created.bytes,
-        "revision": created.revision,
+        "revision": &request.revision,
+        "share_revision": created.revision,
         "digest": digest,
+        "include_attachments": selection.include_attachments,
         "expires_at": expires_at_text,
         "record_count": record_count,
         "attachment_count": attachment_count,
@@ -226,6 +212,29 @@ mod tests {
         )
         .expect_err("missing preview");
         assert!(error.to_string().contains("requires the `preview` digest"));
+    }
+
+    #[test]
+    fn expired_lifetimes_are_rejected_before_reading_the_revision() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        let error = execute(
+            &conn,
+            json!({"op":"share_snapshot","revision":"0".repeat(64),"expires":"2020-01-01T00:00:00Z"}),
+        )
+        .expect_err("past expiry");
+        assert!(
+            error.to_string().contains("expiry must be in the future"),
+            "{error}"
+        );
+        let error = execute(
+            &conn,
+            json!({"op":"share_snapshot","revision":"0".repeat(64),"expires":"10"}),
+        )
+        .expect_err("invalid duration");
+        assert!(
+            error.to_string().contains("share expiry must be"),
+            "{error}"
+        );
     }
 
     #[test]

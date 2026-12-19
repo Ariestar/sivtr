@@ -106,7 +106,7 @@ pub fn create_capability(
     id: &str,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Capability> {
-    let _lock = acquire_cloud_lock(backend)?;
+    let (lock, _catalog) = acquire_library_write_lock(backend, library_key, None)?;
     let payload = scope_payload(backend, library_key, &scope)?;
     publish_capability_locked(
         backend,
@@ -120,6 +120,7 @@ pub fn create_capability(
             expected_created_at: None,
             replace: false,
         },
+        &lock,
     )
 }
 
@@ -135,7 +136,7 @@ pub fn update_capability(
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
     expected_created_at: Option<&str>,
 ) -> Result<Capability> {
-    let _lock = acquire_cloud_lock(backend)?;
+    let (lock, _catalog) = acquire_library_write_lock(backend, library_key, None)?;
     let payload = scope_payload(backend, library_key, &scope)?;
     publish_capability_locked(
         backend,
@@ -149,6 +150,7 @@ pub fn update_capability(
             expected_created_at,
             replace: true,
         },
+        &lock,
     )
 }
 
@@ -190,6 +192,7 @@ fn publish_capability_locked(
     library_key: &[u8; 32],
     recipient_public: &[u8; 32],
     draft: CapabilityDraft<'_>,
+    lock: &CloudLock<'_>,
 ) -> Result<Capability> {
     let CapabilityDraft {
         payload,
@@ -251,6 +254,7 @@ fn publish_capability_locked(
     let bytes = serde_json::to_vec(&capability).context("Failed to serialize capability")?;
     // The put outcome is ambiguous: the stored capability may be the old or
     // the new payload. Keep the union pin so GC protects both.
+    lock.ensure_held()?;
     backend.put(&format!("caps/{id}.enc"), &bytes)?;
     if replace {
         // The new capability is known to be stored; old objects can be
@@ -345,6 +349,7 @@ pub fn unwrap_capability(
 
 pub fn revoke_capability(backend: &dyn CloudBackend, id: &str) -> Result<()> {
     let _lock = acquire_cloud_lock(backend)?;
+    ensure_no_pending_rekey(backend)?;
     backend.delete(&format!("caps/{id}.enc"))?;
     backend.delete(&capability_pin_key(id))?;
     Ok(())
@@ -469,8 +474,8 @@ pub fn create_scope_capability_from_selection(
     id: &str,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Capability> {
-    let _lock = acquire_cloud_lock(backend)?;
-    let payload = scope_selection_payload(backend, library_key, selection)?;
+    let (lock, _catalog) = acquire_library_write_lock(backend, library_key, None)?;
+    let payload = scope_selection_payload(backend, library_key, selection, &lock)?;
     publish_capability_locked(
         backend,
         library_key,
@@ -483,6 +488,7 @@ pub fn create_scope_capability_from_selection(
             expected_created_at: None,
             replace: false,
         },
+        &lock,
     )
 }
 
@@ -495,8 +501,8 @@ pub fn update_scope_capability_from_selection(
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
     expected_created_at: Option<&str>,
 ) -> Result<Capability> {
-    let _lock = acquire_cloud_lock(backend)?;
-    let payload = scope_selection_payload(backend, library_key, selection)?;
+    let (lock, _catalog) = acquire_library_write_lock(backend, library_key, None)?;
+    let payload = scope_selection_payload(backend, library_key, selection, &lock)?;
     publish_capability_locked(
         backend,
         library_key,
@@ -509,6 +515,7 @@ pub fn update_scope_capability_from_selection(
             expected_created_at,
             replace: true,
         },
+        &lock,
     )
 }
 
@@ -516,6 +523,7 @@ fn scope_selection_payload(
     backend: &dyn CloudBackend,
     library_key: &[u8; 32],
     selection: &ShareSelection,
+    lock: &CloudLock<'_>,
 ) -> Result<CapabilityPayload> {
     let mut sessions = Vec::with_capacity(selection.sessions.len());
     for selected in &selection.sessions {
@@ -534,6 +542,7 @@ fn scope_selection_payload(
                 hash,
                 &chunk_scope(&materialized.session_key, &row.session_id),
             )?;
+            lock.ensure_held()?;
             backend.put(&object_key, envelope)?;
         }
         sessions.push(ScopedSession {
@@ -555,8 +564,8 @@ pub fn create_selection_capability(
     id: &str,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Capability> {
-    let _lock = acquire_cloud_lock(backend)?;
-    let payload = selection_payload(backend, library_key, selection, id)?;
+    let (lock, _catalog) = acquire_library_write_lock(backend, library_key, None)?;
+    let payload = selection_payload(backend, library_key, selection, id, &lock)?;
     publish_capability_locked(
         backend,
         library_key,
@@ -569,6 +578,7 @@ pub fn create_selection_capability(
             expected_created_at: None,
             replace: false,
         },
+        &lock,
     )
 }
 
@@ -582,8 +592,8 @@ pub fn update_selection_capability(
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
     expected_created_at: Option<&str>,
 ) -> Result<Capability> {
-    let _lock = acquire_cloud_lock(backend)?;
-    let payload = selection_payload(backend, library_key, selection, id)?;
+    let (lock, _catalog) = acquire_library_write_lock(backend, library_key, None)?;
+    let payload = selection_payload(backend, library_key, selection, id, &lock)?;
     publish_capability_locked(
         backend,
         library_key,
@@ -596,6 +606,7 @@ pub fn update_selection_capability(
             expected_created_at,
             replace: true,
         },
+        &lock,
     )
 }
 
@@ -604,6 +615,7 @@ fn selection_payload(
     library_key: &[u8; 32],
     selection: &ShareSelection,
     id: &str,
+    lock: &CloudLock<'_>,
 ) -> Result<CapabilityPayload> {
     let mut sessions = Vec::with_capacity(selection.sessions.len());
     for (index, selected) in selection.sessions.iter().enumerate() {
@@ -631,6 +643,7 @@ fn selection_payload(
         )?;
         for (hash, envelope) in &materialized.chunks {
             let object_key = chunk_key(hash, &chunk_scope(&materialized.session_key, &session_id))?;
+            lock.ensure_held()?;
             backend.put(&object_key, envelope)?;
         }
         sessions.push(ScopedSession {

@@ -55,13 +55,23 @@ async fn run_async() -> Result<()> {
 
     let store = StateStore::open_default()?;
     let identity = Identity::load_or_create()?;
-    let endpoint = Endpoint::builder(presets::N0)
-        .secret_key(identity.secret_key.clone())
-        .alpns(vec![REMOTE_ALPN.to_vec()])
-        .bind()
-        .await
-        .context("Failed to bind iroh endpoint")?;
-    endpoint.online().await;
+    // Tests and offline verification start an isolated daemon without relay
+    // or discovery egress. Local control transport stays fully functional.
+    let offline = std::env::var_os("SIVTR_DAEMON_OFFLINE")
+        .is_some_and(|value| !value.is_empty() && value != "0");
+    let endpoint = if offline {
+        Endpoint::builder(presets::Minimal)
+    } else {
+        Endpoint::builder(presets::N0)
+    }
+    .secret_key(identity.secret_key.clone())
+    .alpns(vec![REMOTE_ALPN.to_vec()])
+    .bind()
+    .await
+    .context("Failed to bind iroh endpoint")?;
+    if !offline {
+        endpoint.online().await;
+    }
 
     let (listener, port, socket) = LocalListener::bind(&sivtr_core::workspace::home_dir()).await?;
     let token = random_token();
@@ -295,6 +305,35 @@ fn capture_once() -> Result<CaptureOutcome> {
                                         .into_iter()
                                         .map(|conflict| format!("cloud conflict: {conflict}")),
                                 );
+                                if !config.capture.cloud_push {
+                                    let org_env = sivtr_core::studio::replica::ReplicaEnv {
+                                        backend: opened.as_ref(),
+                                        key: *library_key,
+                                        device_id: sivtr_core::cloud::device_id()?,
+                                        remote: settings.remote.clone(),
+                                        include_attachments: settings.include_attachments,
+                                    };
+                                    if let Some(report) =
+                                        sivtr_core::studio::replica::org_auto_pull(&conn, &org_env)?
+                                    {
+                                        if let Some(conflicts) = report["conflicts"].as_array() {
+                                            if !conflicts.is_empty() {
+                                                warnings.push(format!(
+                                                    "organization sync has {} unresolved conflict(s)",
+                                                    conflicts.len()
+                                                ));
+                                            }
+                                        }
+                                        if let Some(blocked) = report["blocked"].as_array() {
+                                            if !blocked.is_empty() {
+                                                warnings.push(format!(
+                                                    "organization sync blocked {} item(s)",
+                                                    blocked.len()
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             Ok(())
                         })();
@@ -451,7 +490,15 @@ async fn process_local(
         LocalRequest::WebStats => LocalResponse::WebStats(blocking(web_data::stats).await?),
         LocalRequest::Studio { request } => LocalResponse::WebJson(
             blocking(move || {
-                sivtr_core::studio::interactive(&sivtr_core::archive::open()?, request)
+                // Local Web capability only; MCP and remote transports stay on
+                // the narrower studio::interactive allowlist.
+                sivtr_core::studio::web::execute(&sivtr_core::archive::open()?, request)
+            })
+            .await?,
+        ),
+        LocalRequest::StudioCloud { request } => LocalResponse::WebJson(
+            blocking(move || {
+                crate::remote::studio_cloud::execute(&sivtr_core::archive::open()?, request)
             })
             .await?,
         ),

@@ -56,7 +56,7 @@ pub struct LoadedVersion {
     pub version: RemoteVersion,
 }
 
-fn validate_canonical_id(canonical_id: &str) -> Result<()> {
+pub(crate) fn validate_canonical_id(canonical_id: &str) -> Result<()> {
     let parsed = uuid::Uuid::parse_str(canonical_id)
         .with_context(|| format!("`{canonical_id}` is not a canonical session id"))?;
     ensure!(
@@ -66,7 +66,7 @@ fn validate_canonical_id(canonical_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_content_hash(content_hash: &str) -> Result<()> {
+pub(crate) fn validate_content_hash(content_hash: &str) -> Result<()> {
     ensure!(
         content_hash.len() == 64
             && content_hash
@@ -77,17 +77,17 @@ fn validate_content_hash(content_hash: &str) -> Result<()> {
     Ok(())
 }
 
-fn version_key(canonical_id: &str, content_hash: &str) -> Result<String> {
+pub(crate) fn version_key(canonical_id: &str, content_hash: &str) -> Result<String> {
     validate_canonical_id(canonical_id)?;
     validate_content_hash(content_hash)?;
     Ok(format!("{VERSION_PREFIX}{canonical_id}/{content_hash}.enc"))
 }
 
-fn version_aad(canonical_id: &str, content_hash: &str) -> String {
+pub(crate) fn version_aad(canonical_id: &str, content_hash: &str) -> String {
     format!("sivtr-cloud-version-v{VERSION_SCHEMA}:{canonical_id}:{content_hash}")
 }
 
-fn parse_version_key(object_key: &str) -> Result<(&str, &str)> {
+pub(crate) fn parse_version_key(object_key: &str) -> Result<(&str, &str)> {
     let rest = object_key
         .strip_prefix(VERSION_PREFIX)
         .with_context(|| format!("`{object_key}` is not a version object key"))?;
@@ -111,7 +111,7 @@ fn entry_bytes(entry: &SessionEntry) -> u64 {
         .sum()
 }
 
-fn remote_version(manifest: &VersionManifest) -> RemoteVersion {
+pub(crate) fn remote_version(manifest: &VersionManifest) -> RemoteVersion {
     RemoteVersion {
         canonical_id: manifest.canonical_id.clone(),
         content_hash: manifest.content_hash.clone(),
@@ -125,7 +125,7 @@ fn remote_version(manifest: &VersionManifest) -> RemoteVersion {
     }
 }
 
-fn validate_manifest(
+pub(crate) fn validate_manifest(
     manifest: &VersionManifest,
     canonical_id: &str,
     content_hash: &str,
@@ -165,12 +165,25 @@ fn validate_manifest(
     Ok(())
 }
 
-fn read_manifest(
+/// One decrypted version object as stored on the remote. Rekey and cleanup
+/// operate on the raw ciphertext digest so a concurrent rewrite invalidates
+/// a preview or staging plan.
+#[derive(Debug, Clone)]
+pub(crate) struct RawVersionObject {
+    pub object_key: String,
+    pub canonical_id: String,
+    pub content_hash: String,
+    pub manifest: VersionManifest,
+    pub ciphertext: Vec<u8>,
+    pub ciphertext_sha256: String,
+}
+
+pub(crate) fn read_version_object(
     backend: &dyn CloudBackend,
     key: &[u8; 32],
     canonical_id: &str,
     content_hash: &str,
-) -> Result<VersionManifest> {
+) -> Result<RawVersionObject> {
     let object_key = version_key(canonical_id, content_hash)?;
     let envelope = backend
         .get(&object_key)?
@@ -181,7 +194,53 @@ fn read_manifest(
     let manifest: VersionManifest = serde_json::from_slice(&bytes)
         .with_context(|| format!("failed to parse cloud version `{object_key}`"))?;
     validate_manifest(&manifest, canonical_id, content_hash)?;
-    Ok(manifest)
+    Ok(RawVersionObject {
+        ciphertext_sha256: sha256_hex(&envelope),
+        ciphertext: envelope,
+        object_key,
+        canonical_id: canonical_id.to_string(),
+        content_hash: content_hash.to_string(),
+        manifest,
+    })
+}
+
+/// Decrypt and validate every version object on the remote, sorted by object key.
+pub(crate) fn load_version_objects(
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+) -> Result<Vec<RawVersionObject>> {
+    let mut objects = backend.list(VERSION_PREFIX)?;
+    objects.sort_by(|left, right| left.key.cmp(&right.key));
+    let mut versions = Vec::with_capacity(objects.len());
+    for object in objects {
+        let (canonical_id, content_hash) = parse_version_key(&object.key)?;
+        versions.push(read_version_object(
+            backend,
+            key,
+            canonical_id,
+            content_hash,
+        )?);
+    }
+    Ok(versions)
+}
+
+/// Encrypt one decompressed version manifest under `key` for its fixed key path.
+pub(crate) fn encrypt_version_plaintext(
+    key: &[u8; 32],
+    canonical_id: &str,
+    content_hash: &str,
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
+    encrypt(plaintext, key, &version_aad(canonical_id, content_hash))
+}
+
+fn read_manifest(
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    canonical_id: &str,
+    content_hash: &str,
+) -> Result<VersionManifest> {
+    Ok(read_version_object(backend, key, canonical_id, content_hash)?.manifest)
 }
 
 /// Publish one session entry as a version. Publishing is content addressed and
@@ -202,6 +261,39 @@ pub fn publish_version(
         entry.provider,
         entry.session_id
     );
+    let (lock, _catalog) = acquire_library_write_lock(backend, key, Some(generation))?;
+    publish_version_locked(
+        backend,
+        key,
+        device_id,
+        canonical_id,
+        generation,
+        entry,
+        &lock,
+    )
+}
+
+/// Publish a version while the caller already holds the validated cloud
+/// write lock, avoiding a reentrant lock acquisition.
+pub(crate) fn publish_version_locked(
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    device_id: &str,
+    canonical_id: &str,
+    generation: u64,
+    entry: &SessionEntry,
+    lock: &CloudLock<'_>,
+) -> Result<(RemoteVersion, bool)> {
+    validate_canonical_id(canonical_id)?;
+    validate_content_hash(&entry.content_hash)?;
+    ensure!(
+        crate::record::global_session_id_for(&entry.provider, &entry.session_id) == canonical_id,
+        "catalog entry `{}/{}` does not belong to `{canonical_id}`",
+        entry.provider,
+        entry.session_id
+    );
+    validate_library_write_locked(backend, key, Some(generation))?;
+    lock.ensure_held()?;
     let object_key = version_key(canonical_id, &entry.content_hash)?;
     if backend.get(&object_key)?.is_some() {
         let manifest = read_manifest(backend, key, canonical_id, &entry.content_hash)?;
@@ -228,6 +320,7 @@ pub fn publish_version(
         key,
         &version_aad(canonical_id, &entry.content_hash),
     )?;
+    lock.ensure_held()?;
     let written = backend.put_if_absent(&object_key, &envelope)?;
     if !written {
         let manifest = read_manifest(backend, key, canonical_id, &entry.content_hash)?;
@@ -273,6 +366,39 @@ pub fn load_version(
     })
 }
 
+/// Chunk and attachment object keys referenced by one session entry, using
+/// the library key's session scope.
+pub(crate) fn entry_object_keys(key: &[u8; 32], entry: &SessionEntry) -> Result<Vec<String>> {
+    let session_key = session_key(key, &entry.provider, &entry.session_id);
+    let scope = chunk_scope(&session_key, &entry.session_id);
+    entry
+        .chunks
+        .iter()
+        .chain(
+            entry
+                .attachments
+                .iter()
+                .flat_map(|attachment| attachment.chunks.iter()),
+        )
+        .map(|chunk| chunk_key(&chunk.hash, &scope))
+        .collect()
+}
+
+/// Attachment-only object keys referenced by one entry.
+pub(crate) fn entry_attachment_object_keys(
+    key: &[u8; 32],
+    entry: &SessionEntry,
+) -> Result<Vec<String>> {
+    let session_key = session_key(key, &entry.provider, &entry.session_id);
+    let scope = chunk_scope(&session_key, &entry.session_id);
+    entry
+        .attachments
+        .iter()
+        .flat_map(|attachment| attachment.chunks.iter())
+        .map(|chunk| chunk_key(&chunk.hash, &scope))
+        .collect()
+}
+
 /// Object keys that cloud garbage collection must keep alive: every version
 /// manifest and every chunk an older version references. A corrupt manifest
 /// aborts collection rather than risking deletion of a referenced chunk.
@@ -280,8 +406,21 @@ pub fn protected_object_keys(
     backend: &dyn CloudBackend,
     key: &[u8; 32],
 ) -> Result<BTreeSet<String>> {
+    protected_object_keys_excluding(backend, key, &BTreeSet::new())
+}
+
+/// Like [`protected_object_keys`], ignoring version object keys listed in
+/// `exclude` (used to preview reclamation after an explicit version prune).
+pub(crate) fn protected_object_keys_excluding(
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    exclude: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
     let mut protected = BTreeSet::new();
     for object in backend.list(VERSION_PREFIX)? {
+        if exclude.contains(&object.key) {
+            continue;
+        }
         let (canonical_id, content_hash) = parse_version_key(&object.key)?;
         let manifest =
             read_manifest(backend, key, canonical_id, content_hash).with_context(|| {
@@ -291,17 +430,7 @@ pub fn protected_object_keys(
                 )
             })?;
         protected.insert(object.key);
-        let entry = &manifest.entry;
-        let session_key = session_key(key, &entry.provider, &entry.session_id);
-        let scope = chunk_scope(&session_key, &entry.session_id);
-        for chunk in entry.chunks.iter().chain(
-            entry
-                .attachments
-                .iter()
-                .flat_map(|attachment| attachment.chunks.iter()),
-        ) {
-            protected.insert(chunk_key(&chunk.hash, &scope)?);
-        }
+        protected.extend(entry_object_keys(key, &manifest.entry)?);
     }
     Ok(protected)
 }

@@ -23,6 +23,12 @@
 //!            "auto_sync":true,"retention":"days:30","versioning":true,
 //!            "attachments":"strip"}}
 //! {"op":"drive_policies","limit":100}
+//! {"op":"drive_policy_rules","scope?":"tag|workspace","subject?":"...","limit":100}
+//! {"op":"drive_policy_rule_set","scope":"tag","subject":"work","expected":0,
+//!  "policy":{"sync":"local-only"},"apply":false}
+//! {"op":"drive_policy_rule_set","scope":"tag","subject":"work","expected":0,
+//!  "policy":{"sync":"local-only"},"apply":true,"preview":"<digest>"}
+//! {"op":"drive_policy_rule_delete","scope":"workspace","subject":"/repo","expected":1}
 //! {"op":"drive_status","session":"..."}          // filter optional
 //! {"op":"drive_push","mode":"auto|all"}
 //! {"op":"drive_pull","mode":"auto|all","sessions":["..."]}
@@ -32,6 +38,8 @@
 //! {"op":"drive_versions","session":"..."}
 //! {"op":"drive_restore_version","session":"...","version":"<hash>","expected":"<hash|0>"}
 //! {"op":"drive_gc","grace_hours":24,"apply":false}
+//! {"op":"drive_prune_versions","session":"...","versions":["<hash>"],"grace_hours":24,"apply":false}
+//! {"op":"drive_prune_versions","session":"...","versions":["<hash>"],"grace_hours":24,"apply":true,"preview":"<digest>"}
 //! ```
 //!
 //! `drive_retention` and `drive_gc` default to a dry run. Policy writes use
@@ -60,6 +68,14 @@
 //!   operation name and the accepted forms.
 //! - `drive_policy_set` fails on a stale `expected` and reports the current
 //!   revision; the row is not modified.
+//! - `drive_policy_rule_set` / `drive_policy_rule_delete` preview by default.
+//!   Apply requires the exact preview digest plus CAS on the rule revision; a
+//!   state change between preview and apply fails with a stale-preview error.
+//!   Empty rule subjects/policies are rejected and never match every session.
+//! - Scoped rule changes never write to a cloud backend or upload anything.
+//!   `local-only` (including branch reservations), `attachments: strip` (plus
+//!   the account strip floor), and `retention: forever` are privacy floors that
+//!   no higher-priority layer can loosen; conflicting candidates are explained.
 //! - Cloud operations fail when `cloud.toml` is missing or the remote is not a
 //!   `file://` path for [`execute`]; callers can inject a backend instead.
 //! - `drive_pull` reports conflicts in `pull.conflicts` and never replaces
@@ -80,15 +96,20 @@
 //!   an adapter that calls [`execute_with_env`].
 //! - `team:<id>` is stored and treated as encrypted-cloud upload; team
 //!   capability publication stays with the share flow.
-//! - Tag/workspace policy layers are not resolved yet; only session overrides
-//!   and account defaults participate.
+//! - Workspace and tag rules inherit through one resolution point shared by
+//!   push, pull, status, retention, offload, version prune, replica upload, and
+//!   organization sync; the web cloud bridge does not allowlist rule writes.
 //! - `retention: forever` blocks explicit offload, retention day overrides,
 //!   reclaim, and prune in addition to protecting published GC versions.
-//! - Library rekey does not rewrite published version objects, so an old
-//!   version may need to be re-published after a rekey.
+//! - Version cleanup is preview-only unless the exact preview digest is
+//!   supplied; protected, current, shared, pinned, forever, or unsynced
+//!   versions are never deleted. Library rekey rewrites version history,
+//!   replicas, metadata snapshots, and organization sync documents, and
+//!   refuses unknown objects or active share capabilities.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use anyhow::{bail, Context, Result};
 use rusqlite::Connection;
@@ -101,7 +122,7 @@ pub mod syncops;
 
 use super::{parse_fields, split_request};
 use crate::cloud::{self, CloudBackend, CloudSettings, LocalDirBackend};
-use policy::{AccountPolicy, Attachments, Target};
+use policy::{AccountPolicy, Attachments, PolicyScope, Target};
 
 /// Backend, key, and account context for one drive request.
 ///
@@ -211,10 +232,22 @@ fn dispatch(
     account: AccountPolicy,
     request: Request,
 ) -> Result<Value> {
+    dispatch_inner(conn, env, account, request)
+}
+
+fn dispatch_inner(
+    conn: &Connection,
+    env: Option<&DriveEnv<'_>>,
+    account: AccountPolicy,
+    request: Request,
+) -> Result<Value> {
     match request {
         Request::Policy(request) => handle_policy(conn, account, request),
         Request::PolicySet(request) => handle_policy_set(conn, account, request),
         Request::Policies(request) => handle_policies(conn, account, request),
+        Request::PolicyRules(request) => handle_policy_rules(conn, request),
+        Request::PolicyRuleSet(request) => handle_policy_rule_set(conn, account, request),
+        Request::PolicyRuleDelete(request) => handle_policy_rule_delete(conn, account, request),
         Request::Status(request) => handle_status(conn, env, account, request),
         Request::Push(request) => {
             let env = require_env(env, "drive_push")?;
@@ -274,6 +307,107 @@ fn dispatch(
             )?;
             to_value(&report)
         }
+        Request::PruneVersions(request) => {
+            let env = require_env(env, "drive_prune_versions")?;
+            // Cleanup can target history that outlives the catalog entry
+            // (for example after a remote deletion tombstone), so fall back to
+            // a canonical or provider/session address when normal resolution
+            // finds no live session.
+            let target = match syncops::resolve_for_remote(conn, env, &request.session) {
+                Ok(target) => target,
+                Err(resolve_error) => {
+                    let reference = request.session.trim();
+                    if let Some((provider, session_id)) = reference.split_once('/') {
+                        anyhow::ensure!(
+                            !provider.is_empty()
+                                && !session_id.is_empty()
+                                && !session_id.contains('/'),
+                            "session reference `{reference}` must be provider/native-id"
+                        );
+                        crate::studio::drive::policy::Target {
+                            canonical_id: crate::record::global_session_id_for(
+                                provider, session_id,
+                            ),
+                            provider: provider.to_string(),
+                            session_id: session_id.to_string(),
+                            local: false,
+                            offloaded: false,
+                        }
+                    } else if uuid::Uuid::parse_str(reference)
+                        .is_ok_and(|parsed| parsed.to_string() == reference)
+                    {
+                        crate::studio::drive::policy::Target {
+                            canonical_id: reference.to_string(),
+                            provider: String::new(),
+                            session_id: String::new(),
+                            local: false,
+                            offloaded: false,
+                        }
+                    } else {
+                        return Err(resolve_error);
+                    }
+                }
+            };
+            let apply = request.apply.unwrap_or(false);
+            if apply && request.preview.is_none() {
+                bail!("`apply: true` requires the `preview` digest returned by a preview request");
+            }
+            if !apply && request.preview.is_some() {
+                bail!("`preview` requires `apply: true`");
+            }
+            let selectors = request
+                .versions
+                .into_iter()
+                .map(|content_hash| crate::cloud::VersionSelector {
+                    canonical_id: target.canonical_id.clone(),
+                    content_hash,
+                })
+                .collect();
+            let options = crate::cloud::VersionCleanupOptions {
+                session: Some(target.canonical_id.clone()),
+                selectors,
+                grace: std::time::Duration::from_secs(
+                    request.grace_hours.unwrap_or(24).saturating_mul(3600),
+                ),
+                reclaim_orphans: request.reclaim_orphans.unwrap_or(true),
+            };
+            let include_attachments = env.account_attachments == Attachments::Include;
+            if apply {
+                let preview = request
+                    .preview
+                    .as_deref()
+                    .context("`apply: true` requires the `preview` digest")?;
+                let report = crate::cloud::apply_version_cleanup(
+                    conn,
+                    env.backend,
+                    &env.key,
+                    include_attachments,
+                    &options,
+                    preview,
+                )?;
+                if !report.deleted_versions.is_empty() || !report.deleted_orphans.is_empty() {
+                    crate::cloud::audit::record_best_effort(
+                        "drive.prune_versions",
+                        &target.canonical_id,
+                        Some(format!(
+                            "{} version(s), {} orphan object(s)",
+                            report.deleted_versions.len(),
+                            report.deleted_orphans.len()
+                        )),
+                    );
+                }
+                to_value(&report)
+            } else {
+                let preview = crate::cloud::preview_version_cleanup(
+                    conn,
+                    env.backend,
+                    &env.key,
+                    include_attachments,
+                    &options,
+                )?;
+                to_value(&preview)
+            }
+        }
     }
 }
 
@@ -292,15 +426,20 @@ fn handle_policy(
 ) -> Result<Value> {
     policy::ensure_schema(conn)?;
     let target = policy::resolve(conn, &request.session)?;
-    let (stored, effective) = policy::effective(conn, &target.canonical_id, account)?;
+    let snapshot = policy::PolicySnapshot::load_for_canonical(conn, account, &target.canonical_id)?;
+    let stored = snapshot.stored(&target.canonical_id);
+    let effective = snapshot.resolve(&target.canonical_id);
+    let facts = snapshot.facts().get(&target.canonical_id);
     Ok(json!({
         "canonical_id": target.canonical_id,
         "provider": target.provider,
         "session_id": target.session_id,
         "local": target.local,
         "offloaded": target.offloaded,
-        "stored": stored.as_ref().map(|stored| &stored.fields),
-        "revision": stored.as_ref().map_or(0, |stored| stored.revision),
+        "workspace_key": facts.map(|facts| facts.workspace_key.clone()),
+        "tags": facts.map(|facts| facts.tags.clone()).unwrap_or_default(),
+        "stored": stored.map(|stored| &stored.fields),
+        "revision": stored.map_or(0, |stored| stored.revision),
         "policy": effective,
     }))
 }
@@ -313,11 +452,15 @@ fn handle_policy_set(
     policy::ensure_schema(conn)?;
     let target = policy::resolve(conn, &request.session)?;
     let stored = policy::save(conn, &target, request.policy, request.expected)?;
-    let (_, effective) = policy::effective(conn, &target.canonical_id, account)?;
+    let snapshot = policy::PolicySnapshot::load_for_canonical(conn, account, &target.canonical_id)?;
+    let effective = snapshot.resolve(&target.canonical_id);
+    let facts = snapshot.facts().get(&target.canonical_id);
     Ok(json!({
         "canonical_id": target.canonical_id,
         "provider": target.provider,
         "session_id": target.session_id,
+        "workspace_key": facts.map(|facts| facts.workspace_key.clone()),
+        "tags": facts.map(|facts| facts.tags.clone()).unwrap_or_default(),
         "stored": stored.fields,
         "revision": stored.revision,
         "policy": effective,
@@ -333,9 +476,10 @@ fn handle_policies(
     let limit = request.limit.unwrap_or(100);
     anyhow::ensure!(limit > 0, "policy limit must be positive");
     let limit = limit.min(1000);
+    let snapshot = policy::PolicySnapshot::load(conn, account)?;
     let mut policies = Vec::new();
     for stored in policy::list_stored(conn, limit)? {
-        let effective = policy::resolve_stored(Some(&stored), account);
+        let effective = snapshot.resolve(&stored.canonical_id);
         policies.push(json!({
             "canonical_id": stored.canonical_id,
             "provider": stored.provider,
@@ -345,7 +489,136 @@ fn handle_policies(
             "policy": effective,
         }));
     }
-    Ok(json!({ "policies": policies }))
+    Ok(json!({
+        "policies": policies,
+        "priority": ["session", "tag", "workspace", "account", "default"],
+    }))
+}
+
+fn handle_policy_rules(conn: &Connection, request: PolicyRulesRequest) -> Result<Value> {
+    policy::ensure_schema(conn)?;
+    let scope = request
+        .scope
+        .as_deref()
+        .map(PolicyScope::from_str)
+        .transpose()?;
+    if let Some(subject) = request.subject.as_deref() {
+        anyhow::ensure!(
+            !subject.trim().is_empty(),
+            "`subject` filter must not be empty"
+        );
+        anyhow::ensure!(
+            scope.is_some(),
+            "`subject` filter requires `scope` (tag or workspace)"
+        );
+    }
+    let limit = request.limit.unwrap_or(100);
+    anyhow::ensure!(limit > 0, "rule limit must be positive");
+    let limit = limit.min(1000);
+    let rules = policy::list_rules(conn, scope, request.subject.as_deref())?;
+    let total = rules.len();
+    let rules = rules.into_iter().take(limit).collect::<Vec<_>>();
+    Ok(json!({
+        "rules": rules,
+        "count": rules.len(),
+        "total": total,
+        "truncated": total > limit,
+        "priority": ["session", "tag", "workspace", "account", "default"],
+    }))
+}
+
+fn rule_change_response(
+    preflight: &policy::RulePreflight,
+    apply: bool,
+    deleted: bool,
+) -> Result<Value> {
+    let mut value = to_value(preflight)?;
+    if let Value::Object(map) = &mut value {
+        map.insert("preview".to_string(), Value::Bool(!apply));
+        map.insert("applied".to_string(), Value::Bool(apply));
+        map.insert(
+            "revision".to_string(),
+            Value::from(if deleted { 0 } else { preflight.next_revision }),
+        );
+        if deleted {
+            map.insert("deleted".to_string(), Value::Bool(apply));
+        }
+    }
+    Ok(value)
+}
+
+fn handle_policy_rule_set(
+    conn: &Connection,
+    account: AccountPolicy,
+    request: PolicyRuleSetRequest,
+) -> Result<Value> {
+    policy::ensure_schema(conn)?;
+    let scope = PolicyScope::from_str(&request.scope)?;
+    let apply = request.apply.unwrap_or(false);
+    if apply && request.preview.is_none() {
+        bail!("`apply: true` requires the `preview` digest returned by a preview request");
+    }
+    if !apply && request.preview.is_some() {
+        bail!("`preview` requires `apply: true`");
+    }
+    let preflight = if apply {
+        let digest = request
+            .preview
+            .as_deref()
+            .context("`apply: true` requires the `preview` digest")?;
+        policy::apply_rule_set(
+            conn,
+            account,
+            scope,
+            &request.subject,
+            request.policy,
+            request.expected,
+            digest,
+        )?
+    } else {
+        policy::preview_rule_set(
+            conn,
+            account,
+            scope,
+            &request.subject,
+            request.policy,
+            request.expected,
+        )?
+    };
+    rule_change_response(&preflight, apply, false)
+}
+
+fn handle_policy_rule_delete(
+    conn: &Connection,
+    account: AccountPolicy,
+    request: PolicyRuleDeleteRequest,
+) -> Result<Value> {
+    policy::ensure_schema(conn)?;
+    let scope = PolicyScope::from_str(&request.scope)?;
+    let apply = request.apply.unwrap_or(false);
+    if apply && request.preview.is_none() {
+        bail!("`apply: true` requires the `preview` digest returned by a preview request");
+    }
+    if !apply && request.preview.is_some() {
+        bail!("`preview` requires `apply: true`");
+    }
+    let preflight = if apply {
+        let digest = request
+            .preview
+            .as_deref()
+            .context("`apply: true` requires the `preview` digest")?;
+        policy::apply_rule_delete(
+            conn,
+            account,
+            scope,
+            &request.subject,
+            request.expected,
+            digest,
+        )?
+    } else {
+        policy::preview_rule_delete(conn, account, scope, &request.subject, request.expected)?
+    };
+    rule_change_response(&preflight, apply, true)
 }
 
 fn handle_status(
@@ -371,6 +644,9 @@ fn parse_request(value: Value) -> Result<Request> {
         "drive_policy" => Request::Policy(parse_fields(fields, &op)?),
         "drive_policy_set" => Request::PolicySet(parse_fields(fields, &op)?),
         "drive_policies" => Request::Policies(parse_fields(fields, &op)?),
+        "drive_policy_rules" => Request::PolicyRules(parse_fields(fields, &op)?),
+        "drive_policy_rule_set" => Request::PolicyRuleSet(parse_fields(fields, &op)?),
+        "drive_policy_rule_delete" => Request::PolicyRuleDelete(parse_fields(fields, &op)?),
         "drive_status" => Request::Status(parse_fields(fields, &op)?),
         "drive_push" => Request::Push(parse_fields(fields, &op)?),
         "drive_pull" => Request::Pull(parse_fields(fields, &op)?),
@@ -380,10 +656,12 @@ fn parse_request(value: Value) -> Result<Request> {
         "drive_versions" => Request::Versions(parse_fields(fields, &op)?),
         "drive_restore_version" => Request::RestoreVersion(parse_fields(fields, &op)?),
         "drive_gc" => Request::Gc(parse_fields(fields, &op)?),
+        "drive_prune_versions" => Request::PruneVersions(parse_fields(fields, &op)?),
         other => bail!(
             "unknown drive operation `{other}`; expected drive_policy, drive_policy_set, \
-             drive_policies, drive_status, drive_push, drive_pull, drive_retention, \
-             drive_offload, drive_restore, drive_versions, drive_restore_version, or drive_gc"
+             drive_policies, drive_policy_rules, drive_policy_rule_set, drive_policy_rule_delete, \
+             drive_status, drive_push, drive_pull, drive_retention, drive_offload, drive_restore, \
+             drive_versions, drive_restore_version, drive_gc, or drive_prune_versions"
         ),
     })
 }
@@ -392,6 +670,9 @@ enum Request {
     Policy(PolicyRequest),
     PolicySet(PolicySetRequest),
     Policies(PoliciesRequest),
+    PolicyRules(PolicyRulesRequest),
+    PolicyRuleSet(PolicyRuleSetRequest),
+    PolicyRuleDelete(PolicyRuleDeleteRequest),
     Status(StatusRequest),
     Push(PushRequest),
     Pull(PullRequest),
@@ -401,13 +682,20 @@ enum Request {
     Versions(SessionRequest),
     RestoreVersion(RestoreVersionRequest),
     Gc(GcRequest),
+    PruneVersions(PruneVersionsRequest),
 }
 
 impl Request {
     fn needs_cloud(&self) -> bool {
         !matches!(
             self,
-            Self::Policy(_) | Self::PolicySet(_) | Self::Policies(_) | Self::Status(_)
+            Self::Policy(_)
+                | Self::PolicySet(_)
+                | Self::Policies(_)
+                | Self::PolicyRules(_)
+                | Self::PolicyRuleSet(_)
+                | Self::PolicyRuleDelete(_)
+                | Self::Status(_)
         )
     }
 }
@@ -431,6 +719,42 @@ struct PolicySetRequest {
 struct PoliciesRequest {
     #[serde(default)]
     limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyRulesRequest {
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyRuleSetRequest {
+    scope: String,
+    subject: String,
+    expected: u64,
+    policy: policy::PolicyFields,
+    #[serde(default)]
+    apply: Option<bool>,
+    #[serde(default)]
+    preview: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyRuleDeleteRequest {
+    scope: String,
+    subject: String,
+    expected: u64,
+    #[serde(default)]
+    apply: Option<bool>,
+    #[serde(default)]
+    preview: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -488,6 +812,22 @@ struct GcRequest {
     apply: Option<bool>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PruneVersionsRequest {
+    session: String,
+    #[serde(default)]
+    versions: Vec<String>,
+    #[serde(default)]
+    grace_hours: Option<u64>,
+    #[serde(default)]
+    apply: Option<bool>,
+    #[serde(default)]
+    preview: Option<String>,
+    #[serde(default)]
+    reclaim_orphans: Option<bool>,
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -498,7 +838,7 @@ mod tests {
     use serde_json::{json, Value};
 
     use crate::archive::schema::init_schema;
-    use crate::archive::store::SessionUpsert;
+    use crate::archive::store::{self, SessionUpsert};
     use crate::cloud::{self, CloudBackend, CloudObject, SessionEntry};
     use crate::record::{global_session_id_for, MessageRole};
     use crate::test_fixtures::terminal_record;
@@ -670,6 +1010,209 @@ mod tests {
             .iter()
             .find(|entry| entry.session_id == session_id)
             .expect("catalog entry")
+    }
+
+    fn seed_workspace_session(
+        conn: &Connection,
+        provider: &str,
+        session_id: &str,
+        cwd: Option<&str>,
+        workspace_key: &str,
+        payload: &str,
+    ) {
+        let records = vec![terminal_record(session_id, 1, session_id, payload)];
+        crate::archive::store::upsert_session(
+            conn,
+            &SessionUpsert {
+                provider,
+                session_id,
+                source_path: Path::new(&format!("memory://{provider}/{session_id}")),
+                cwd,
+                workspace_key,
+                title: None,
+                stamp: (0, 0, 1),
+                fingerprint: 1,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("seed workspace session");
+    }
+
+    fn seed_attachment_session_in(
+        conn: &Connection,
+        session_id: &str,
+        cwd: Option<&str>,
+        bytes: &[u8],
+    ) {
+        let id = crate::session::SessionId::new(session_id).expect("session id");
+        let hash = crate::session::attachment_hash(bytes);
+        let mut session = crate::session::Session::from_events(
+            id.clone(),
+            "claude",
+            vec![
+                crate::session::SessionEvent::Message {
+                    role: MessageRole::User,
+                    text: "attachment".into(),
+                    at: None,
+                },
+                crate::session::SessionEvent::Attachment {
+                    media_type: "image/png".into(),
+                    name: Some("drive.png".into()),
+                    at: None,
+                    hash: hash.clone(),
+                    bytes: bytes.len() as u64,
+                },
+            ],
+        );
+        session.cwd = cwd.map(str::to_string);
+        session.attachments.insert(hash, bytes.to_vec());
+        crate::archive::session_store::ingest(
+            conn,
+            &session,
+            Some(&crate::session::NativeLink {
+                session_id: id,
+                provider: "claude".into(),
+                native_id: session_id.into(),
+                path: None,
+            }),
+            crate::archive::SessionOrigin::Native,
+        )
+        .expect("seed attachment session in workspace");
+    }
+
+    fn file_env<'a>(backend: &'a cloud::LocalDirBackend, remote: String) -> DriveEnv<'a> {
+        DriveEnv {
+            backend,
+            key: KEY,
+            device_id: "file-device".to_string(),
+            remote,
+            account_attachments: Attachments::Include,
+            excluded_sessions: Default::default(),
+        }
+    }
+
+    fn preview_rule(
+        conn: &Connection,
+        env: &DriveEnv<'_>,
+        scope: &str,
+        subject: &str,
+        expected: u64,
+        policy: &Value,
+    ) -> Value {
+        run(
+            conn,
+            env,
+            json!({
+                "op": "drive_policy_rule_set",
+                "scope": scope,
+                "subject": subject,
+                "expected": expected,
+                "policy": policy,
+            }),
+        )
+    }
+
+    fn apply_rule(
+        conn: &Connection,
+        env: &DriveEnv<'_>,
+        scope: &str,
+        subject: &str,
+        expected: u64,
+        policy: &Value,
+    ) -> Value {
+        let preview = preview_rule(conn, env, scope, subject, expected, policy);
+        assert_eq!(preview["preview"], true, "{preview}");
+        assert_eq!(preview["applied"], false, "{preview}");
+        let digest = preview["digest"]
+            .as_str()
+            .expect("rule preview digest")
+            .to_string();
+        let applied = run(
+            conn,
+            env,
+            json!({
+                "op": "drive_policy_rule_set",
+                "scope": scope,
+                "subject": subject,
+                "expected": expected,
+                "policy": policy,
+                "apply": true,
+                "preview": digest,
+            }),
+        );
+        assert_eq!(applied["applied"], true, "{applied}");
+        applied
+    }
+
+    fn preview_rule_delete(
+        conn: &Connection,
+        env: &DriveEnv<'_>,
+        scope: &str,
+        subject: &str,
+        expected: u64,
+    ) -> Value {
+        run(
+            conn,
+            env,
+            json!({
+                "op": "drive_policy_rule_delete",
+                "scope": scope,
+                "subject": subject,
+                "expected": expected,
+            }),
+        )
+    }
+
+    fn apply_rule_delete(
+        conn: &Connection,
+        env: &DriveEnv<'_>,
+        scope: &str,
+        subject: &str,
+        expected: u64,
+    ) -> Value {
+        let preview = preview_rule_delete(conn, env, scope, subject, expected);
+        let digest = preview["digest"]
+            .as_str()
+            .expect("delete preview digest")
+            .to_string();
+        let applied = run(
+            conn,
+            env,
+            json!({
+                "op": "drive_policy_rule_delete",
+                "scope": scope,
+                "subject": subject,
+                "expected": expected,
+                "apply": true,
+                "preview": digest,
+            }),
+        );
+        assert_eq!(applied["applied"], true, "{applied}");
+        applied
+    }
+
+    fn matched_scopes(policy: &Value) -> Vec<(String, String)> {
+        policy["policy"]["explanation"]["matched"]
+            .as_array()
+            .expect("matched layers")
+            .iter()
+            .map(|layer| {
+                (
+                    layer["scope"].as_str().expect("scope").to_string(),
+                    layer["subject"].as_str().expect("subject").to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn conflict<'a>(policy: &'a Value, field: &str) -> &'a Value {
+        policy["policy"]["explanation"]["conflicts"]
+            .as_array()
+            .expect("conflicts")
+            .iter()
+            .find(|conflict| conflict["field"].as_str() == Some(field))
+            .unwrap_or_else(|| panic!("missing conflict for {field}: {policy}"))
     }
 
     #[test]
@@ -1634,5 +2177,1499 @@ mod tests {
             Placement::Pinned
         );
         assert!("loose".parse::<Attachments>().is_err());
+    }
+
+    #[test]
+    fn scoped_workspace_and_tag_rules_inherit_and_follow_dynamic_tags_and_boundaries() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        seed_workspace_session(
+            &conn,
+            "terminal",
+            "alpha",
+            Some("/repo/app/sub"),
+            "/repo/app/.git",
+            "alpha payload",
+        );
+        seed_workspace_session(
+            &conn,
+            "terminal",
+            "beta",
+            Some("/repo/app"),
+            "/repo/app/.git",
+            "beta payload",
+        );
+        seed_workspace_session(
+            &conn,
+            "terminal",
+            "gamma",
+            Some("/repo/app-other"),
+            "/repo/app-other/.git",
+            "gamma payload",
+        );
+        let backend = MemoryBackend::new();
+        let env = env(&backend);
+
+        let workspace_preview = preview_rule(
+            &conn,
+            &env,
+            "workspace",
+            " /Repo/App/.git/ ",
+            0,
+            &json!({"placement":"keep","auto_sync":false}),
+        );
+        assert_eq!(workspace_preview["subject"], "/repo/app/.git");
+        assert_eq!(
+            workspace_preview["impact"]["matched_sessions"].as_u64(),
+            Some(2),
+            "{workspace_preview}"
+        );
+        assert_eq!(
+            workspace_preview["impact"]["changed_sessions"].as_u64(),
+            Some(2)
+        );
+        let applied = apply_rule(
+            &conn,
+            &env,
+            "workspace",
+            "/repo/app/.git",
+            0,
+            &json!({"placement":"keep","auto_sync":false}),
+        );
+        assert_eq!(applied["revision"].as_u64(), Some(1));
+
+        let alpha = run(
+            &conn,
+            &env,
+            json!({"op":"drive_policy","session":"terminal/alpha"}),
+        );
+        assert_eq!(alpha["policy"]["placement"], "keep");
+        assert_eq!(alpha["policy"]["auto_sync"], false);
+        assert_eq!(
+            matched_scopes(&alpha),
+            vec![("workspace".to_string(), "/repo/app/.git".to_string())]
+        );
+        assert_eq!(
+            alpha["policy"]["explanation"]["fields"]["placement"]["source"],
+            "workspace:/repo/app/.git"
+        );
+        let gamma = run(
+            &conn,
+            &env,
+            json!({"op":"drive_policy","session":"terminal/gamma"}),
+        );
+        assert_eq!(gamma["policy"]["placement"], "evictable");
+        assert_eq!(gamma["policy"]["auto_sync"], true);
+        assert!(matched_scopes(&gamma).is_empty());
+
+        store::add_session_tag(&conn, "terminal", "gamma", "work").expect("tag gamma");
+        let tag_preview = preview_rule(
+            &conn,
+            &env,
+            "tag",
+            "#Work ",
+            0,
+            &json!({"retention":"days:14","versioning":true}),
+        );
+        assert_eq!(tag_preview["subject"], "work");
+        assert_eq!(
+            tag_preview["impact"]["matched_sessions"].as_u64(),
+            Some(1),
+            "{tag_preview}"
+        );
+        assert_eq!(tag_preview["impact"]["changed_sessions"].as_u64(), Some(1));
+        apply_rule(
+            &conn,
+            &env,
+            "tag",
+            "work",
+            0,
+            &json!({"retention":"days:14","versioning":true}),
+        );
+        let gamma = run(
+            &conn,
+            &env,
+            json!({"op":"drive_policy","session":"terminal/gamma"}),
+        );
+        assert_eq!(gamma["policy"]["retention"], "days:14");
+        assert_eq!(gamma["policy"]["versioning"], true);
+        assert_eq!(
+            gamma["policy"]["explanation"]["fields"]["retention"]["source"],
+            "tag:work"
+        );
+
+        store::add_session_tag(&conn, "terminal", "alpha", "work").expect("tag alpha");
+        let alpha = run(
+            &conn,
+            &env,
+            json!({"op":"drive_policy","session":"terminal/alpha"}),
+        );
+        assert_eq!(alpha["policy"]["retention"], "days:14");
+        assert_eq!(alpha["policy"]["placement"], "keep");
+        assert_eq!(alpha["policy"]["versioning"], true);
+        assert_eq!(
+            matched_scopes(&alpha),
+            vec![
+                ("tag".to_string(), "work".to_string()),
+                ("workspace".to_string(), "/repo/app/.git".to_string()),
+            ]
+        );
+
+        store::remove_session_tag(&conn, "terminal", "alpha", "work").expect("untag alpha");
+        let alpha = run(
+            &conn,
+            &env,
+            json!({"op":"drive_policy","session":"terminal/alpha"}),
+        );
+        assert_eq!(alpha["policy"]["retention"], "keep");
+        assert_eq!(alpha["policy"]["versioning"], false);
+        assert_eq!(alpha["policy"]["placement"], "keep");
+        assert_eq!(
+            matched_scopes(&alpha),
+            vec![("workspace".to_string(), "/repo/app/.git".to_string())]
+        );
+
+        let cwd_preview = preview_rule(
+            &conn,
+            &env,
+            "workspace",
+            "/repo/app/",
+            0,
+            &json!({"versioning":true}),
+        );
+        assert_eq!(cwd_preview["subject"], "/repo/app");
+        assert_eq!(
+            cwd_preview["impact"]["matched_sessions"].as_u64(),
+            Some(1),
+            "{cwd_preview}"
+        );
+        assert_eq!(
+            cwd_preview["impact"]["sessions"][0]["canonical_id"],
+            canonical("beta")
+        );
+        apply_rule(
+            &conn,
+            &env,
+            "workspace",
+            "/repo/app",
+            0,
+            &json!({"versioning":true}),
+        );
+        let alpha = run(
+            &conn,
+            &env,
+            json!({"op":"drive_policy","session":"terminal/alpha"}),
+        );
+        assert_eq!(
+            alpha["policy"]["versioning"], false,
+            "cwd subdirectory and sibling prefix are outside the workspace rule boundary"
+        );
+        let beta = run(
+            &conn,
+            &env,
+            json!({"op":"drive_policy","session":"terminal/beta"}),
+        );
+        assert_eq!(beta["policy"]["versioning"], true);
+        let gamma = run(
+            &conn,
+            &env,
+            json!({"op":"drive_policy","session":"terminal/gamma"}),
+        );
+        assert_eq!(
+            gamma["policy"]["versioning"], true,
+            "gamma keeps the tag rule, not the /repo/app workspace rule"
+        );
+        assert_eq!(
+            matched_scopes(&gamma),
+            vec![("tag".to_string(), "work".to_string())]
+        );
+
+        let delete_preview = preview_rule_delete(&conn, &env, "tag", "work", 1);
+        assert_eq!(
+            delete_preview["impact"]["matched_sessions"].as_u64(),
+            Some(1)
+        );
+        assert_eq!(
+            delete_preview["impact"]["changed_sessions"].as_u64(),
+            Some(1)
+        );
+        let deleted = apply_rule_delete(&conn, &env, "tag", "work", 1);
+        assert_eq!(deleted["deleted"], true);
+        assert_eq!(deleted["revision"].as_u64(), Some(0));
+        let gamma = run(
+            &conn,
+            &env,
+            json!({"op":"drive_policy","session":"terminal/gamma"}),
+        );
+        assert_eq!(gamma["policy"]["retention"], "keep");
+        assert_eq!(gamma["policy"]["versioning"], false);
+        let rules = run(&conn, &env, json!({"op":"drive_policy_rules"}));
+        assert_eq!(rules["total"].as_u64(), Some(2), "{rules}");
+    }
+
+    #[test]
+    fn empty_rule_subjects_filters_and_policies_are_rejected() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        seed_session(&conn, "untouched", "untouched payload");
+        let backend = MemoryBackend::new();
+        let env = env(&backend);
+
+        for (scope, subject) in [
+            ("tag", ""),
+            ("tag", "   "),
+            ("tag", "#  "),
+            ("workspace", ""),
+            ("workspace", "   "),
+            ("workspace", "/"),
+            ("workspace", "///"),
+            ("workspace", "\\"),
+        ] {
+            let error = run_err(
+                &conn,
+                &env,
+                json!({
+                    "op": "drive_policy_rule_set",
+                    "scope": scope,
+                    "subject": subject,
+                    "expected": 0,
+                    "policy": {"sync": "local-only"},
+                }),
+            );
+            assert!(
+                error.contains("empty") || error.contains("must not be"),
+                "{scope}:{subject:?}: {error}"
+            );
+        }
+        let empty_policy = run_err(
+            &conn,
+            &env,
+            json!({
+                "op": "drive_policy_rule_set",
+                "scope": "tag",
+                "subject": "work",
+                "expected": 0,
+                "policy": {},
+            }),
+        );
+        assert!(
+            empty_policy.contains("at least one field"),
+            "{empty_policy}"
+        );
+
+        for request in [
+            json!({"op":"drive_policy_rules","scope":"tag","subject":"   "}),
+            json!({"op":"drive_policy_rules","subject":"work"}),
+            json!({"op":"drive_policy_rules","scope":"session"}),
+            json!({"op":"drive_policy_rules","limit":0}),
+            json!({
+                "op": "drive_policy_rule_set",
+                "scope": "session",
+                "subject": "terminal/untouched",
+                "expected": 0,
+                "policy": {"sync": "local-only"},
+            }),
+            json!({
+                "op": "drive_policy_rule_delete",
+                "scope": "workspace",
+                "subject": "   ",
+                "expected": 0,
+            }),
+        ] {
+            let error = run_err(&conn, &env, request);
+            assert!(!error.is_empty());
+        }
+        let rules = run(&conn, &env, json!({"op":"drive_policy_rules"}));
+        assert_eq!(rules["total"].as_u64(), Some(0), "{rules}");
+        let policy = run(
+            &conn,
+            &env,
+            json!({"op":"drive_policy","session":"terminal/untouched"}),
+        );
+        assert_eq!(policy["policy"]["sync"], "encrypted-cloud");
+        assert_eq!(policy["policy"]["placement"], "evictable");
+    }
+
+    #[test]
+    fn rule_conflicts_have_deterministic_priority_and_explanations() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        seed_workspace_session(
+            &conn,
+            "terminal",
+            "repo",
+            Some("/repo"),
+            "/repo/.git",
+            "repo payload",
+        );
+        store::add_session_tag(&conn, "terminal", "repo", "zeta").expect("tag zeta");
+        store::add_session_tag(&conn, "terminal", "repo", "alpha").expect("tag alpha");
+        let backend = MemoryBackend::new();
+        let env = env(&backend);
+
+        apply_rule(
+            &conn,
+            &env,
+            "workspace",
+            "/repo",
+            0,
+            &json!({
+                "placement": "keep",
+                "auto_sync": false,
+                "versioning": true,
+                "retention": "days:10"
+            }),
+        );
+        apply_rule(
+            &conn,
+            &env,
+            "tag",
+            "alpha",
+            0,
+            &json!({
+                "placement": "pinned",
+                "auto_sync": true,
+                "versioning": false,
+                "retention": "days:30"
+            }),
+        );
+        apply_rule(
+            &conn,
+            &env,
+            "tag",
+            "zeta",
+            0,
+            &json!({
+                "placement": "evictable",
+                "auto_sync": true,
+                "versioning": true,
+                "retention": "days:5"
+            }),
+        );
+
+        let policy = run(
+            &conn,
+            &env,
+            json!({"op":"drive_policy","session":"terminal/repo"}),
+        );
+        assert_eq!(policy["policy"]["placement"], "pinned");
+        assert_eq!(policy["policy"]["auto_sync"], true);
+        assert_eq!(policy["policy"]["versioning"], false);
+        assert_eq!(policy["policy"]["retention"], "days:30");
+        assert_eq!(
+            matched_scopes(&policy),
+            vec![
+                ("tag".to_string(), "alpha".to_string()),
+                ("tag".to_string(), "zeta".to_string()),
+                ("workspace".to_string(), "/repo".to_string()),
+            ]
+        );
+        let placement = conflict(&policy, "placement");
+        assert_eq!(placement["winner"]["scope"], "tag");
+        assert_eq!(placement["winner"]["subject"], "alpha");
+        assert_eq!(placement["winner"]["value"], "pinned");
+        let overridden = placement["overridden"].as_array().expect("overridden");
+        assert!(overridden
+            .iter()
+            .any(|candidate| candidate["subject"] == "zeta" && candidate["value"] == "evictable"));
+        assert!(overridden
+            .iter()
+            .any(|candidate| candidate["subject"] == "/repo" && candidate["value"] == "keep"));
+        assert!(placement["resolution"]
+            .as_str()
+            .expect("resolution")
+            .contains("highest-priority layer wins"));
+        let versioning = conflict(&policy, "versioning");
+        assert_eq!(versioning["winner"]["scope"], "tag");
+        assert_eq!(versioning["winner"]["subject"], "alpha");
+        assert_eq!(versioning["winner"]["value"], "false");
+        assert_eq!(conflict(&policy, "auto_sync")["winner"]["value"], "true");
+        assert_eq!(conflict(&policy, "retention")["winner"]["value"], "days:30");
+        assert_eq!(
+            policy["policy"]["explanation"]["fields"]["retention"]["source"],
+            "tag:alpha"
+        );
+
+        set_policy(
+            &conn,
+            &env,
+            "terminal/repo",
+            0,
+            json!({
+                "auto_sync": false,
+                "placement": "evictable",
+                "retention": "days:2"
+            }),
+        );
+        let overridden_policy = run(
+            &conn,
+            &env,
+            json!({"op":"drive_policy","session":"terminal/repo"}),
+        );
+        assert_eq!(overridden_policy["policy"]["placement"], "evictable");
+        assert_eq!(overridden_policy["policy"]["auto_sync"], false);
+        assert_eq!(overridden_policy["policy"]["retention"], "days:2");
+        assert_eq!(overridden_policy["policy"]["versioning"], false);
+        assert_eq!(
+            matched_scopes(&overridden_policy),
+            vec![
+                ("session".to_string(), canonical("repo")),
+                ("tag".to_string(), "alpha".to_string()),
+                ("tag".to_string(), "zeta".to_string()),
+                ("workspace".to_string(), "/repo".to_string()),
+            ]
+        );
+        let placement = conflict(&overridden_policy, "placement");
+        assert_eq!(placement["winner"]["scope"], "session");
+        assert_eq!(placement["winner"]["subject"], canonical("repo"));
+        assert_eq!(placement["winner"]["value"], "evictable");
+        assert!(placement["overridden"]
+            .as_array()
+            .expect("overridden")
+            .iter()
+            .any(|candidate| candidate["subject"] == "alpha" && candidate["value"] == "pinned"));
+        let retention = conflict(&overridden_policy, "retention");
+        assert_eq!(retention["winner"]["scope"], "session");
+        assert_eq!(retention["winner"]["value"], "days:2");
+        assert_eq!(
+            retention["overridden"]
+                .as_array()
+                .expect("overridden")
+                .len(),
+            3
+        );
+
+        let again = run(
+            &conn,
+            &env,
+            json!({"op":"drive_policy","session":"terminal/repo"}),
+        );
+        assert_eq!(overridden_policy, again);
+    }
+
+    #[test]
+    fn scoped_privacy_floors_block_local_only_attachment_and_forever_loosening() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        seed_workspace_session(
+            &conn,
+            "terminal",
+            "local",
+            Some("/repo/local"),
+            "/repo/local/.git",
+            "local payload",
+        );
+        seed_attachment_session_in(&conn, "attached", Some("/attached"), b"private bytes");
+        seed_workspace_session(
+            &conn,
+            "terminal",
+            "forever",
+            Some("/forever"),
+            "/forever/.git",
+            "forever payload",
+        );
+        conn.execute("UPDATE sessions SET ended_at = '2020-01-01T00:00:00Z'", [])
+            .expect("age sessions");
+        for (provider, session) in [
+            ("terminal", "local"),
+            ("claude", "attached"),
+            ("terminal", "forever"),
+        ] {
+            store::add_session_tag(&conn, provider, session, "work").expect("tag work");
+        }
+        let backend = MemoryBackend::new();
+        let env = env(&backend);
+
+        apply_rule(
+            &conn,
+            &env,
+            "tag",
+            "work",
+            0,
+            &json!({
+                "sync": "encrypted-cloud",
+                "attachments": "include",
+                "retention": "days:1",
+                "placement": "evictable",
+                "versioning": true,
+                "auto_sync": true
+            }),
+        );
+        apply_rule(
+            &conn,
+            &env,
+            "workspace",
+            "/repo/local",
+            0,
+            &json!({"sync": "local-only"}),
+        );
+        apply_rule(
+            &conn,
+            &env,
+            "workspace",
+            "/attached",
+            0,
+            &json!({
+                "attachments": "strip",
+                "placement": "evictable",
+                "retention": "days:1"
+            }),
+        );
+        apply_rule(
+            &conn,
+            &env,
+            "workspace",
+            "/forever",
+            0,
+            &json!({
+                "retention": "forever",
+                "placement": "evictable",
+                "versioning": true
+            }),
+        );
+        set_policy(
+            &conn,
+            &env,
+            "terminal/local",
+            0,
+            json!({"sync": "encrypted-cloud", "auto_sync": true}),
+        );
+        set_policy(
+            &conn,
+            &env,
+            "claude/attached",
+            0,
+            json!({"attachments": "include"}),
+        );
+        set_policy(
+            &conn,
+            &env,
+            "terminal/forever",
+            0,
+            json!({"retention": "days:1", "placement": "evictable"}),
+        );
+
+        let local = run(
+            &conn,
+            &env,
+            json!({"op":"drive_policy","session":"terminal/local"}),
+        );
+        assert_eq!(local["policy"]["sync"], "local-only");
+        let local_sync = conflict(&local, "sync");
+        assert_eq!(local_sync["winner"]["scope"], "workspace");
+        assert_eq!(local_sync["winner"]["subject"], "/repo/local");
+        assert_eq!(local_sync["winner"]["value"], "local-only");
+        assert!(local_sync["resolution"]
+            .as_str()
+            .expect("resolution")
+            .contains("privacy floor"));
+        assert!(local["policy"]["explanation"]["fields"]["sync"]["note"]
+            .as_str()
+            .expect("note")
+            .contains("privacy floor"));
+        assert!(local_sync["overridden"]
+            .as_array()
+            .expect("overridden")
+            .iter()
+            .any(|candidate| candidate["scope"] == "session"
+                && candidate["value"] == "encrypted-cloud"));
+
+        let attached = run(
+            &conn,
+            &env,
+            json!({"op":"drive_policy","session":"claude/attached"}),
+        );
+        assert_eq!(attached["policy"]["attachments"], "strip");
+        let attached_conflict = conflict(&attached, "attachments");
+        assert_eq!(attached_conflict["winner"]["scope"], "workspace");
+        assert_eq!(attached_conflict["winner"]["subject"], "/attached");
+        assert_eq!(attached_conflict["winner"]["value"], "strip");
+        assert!(attached_conflict["resolution"]
+            .as_str()
+            .expect("resolution")
+            .contains("privacy floor"));
+
+        let forever = run(
+            &conn,
+            &env,
+            json!({"op":"drive_policy","session":"terminal/forever"}),
+        );
+        assert_eq!(forever["policy"]["retention"], "forever");
+        let forever_conflict = conflict(&forever, "retention");
+        assert_eq!(forever_conflict["winner"]["scope"], "workspace");
+        assert_eq!(forever_conflict["winner"]["subject"], "/forever");
+        assert_eq!(forever_conflict["winner"]["value"], "forever");
+        assert!(forever_conflict["resolution"]
+            .as_str()
+            .expect("resolution")
+            .contains("protection floor"));
+
+        let pushed = run(&conn, &env, json!({"op":"drive_push"}));
+        assert_eq!(pushed["push"]["sessions_written"].as_u64(), Some(2));
+        assert!(pushed["skipped"]
+            .as_array()
+            .expect("skipped")
+            .iter()
+            .any(|item| item["session_id"] == "local" && item["reason"] == "local-only"));
+        let catalog = cloud::read_catalog(&backend, &KEY).expect("catalog");
+        assert!(!catalog
+            .sessions
+            .iter()
+            .any(|entry| entry.session_id == "local"));
+        assert!(catalog_entry(&catalog, "attached").attachments.is_empty());
+
+        let attached_error = run_err(
+            &conn,
+            &env,
+            json!({"op":"drive_offload","session":"claude/attached"}),
+        );
+        assert!(attached_error.contains("attachments"), "{attached_error}");
+        let forever_error = run_err(
+            &conn,
+            &env,
+            json!({"op":"drive_offload","session":"terminal/forever"}),
+        );
+        assert!(forever_error.contains("forever"), "{forever_error}");
+        let retention = run(
+            &conn,
+            &env,
+            json!({"op":"drive_retention","days":1,"apply":true}),
+        );
+        assert_eq!(retention["candidates"].as_u64(), Some(0), "{retention}");
+        assert_eq!(retention["offloaded"].as_u64(), Some(0));
+
+        let account_env = DriveEnv {
+            backend: &backend,
+            key: KEY,
+            device_id: "device".to_string(),
+            remote: String::new(),
+            account_attachments: Attachments::Strip,
+            excluded_sessions: Default::default(),
+        };
+        let account_floor = run(
+            &conn,
+            &account_env,
+            json!({"op":"drive_policy","session":"terminal/local"}),
+        );
+        assert_eq!(account_floor["policy"]["attachments"], "strip");
+        let account_conflict = conflict(&account_floor, "attachments");
+        assert_eq!(account_conflict["winner"]["scope"], "account");
+        assert!(!account_floor["policy"]["reasons"]
+            .as_array()
+            .expect("reasons")
+            .is_empty());
+        assert!(account_floor["policy"]["reasons"]
+            .as_array()
+            .expect("reasons")
+            .iter()
+            .any(|reason| reason
+                .as_str()
+                .is_some_and(|text| text.contains("account attachment policy"))));
+
+        seed_workspace_session(
+            &conn,
+            "terminal",
+            "forever",
+            Some("/forever"),
+            "/forever/.git",
+            "forever payload v2",
+        );
+        run(&conn, &env, json!({"op":"drive_push"}));
+        let versions = run(
+            &conn,
+            &env,
+            json!({"op":"drive_versions","session":canonical("forever")}),
+        );
+        let listed = versions["versions"].as_array().expect("versions");
+        assert_eq!(listed.len(), 2, "{versions}");
+        let first_hash = listed[0]["content_hash"]
+            .as_str()
+            .expect("first version")
+            .to_string();
+        let prune = run(
+            &conn,
+            &env,
+            json!({
+                "op": "drive_prune_versions",
+                "session": canonical("forever"),
+                "versions": [first_hash],
+                "apply": false,
+            }),
+        );
+        assert!(
+            prune["protection"]["forever_sessions"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1,
+            "{prune}"
+        );
+        assert!(prune["delete"].as_array().expect("delete").is_empty());
+        assert!(prune["protected"]
+            .as_array()
+            .expect("protected")
+            .iter()
+            .any(|version| version["reasons"]
+                .as_array()
+                .expect("reasons")
+                .iter()
+                .any(|reason| reason == "retention forever")));
+    }
+
+    #[test]
+    fn rule_preview_digest_is_stale_after_state_change_and_cas_blocks_stale_revisions() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        seed_workspace_session(
+            &conn,
+            "terminal",
+            "alpha",
+            Some("/repo"),
+            "/repo/.git",
+            "alpha payload",
+        );
+        seed_workspace_session(
+            &conn,
+            "terminal",
+            "beta",
+            Some("/repo"),
+            "/repo/.git",
+            "beta payload",
+        );
+        store::add_session_tag(&conn, "terminal", "alpha", "work").expect("tag alpha");
+        let backend = MemoryBackend::new();
+        let env = env(&backend);
+
+        let preview = preview_rule(
+            &conn,
+            &env,
+            "tag",
+            "work",
+            0,
+            &json!({"placement":"pinned"}),
+        );
+        assert_eq!(preview["impact"]["matched_sessions"].as_u64(), Some(1));
+        assert_eq!(preview["impact"]["changed_sessions"].as_u64(), Some(1));
+        let digest = preview["digest"]
+            .as_str()
+            .expect("preview digest")
+            .to_string();
+
+        let missing_preview = run_err(
+            &conn,
+            &env,
+            json!({
+                "op": "drive_policy_rule_set",
+                "scope": "tag",
+                "subject": "work",
+                "expected": 0,
+                "policy": {"placement": "pinned"},
+                "apply": true,
+            }),
+        );
+        assert!(
+            missing_preview.contains("requires the `preview` digest"),
+            "{missing_preview}"
+        );
+        let unexpected_preview = run_err(
+            &conn,
+            &env,
+            json!({
+                "op": "drive_policy_rule_set",
+                "scope": "tag",
+                "subject": "work",
+                "expected": 0,
+                "policy": {"placement": "pinned"},
+                "preview": digest,
+            }),
+        );
+        assert!(
+            unexpected_preview.contains("`preview` requires `apply: true`"),
+            "{unexpected_preview}"
+        );
+
+        store::remove_session_tag(&conn, "terminal", "alpha", "work").expect("untag alpha");
+        let stale = run_err(
+            &conn,
+            &env,
+            json!({
+                "op": "drive_policy_rule_set",
+                "scope": "tag",
+                "subject": "work",
+                "expected": 0,
+                "policy": {"placement": "pinned"},
+                "apply": true,
+                "preview": digest,
+            }),
+        );
+        assert!(stale.contains("stale"), "{stale}");
+        let rules = run(&conn, &env, json!({"op":"drive_policy_rules"}));
+        assert_eq!(rules["total"].as_u64(), Some(0));
+
+        let fresh = preview_rule(
+            &conn,
+            &env,
+            "tag",
+            "work",
+            0,
+            &json!({"placement":"pinned"}),
+        );
+        let fresh_digest = fresh["digest"].as_str().expect("digest").to_string();
+        let applied = run(
+            &conn,
+            &env,
+            json!({
+                "op": "drive_policy_rule_set",
+                "scope": "tag",
+                "subject": "work",
+                "expected": 0,
+                "policy": {"placement": "pinned"},
+                "apply": true,
+                "preview": fresh_digest,
+            }),
+        );
+        assert_eq!(applied["applied"], true);
+        assert_eq!(applied["revision"].as_u64(), Some(1));
+
+        let stale_expected = run_err(
+            &conn,
+            &env,
+            json!({
+                "op": "drive_policy_rule_set",
+                "scope": "tag",
+                "subject": "work",
+                "expected": 0,
+                "policy": {"placement": "keep"},
+            }),
+        );
+        assert!(
+            stale_expected.contains("revision conflict")
+                && stale_expected.contains("expected 0, current 1"),
+            "{stale_expected}"
+        );
+
+        let update_preview =
+            preview_rule(&conn, &env, "tag", "work", 1, &json!({"placement":"keep"}));
+        let stale_update_digest = update_preview["digest"]
+            .as_str()
+            .expect("digest")
+            .to_string();
+        let other_preview =
+            preview_rule(&conn, &env, "tag", "work", 1, &json!({"auto_sync":false}));
+        let other_digest = other_preview["digest"]
+            .as_str()
+            .expect("digest")
+            .to_string();
+        let other = run(
+            &conn,
+            &env,
+            json!({
+                "op": "drive_policy_rule_set",
+                "scope": "tag",
+                "subject": "work",
+                "expected": 1,
+                "policy": {"auto_sync": false},
+                "apply": true,
+                "preview": other_digest,
+            }),
+        );
+        assert_eq!(other["revision"].as_u64(), Some(2));
+        let cas_conflict = run_err(
+            &conn,
+            &env,
+            json!({
+                "op": "drive_policy_rule_set",
+                "scope": "tag",
+                "subject": "work",
+                "expected": 1,
+                "policy": {"placement": "keep"},
+                "apply": true,
+                "preview": stale_update_digest,
+            }),
+        );
+        assert!(
+            cas_conflict.contains("revision conflict")
+                && cas_conflict.contains("expected 1, current 2"),
+            "{cas_conflict}"
+        );
+
+        let delete_preview = preview_rule_delete(&conn, &env, "tag", "work", 2);
+        let delete_digest = delete_preview["digest"]
+            .as_str()
+            .expect("delete digest")
+            .to_string();
+        store::add_session_tag(&conn, "terminal", "beta", "work").expect("tag beta");
+        let stale_delete = run_err(
+            &conn,
+            &env,
+            json!({
+                "op": "drive_policy_rule_delete",
+                "scope": "tag",
+                "subject": "work",
+                "expected": 2,
+                "apply": true,
+                "preview": delete_digest,
+            }),
+        );
+        assert!(stale_delete.contains("stale"), "{stale_delete}");
+        let deleted = apply_rule_delete(&conn, &env, "tag", "work", 2);
+        assert_eq!(deleted["deleted"], true);
+        assert_eq!(deleted["revision"].as_u64(), Some(0));
+        let beta = run(
+            &conn,
+            &env,
+            json!({"op":"drive_policy","session":"terminal/beta"}),
+        );
+        assert_eq!(beta["policy"]["placement"], "evictable");
+        assert_eq!(beta["policy"]["auto_sync"], true);
+    }
+
+    #[test]
+    fn auto_push_manual_push_status_retention_and_offload_share_rules_on_file_backend() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        seed_workspace_session(
+            &conn,
+            "terminal",
+            "secret",
+            Some("/repo/secret"),
+            "/repo/secret/.git",
+            "secret payload",
+        );
+        seed_workspace_session(
+            &conn,
+            "terminal",
+            "manual",
+            Some("/repo/manual"),
+            "/repo/manual/.git",
+            "manual payload",
+        );
+        seed_attachment_session_in(&conn, "strip", Some("/repo/strip"), b"private image bytes");
+        seed_workspace_session(
+            &conn,
+            "terminal",
+            "pin",
+            Some("/repo/pin"),
+            "/repo/pin/.git",
+            "pin payload",
+        );
+        seed_workspace_session(
+            &conn,
+            "terminal",
+            "cloud",
+            Some("/repo/cloud"),
+            "/repo/cloud/.git",
+            "cloud payload",
+        );
+        conn.execute("UPDATE sessions SET ended_at = '2020-01-01T00:00:00Z'", [])
+            .expect("age retention sessions");
+        store::add_session_tag(&conn, "terminal", "secret", "private").expect("tag secret");
+        let root = tempfile::tempdir().expect("file backend root");
+        let backend = cloud::LocalDirBackend::new(root.path().to_path_buf());
+        let remote = format!(
+            "file://{}",
+            root.path().to_string_lossy().replace('\\', "/")
+        );
+        let env = file_env(&backend, remote);
+
+        apply_rule(
+            &conn,
+            &env,
+            "tag",
+            "private",
+            0,
+            &json!({"sync": "local-only"}),
+        );
+        apply_rule(
+            &conn,
+            &env,
+            "workspace",
+            "/repo/manual",
+            0,
+            &json!({
+                "auto_sync": false,
+                "placement": "evictable",
+                "retention": "days:1",
+                "versioning": true
+            }),
+        );
+        apply_rule(
+            &conn,
+            &env,
+            "workspace",
+            "/repo/strip",
+            0,
+            &json!({
+                "attachments": "strip",
+                "placement": "evictable",
+                "retention": "days:1"
+            }),
+        );
+        apply_rule(
+            &conn,
+            &env,
+            "workspace",
+            "/repo/pin",
+            0,
+            &json!({"placement": "pinned", "versioning": true}),
+        );
+        apply_rule(
+            &conn,
+            &env,
+            "workspace",
+            "/repo/cloud",
+            0,
+            &json!({"placement": "keep", "versioning": true}),
+        );
+
+        let first = run(&conn, &env, json!({"op":"drive_push"}));
+        assert_eq!(
+            first["push"]["sessions_written"].as_u64(),
+            Some(3),
+            "{first}"
+        );
+        let skipped = first["skipped"].as_array().expect("skipped");
+        assert!(skipped
+            .iter()
+            .any(|item| item["session_id"] == "secret" && item["reason"] == "local-only"));
+        assert!(skipped
+            .iter()
+            .any(|item| item["session_id"] == "manual" && item["reason"] == "auto-sync off"));
+        let catalog = cloud::read_catalog(&backend, &KEY).expect("catalog");
+        for present in ["strip", "pin", "cloud"] {
+            assert!(
+                catalog
+                    .sessions
+                    .iter()
+                    .any(|entry| entry.session_id == present),
+                "missing {present} in {catalog:?}"
+            );
+        }
+        for absent in ["secret", "manual"] {
+            assert!(
+                !catalog
+                    .sessions
+                    .iter()
+                    .any(|entry| entry.session_id == absent),
+                "{absent} must not be uploaded"
+            );
+        }
+        assert!(catalog_entry(&catalog, "strip").attachments.is_empty());
+
+        let status = run(&conn, &env, json!({"op":"drive_status"}));
+        fn status_session<'a>(status: &'a Value, session: &str) -> &'a Value {
+            status["sessions"]
+                .as_array()
+                .expect("sessions")
+                .iter()
+                .find(|item| item["session_id"] == session)
+                .unwrap_or_else(|| panic!("missing status for {session}: {status}"))
+        }
+        let secret = status_session(&status, "secret");
+        assert_eq!(secret["state"], "local_only");
+        assert_eq!(secret["policy"]["sync"], "local-only");
+        assert_eq!(
+            secret["policy"]["explanation"]["fields"]["sync"]["source"],
+            "tag:private"
+        );
+        let manual = status_session(&status, "manual");
+        assert_eq!(manual["state"], "not_uploaded");
+        assert_eq!(manual["policy"]["auto_sync"], false);
+        assert_eq!(manual["policy"]["retention"], "days:1");
+        assert_eq!(
+            manual["policy"]["explanation"]["fields"]["auto_sync"]["source"],
+            "workspace:/repo/manual"
+        );
+        let strip = status_session(&status, "strip");
+        assert_eq!(strip["state"], "synced");
+        assert_eq!(strip["policy"]["attachments"], "strip");
+        let pin = status_session(&status, "pin");
+        assert_eq!(pin["state"], "synced");
+        assert_eq!(pin["policy"]["placement"], "pinned");
+        let cloud_session = status_session(&status, "cloud");
+        assert_eq!(cloud_session["state"], "synced");
+        assert_eq!(cloud_session["policy"]["placement"], "keep");
+
+        let all = run(&conn, &env, json!({"op":"drive_push","mode":"all"}));
+        assert_eq!(all["push"]["sessions_written"].as_u64(), Some(1), "{all}");
+        assert!(all["skipped"]
+            .as_array()
+            .expect("skipped")
+            .iter()
+            .any(|item| item["session_id"] == "secret" && item["reason"] == "local-only"));
+        let catalog = cloud::read_catalog(&backend, &KEY).expect("catalog after manual push");
+        assert!(catalog
+            .sessions
+            .iter()
+            .any(|entry| entry.session_id == "manual"));
+        assert!(!catalog
+            .sessions
+            .iter()
+            .any(|entry| entry.session_id == "secret"));
+
+        let pin_error = run_err(
+            &conn,
+            &env,
+            json!({"op":"drive_offload","session":"terminal/pin"}),
+        );
+        assert!(pin_error.contains("offline-pinned"), "{pin_error}");
+        let strip_error = run_err(
+            &conn,
+            &env,
+            json!({"op":"drive_offload","session":"claude/strip"}),
+        );
+        assert!(strip_error.contains("attachments"), "{strip_error}");
+        let secret_error = run_err(
+            &conn,
+            &env,
+            json!({"op":"drive_offload","session":"terminal/secret"}),
+        );
+        assert!(secret_error.contains("local-only"), "{secret_error}");
+        let cloud_error = run_err(
+            &conn,
+            &env,
+            json!({"op":"drive_offload","session":"terminal/cloud"}),
+        );
+        assert!(
+            cloud_error.contains("keeps its local copy"),
+            "{cloud_error}"
+        );
+
+        let retention = run(
+            &conn,
+            &env,
+            json!({"op":"drive_retention","days":1,"apply":false}),
+        );
+        assert_eq!(retention["candidates"].as_u64(), Some(1), "{retention}");
+        assert_eq!(retention["offloaded"].as_u64(), Some(0));
+        assert_eq!(
+            retention["sessions"][0]["session_id"], "manual",
+            "{retention}"
+        );
+        let retention = run(
+            &conn,
+            &env,
+            json!({"op":"drive_retention","days":1,"apply":true}),
+        );
+        assert_eq!(retention["offloaded"].as_u64(), Some(1), "{retention}");
+        assert!(store::is_offloaded(&conn, "terminal", "manual").expect("tombstone"));
+        assert!(store::session_row_by_key(&conn, "terminal", "manual")
+            .expect("row")
+            .is_none());
+
+        let restored = run(
+            &conn,
+            &env,
+            json!({"op":"drive_restore","session":"terminal/manual"}),
+        );
+        assert_eq!(restored["report"]["sessions_added"].as_u64(), Some(1));
+        assert!(!store::is_offloaded(&conn, "terminal", "manual").expect("tombstone"));
+    }
+
+    #[test]
+    fn forever_rule_protects_versions_from_prune_on_file_backend() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        seed_workspace_session(
+            &conn,
+            "terminal",
+            "forever",
+            Some("/repo/forever"),
+            "/repo/forever/.git",
+            "version one",
+        );
+        let root = tempfile::tempdir().expect("file backend root");
+        let backend = cloud::LocalDirBackend::new(root.path().to_path_buf());
+        let remote = format!(
+            "file://{}",
+            root.path().to_string_lossy().replace('\\', "/")
+        );
+        let env = file_env(&backend, remote);
+        apply_rule(
+            &conn,
+            &env,
+            "workspace",
+            "/repo/forever",
+            0,
+            &json!({
+                "placement": "evictable",
+                "retention": "forever",
+                "versioning": true
+            }),
+        );
+        let first = run(&conn, &env, json!({"op":"drive_push"}));
+        assert_eq!(first["versions_published"].as_u64(), Some(1), "{first}");
+        seed_workspace_session(
+            &conn,
+            "terminal",
+            "forever",
+            Some("/repo/forever"),
+            "/repo/forever/.git",
+            "version two",
+        );
+        let second = run(&conn, &env, json!({"op":"drive_push"}));
+        assert_eq!(second["versions_published"].as_u64(), Some(1), "{second}");
+        let canonical_id = canonical("forever");
+        let versions = run(
+            &conn,
+            &env,
+            json!({"op":"drive_versions","session":canonical_id}),
+        );
+        let listed = versions["versions"].as_array().expect("versions");
+        assert_eq!(listed.len(), 2, "{versions}");
+        let first_hash = listed[0]["content_hash"]
+            .as_str()
+            .expect("first version")
+            .to_string();
+        let preview = run(
+            &conn,
+            &env,
+            json!({
+                "op": "drive_prune_versions",
+                "session": canonical_id,
+                "versions": [first_hash],
+                "apply": false,
+            }),
+        );
+        assert!(
+            preview["protection"]["forever_sessions"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1,
+            "{preview}"
+        );
+        assert!(preview["delete"].as_array().expect("delete").is_empty());
+        assert!(preview["protected"]
+            .as_array()
+            .expect("protected")
+            .iter()
+            .any(|version| version["reasons"]
+                .as_array()
+                .expect("reasons")
+                .iter()
+                .any(|reason| reason == "retention forever")));
+        let digest = preview["preview"]
+            .as_str()
+            .expect("preview digest")
+            .to_string();
+        let error = run_err(
+            &conn,
+            &env,
+            json!({
+                "op": "drive_prune_versions",
+                "session": canonical_id,
+                "versions": [first_hash],
+                "apply": true,
+                "preview": digest,
+            }),
+        );
+        assert!(error.contains("protected version"), "{error}");
+
+        let offload_error = run_err(
+            &conn,
+            &env,
+            json!({"op":"drive_offload","session":"terminal/forever"}),
+        );
+        assert!(offload_error.contains("forever"), "{offload_error}");
+        let retention = run(
+            &conn,
+            &env,
+            json!({"op":"drive_retention","days":1,"apply":true}),
+        );
+        assert_eq!(retention["candidates"].as_u64(), Some(0), "{retention}");
+        assert_eq!(retention["offloaded"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn scoped_rule_cannot_reenable_upload_for_a_protected_branch() {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        init_schema(&conn).expect("archive schema");
+        seed_workspace_session(
+            &conn,
+            "terminal",
+            "branch",
+            Some("/repo"),
+            "/repo/.git",
+            "version one",
+        );
+        let backend = MemoryBackend::new();
+        let env = env(&backend);
+        apply_rule(
+            &conn,
+            &env,
+            "workspace",
+            "/repo/.git",
+            0,
+            &json!({"sync": "encrypted-cloud", "auto_sync": true, "versioning": false}),
+        );
+        set_policy(
+            &conn,
+            &env,
+            "terminal/branch",
+            0,
+            json!({"versioning": true}),
+        );
+        run(&conn, &env, json!({"op":"drive_push"}));
+        seed_workspace_session(
+            &conn,
+            "terminal",
+            "branch",
+            Some("/repo"),
+            "/repo/.git",
+            "version two",
+        );
+        run(&conn, &env, json!({"op":"drive_push"}));
+        let canonical_id = canonical("branch");
+        let versions = run(
+            &conn,
+            &env,
+            json!({"op":"drive_versions","session":canonical_id}),
+        );
+        let listed = versions["versions"].as_array().expect("versions");
+        assert_eq!(listed.len(), 2, "{versions}");
+        let first_hash = listed[0]["content_hash"]
+            .as_str()
+            .expect("first version")
+            .to_string();
+        let cas = versions["cas_head"].as_str().expect("cas head").to_string();
+        let branch = run(
+            &conn,
+            &env,
+            json!({
+                "op": "drive_restore_version",
+                "session": canonical_id,
+                "version": first_hash,
+                "expected": cas,
+            }),
+        );
+        let branch_canonical = branch["canonical_id"]
+            .as_str()
+            .expect("branch canonical id");
+        let branch_session = branch["session_id"].as_str().expect("branch session id");
+        let branch_policy = run(
+            &conn,
+            &env,
+            json!({"op":"drive_policy","session":branch_canonical}),
+        );
+        assert_eq!(branch_policy["policy"]["sync"], "local-only");
+        assert_eq!(branch_policy["revision"].as_u64(), Some(1));
+        let sync_conflict = conflict(&branch_policy, "sync");
+        assert_eq!(sync_conflict["winner"]["scope"], "session");
+        assert_eq!(sync_conflict["winner"]["value"], "local-only");
+        assert!(sync_conflict["overridden"]
+            .as_array()
+            .expect("overridden")
+            .iter()
+            .any(|candidate| candidate["scope"] == "workspace"
+                && candidate["value"] == "encrypted-cloud"));
+        assert_eq!(
+            matched_scopes(&branch_policy)
+                .iter()
+                .filter(|(scope, _)| scope == "workspace")
+                .count(),
+            1,
+            "workspace rule must be visible as an overridden layer"
+        );
+        let pushed = run(&conn, &env, json!({"op":"drive_push","mode":"all"}));
+        assert!(
+            pushed["skipped"]
+                .as_array()
+                .expect("skipped")
+                .iter()
+                .any(|item| item["canonical_id"] == branch_canonical
+                    && item["reason"] == "local-only"),
+            "{pushed}"
+        );
+        let catalog = cloud::read_catalog(&backend, &KEY).expect("catalog");
+        assert!(!catalog
+            .sessions
+            .iter()
+            .any(|entry| entry.session_id == branch_session));
+    }
+
+    #[test]
+    fn pull_obeys_inherited_local_only_and_auto_sync_rules() {
+        let source = Connection::open_in_memory().expect("source archive");
+        init_schema(&source).expect("source schema");
+        seed_workspace_session(
+            &source,
+            "terminal",
+            "blocked",
+            Some("/repo/blocked"),
+            "/repo/blocked/.git",
+            "blocked payload",
+        );
+        seed_workspace_session(
+            &source,
+            "terminal",
+            "quiet",
+            Some("/repo/quiet"),
+            "/repo/quiet/.git",
+            "quiet payload",
+        );
+        let backend = MemoryBackend::new();
+        let source_env = env(&backend);
+        run(&source, &source_env, json!({"op":"drive_push"}));
+
+        let target = Connection::open_in_memory().expect("target archive");
+        init_schema(&target).expect("target schema");
+        seed_workspace_session(
+            &target,
+            "terminal",
+            "blocked",
+            Some("/repo/blocked"),
+            "/repo/blocked/.git",
+            "blocked local payload",
+        );
+        seed_workspace_session(
+            &target,
+            "terminal",
+            "quiet",
+            Some("/repo/quiet"),
+            "/repo/quiet/.git",
+            "quiet local payload",
+        );
+        store::add_session_tag(&target, "terminal", "blocked", "secret").expect("tag blocked");
+        let target_env = env(&backend);
+        apply_rule(
+            &target,
+            &target_env,
+            "tag",
+            "secret",
+            0,
+            &json!({"sync": "local-only"}),
+        );
+        apply_rule(
+            &target,
+            &target_env,
+            "workspace",
+            "/repo/quiet/.git",
+            0,
+            &json!({"auto_sync": false}),
+        );
+        let pulled = run(&target, &target_env, json!({"op":"drive_pull"}));
+        assert_eq!(pulled["requested"].as_array().expect("requested").len(), 0);
+        let skipped = pulled["skipped"].as_array().expect("skipped");
+        assert!(skipped
+            .iter()
+            .any(|item| item["session_id"] == "blocked" && item["reason"] == "local-only"));
+        assert!(skipped
+            .iter()
+            .any(|item| item["session_id"] == "quiet" && item["reason"] == "auto-sync off"));
+        let blocked_error = run_err(
+            &target,
+            &target_env,
+            json!({"op":"drive_pull","sessions":["terminal/blocked"]}),
+        );
+        assert!(blocked_error.contains("local-only"), "{blocked_error}");
+        let explicit = run(
+            &target,
+            &target_env,
+            json!({"op":"drive_pull","sessions":["terminal/quiet"]}),
+        );
+        assert_eq!(
+            explicit["requested"],
+            json!([canonical("quiet")]),
+            "explicit pull overrides auto_sync but not local-only"
+        );
     }
 }

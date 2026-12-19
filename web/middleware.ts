@@ -47,8 +47,14 @@ export function middleware(request: NextRequest) {
 
   const headers = new Headers(request.headers);
   // Only server-configured tenant mappings may select a different Studio store.
+  // The auth marker is likewise stripped from client input and set only after
+  // a configured tenant token matches; restricted cloud bridges trust it.
   headers.delete("x-sivtr-home");
-  if (scopedHome) headers.set("x-sivtr-home", scopedHome);
+  headers.delete("x-sivtr-tenant-auth");
+  if (scopedHome) {
+    headers.set("x-sivtr-home", scopedHome);
+    headers.set("x-sivtr-tenant-auth", "1");
+  }
   const response = NextResponse.next({ request: { headers } });
   if (queryToken && scopedHome) {
     response.cookies.set(COOKIE, queryToken, {

@@ -129,7 +129,7 @@ pub(crate) fn state_map(
     Ok(states)
 }
 
-fn set_state(conn: &Connection, global_id: &str, state: LibraryState) -> Result<()> {
+pub(super) fn set_state(conn: &Connection, global_id: &str, state: LibraryState) -> Result<()> {
     match state {
         LibraryState::Active => {
             conn.execute(

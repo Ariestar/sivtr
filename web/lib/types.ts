@@ -80,6 +80,8 @@ export type ShareSummary = {
   revision: number;
   updated_at: string | null;
   live: boolean;
+  fixed_snapshot: boolean;
+  content_hash?: string | null;
   include_attachments: boolean;
 };
 

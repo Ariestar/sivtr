@@ -26,6 +26,8 @@ pub enum SyncAction {
     Rekey(SyncRekeyArgs),
     /// Remove unreferenced encrypted objects from the remote
     Gc(SyncGcArgs),
+    /// Preview or precisely confirm cleanup of remote version history and orphans
+    Prune(SyncPruneArgs),
     /// Manage S3 credentials in the OS keychain
     Credentials(SyncCredentialsCommand),
 }
@@ -175,6 +177,8 @@ pub enum ShareAction {
     Revoke(ShareRevokeArgs),
     /// List local hosted links and device capabilities
     List(ShareListArgs),
+    /// Show local control records and server-observed access for one share
+    Audit(ShareAuditArgs),
     /// Rebuild live shares from the local archive
     Refresh(ShareRefreshArgs),
     /// Manage registered recipient devices
@@ -234,6 +238,16 @@ pub struct ShareDeviceRevokeArgs {
 
 #[derive(Args, Debug)]
 pub struct ShareListArgs {
+    /// Emit the complete machine-readable report
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ShareAuditArgs {
+    /// Hosted share capability id
+    pub capability_id: String,
+
     /// Emit the complete machine-readable report
     #[arg(long)]
     pub json: bool,
@@ -324,6 +338,45 @@ pub struct SyncGcArgs {
     /// Report unreferenced objects without deleting them
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Emit the complete machine-readable report
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SyncPruneArgs {
+    /// Session reference: canonical id or provider/native-id
+    #[arg(long)]
+    pub session: String,
+
+    /// Remote version content hash to delete (repeatable)
+    #[arg(long = "version")]
+    pub versions: Vec<String>,
+
+    /// Keep unreferenced objects newer than this many hours
+    #[arg(long, default_value_t = 24)]
+    pub grace_hours: u64,
+
+    /// Delete selected versions and eligible orphan chunks/attachments
+    #[arg(long)]
+    pub apply: bool,
+
+    /// Confirmation digest printed by the preview request
+    #[arg(long)]
+    pub preview: Option<String>,
+
+    /// Preview or delete versions without reclaiming unreferenced objects
+    #[arg(long)]
+    pub no_reclaim: bool,
+
+    /// Override the saved remote URL
+    #[arg(long)]
+    pub remote: Option<String>,
+
+    /// Override the saved library key path
+    #[arg(long)]
+    pub key_file: Option<PathBuf>,
 
     /// Emit the complete machine-readable report
     #[arg(long)]

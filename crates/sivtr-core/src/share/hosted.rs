@@ -8,6 +8,7 @@
 use anyhow::{Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use serde::{Deserialize, Serialize};
 
 use crate::cloud::{self, HostedShareBundle, ShareSelection};
 use crate::share::random_token;
@@ -140,6 +141,72 @@ pub fn update_hosted(
         }
     }
     anyhow::bail!("hosted share `{id}` kept advancing while refreshing; retry")
+}
+
+/// One receiver access observed by the hosted share service.
+///
+/// Only the server-side page delivery writes these events. They never carry
+/// request headers, the revoke token, or the service recipient key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedAccessEvent {
+    pub at: String,
+    pub event: String,
+}
+
+/// Server-observed access log for one hosted share. Fetched with the revoke
+/// token; the token itself is never part of the response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedAccessAudit {
+    pub id: String,
+    pub origin: String,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub events: Vec<HostedAccessEvent>,
+}
+
+/// Read the server-side access audit for a hosted link.
+///
+/// The share service returns 404 when the link is gone or the service does not
+/// implement access audit. Callers must report that as unavailable rather than
+/// inventing server observations.
+pub fn fetch_access_audit(service: &str, id: &str, token: &str) -> Result<HostedAccessAudit> {
+    let response = agent()
+        .get(&format!(
+            "{}/api/shares/{id}/audit",
+            service.trim_end_matches('/')
+        ))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("User-Agent", "sivtr-share")
+        .call();
+    let mut response = match response {
+        Ok(response) => response,
+        Err(ureq::Error::StatusCode(403)) => {
+            anyhow::bail!("access audit for share `{id}` was rejected by the share service")
+        }
+        Err(ureq::Error::StatusCode(404)) => {
+            anyhow::bail!(
+                "access audit for share `{id}` is unavailable: the share service returned 404 (missing share or unsupported audit endpoint)"
+            )
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to read access audit for hosted share `{id}`"))
+        }
+    };
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(1024 * 1024)
+        .read_to_vec()
+        .with_context(|| format!("failed to read access audit for hosted share `{id}`"))?;
+    let audit: HostedAccessAudit = serde_json::from_slice(&bytes)
+        .with_context(|| format!("share service returned an invalid access audit for `{id}`"))?;
+    anyhow::ensure!(
+        audit.id == id && audit.origin == "server",
+        "share service returned an access audit for a different share or origin"
+    );
+    Ok(audit)
 }
 
 /// Delete a hosted link. The revoke token is issued once at creation.

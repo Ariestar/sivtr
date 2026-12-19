@@ -6,7 +6,13 @@
  * the server must not trust, and projects daemon-returned items for display.
  */
 import { displayTime, valueText } from "./conversation";
+import {
+  classifyFieldValue,
+  FIELD_HIDDEN,
+  FIELD_MASKED,
+} from "./studio-protection";
 import { fetchJson } from "./utils";
+import type { StudioBranchRequest } from "./studio-branch";
 
 export type StudioDestination = "branch" | "cloud" | "share";
 
@@ -75,7 +81,102 @@ export type StudioRequestPayload =
   | { op: "pinned"; revision: string }
   | { op: "library_list"; state?: string; query?: string; limit?: number; offset?: number }
   | { op: "library_restore"; sessions: string[] }
-  | { op: "collection_list" };
+  | { op: "collection_list" }
+  // P1 field protection and attachment adapter.
+  | StudioFieldProtectionPayload
+  | { op: "attachment_list"; revision: string }
+  | { op: "attachment_read"; hashes: string[] }
+  | { op: "attachment_verify"; hashes: string[] }
+  | { op: "attachment_refs"; hash: string }
+  | ({ op: "attachment_attach" } & StudioAttachmentAttachInput)
+  | ({ op: "attachment_detach" } & StudioAttachmentDetachInput)
+  | StudioBranchRequest;
+
+export type StudioFieldRequestTarget = {
+  index: number;
+  path: string;
+};
+
+export type StudioFieldProtectionPayload =
+  | { op: "field_hide"; revision: string; fields: StudioFieldRequestTarget[] }
+  | {
+    op: "field_encrypt" | "field_decrypt";
+    revision: string;
+    fields: StudioFieldRequestTarget[];
+    key: string;
+  };
+
+export type StudioAttachment = {
+  index: number;
+  source: string;
+  origin_revision: string;
+  hash: string;
+  media_type: string;
+  name: string | null;
+  at: string | null;
+  bytes: number;
+};
+
+export type StudioAttachmentMeta = Omit<StudioAttachment, "source" | "origin_revision">;
+
+export type StudioAttachmentList = {
+  revision: string;
+  attachments: StudioAttachment[];
+  total_bytes: number;
+};
+
+export type StudioAttachmentVerify = {
+  attachments: { hash: string; bytes: number; verified: true }[];
+  total_bytes: number;
+};
+
+export type StudioAttachmentRef = Omit<StudioAttachment, "hash"> & { revision: string };
+
+export type StudioAttachmentRefs = {
+  hash: string;
+  refs: StudioAttachmentRef[];
+  count: number;
+  truncated: boolean;
+};
+
+export type StudioAttachmentPayload = {
+  hash: string;
+  bytes: number;
+  data: string;
+};
+
+export type StudioAttachmentRead = {
+  attachments: StudioAttachmentPayload[];
+  total_bytes: number;
+};
+
+export type StudioAttachmentAttachInput = {
+  revision: string;
+  media_type: string;
+  data: string;
+  name?: string;
+  expected_hash?: string;
+  source?: string;
+};
+
+export type StudioAttachmentAttachResult = {
+  revision: string;
+  items: StudioItem[];
+  attachment: StudioAttachmentMeta;
+};
+
+export type StudioAttachmentDetachInput = {
+  revision: string;
+  index: number;
+  source?: string;
+};
+
+export type StudioAttachmentDetachResult = {
+  revision: string;
+  items: StudioItem[];
+  removed: StudioAttachmentMeta;
+  remaining_refs: number;
+};
 
 export type StudioMarkKind = "pin" | "comment" | "bookmark" | "fold";
 
@@ -281,9 +382,17 @@ export function defaultDraftName(destination: StudioDestination, source: string)
   return `${destination}-${(label || "session").slice(0, 48)}`;
 }
 
+function displayProjectedText(text: string): string {
+  if (text === FIELD_MASKED || text === FIELD_HIDDEN) return text;
+  if (classifyFieldValue(text) === "encrypted") return "[encrypted field]";
+  return text;
+}
+
 export function studioItemTitle(item: StudioItem): string {
   const value = asRecord(item.value);
-  if (typeof value?.title === "string" && value.title.trim()) return value.title.trim();
+  if (typeof value?.title === "string" && value.title.trim()) {
+    return displayProjectedText(value.title.trim());
+  }
   if (item.kind === "event") {
     for (const key of ["kind", "type", "role"]) {
       const candidate = value?.[key];
@@ -303,18 +412,18 @@ export function studioItemBody(item: StudioItem): string {
     for (const part of parts) {
       const partRecord = asRecord(part);
       if (!partRecord) continue;
-      const input = valueText(partRecord.content ?? partRecord.input).trim();
+      const input = displayProjectedText(valueText(partRecord.content ?? partRecord.input).trim());
       if (input) chunks.push(input);
-      const output = valueText(partRecord.output).trim();
+      const output = displayProjectedText(valueText(partRecord.output).trim());
       if (output && output !== input) chunks.push(output);
     }
     if (chunks.length > 0) return chunks.join("\n\n");
   }
   const content = value?.content ?? value?.text ?? value?.message ?? value?.output ?? value?.input;
-  const projected = valueText(content).trim();
+  const projected = displayProjectedText(valueText(content).trim());
   if (projected) return projected;
   if (value) return valueText(value).trim();
-  return typeof item.value === "string" ? item.value : "";
+  return typeof item.value === "string" ? displayProjectedText(item.value) : "";
 }
 
 export function studioItemAt(item: StudioItem): string {

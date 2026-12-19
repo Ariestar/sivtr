@@ -98,7 +98,7 @@ pub fn shutdown_legacy(protocol_version: u32) -> Result<()> {
     }
 }
 
-fn exchange(
+pub fn exchange(
     info: &DaemonInfo,
     request: LocalRequest,
     protocol_version: u32,

@@ -145,9 +145,36 @@ function libraryStateFromRow(value: string | null | undefined): Session["library
   return "active";
 }
 
-function sessionFromRow(row: RawSession): Session {
-  const provider = row.provider || "unknown";
-  const sessionId = row.session_id || "";
+type SessionRow = RawSession & { provider: string; session_id: string };
+
+function parseSessionRow(
+  value: unknown,
+  expected?: { provider: string; sessionId: string },
+): SessionRow {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("sivtr daemon returned an invalid session payload");
+  }
+  const row = value as RawSession;
+  if (typeof row.provider !== "string" || !row.provider.trim()) {
+    throw new Error("sivtr daemon returned a session without provider");
+  }
+  if (typeof row.session_id !== "string" || !row.session_id.trim()) {
+    throw new Error("sivtr daemon returned a session without session_id");
+  }
+  if (
+    expected
+    && (row.provider !== expected.provider || row.session_id !== expected.sessionId)
+  ) {
+    throw new Error(
+      `sivtr daemon returned session ${row.provider}/${row.session_id} instead of ${expected.provider}/${expected.sessionId}`,
+    );
+  }
+  return row as SessionRow;
+}
+
+function sessionFromRow(row: SessionRow): Session {
+  const provider = row.provider;
+  const sessionId = row.session_id;
   const id = `${provider}/${sessionId}`;
   const state: Session["state"] = "unavailable";
   return {
@@ -212,8 +239,11 @@ export type SessionPage = {
   providers: SessionFacet[];
 };
 
-export async function getSessionPage(query: SessionQuery = {}): Promise<SessionPage> {
-  const page = await daemonRequest<{
+export async function getSessionPage(
+  query: SessionQuery = {},
+  request: typeof daemonRequest = daemonRequest,
+): Promise<SessionPage> {
+  const page = await request<{
     total: number;
     rows: RawSession[];
     workspaces: SessionFacet[];
@@ -230,7 +260,7 @@ export async function getSessionPage(query: SessionQuery = {}): Promise<SessionP
     },
   });
   return {
-    sessions: page.rows.map(sessionFromRow),
+    sessions: page.rows.map((row) => sessionFromRow(parseSessionRow(row))),
     total: page.total,
     workspaces: page.workspaces,
     providers: page.providers,
@@ -305,7 +335,8 @@ export async function getSession(id: string): Promise<Session | null> {
   const row = await daemonRequest<RawSession | null>({
     WebSession: { provider, session_id: sessionId },
   });
-  return row ? sessionFromRow(row) : null;
+  if (row === null) return null;
+  return sessionFromRow(parseSessionRow(row, { provider, sessionId }));
 }
 
 export async function searchSessions(query: string): Promise<Session[]> {

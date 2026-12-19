@@ -59,7 +59,8 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use anyhow::{bail, ensure, Context, Result};
-mod snapshot;
+pub(crate) mod org;
+pub(crate) mod snapshot;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use rusqlite::Connection;
@@ -79,6 +80,8 @@ use crate::session::attachment_hash;
 pub(crate) const PREFIX: &str = "replica/v1/";
 /// Object-key prefix reserved for frozen metadata snapshots.
 pub(crate) const SNAPSHOT_PREFIX: &str = "replica/metadata/v1/";
+/// Object-key prefix owned by opt-in cross-device organization sync.
+pub(crate) const ORG_PREFIX: &str = "replica/org/v1/";
 
 const REPLICA_VERSION: u32 = 1;
 const OBJECT_ID_TAG: &[u8] = b"sivtr-replica-object-v1";
@@ -134,7 +137,69 @@ pub fn execute_with_env(conn: &Connection, env: &ReplicaEnv<'_>, request: Value)
         Request::List => list(conn, env),
         Request::Push(request) => push(conn, env, request),
         Request::Pull(request) => pull(conn, env, request),
+        Request::OrgEnable(request) => project_org_response(org::enable(conn, env, request)),
+        Request::OrgStatus => project_org_response(org::status(conn, env)),
+        Request::OrgPreview(request) => project_org_response(org::preview(conn, env, request)),
+        Request::OrgPush(request) => project_org_response(org::push(conn, env, request)),
+        Request::OrgPull(request) => project_org_response(org::pull(conn, env, request)),
+        Request::OrgResolve(request) => project_org_response(org::resolve(conn, env, request)),
     }
+}
+
+fn project_org_response(result: Result<Value>) -> Result<Value> {
+    let mut value = result?;
+    org::project_org_response(&mut value);
+    Ok(value)
+}
+
+/// Validate one organization-sync resolution request received by the
+/// restricted web cloud bridge. The authoritative check still runs inside the
+/// core resolution transaction; this bridge check rejects web-inappropriate
+/// arbitrary writes before dispatch.
+pub fn validate_web_org_resolve(conn: &Connection, request: &Value) -> Result<()> {
+    org::validate_web_org_resolve(conn, request)
+}
+
+/// Execute a restricted Web organization resolution with the authoritative
+/// web-only restriction re-checked inside the resolution transaction.
+pub fn resolve_web_org(conn: &Connection, env: &ReplicaEnv<'_>, request: Value) -> Result<Value> {
+    let (op, fields) = super::split_request(request)?;
+    ensure!(
+        op == "replica_org_resolve",
+        "web organization resolution must be `replica_org_resolve`"
+    );
+    let request: org::Resolve = super::parse_fields(fields, &op)?;
+    let mut value = org::resolve_web(conn, env, request)?;
+    org::project_org_response(&mut value);
+    Ok(value)
+}
+
+/// True when this home has opted into cross-device organization sync.
+pub fn org_enabled(conn: &Connection) -> Result<bool> {
+    org::enabled(conn)
+}
+
+/// Automatic push/pull workflow hook: merge remote organization metadata,
+/// apply it locally, pull referenced authorized revisions, and publish local
+/// changes. Returns `Ok(None)` when organization sync is not enabled.
+pub fn org_auto_sync(conn: &Connection, env: &ReplicaEnv<'_>) -> Result<Option<Value>> {
+    org::auto_sync(conn, env).map(|result| {
+        result.map(|mut value| {
+            org::project_org_response(&mut value);
+            value
+        })
+    })
+}
+
+/// Automatic pull workflow hook: merge remote organization metadata and pull
+/// referenced revisions without publishing local changes.
+pub fn org_auto_pull(conn: &Connection, env: &ReplicaEnv<'_>) -> Result<Option<Value>> {
+    org::auto_pull(conn, env).map(|result| {
+        result.map(|mut value| {
+            org::project_org_response(&mut value);
+            value
+        })
+    })
 }
 
 enum Request {
@@ -145,11 +210,17 @@ enum Request {
     List,
     Push(PushRequest),
     Pull(PullRequest),
+    OrgEnable(org::Enable),
+    OrgStatus,
+    OrgPreview(org::PreviewRequest),
+    OrgPush(org::OrgPushRequest),
+    OrgPull(org::OrgPullRequest),
+    OrgResolve(org::Resolve),
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PushRequest {
+pub(super) struct PushRequest {
     revisions: Vec<String>,
     #[serde(default)]
     confirm: bool,
@@ -180,9 +251,20 @@ fn parse_request(value: Value) -> Result<Request> {
         }
         "replica_push" => Request::Push(super::parse_fields(fields, &op)?),
         "replica_pull" => Request::Pull(super::parse_fields(fields, &op)?),
+        "replica_org_enable" => Request::OrgEnable(super::parse_fields(fields, &op)?),
+        "replica_org_status" => {
+            reject_extra(&fields, &op)?;
+            Request::OrgStatus
+        }
+        "replica_org_preview" => Request::OrgPreview(super::parse_fields(fields, &op)?),
+        "replica_org_push" => Request::OrgPush(super::parse_fields(fields, &op)?),
+        "replica_org_pull" => Request::OrgPull(super::parse_fields(fields, &op)?),
+        "replica_org_resolve" => Request::OrgResolve(super::parse_fields(fields, &op)?),
         other => bail!(
             "unknown replica operation `{other}`; expected replica_status, replica_list, \
-             replica_push, replica_pull, replica_snapshot, replica_snapshots or replica_restore"
+             replica_push, replica_pull, replica_snapshot, replica_snapshots, replica_restore, \
+             replica_org_enable, replica_org_status, replica_org_preview, replica_org_push, \
+             replica_org_pull or replica_org_resolve"
         ),
     })
 }
@@ -266,7 +348,33 @@ fn list(conn: &Connection, env: &ReplicaEnv<'_>) -> Result<Value> {
 }
 
 fn push(conn: &Connection, env: &ReplicaEnv<'_>, request: PushRequest) -> Result<Value> {
+    if !request.confirm {
+        return push_inner(conn, env, request, None);
+    }
+    let (lock, _catalog) = cloud::acquire_library_write_lock(env.backend, &env.key, None)?;
+    push_inner(conn, env, request, Some(&lock))
+}
+
+/// Push with the caller already holding the validated cloud write lock.
+pub(super) fn push_locked(
+    conn: &Connection,
+    env: &ReplicaEnv<'_>,
+    request: PushRequest,
+    lock: &cloud::CloudLock<'_>,
+) -> Result<Value> {
+    push_inner(conn, env, request, Some(lock))
+}
+
+fn push_inner(
+    conn: &Connection,
+    env: &ReplicaEnv<'_>,
+    request: PushRequest,
+    write_lock: Option<&cloud::CloudLock<'_>>,
+) -> Result<Value> {
     let revisions = validate_revisions(request.revisions)?;
+    let account = AccountPolicy::from_include_attachments(env.include_attachments);
+    let policies = policy::PolicySnapshot::load(conn, account)
+        .context("failed to load the drive upload policy snapshot")?;
     let mut plans = Vec::with_capacity(revisions.len());
     let mut format_name = Value::Null;
     let mut format_version = Value::Null;
@@ -276,7 +384,7 @@ fn push(conn: &Connection, env: &ReplicaEnv<'_>, request: PushRequest) -> Result
                 "revision `{revision}` is not in the local studio store; capture or import it first"
             )
         })?;
-        ensure_upload_allowed(conn, env, &items)?;
+        ensure_upload_allowed_with(&policies, &items)?;
         let (package, exported) = export_package(conn, revision)?;
         format_name = exported["format"].clone();
         format_version = exported["version"].clone();
@@ -304,28 +412,33 @@ fn push(conn: &Connection, env: &ReplicaEnv<'_>, request: PushRequest) -> Result
     for plan in plans {
         let status = if !request.confirm {
             "pending-confirmation"
-        } else if env
-            .backend
-            .put_if_absent(&plan.object_key, &plan.ciphertext)
-            .with_context(|| format!("failed to upload replica `{}`", plan.revision))?
-        {
-            uploaded += 1;
-            "uploaded"
         } else {
-            let existing = env.backend.get(&plan.object_key)?.with_context(|| {
-                format!(
-                    "replica object for `{}` disappeared after a write conflict",
-                    plan.revision
-                )
-            })?;
-            open_replica(conn, env, &plan.revision, &existing).with_context(|| {
-                format!(
-                    "replica `{}` already exists on the remote but does not verify; refusing to overwrite it",
-                    plan.revision
-                )
-            })?;
-            present += 1;
-            "present"
+            let lock = write_lock.context("confirmed replica push requires a cloud write lock")?;
+            cloud::validate_library_write_locked(env.backend, &env.key, None)?;
+            lock.ensure_held()?;
+            if env
+                .backend
+                .put_if_absent(&plan.object_key, &plan.ciphertext)
+                .with_context(|| format!("failed to upload replica `{}`", plan.revision))?
+            {
+                uploaded += 1;
+                "uploaded"
+            } else {
+                let existing = env.backend.get(&plan.object_key)?.with_context(|| {
+                    format!(
+                        "replica object for `{}` disappeared after a write conflict",
+                        plan.revision
+                    )
+                })?;
+                open_replica(conn, env, &plan.revision, &existing).with_context(|| {
+                    format!(
+                        "replica `{}` already exists on the remote but does not verify; refusing to overwrite it",
+                        plan.revision
+                    )
+                })?;
+                present += 1;
+                "present"
+            }
         };
         results.push(json!({
             "revision": plan.revision,
@@ -504,6 +617,47 @@ fn open_replica(
     Ok((plaintext, verified))
 }
 
+/// Decrypt and verify one replica object for key rotation. Returns the
+/// portable plaintext and its validated revision hash; the object id must be
+/// derived from `key` and that revision.
+pub(crate) fn decrypt_replica_plaintext(
+    key: &[u8; 32],
+    id: &str,
+    ciphertext: &[u8],
+) -> Result<(Vec<u8>, String)> {
+    ensure!(
+        ciphertext.len() as u64 <= MAX_REPLICA_BYTES + 64 * 1024,
+        "replica object is too large"
+    );
+    let plaintext = cloud::decrypt(ciphertext, key, &replica_aad(id)).context(
+        "failed to decrypt a replica object; it is corrupt or was written with another library key",
+    )?;
+    ensure!(
+        plaintext.len() as u64 <= MAX_REPLICA_BYTES,
+        "replica payload is {} bytes, over the {MAX_REPLICA_BYTES} byte limit",
+        plaintext.len()
+    );
+    let revision = portable::verify_package_bytes(&plaintext)
+        .context("replica payload is not a valid portable package")?;
+    ensure!(
+        replica_object_id(key, &revision) == id,
+        "replica object id does not match its revision under this key"
+    );
+    Ok((plaintext, revision))
+}
+
+/// Encrypt one verified replica plaintext for `key` at its derived object key.
+pub(crate) fn encrypt_replica_plaintext(
+    key: &[u8; 32],
+    revision: &str,
+    plaintext: &[u8],
+) -> Result<(String, Vec<u8>)> {
+    let id = replica_object_id(key, revision);
+    let ciphertext = cloud::encrypt(plaintext, key, &replica_aad(&id))
+        .context("failed to encrypt the replica")?;
+    Ok((format!("{PREFIX}{id}.enc"), ciphertext))
+}
+
 fn decrypt_object(env: &ReplicaEnv<'_>, id: &str, ciphertext: &[u8]) -> Result<Vec<u8>> {
     ensure!(
         ciphertext.len() as u64 <= MAX_REPLICA_BYTES + 64 * 1024,
@@ -531,9 +685,9 @@ fn verify_plaintext(conn: &Connection, plaintext: &[u8]) -> Result<Value> {
     Ok(verified)
 }
 
-fn ensure_upload_allowed(conn: &Connection, env: &ReplicaEnv<'_>, items: &[Item]) -> Result<()> {
+fn ensure_upload_allowed_with(policies: &policy::PolicySnapshot, items: &[Item]) -> Result<()> {
     validate_items(items)?;
-    let account = AccountPolicy::from_include_attachments(env.include_attachments);
+    let account = policies.account();
     let mut sources = BTreeSet::new();
     let mut attachment_sources = BTreeSet::new();
     for item in items {
@@ -545,10 +699,7 @@ fn ensure_upload_allowed(conn: &Connection, env: &ReplicaEnv<'_>, items: &[Item]
     for source in sources {
         match canonical_label(source) {
             Some(canonical_id) => {
-                let (_, effective) =
-                    policy::effective(conn, &canonical_id, account).with_context(|| {
-                        format!("failed to resolve the upload policy for `{source}`")
-                    })?;
+                let effective = policies.resolve(&canonical_id);
                 ensure!(
                     effective.may_upload(),
                     "session `{source}` is local-only; its revisions are never uploaded"
@@ -585,7 +736,7 @@ fn is_attachment(item: &Item) -> bool {
     item.value.get("kind").and_then(Value::as_str) == Some("attachment")
 }
 
-fn replica_object_id(key: &[u8; 32], revision: &str) -> String {
+pub(crate) fn replica_object_id(key: &[u8; 32], revision: &str) -> String {
     let mut material = Vec::with_capacity(OBJECT_ID_TAG.len() + key.len() + 1 + revision.len());
     material.extend_from_slice(OBJECT_ID_TAG);
     material.extend_from_slice(key);
@@ -594,15 +745,15 @@ fn replica_object_id(key: &[u8; 32], revision: &str) -> String {
     attachment_hash(&material)
 }
 
-fn replica_object_key(key: &[u8; 32], revision: &str) -> String {
+pub(super) fn replica_object_key(key: &[u8; 32], revision: &str) -> String {
     format!("{PREFIX}{}.enc", replica_object_id(key, revision))
 }
 
-fn replica_aad(id: &str) -> String {
+pub(crate) fn replica_aad(id: &str) -> String {
     format!("{AAD_TAG}:{id}")
 }
 
-fn parse_object_id(object_key: &str) -> Result<&str> {
+pub(crate) fn parse_object_id(object_key: &str) -> Result<&str> {
     let name = object_key
         .strip_prefix(PREFIX)
         .with_context(|| format!("`{object_key}` is not a replica object key"))?;

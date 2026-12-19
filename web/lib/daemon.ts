@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { cliBinary } from "./sivtr-cli";
 
 const execFileAsync = promisify(execFile);
-const PROTOCOL_VERSION = 7;
+const PROTOCOL_VERSION = 8;
 const CALL_TIMEOUT_MS = 30_000;
 
 type DaemonInfo = {
@@ -64,16 +64,18 @@ async function ensureDaemon(home: string, force = false): Promise<DaemonInfo> {
 }
 
 function unwrapResponse(response: unknown): unknown {
-  if (!response || typeof response !== "object" || Array.isArray(response)) return response;
+  if (!response || typeof response !== "object" || Array.isArray(response)) {
+    throw new Error("sivtr daemon returned an invalid response");
+  }
   const value = response as Record<string, unknown>;
   if ("Error" in value) {
     const error = value.Error as { message?: string } | undefined;
     throw new Error(error?.message || "sivtr daemon returned an error");
   }
-  for (const key of ["WebStats", "WebSessions", "WebSessionRecords", "WebJson", "Studio"]) {
+  for (const key of ["WebStats", "WebSessions", "WebSession", "WebSessionRecords", "WebJson", "Studio"]) {
     if (key in value) return value[key];
   }
-  return response;
+  throw new Error("sivtr daemon returned an unrecognized response");
 }
 
 export async function daemonRequest<T>(request: unknown): Promise<T> {
@@ -94,6 +96,15 @@ export async function daemonRequest<T>(request: unknown): Promise<T> {
  */
 export function studioRequest<T>(request: Record<string, unknown>): Promise<T> {
   return daemonRequest<T>({ Studio: { request } });
+}
+
+/**
+ * Send one restricted Studio cloud-drive/organization-sync bridge request.
+ * The daemon handles `StudioCloud` on its local control listener only; it is
+ * never routed through the interactive Studio allowlist or the peer protocol.
+ */
+export function studioCloudRequest<T>(request: Record<string, unknown>): Promise<T> {
+  return daemonRequest<T>({ StudioCloud: { request } });
 }
 
 async function requestOnce<T>(home: string, request: unknown, restart = false): Promise<T> {
