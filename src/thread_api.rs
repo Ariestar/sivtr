@@ -1,15 +1,14 @@
 //! Shared Thread request execution for CLI and daemon adapters. Core planning
-//! never spawns processes or reads cloud credentials; this adapter supplies the
-//! explicit node ACP driver and the configured cloud backend when requested.
+//! never reads cloud credentials; this adapter supplies the configured cloud
+//! backend for sync and device snapshot shares over non-file remotes. Explicit
+//! node ACP execution is handled inside the core envelope with node/cwd/consent
+//! validation, so CLI, daemon and direct callers share one implementation.
 
-use std::path::Path;
-
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use rusqlite::Connection;
 use serde_json::{Map, Value};
 use sivtr_cloud::CloudRuntime;
-use sivtr_core::acp::AcpProcess;
-use sivtr_core::thread::{self, binding, share, sync};
+use sivtr_core::thread::{self, share, sync};
 
 fn string_field(fields: &Map<String, Value>, key: &str) -> Option<String> {
     fields.get(key).and_then(Value::as_str).map(str::to_string)
@@ -17,28 +16,6 @@ fn string_field(fields: &Map<String, Value>, key: &str) -> Option<String> {
 
 fn bool_field(fields: &Map<String, Value>, key: &str) -> bool {
     fields.get(key).and_then(Value::as_bool).unwrap_or(false)
-}
-
-fn command_argv(fields: &Map<String, Value>) -> Result<Vec<String>> {
-    let command = fields
-        .get("command")
-        .context("execution requires an explicit `command` argv array")?;
-    let argv: Vec<String> = match command {
-        Value::Array(items) => items
-            .iter()
-            .map(|item| {
-                item.as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| anyhow::anyhow!("`command` entries must be strings"))
-            })
-            .collect::<Result<Vec<_>>>()?,
-        Value::String(text) => text.split_whitespace().map(str::to_string).collect(),
-        _ => bail!("`command` must be an argv array or command string"),
-    };
-    if argv.is_empty() {
-        bail!("`command` must not be empty");
-    }
-    Ok(argv)
 }
 
 fn cloud_env_from_fields<'a>(
@@ -89,20 +66,6 @@ pub fn execute_request(conn: &Connection, request: Value) -> Result<Value> {
             )?;
             let (env, _) = cloud_env_from_fields(&fields, &runtime)?;
             share::publish_with_env(conn, &fields, &env)
-        }
-        "thread_live_create" => {
-            let (_, cwd) = binding::validate_execution_target(&fields)?;
-            let argv = command_argv(&fields)?;
-            let mut process = AcpProcess::spawn(&argv, Some(Path::new(&cwd)))
-                .context("failed to start ACP agent")?;
-            binding::create_live_with_driver(conn, &fields, &mut process)
-        }
-        "thread_continue" | "continue" if bool_field(&fields, "execute") => {
-            let (_, cwd) = binding::validate_execution_target(&fields)?;
-            let argv = command_argv(&fields)?;
-            let mut process = AcpProcess::spawn(&argv, Some(Path::new(&cwd)))
-                .context("failed to start ACP agent")?;
-            binding::continue_with_driver(conn, &fields, &mut process)
         }
         _ => thread::execute(conn, request),
     }

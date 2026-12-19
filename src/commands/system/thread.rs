@@ -38,6 +38,26 @@ fn insert_opt(map: &mut Map<String, Value>, key: &str, value: Option<String>) {
     }
 }
 
+fn target_or_thread(
+    target: Option<String>,
+    thread: Option<String>,
+    command: &str,
+) -> Result<String> {
+    target
+        .or(thread)
+        .context(format!("{command} requires a Thread id or ref"))
+}
+
+fn split_turn_values(values: &[String]) -> Vec<String> {
+    values
+        .iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
     let (map, json_flag) = match action {
         ThreadAction::Spaces(ThreadSpacesArgs { json }) => (
@@ -71,6 +91,8 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
         ThreadAction::Show(args) => {
             let ThreadShowArgs {
                 target,
+                thread,
+                reference,
                 version,
                 turn_id,
                 offset,
@@ -80,7 +102,13 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             } = args;
             let mut map = Map::new();
             map.insert("op".into(), json!("thread_show"));
-            map.insert("ref".into(), json!(target));
+            map.insert(
+                "ref".into(),
+                json!(reference
+                    .or(target)
+                    .or(thread)
+                    .context("show requires a Thread id or ref")?),
+            );
             insert_opt(&mut map, "version", version);
             insert_opt(&mut map, "turn_id", turn_id);
             if let Some(offset) = offset {
@@ -95,6 +123,7 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
         ThreadAction::New(args) => {
             let ThreadNewArgs {
                 source,
+                source_option,
                 title,
                 text,
                 response,
@@ -105,6 +134,9 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
                 cwd,
                 events_file,
                 records_file,
+                events,
+                records,
+                turns,
                 live,
                 provider,
                 node,
@@ -123,7 +155,7 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
                     "thread_create"
                 }),
             );
-            insert_opt(&mut map, "source", source);
+            insert_opt(&mut map, "source", source.or(source_option));
             insert_opt(&mut map, "title", title);
             insert_opt(&mut map, "text", text);
             insert_opt(&mut map, "response", response);
@@ -141,6 +173,24 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             }
             if let Some(path) = records_file {
                 map.insert("records".into(), read_json_file(&path)?);
+            }
+            if let Some(raw) = events {
+                map.insert(
+                    "events".into(),
+                    serde_json::from_str(&raw).context("invalid `--events` JSON")?,
+                );
+            }
+            if let Some(raw) = records {
+                map.insert(
+                    "records".into(),
+                    serde_json::from_str(&raw).context("invalid `--records` JSON")?,
+                );
+            }
+            if let Some(raw) = turns {
+                map.insert(
+                    "turns".into(),
+                    serde_json::from_str(&raw).context("invalid `--turns` JSON")?,
+                );
             }
             insert_opt(&mut map, "provider", provider);
             insert_opt(&mut map, "node", node);
@@ -168,12 +218,16 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
         ThreadAction::Append(args) => {
             let ThreadAppendArgs {
                 target,
+                thread,
                 expected,
                 text,
                 response,
                 message,
                 events_file,
                 records_file,
+                events,
+                records,
+                turns,
                 provider,
                 session_id,
                 lease_holder,
@@ -189,7 +243,10 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
                     "thread_append"
                 }),
             );
-            map.insert("thread".into(), json!(target));
+            map.insert(
+                "thread".into(),
+                json!(target_or_thread(target, thread, "append")?),
+            );
             insert_opt(&mut map, "expected", expected);
             insert_opt(&mut map, "text", text);
             insert_opt(&mut map, "response", response);
@@ -209,11 +266,30 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             if let Some(path) = records_file {
                 map.insert("records".into(), read_json_file(&path)?);
             }
+            if let Some(raw) = events {
+                map.insert(
+                    "events".into(),
+                    serde_json::from_str(&raw).context("invalid `--events` JSON")?,
+                );
+            }
+            if let Some(raw) = records {
+                map.insert(
+                    "records".into(),
+                    serde_json::from_str(&raw).context("invalid `--records` JSON")?,
+                );
+            }
+            if let Some(raw) = turns {
+                map.insert(
+                    "turns".into(),
+                    serde_json::from_str(&raw).context("invalid `--turns` JSON")?,
+                );
+            }
             (map, json)
         }
         ThreadAction::Fork(args) => {
             let ThreadForkArgs {
                 target,
+                thread,
                 version,
                 title,
                 space,
@@ -221,7 +297,10 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             } = args;
             let mut map = Map::new();
             map.insert("op".into(), json!("thread_fork"));
-            map.insert("ref".into(), json!(target));
+            map.insert(
+                "ref".into(),
+                json!(target_or_thread(target, thread, "fork")?),
+            );
             insert_opt(&mut map, "version", version);
             insert_opt(&mut map, "title", title);
             insert_opt(&mut map, "space", space);
@@ -230,6 +309,8 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
         ThreadAction::Merge(args) => {
             let ThreadMergeArgs {
                 target,
+                source: source_positional,
+                thread,
                 sources,
                 expected,
                 message,
@@ -239,9 +320,21 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             } = args;
             let mut map = Map::new();
             map.insert("op".into(), json!("thread_merge"));
-            map.insert("thread".into(), json!(target));
+            map.insert(
+                "thread".into(),
+                json!(target_or_thread(target, thread, "merge")?),
+            );
+            let mut all_sources = sources;
+            if let Some(source) = source_positional {
+                all_sources.push(source);
+            }
+            anyhow::ensure!(
+                !all_sources.is_empty(),
+                "merge requires at least one source"
+            );
+            let turns = split_turn_values(&turns);
             let mut source_values = Vec::new();
-            for source in sources {
+            for source in all_sources {
                 let mut entry = Map::new();
                 if source.starts_with("thread/") || source.contains(":thread/") {
                     entry.insert("ref".into(), json!(source));
@@ -303,6 +396,7 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
         ThreadAction::Split(args) => {
             let ThreadSplitArgs {
                 target,
+                thread,
                 version,
                 turns,
                 title,
@@ -310,15 +404,19 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             } = args;
             let mut map = Map::new();
             map.insert("op".into(), json!("thread_split"));
-            map.insert("ref".into(), json!(target));
+            map.insert(
+                "ref".into(),
+                json!(target_or_thread(target, thread, "split")?),
+            );
             insert_opt(&mut map, "version", version);
-            map.insert("turns".into(), json!(turns));
+            map.insert("turns".into(), json!(split_turn_values(&turns)));
             insert_opt(&mut map, "title", title);
             (map, json)
         }
         ThreadAction::Edit(args) => {
             let ThreadEditArgs {
                 target,
+                thread,
                 expected,
                 version,
                 turn_id,
@@ -333,7 +431,10 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             } = args;
             let mut map = Map::new();
             map.insert("op".into(), json!("thread_edit"));
-            map.insert("thread".into(), json!(target));
+            map.insert(
+                "thread".into(),
+                json!(target_or_thread(target, thread, "edit")?),
+            );
             insert_opt(&mut map, "expected", expected);
             insert_opt(&mut map, "version", version);
             insert_opt(&mut map, "turn_id", turn_id);
@@ -367,6 +468,7 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
         ThreadAction::Exclude(args) => {
             let ThreadExcludeArgs {
                 target,
+                thread,
                 expected,
                 turns,
                 message,
@@ -374,8 +476,13 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             } = args;
             let mut map = Map::new();
             map.insert("op".into(), json!("thread_exclude"));
-            map.insert("thread".into(), json!(target));
+            map.insert(
+                "thread".into(),
+                json!(target_or_thread(target, thread, "exclude")?),
+            );
             insert_opt(&mut map, "expected", expected);
+            let turns = split_turn_values(&turns);
+            anyhow::ensure!(!turns.is_empty(), "exclude requires at least one Turn");
             map.insert("turns".into(), json!(turns));
             insert_opt(&mut map, "message", message);
             (map, json)
@@ -383,6 +490,7 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
         ThreadAction::Reorder(args) => {
             let ThreadReorderArgs {
                 target,
+                thread,
                 expected,
                 turns,
                 message,
@@ -390,8 +498,13 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             } = args;
             let mut map = Map::new();
             map.insert("op".into(), json!("thread_reorder"));
-            map.insert("thread".into(), json!(target));
+            map.insert(
+                "thread".into(),
+                json!(target_or_thread(target, thread, "reorder")?),
+            );
             insert_opt(&mut map, "expected", expected);
+            let turns = split_turn_values(&turns);
+            anyhow::ensure!(!turns.is_empty(), "reorder requires Turn order");
             map.insert("turns".into(), json!(turns));
             insert_opt(&mut map, "message", message);
             (map, json)
@@ -399,25 +512,37 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
         ThreadAction::Undo(args) => {
             let ThreadUndoArgs {
                 target,
+                thread,
                 expected,
                 json,
             } = args;
             let mut map = Map::new();
             map.insert("op".into(), json!("thread_undo"));
-            map.insert("thread".into(), json!(target));
+            map.insert(
+                "thread".into(),
+                json!(target_or_thread(target, thread, "undo")?),
+            );
             insert_opt(&mut map, "expected", expected);
             (map, json)
         }
         ThreadAction::Versions(args) => {
-            let ThreadVersionsArgs { target, json } = args;
+            let ThreadVersionsArgs {
+                target,
+                thread,
+                json,
+            } = args;
             let mut map = Map::new();
             map.insert("op".into(), json!("thread_versions"));
-            map.insert("thread".into(), json!(target));
+            map.insert(
+                "thread".into(),
+                json!(target_or_thread(target, thread, "versions")?),
+            );
             (map, json)
         }
         ThreadAction::Restore(args) => {
             let ThreadRestoreArgs {
                 target,
+                thread,
                 version,
                 target_version,
                 expected,
@@ -425,7 +550,10 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             } = args;
             let mut map = Map::new();
             map.insert("op".into(), json!("thread_restore"));
-            map.insert("thread".into(), json!(target));
+            map.insert(
+                "thread".into(),
+                json!(target_or_thread(target, thread, "restore")?),
+            );
             insert_opt(&mut map, "version", target_version.or(version));
             insert_opt(&mut map, "expected", expected);
             (map, json)
@@ -455,30 +583,39 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
         ThreadAction::Archive(args) => {
             let ThreadArchiveArgs {
                 target,
+                thread,
                 unarchive,
                 json,
             } = args;
             let mut map = Map::new();
             map.insert("op".into(), json!("thread_archive"));
-            map.insert("thread".into(), json!(target));
+            map.insert(
+                "thread".into(),
+                json!(target_or_thread(target, thread, "archive")?),
+            );
             map.insert("archived".into(), json!(!unarchive));
             (map, json)
         }
         ThreadAction::Delete(args) => {
             let ThreadDeleteArgs {
                 target,
+                thread,
                 undelete,
                 json,
             } = args;
             let mut map = Map::new();
             map.insert("op".into(), json!("thread_delete"));
-            map.insert("thread".into(), json!(target));
+            map.insert(
+                "thread".into(),
+                json!(target_or_thread(target, thread, "delete")?),
+            );
             map.insert("deleted".into(), json!(!undelete));
             (map, json)
         }
         ThreadAction::Share(args) => {
             let ThreadShareArgs {
                 target,
+                thread,
                 version,
                 no_attachments,
                 expires,
@@ -493,7 +630,10 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             } = args;
             let mut map = Map::new();
             map.insert("op".into(), json!("thread_share"));
-            map.insert("thread".into(), json!(target));
+            map.insert(
+                "thread".into(),
+                json!(target_or_thread(target, thread, "share")?),
+            );
             if let Some(version) = version {
                 map.insert("version".into(), json!(version));
             }
@@ -517,6 +657,7 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
         ThreadAction::Bind(args) => {
             let ThreadBindArgs {
                 target,
+                thread,
                 provider,
                 session_id,
                 cwd,
@@ -530,7 +671,10 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             } = args;
             let mut map = Map::new();
             map.insert("op".into(), json!("thread_bind"));
-            map.insert("thread".into(), json!(target));
+            map.insert(
+                "thread".into(),
+                json!(target_or_thread(target, thread, "bind")?),
+            );
             map.insert("provider".into(), json!(provider));
             map.insert("session_id".into(), json!(session_id));
             map.insert("cwd".into(), json!(cwd));
@@ -546,15 +690,23 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             }
             (map, json)
         }
-        ThreadAction::Unbind(ThreadTargetArgs { target, json }) => {
+        ThreadAction::Unbind(ThreadTargetArgs {
+            target,
+            thread,
+            json,
+        }) => {
             let mut map = Map::new();
             map.insert("op".into(), json!("thread_unbind"));
-            map.insert("thread".into(), json!(target));
+            map.insert(
+                "thread".into(),
+                json!(target_or_thread(target, thread, "unbind")?),
+            );
             (map, json)
         }
         ThreadAction::Continue(args) => {
             let ThreadContinueArgs {
                 target,
+                thread,
                 node,
                 cwd,
                 consent,
@@ -578,7 +730,10 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
                     "thread_continue_plan"
                 }),
             );
-            map.insert("thread".into(), json!(target));
+            map.insert(
+                "thread".into(),
+                json!(target_or_thread(target, thread, "continue")?),
+            );
             insert_opt(&mut map, "node", node);
             insert_opt(&mut map, "cwd", cwd);
             if consent {
@@ -628,13 +783,27 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
         ThreadAction::Sync(args) => {
             let ThreadSyncArgs {
                 direction,
+                push,
+                pull,
+                status,
                 remote,
                 key_file,
                 json,
             } = args;
+            let resolved_direction = if status {
+                "status"
+            } else if push && pull {
+                "both"
+            } else if push {
+                "push"
+            } else if pull {
+                "pull"
+            } else {
+                direction.as_str()
+            };
             let mut map = Map::new();
             map.insert("op".into(), json!("thread_sync"));
-            map.insert("direction".into(), json!(direction));
+            map.insert("direction".into(), json!(resolved_direction));
             insert_opt(&mut map, "remote", remote);
             insert_opt(&mut map, "key_file", key_file);
             (map, json)

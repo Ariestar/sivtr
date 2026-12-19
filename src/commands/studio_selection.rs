@@ -36,6 +36,7 @@ pub(crate) enum VersionKind {
     View,
     History,
     Checkpoint,
+    ThreadVersion,
 }
 
 impl VersionKind {
@@ -44,6 +45,7 @@ impl VersionKind {
             Self::View => "view",
             Self::History => "history",
             Self::Checkpoint => "checkpoint",
+            Self::ThreadVersion => "thread",
         }
     }
 }
@@ -144,6 +146,17 @@ pub(crate) fn save(
     parse_saved_revision(response)
 }
 
+fn resolve_studio_revision(conn: &rusqlite::Connection, revision: &str) -> String {
+    if sivtr_core::thread::store::init(conn).is_ok()
+        && sivtr_core::thread::store::read_version(conn, revision).is_ok()
+    {
+        if let Ok(materialized) = sivtr_core::thread::materialize_version_revision(conn, revision) {
+            return materialized;
+        }
+    }
+    revision.to_owned()
+}
+
 /// List saved views, checkpoints, and the history of every saved view.
 pub(crate) fn catalog(conn: &rusqlite::Connection) -> Result<Vec<VersionEntry>> {
     let views = list_rows(conn, json!({"op": "views"}), "read work views")?;
@@ -164,18 +177,43 @@ pub(crate) fn catalog(conn: &rusqlite::Connection) -> Result<Vec<VersionEntry>> 
             entries.push(version_entry(VersionKind::History, row));
         }
     }
+    if sivtr_core::thread::migrate_all(conn).is_ok() {
+        let _ = sivtr_core::thread::store::init(conn);
+        if let Ok((_, threads)) =
+            sivtr_core::thread::store::list_threads_query(conn, None, true, false, None, 0, 0)
+        {
+            for thread in threads {
+                if let Ok(versions) = sivtr_core::thread::store::version_history(conn, &thread.id) {
+                    for version in versions {
+                        entries.push(VersionEntry {
+                            kind: VersionKind::ThreadVersion,
+                            name: format!("{} {}", thread.title, short_hash(&version.id)),
+                            revision: version.id,
+                            op: version.relation.as_str().to_owned(),
+                            created: version.created_at,
+                        });
+                    }
+                }
+            }
+        }
+    }
     Ok(entries)
+}
+
+fn short_hash(value: &str) -> String {
+    value.chars().take(8).collect()
 }
 
 /// Open one saved revision and project its items for display.
 pub(crate) fn show_revision(conn: &rusqlite::Connection, revision: &str) -> Result<ShownRevision> {
     let revision = validate_revision(revision, "revision")?;
-    let response = studio::execute(conn, json!({"op": "show", "revision": revision}))
+    let studio_revision = resolve_studio_revision(conn, &revision);
+    let response = studio::execute(conn, json!({"op": "show", "revision": studio_revision}))
         .context("Failed to open the work revision")?;
     let response: RevisionResponse =
         serde_json::from_value(response).context("studio returned an invalid revision payload")?;
     anyhow::ensure!(
-        response.revision == revision,
+        response.revision == revision || response.revision == studio_revision,
         "studio returned revision `{}` for requested `{revision}`",
         response.revision
     );
@@ -213,10 +251,7 @@ pub(crate) fn show_revision(conn: &rusqlite::Connection, revision: &str) -> Resu
             summary: summarize_item(item),
         });
     }
-    Ok(ShownRevision {
-        revision: response.revision,
-        items,
-    })
+    Ok(ShownRevision { revision, items })
 }
 
 /// Compare two frozen revisions.
@@ -227,8 +262,13 @@ pub(crate) fn diff_revisions(
 ) -> Result<RevisionDiff> {
     let left = validate_revision(left, "left revision")?;
     let right = validate_revision(right, "right revision")?;
-    let response = studio::execute(conn, json!({"op": "diff", "left": left, "right": right}))
-        .context("Failed to compare work revisions")?;
+    let studio_left = resolve_studio_revision(conn, &left);
+    let studio_right = resolve_studio_revision(conn, &right);
+    let response = studio::execute(
+        conn,
+        json!({"op": "diff", "left": studio_left, "right": studio_right}),
+    )
+    .context("Failed to compare work revisions")?;
     let response: DiffResponse =
         serde_json::from_value(response).context("studio returned an invalid diff payload")?;
     let changes = response
@@ -278,7 +318,8 @@ pub(crate) fn target_revision(
 
 /// Fork a saved revision into a new local archive session.
 pub(crate) fn fork(conn: &rusqlite::Connection, revision: &str) -> Result<String> {
-    let response = studio::execute(conn, fork_request(revision)?)
+    let resolved = resolve_studio_revision(conn, revision);
+    let response = studio::execute(conn, fork_request(&resolved)?)
         .context("Failed to fork the work version")?;
     let response: ForkResponse =
         serde_json::from_value(response).context("studio returned an invalid fork payload")?;
@@ -348,8 +389,9 @@ pub(crate) fn save_revision_as_view(
     expected: Option<&str>,
 ) -> Result<SavedRevision> {
     let revision = validate_revision(revision, "revision")?;
+    let resolved = resolve_studio_revision(conn, &revision);
     let name = validate_name(name)?;
-    let mut request = json!({"op": "show", "revision": revision, "name": name});
+    let mut request = json!({"op": "show", "revision": resolved, "name": name});
     set_expected(&mut request, expected)?;
     let response =
         studio::execute(conn, request).context("Failed to save the revision as a view")?;
@@ -363,16 +405,18 @@ pub(crate) fn create_checkpoint(
     name: &str,
 ) -> Result<()> {
     let revision = validate_revision(revision, "revision")?;
+    let resolved = resolve_studio_revision(conn, &revision);
     let name = validate_name(name)?;
     let response = studio::execute(
         conn,
-        json!({"op": "checkpoint", "revision": revision, "name": name}),
+        json!({"op": "checkpoint", "revision": resolved, "name": name}),
     )
     .context("Failed to save the work checkpoint")?;
     let response: CheckpointResponse = serde_json::from_value(response)
         .context("studio returned an invalid checkpoint payload")?;
     anyhow::ensure!(
-        response.checkpoint == name && response.revision == revision,
+        response.checkpoint == name
+            && (response.revision == revision || response.revision == resolved),
         "studio returned unexpected checkpoint provenance"
     );
     Ok(())
@@ -923,5 +967,45 @@ mod tests {
             sivtr_core::studio::execute(&conn, json!({"op": "show", "revision": edited_revision}))
                 .expect("CLI still opens history revision");
         assert_eq!(cli_after["revision"], edited_revision);
+    }
+}
+
+#[cfg(test)]
+mod thread_overlay_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn overlay_catalog_and_show_include_thread_versions() {
+        let _guard = crate::test_fixtures::EnvGuard::capture(&["SIVTR_HOME"]);
+        let dir = tempfile::tempdir().expect("home");
+        std::env::set_var("SIVTR_HOME", dir.path());
+        let conn = sivtr_core::archive::open().expect("archive");
+        let record = crate::test_fixtures::chat_record(
+            1,
+            vec![crate::test_fixtures::message_part(
+                1,
+                sivtr_core::record::MessageRole::Assistant,
+                "output",
+            )],
+        );
+        let created = sivtr_core::thread::execute(
+            &conn,
+            json!({"op": "thread_create", "title": "Overlay Thread", "records": [record]}),
+        )
+        .expect("thread create");
+        let thread_id = created["thread"]["id"].as_str().expect("thread id");
+        let version = created["thread"]["head_version"].as_str().expect("version");
+        let entries = catalog(&conn).expect("catalog");
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.kind == VersionKind::ThreadVersion && entry.revision == version),
+            "Thread versions are addressable from the overlay catalog"
+        );
+        let shown = show_revision(&conn, version).expect("show thread version");
+        assert_eq!(shown.items.len(), 1);
+        assert!(shown.items[0].summary.contains("output"));
+        let _ = thread_id;
     }
 }

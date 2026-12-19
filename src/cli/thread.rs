@@ -96,7 +96,11 @@ pub struct ThreadListArgs {
 #[derive(Args, Debug)]
 pub struct ThreadShowArgs {
     /// Thread ref (`thread/<id>[@<version>][/<turn>]`)
-    pub target: String,
+    pub target: Option<String>,
+    #[arg(long)]
+    pub thread: Option<String>,
+    #[arg(long = "ref")]
+    pub reference: Option<String>,
     #[arg(long)]
     pub version: Option<String>,
     #[arg(long)]
@@ -115,6 +119,9 @@ pub struct ThreadShowArgs {
 pub struct ThreadNewArgs {
     /// Capture source (`provider/session`, canonical id, or `terminal/...`)
     pub source: Option<String>,
+    /// Capture source as a flag
+    #[arg(long = "source")]
+    pub source_option: Option<String>,
     #[arg(long)]
     pub title: Option<String>,
     #[arg(long)]
@@ -136,6 +143,15 @@ pub struct ThreadNewArgs {
     pub events_file: Option<PathBuf>,
     #[arg(long)]
     pub records_file: Option<PathBuf>,
+    /// Raw JSON array of SessionEvents
+    #[arg(long)]
+    pub events: Option<String>,
+    /// Raw JSON array of WorkRecords
+    #[arg(long)]
+    pub records: Option<String>,
+    /// Raw JSON array of explicit Turns
+    #[arg(long)]
+    pub turns: Option<String>,
     /// Create a live Thread through an ACP agent on an explicit node
     #[arg(long)]
     pub live: bool,
@@ -166,7 +182,9 @@ pub struct ThreadImportArgs {
 
 #[derive(Args, Debug)]
 pub struct ThreadAppendArgs {
-    pub target: String,
+    pub target: Option<String>,
+    #[arg(long)]
+    pub thread: Option<String>,
     #[arg(long)]
     pub expected: Option<String>,
     #[arg(long)]
@@ -179,6 +197,12 @@ pub struct ThreadAppendArgs {
     pub events_file: Option<PathBuf>,
     #[arg(long)]
     pub records_file: Option<PathBuf>,
+    #[arg(long)]
+    pub events: Option<String>,
+    #[arg(long)]
+    pub records: Option<String>,
+    #[arg(long)]
+    pub turns: Option<String>,
     #[arg(long)]
     pub provider: Option<String>,
     #[arg(long)]
@@ -194,7 +218,9 @@ pub struct ThreadAppendArgs {
 
 #[derive(Args, Debug)]
 pub struct ThreadForkArgs {
-    pub target: String,
+    pub target: Option<String>,
+    #[arg(long)]
+    pub thread: Option<String>,
     #[arg(long)]
     pub version: Option<String>,
     #[arg(long)]
@@ -207,9 +233,13 @@ pub struct ThreadForkArgs {
 
 #[derive(Args, Debug)]
 pub struct ThreadMergeArgs {
-    pub target: String,
+    pub target: Option<String>,
+    /// Source Thread or version ref
+    pub source: Option<String>,
+    #[arg(long)]
+    pub thread: Option<String>,
     /// Source Thread ref; repeat for multiple sources
-    #[arg(long = "from", required = true)]
+    #[arg(long = "from")]
     pub sources: Vec<String>,
     #[arg(long)]
     pub expected: Option<String>,
@@ -240,10 +270,12 @@ pub struct ThreadComposeArgs {
 
 #[derive(Args, Debug)]
 pub struct ThreadSplitArgs {
-    pub target: String,
+    pub target: Option<String>,
+    #[arg(long)]
+    pub thread: Option<String>,
     #[arg(long)]
     pub version: Option<String>,
-    #[arg(long = "turn", required = true)]
+    #[arg(long = "turn", alias = "turns", required = true)]
     pub turns: Vec<String>,
     #[arg(long)]
     pub title: Option<String>,
@@ -253,7 +285,9 @@ pub struct ThreadSplitArgs {
 
 #[derive(Args, Debug)]
 pub struct ThreadEditArgs {
-    pub target: String,
+    pub target: Option<String>,
+    #[arg(long)]
+    pub thread: Option<String>,
     #[arg(long)]
     pub expected: Option<String>,
     #[arg(long)]
@@ -281,10 +315,12 @@ pub struct ThreadEditArgs {
 
 #[derive(Args, Debug)]
 pub struct ThreadExcludeArgs {
-    pub target: String,
+    pub target: Option<String>,
+    #[arg(long)]
+    pub thread: Option<String>,
     #[arg(long)]
     pub expected: Option<String>,
-    #[arg(long = "turn", required = true)]
+    #[arg(long = "turn", alias = "turns")]
     pub turns: Vec<String>,
     #[arg(long)]
     pub message: Option<String>,
@@ -294,10 +330,12 @@ pub struct ThreadExcludeArgs {
 
 #[derive(Args, Debug)]
 pub struct ThreadReorderArgs {
-    pub target: String,
+    pub target: Option<String>,
+    #[arg(long)]
+    pub thread: Option<String>,
     #[arg(long)]
     pub expected: Option<String>,
-    #[arg(long = "turn", required = true)]
+    #[arg(long = "turn", alias = "turns", alias = "order")]
     pub turns: Vec<String>,
     #[arg(long)]
     pub message: Option<String>,
@@ -307,7 +345,9 @@ pub struct ThreadReorderArgs {
 
 #[derive(Args, Debug)]
 pub struct ThreadUndoArgs {
-    pub target: String,
+    pub target: Option<String>,
+    #[arg(long)]
+    pub thread: Option<String>,
     #[arg(long)]
     pub expected: Option<String>,
     #[arg(long)]
@@ -316,14 +356,18 @@ pub struct ThreadUndoArgs {
 
 #[derive(Args, Debug)]
 pub struct ThreadVersionsArgs {
-    pub target: String,
+    pub target: Option<String>,
+    #[arg(long)]
+    pub thread: Option<String>,
     #[arg(long)]
     pub json: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct ThreadRestoreArgs {
-    pub target: String,
+    pub target: Option<String>,
+    #[arg(long)]
+    pub thread: Option<String>,
     /// Version id, `thread/<id>@<version>` ref, or `label:<name>`
     pub version: Option<String>,
     #[arg(long)]
@@ -349,7 +393,9 @@ pub struct ThreadLabelArgs {
 
 #[derive(Args, Debug)]
 pub struct ThreadArchiveArgs {
-    pub target: String,
+    pub target: Option<String>,
+    #[arg(long)]
+    pub thread: Option<String>,
     #[arg(long)]
     pub unarchive: bool,
     #[arg(long)]
@@ -358,7 +404,9 @@ pub struct ThreadArchiveArgs {
 
 #[derive(Args, Debug)]
 pub struct ThreadDeleteArgs {
-    pub target: String,
+    pub target: Option<String>,
+    #[arg(long)]
+    pub thread: Option<String>,
     #[arg(long)]
     pub undelete: bool,
     #[arg(long)]
@@ -367,7 +415,9 @@ pub struct ThreadDeleteArgs {
 
 #[derive(Args, Debug)]
 pub struct ThreadShareArgs {
-    pub target: String,
+    pub target: Option<String>,
+    #[arg(long)]
+    pub thread: Option<String>,
     #[arg(long)]
     pub version: Option<String>,
     #[arg(long = "no-attachments")]
@@ -394,7 +444,9 @@ pub struct ThreadShareArgs {
 
 #[derive(Args, Debug)]
 pub struct ThreadBindArgs {
-    pub target: String,
+    pub target: Option<String>,
+    #[arg(long)]
+    pub thread: Option<String>,
     #[arg(long)]
     pub provider: String,
     #[arg(long)]
@@ -419,14 +471,18 @@ pub struct ThreadBindArgs {
 
 #[derive(Args, Debug)]
 pub struct ThreadTargetArgs {
-    pub target: String,
+    pub target: Option<String>,
+    #[arg(long)]
+    pub thread: Option<String>,
     #[arg(long)]
     pub json: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct ThreadContinueArgs {
-    pub target: String,
+    pub target: Option<String>,
+    #[arg(long)]
+    pub thread: Option<String>,
     #[arg(long)]
     pub node: Option<String>,
     #[arg(long)]
@@ -480,6 +536,12 @@ pub struct ThreadSearchArgs {
 pub struct ThreadSyncArgs {
     #[arg(long, default_value = "both")]
     pub direction: String,
+    #[arg(long)]
+    pub push: bool,
+    #[arg(long)]
+    pub pull: bool,
+    #[arg(long)]
+    pub status: bool,
     #[arg(long)]
     pub remote: Option<String>,
     #[arg(long)]
