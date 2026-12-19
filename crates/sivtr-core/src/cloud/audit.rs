@@ -9,12 +9,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::workspace;
 
+fn local_origin() -> String {
+    "local".to_string()
+}
+
+/// One local control-plane event. `origin` distinguishes these device-side
+/// records from server-observed receiver access returned by the share service.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
     pub at: String,
     pub kind: String,
     pub subject: String,
     pub detail: Option<String>,
+    #[serde(default = "local_origin")]
+    pub origin: String,
 }
 
 pub fn audit_path() -> PathBuf {
@@ -39,6 +47,7 @@ pub fn record(kind: &str, subject: &str, detail: Option<String>) -> Result<()> {
         kind: kind.to_string(),
         subject: subject.to_string(),
         detail,
+        origin: local_origin(),
     };
     writeln!(file, "{}", serde_json::to_string(&event)?)
         .with_context(|| format!("Failed to append audit log {}", path.display()))
@@ -92,6 +101,7 @@ mod tests {
         let events = read(1).expect("read newest");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, "share.revoke");
+        assert_eq!(events[0].origin, "local");
         match previous {
             Some(value) => std::env::set_var("SIVTR_HOME", value),
             None => std::env::remove_var("SIVTR_HOME"),

@@ -186,7 +186,7 @@ group/member/share
 
 ```text
 desktop/ai-help-study  →  &ahs
-web/openai-personal    →  &gpt
+laptop/openai-personal →  &gpt
 server/production      →  &prod
 ```
 

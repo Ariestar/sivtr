@@ -296,6 +296,117 @@ mod tests {
     }
 
     #[test]
+    fn session_fork_at_keeps_contract_attachments_and_local_protection() {
+        use sivtr_core::archive::{session_log, session_store, SessionOrigin};
+        use sivtr_core::record::MessageRole;
+        use sivtr_core::session::{attachment_hash, Session, SessionEvent, SessionId};
+
+        let root = tempfile::tempdir().expect("temporary home");
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&home).expect("home dir");
+        let _guard = crate::test_fixtures::EnvGuard::capture(&[
+            "SIVTR_HOME",
+            "HOME",
+            "USERPROFILE",
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+        ]);
+        std::env::set_var("SIVTR_HOME", home.join("sivtr"));
+        std::env::set_var("HOME", &home);
+        std::env::set_var("USERPROFILE", &home);
+        std::env::set_var("CODEX_HOME", home.join("codex"));
+        std::env::set_var("CLAUDE_CONFIG_DIR", home.join("claude"));
+        std::env::set_var("XDG_CONFIG_HOME", home.join("xdg-config"));
+        std::env::set_var("XDG_DATA_HOME", home.join("xdg-data"));
+
+        let bytes = b"mcp-fork-image";
+        let hash = attachment_hash(bytes);
+        let source = {
+            let conn = sivtr_core::archive::open().expect("archive");
+            let mut session = Session::from_events(
+                SessionId::new("mcp-fork-source").expect("id"),
+                "claude",
+                vec![
+                    SessionEvent::Message {
+                        role: MessageRole::User,
+                        text: "one".into(),
+                        at: None,
+                    },
+                    SessionEvent::Attachment {
+                        media_type: "image/png".into(),
+                        name: Some("shot.png".into()),
+                        at: None,
+                        hash: hash.clone(),
+                        bytes: bytes.len() as u64,
+                    },
+                ],
+            );
+            session.attachments.insert(hash.clone(), bytes.to_vec());
+            session_store::ingest(&conn, &session, None, SessionOrigin::Import)
+                .expect("seed source")
+                .to_string()
+        };
+        let forked = run(
+            "session_fork_at",
+            serde_json::json!({"session_id": source, "at": 2}),
+        )
+        .expect("MCP fork_at");
+        assert_eq!(forked["at"], 2);
+        let forked_object = forked.as_object().expect("fork payload object");
+        // `run` appends a `warnings` array when the process-wide diagnostics
+        // ring receives entries (possibly from parallel tests), so the
+        // contract keys are asserted independently of that optional field.
+        let contract_keys: Vec<&str> = forked_object
+            .keys()
+            .map(String::as_str)
+            .filter(|key| *key != "warnings")
+            .collect();
+        assert_eq!(contract_keys.len(), 2, "unexpected fork keys: {forked}");
+        assert!(forked_object.contains_key("session_id"));
+        assert!(forked_object.contains_key("at"));
+        let child = forked["session_id"].as_str().expect("child id");
+        assert_ne!(child, source);
+
+        let conn = sivtr_core::archive::open().expect("reopen archive");
+        let copy = session_store::load(&conn, &SessionId::new(child).expect("id"))
+            .expect("load child")
+            .expect("child exists");
+        assert_eq!(copy.provider, "claude", "provider semantics are preserved");
+        assert_eq!(copy.body.len(), 2);
+        let row: i64 = conn
+            .query_row(
+                "SELECT id FROM sessions WHERE global_id=?1",
+                [child],
+                |row| row.get(0),
+            )
+            .expect("child row");
+        let attachments = session_log::load_session_attachments(&conn, row).expect("attachments");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].hash, hash);
+        assert_eq!(attachments[0].data, bytes);
+        let (parent, relation): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT parent_global_id, relation FROM sessions WHERE global_id=?1",
+                [child],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("lineage");
+        assert_eq!(parent.as_deref(), Some(source.as_str()));
+        assert_eq!(relation.as_deref(), Some("fork"));
+        sivtr_core::studio::drive::policy::ensure_schema(&conn).expect("policy schema");
+        let sync: String = conn
+            .query_row(
+                "SELECT sync_mode FROM studio.studio_drive_policies WHERE canonical_id=?1",
+                [child],
+                |row| row.get(0),
+            )
+            .expect("branch policy");
+        assert_eq!(sync, "local-only");
+    }
+
+    #[test]
     fn warnings_since_reports_only_new_entries() {
         let marker = "mcp warnings test";
         let before = sivtr_core::diagnostics::log();

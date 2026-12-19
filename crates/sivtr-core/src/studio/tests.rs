@@ -1,3 +1,4 @@
+use super::web;
 use super::{execute, interactive, store};
 use crate::archive::{schema, session_store, SessionOrigin};
 use crate::record::MessageRole;
@@ -174,11 +175,104 @@ fn interactive_clients_cannot_execute_or_publish() {
         "continue",
         "retry",
         "replica_push",
+        "replica_pull",
+        "replica_list",
+        "replica_org_push",
+        "replica_org_preview",
         "share_snapshot",
+        "drive_status",
+        "drive_pull",
+        "drive_restore_version",
+        "drive_gc",
         "workspace_restore",
         "attachment_gc",
     ] {
         let e = interactive(&c, json!({"op":op})).expect_err("restricted operation");
         assert!(e.to_string().contains("not available"));
     }
+}
+
+#[test]
+fn web_surface_allows_only_library_restore_beyond_interactive() {
+    let c = db();
+    for op in [
+        "continue",
+        "retry",
+        "replica_push",
+        "share_snapshot",
+        "workspace_restore",
+        "attachment_gc",
+        "library_archive",
+        "library_trash",
+        "library_undo",
+        "library_history",
+        "selection",
+        "set",
+        "insert",
+        "split",
+    ] {
+        let e = web::execute(&c, json!({"op": op})).expect_err("restricted operation");
+        assert!(e.to_string().contains("not available"), "{op}: {e}");
+    }
+    let e = interactive(
+        &c,
+        json!({"op":"library_restore","sessions":["claude/demo"]}),
+    )
+    .expect_err("MCP must not gain library restore");
+    assert!(e.to_string().contains("not available"));
+
+    let archived = execute(
+        &c,
+        json!({"op":"library_archive","sessions":["claude/demo"]}),
+    )
+    .expect("trusted CLI archives");
+    assert_eq!(archived["state"], "archived");
+    let restored = web::execute(
+        &c,
+        json!({"op":"library_restore","sessions":["claude/demo"]}),
+    )
+    .expect("Web restores library session");
+    assert_eq!(restored["state"], "active");
+    assert!(restored["audit"].as_i64().is_some_and(|id| id > 0));
+    assert_eq!(restored["changed"][0]["before"], "archived");
+    assert_eq!(restored["changed"][0]["after"], "active");
+
+    assert!(web::execute(&c, json!({"op":"library_restore"})).is_err());
+    assert!(web::execute(
+        &c,
+        json!({"op":"library_restore","sessions":["claude/demo"],"command":"echo hi"})
+    )
+    .is_err());
+    let listed = interactive(&c, json!({"op":"library_list","state":"active"}))
+        .expect("MCP can still list library sessions");
+    assert_eq!(listed["total"], 1);
+}
+
+#[test]
+fn web_surface_rejects_browser_contract_violations() {
+    let c = db();
+    let captured = execute(&c, json!({"op":"capture","source":"claude/demo"})).expect("capture");
+    let revision = captured["revision"].as_str().expect("revision").to_string();
+    let preview = web::execute(
+        &c,
+        json!({"op":"context","revision":revision,"runtime":"rebuild","budget_tokens":512}),
+    )
+    .expect("Web context preview");
+    assert_eq!(preview["runtime"]["mode"], "rebuild");
+    for request in [
+        json!({"op":"context","revision":revision,"runtime":"native"}),
+        json!({"op":"context","revision":revision,"runtime":"rebuild","source":"claude/demo"}),
+        json!({"op":"context","revision":revision,"runtime":"rebuild","selection":[{"kind":"event","index":1}]}),
+        json!({"op":"context","source":"claude/demo","runtime":"rebuild"}),
+        json!({"op":"library_list","workspace":"/tmp"}),
+        json!({"op":"library_list","provider":"claude"}),
+        json!({"op":"library_list","collection":"x"}),
+    ] {
+        assert!(web::execute(&c, request.clone()).is_err(), "{request}");
+    }
+    assert!(interactive(
+        &c,
+        json!({"op":"context","revision":revision,"runtime":"rebuild","budget_tokens":512})
+    )
+    .is_ok());
 }

@@ -138,6 +138,10 @@ fn run() -> Result<()> {
             target,
             name,
             expected,
+            confirm,
+            preview,
+            expires,
+            no_attachments,
             file,
         }) => {
             let request: serde_json::Value = if let Some(op) = operation {
@@ -157,6 +161,25 @@ fn run() -> Result<()> {
                 }
                 if let Some(expected) = expected {
                     request["expected"] = expected.into();
+                }
+                if op == "share_snapshot" {
+                    if confirm {
+                        request["confirm"] = true.into();
+                    }
+                    if let Some(preview) = preview {
+                        request["preview"] = preview.into();
+                    }
+                    if let Some(expires) = expires {
+                        request["expires"] = expires.into();
+                    }
+                    if no_attachments {
+                        request["include_attachments"] = false.into();
+                    }
+                } else {
+                    anyhow::ensure!(
+                        !confirm && preview.is_none() && expires.is_none() && !no_attachments,
+                        "--confirm, --preview, --expires, and --no-attachments are only valid for `sivtr studio share_snapshot`"
+                    );
                 }
                 request
             } else if let Some(file) = file {

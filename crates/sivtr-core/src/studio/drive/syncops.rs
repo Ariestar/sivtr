@@ -14,10 +14,12 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::archive::store::{self, SessionRow};
 use crate::cloud::{self, Catalog, GcReport, SessionEntry, SyncPullReport, SyncPushReport};
 use crate::record::global_session_id_for;
+use crate::studio::replica::{self, ReplicaEnv};
 
 use super::policy::{self, AccountPolicy, EffectivePolicy, Target};
 use super::DriveEnv;
@@ -97,6 +99,8 @@ pub struct PushView {
     pub versions_published: usize,
     pub versions_reused: usize,
     pub version_errors: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_sync: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -107,6 +111,8 @@ pub struct PullView {
     pub restored_offloaded: Vec<String>,
     pub heads_updated: usize,
     pub skipped: Vec<SkippedSession>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_sync: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -149,6 +155,16 @@ pub struct RestoreView {
 fn account_policy(env: &DriveEnv<'_>) -> AccountPolicy {
     AccountPolicy {
         attachments: env.account_attachments,
+    }
+}
+
+fn replica_env<'a>(env: &'a DriveEnv<'_>) -> ReplicaEnv<'a> {
+    ReplicaEnv {
+        backend: env.backend,
+        key: env.key,
+        device_id: env.device_id.clone(),
+        remote: env.remote.clone(),
+        include_attachments: env.account_attachments == super::policy::Attachments::Include,
     }
 }
 fn catalog_entry<'a>(
@@ -220,26 +236,22 @@ fn local_policies(
     account: AccountPolicy,
 ) -> Result<Vec<(SessionRow, EffectivePolicy)>> {
     policy::ensure_schema(conn)?;
-    let (rows, overrides) = {
-        let tx =
-            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
-                .context("lock archive for drive push selection")?;
-        let rows = store::list_session_rows(&tx, None, None, None)?;
-        let overrides: HashMap<_, _> = policy::load_all_stored(&tx)?
-            .into_iter()
-            .map(|s| (s.canonical_id.clone(), s))
-            .collect();
-        tx.commit()
-            .context("release drive push selection snapshot")?;
-        (rows, overrides)
-    };
-    Ok(rows
+    let transaction =
+        rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+            .context("lock archive for drive push selection")?;
+    let rows = store::list_session_rows(&transaction, None, None, None)?;
+    let snapshot = policy::PolicySnapshot::load_for_rows(&transaction, account, &rows)?;
+    let policies = rows
         .into_iter()
         .map(|row| {
-            let effective = policy::resolve_stored(overrides.get(&row.global_id), account);
+            let effective = snapshot.resolve(&row.global_id);
             (row, effective)
         })
-        .collect())
+        .collect();
+    transaction
+        .commit()
+        .context("release drive push selection snapshot")?;
+    Ok(policies)
 }
 
 /// Resolve a reference even when the session exists only in the cloud catalog.
@@ -305,7 +317,9 @@ pub fn status(
     }
 
     let mut builders: BTreeMap<String, Builder> = BTreeMap::new();
-    for row in store::list_session_rows(conn, None, None, None)? {
+    let rows = store::list_session_rows(conn, None, None, None)?;
+    let snapshot = policy::PolicySnapshot::load_for_rows(conn, account, &rows)?;
+    for row in rows {
         builders.insert(
             row.global_id.clone(),
             Builder {
@@ -335,10 +349,6 @@ pub fn status(
             });
     }
     let stored_policies = policy::load_all_stored(conn)?;
-    let stored_map: HashMap<&str, &policy::StoredPolicy> = stored_policies
-        .iter()
-        .map(|stored| (stored.canonical_id.as_str(), stored))
-        .collect();
     for stored in &stored_policies {
         builders
             .entry(stored.canonical_id.clone())
@@ -394,10 +404,7 @@ pub fn status(
                 continue;
             }
         }
-        let effective = policy::resolve_stored(
-            stored_map.get(builder.canonical_id.as_str()).copied(),
-            account,
-        );
+        let effective = snapshot.resolve(&builder.canonical_id);
         let stored_revision = builder.stored_revision;
         let head = policy::head(conn, &builder.canonical_id)?.map(|(hash, _)| hash);
         let state = match (&builder.row, builder.offloaded, &builder.remote_hash) {
@@ -498,7 +505,8 @@ pub fn push(conn: &Connection, env: &DriveEnv<'_>, mode: PushMode) -> Result<Pus
         })
         .collect();
 
-    let push = cloud::sync_push_selected_with(
+    let (lock, _catalog) = cloud::acquire_library_write_lock(env.backend, &env.key, None)?;
+    let push = cloud::sync_push_selected_with_locked(
         conn,
         env.backend,
         &env.key,
@@ -516,6 +524,7 @@ pub fn push(conn: &Connection, env: &DriveEnv<'_>, mode: PushMode) -> Result<Pus
                 .unwrap_or(false)
         },
         true,
+        &lock,
     )?;
 
     let catalog = cloud::read_catalog(env.backend, &env.key)?;
@@ -568,13 +577,14 @@ pub fn push(conn: &Connection, env: &DriveEnv<'_>, mode: PushMode) -> Result<Pus
         if !effective.versioning {
             continue;
         }
-        match cloud::publish_version(
+        match cloud::publish_version_locked(
             env.backend,
             &env.key,
             &env.device_id,
             &row.global_id,
             catalog.generation,
             entry,
+            &lock,
         ) {
             Ok((_, written)) => {
                 if written {
@@ -589,6 +599,9 @@ pub fn push(conn: &Connection, env: &DriveEnv<'_>, mode: PushMode) -> Result<Pus
         }
     }
 
+    drop(lock);
+    let org_sync = replica::org_auto_sync(conn, &replica_env(env))
+        .context("organization sync failed after the cloud push")?;
     Ok(PushView {
         mode,
         push,
@@ -596,6 +609,7 @@ pub fn push(conn: &Connection, env: &DriveEnv<'_>, mode: PushMode) -> Result<Pus
         versions_published,
         versions_reused,
         version_errors,
+        org_sync,
     })
 }
 
@@ -615,6 +629,7 @@ pub fn pull(
     );
     let offloaded = store::offloaded_keys(conn, None)?;
     let ignored = store::ignored_keys(conn)?;
+    let snapshot = policy::PolicySnapshot::load(conn, account)?;
     let mut selected = BTreeSet::new();
     let mut requested = Vec::new();
     let mut skipped = Vec::new();
@@ -624,7 +639,7 @@ pub fn pull(
         Some(references) => {
             for reference in references {
                 let target = resolve_for_remote(conn, env, reference)?;
-                let (_, effective) = policy::effective(conn, &target.canonical_id, account)?;
+                let effective = snapshot.resolve(&target.canonical_id);
                 ensure!(
                     effective.may_upload(),
                     "session `{}` is local-only and cannot be pulled",
@@ -653,7 +668,7 @@ pub fn pull(
         None => {
             for entry in &catalog.sessions {
                 let canonical_id = global_session_id_for(&entry.provider, &entry.session_id);
-                let (_, effective) = policy::effective(conn, &canonical_id, account)?;
+                let effective = snapshot.resolve(&canonical_id);
                 let map_key = (entry.provider.clone(), entry.session_id.clone());
                 let reason = if !effective.may_upload() {
                     Some("local-only")
@@ -717,6 +732,8 @@ pub fn pull(
         }
     }
 
+    let org_sync = replica::org_auto_pull(conn, &replica_env(env))
+        .context("organization sync failed after the cloud pull")?;
     Ok(PullView {
         mode,
         pull,
@@ -724,6 +741,7 @@ pub fn pull(
         restored_offloaded,
         heads_updated,
         skipped,
+        org_sync,
     })
 }
 

@@ -9,7 +9,7 @@ English · [简体中文](#中文)
 - **Bug reports** — unexpected CLI/TUI behavior, provider parsing gaps, install failures
 - **Feature ideas** — open an issue first for non-trivial API or UX changes
 - **Docs** — README, docs-site (`docs-site/`), skill text under `skills/`
-- **Code** — Rust CLI (`src/`), core library (`crates/sivtr-core/`), optional VS Code bridge
+- **Code** — Rust CLI (`src/`), core library (`crates/sivtr-core/`), native desktop console (`desktop/`), optional VS Code bridge
 
 Security issues: do not open a public issue. Prefer a private [GitHub Security Advisory](https://github.com/Ariestar/sivtr/security/advisories/new) or contact the maintainer via the email on the [GitHub profile](https://github.com/Ariestar).
 
@@ -35,6 +35,17 @@ bun install --frozen-lockfile
 bun run build
 ```
 
+Desktop console (Native Shell, NSH 0.10.1; Windows: `scoop install nsh`):
+
+```bash
+cd desktop
+nsh check
+nsh test
+nsh build
+```
+
+See [`desktop/README.md`](desktop/README.md) for commands, layout, and the packaged-app `sivtr` binary lookup (`SIVTR_BIN` / sibling / repo target / `PATH`).
+
 ## Local checks (same as CI)
 
 PR CI runs on Windows, Ubuntu, and macOS (`.github/workflows/rust.yml`). `cargo audit` runs weekly / on demand. Before opening a PR:
@@ -56,6 +67,8 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && carg
 ```text
 crates/sivtr-core/   core model, provider parsers, search, history, config
 src/                 CLI commands, TUI, shell hooks, remote daemon, hotkey
+desktop/             native NSH desktop console (TSX + Rust extension)
+deploy/cloudflare-share/ public hosted share Cloudflare Worker
 docs-site/           Astro/Starlight documentation
 editors/vscode/      VS Code bridge for the AI session picker
 skills/              bundled agent skills (e.g. sivtr-memory)
@@ -120,6 +133,7 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && carg
 ### 约定摘要
 
 - `src/`（CLI）依赖 `crates/sivtr-core/`，core 不得反向依赖 CLI
+- 桌面端控制台在 `desktop/`（NSH 0.10.1，Windows 用 `scoop install nsh` 安装；从 `desktop/` 运行 `nsh check`、`nsh test`、`nsh build`），公开托管分享页是独立的 `deploy/cloudflare-share` Worker
 - 生产代码用 `anyhow` + `context`，避免 `unwrap`
 - 安全问题请用私密渠道（Security Advisory / 维护者联系方式），不要公开 issue
 - **不要**在普通 PR 里自行 bump `Cargo.toml` 版本；发版由 release-plz 的 Release PR 完成（`feat:` → MINOR、`fix:` → PATCH，合并即发版，tag 触发 `release.yml` 构建发布）

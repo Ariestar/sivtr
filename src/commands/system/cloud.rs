@@ -13,13 +13,13 @@ use sivtr_core::share;
 use crate::app::share::{Delivery, SelectionInput};
 
 use crate::cli::{
-    ShareAcceptArgs, ShareAction, ShareAttachArgs, ShareCommand, ShareCreateArgs,
+    ShareAcceptArgs, ShareAction, ShareAttachArgs, ShareAuditArgs, ShareCommand, ShareCreateArgs,
     ShareDeviceAction, ShareDeviceCommand, ShareDeviceListArgs, ShareDeviceRevokeArgs,
     ShareListArgs, SharePruneArgs, ShareRefreshArgs, ShareRegisterArgs, ShareRevokeArgs,
     SyncAction, SyncCommand, SyncCredentialsAction, SyncCredentialsCommand,
     SyncCredentialsDeleteArgs, SyncCredentialsSetArgs, SyncCredentialsStatusArgs, SyncGcArgs,
     SyncInitArgs, SyncKeyAction, SyncKeyCommand, SyncKeyExportArgs, SyncKeyImportArgs,
-    SyncRekeyArgs, SyncRemoteArgs, SyncRetentionArgs,
+    SyncPruneArgs, SyncRekeyArgs, SyncRemoteArgs, SyncRetentionArgs,
 };
 
 pub fn execute_sync(command: &SyncCommand) -> Result<()> {
@@ -32,6 +32,7 @@ pub fn execute_sync(command: &SyncCommand) -> Result<()> {
         SyncAction::Key(command) => sync_key(command),
         SyncAction::Rekey(args) => sync_rekey(args),
         SyncAction::Gc(args) => sync_gc(args),
+        SyncAction::Prune(args) => sync_prune(args),
         SyncAction::Credentials(command) => sync_credentials(command),
     }
 }
@@ -153,6 +154,73 @@ fn key_export(args: &SyncKeyExportArgs) -> Result<()> {
     }
 }
 
+fn sync_prune(args: &SyncPruneArgs) -> Result<()> {
+    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
+    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
+    let runtime = CloudRuntime::with_overrides(remote.as_deref(), key_file.as_deref())?;
+    let mut request = serde_json::Map::new();
+    request.insert("op".to_string(), serde_json::json!("drive_prune_versions"));
+    request.insert("session".to_string(), serde_json::json!(args.session));
+    request.insert("versions".to_string(), serde_json::json!(args.versions));
+    request.insert(
+        "grace_hours".to_string(),
+        serde_json::json!(args.grace_hours),
+    );
+    request.insert("apply".to_string(), serde_json::json!(args.apply));
+    request.insert(
+        "reclaim_orphans".to_string(),
+        serde_json::json!(!args.no_reclaim),
+    );
+    if let Some(preview) = &args.preview {
+        request.insert("preview".to_string(), serde_json::json!(preview));
+    }
+    let value = runtime.drive(serde_json::Value::Object(request))?;
+    if args.json {
+        print_json(&value)?;
+        return Ok(());
+    }
+    if args.apply {
+        println!(
+            "deleted {} version(s) ({} bytes), {} orphan object(s) ({} bytes); {} version(s) remain",
+            value["deleted_versions"]
+                .as_array()
+                .map_or(0, Vec::len),
+            value["deleted_version_bytes"].as_u64().unwrap_or(0),
+            value["deleted_orphans"].as_array().map_or(0, Vec::len),
+            value["deleted_orphan_bytes"].as_u64().unwrap_or(0),
+            value["remaining_versions"].as_u64().unwrap_or(0)
+        );
+    } else {
+        println!(
+            "version cleanup preview: generation {}, {} to delete, {} protected, {} orphan object(s) ({} bytes)",
+            value["generation"].as_u64().unwrap_or(0),
+            value["delete"].as_array().map_or(0, Vec::len),
+            value["protected"].as_array().map_or(0, Vec::len),
+            value["orphans"].as_array().map_or(0, Vec::len),
+            value["orphan_bytes"].as_u64().unwrap_or(0)
+        );
+        for protected in value["protected"].as_array().into_iter().flatten() {
+            println!(
+                "protected: {}/{} ({})",
+                protected["content_hash"].as_str().unwrap_or_default(),
+                protected["canonical_id"].as_str().unwrap_or_default(),
+                protected["reasons"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        println!(
+            "re-run with --apply --preview {} to delete exactly this set",
+            value["preview"].as_str().unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
 fn sync_rekey(args: &SyncRekeyArgs) -> Result<()> {
     ensure!(
         args.yes,
@@ -163,56 +231,483 @@ fn sync_rekey(args: &SyncRekeyArgs) -> Result<()> {
         settings.key_file = path.clone();
     }
     let runtime = CloudRuntime::new(settings)?;
-    let settings = &runtime.settings;
-    let old_key = cloud::load_library_key(&settings.key_file)?;
-    let next_path = settings.key_file.with_extension("key.next");
-    let backup_path = settings.key_file.with_extension("key.bak");
+    let key_path = runtime.settings.key_file.clone();
+    let next_path = key_path.with_extension("key.next");
+    let backup_path = key_path.with_extension("key.bak");
+    run_rekey_command(
+        runtime.backend(),
+        &key_path,
+        &next_path,
+        &backup_path,
+        args.json,
+    )
+}
+
+fn optional_library_key(path: &Path) -> Result<Option<[u8; 32]>> {
+    if path.exists() {
+        Ok(Some(cloud::load_library_key(path)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn remove_key_file(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("failed to remove key file {}", path.display()))
+        }
+    }
+}
+
+fn report_from_verification(verification: &cloud::LibraryVerification) -> cloud::RekeyReport {
+    cloud::RekeyReport {
+        sessions: verification.sessions,
+        chunks_uploaded: 0,
+        chunks_reused: 0,
+        bytes_uploaded: 0,
+        generation: verification.generation,
+        versions: verification.versions,
+        replicas: verification.replicas,
+        snapshots: verification.snapshots,
+        org_documents: verification.org_documents,
+    }
+}
+
+/// Extract the two distinct keys from the key files for pending recovery.
+fn locate_recovery_keys(
+    key_path: &Path,
+    next_path: &Path,
+    backup_path: &Path,
+) -> Result<([u8; 32], [u8; 32])> {
+    let key_at = optional_library_key(key_path)?;
+    let next_at = optional_library_key(next_path)?;
+    let backup_at = optional_library_key(backup_path)?;
+    let pair = if let Some(next) = next_at {
+        if let Some(current) = key_at {
+            if current != next {
+                Some((current, next))
+            } else if let Some(backup) = backup_at {
+                (backup != next).then_some((backup, next))
+            } else {
+                None
+            }
+        } else if let Some(backup) = backup_at {
+            (backup != next).then_some((backup, next))
+        } else {
+            None
+        }
+    } else if let (Some(current), Some(backup)) = (key_at, backup_at) {
+        (backup != current).then_some((backup, current))
+    } else {
+        None
+    };
+    pair.context(
+        "pending rekey requires both old and new key files; keep the key backup and pending key file for recovery",
+    )
+}
+
+fn install_new_key_files(
+    key_path: &Path,
+    next_path: &Path,
+    backup_path: &Path,
+    old_key: &[u8; 32],
+    new_key: &[u8; 32],
+) -> Result<()> {
+    if let Some(current) = optional_library_key(key_path)? {
+        if current == *new_key {
+            if optional_library_key(next_path)? == Some(*new_key) {
+                remove_key_file(next_path)?;
+            }
+            return Ok(());
+        }
+        ensure!(
+            current == *old_key,
+            "current key file {} does not match the rekey key pair; preserving key files",
+            key_path.display()
+        );
+        if let Some(backup) = optional_library_key(backup_path)? {
+            ensure!(
+                backup == *old_key,
+                "key backup {} already contains a different key; preserving key files",
+                backup_path.display()
+            );
+            remove_key_file(backup_path)?;
+        }
+        std::fs::rename(key_path, backup_path)
+            .with_context(|| format!("failed to back up {}", key_path.display()))?;
+    } else {
+        match optional_library_key(backup_path)? {
+            Some(backup) => ensure!(
+                backup == *old_key,
+                "key backup {} does not match the old library key; preserving key files",
+                backup_path.display()
+            ),
+            None => anyhow::bail!(
+                "current library key is missing and no old-key backup exists; preserving {}",
+                next_path.display()
+            ),
+        }
+    }
+    let next_key = optional_library_key(next_path)?
+        .with_context(|| format!("pending new key file is missing: {}", next_path.display()))?;
     ensure!(
-        !next_path.exists(),
-        "temporary key already exists: {}",
+        next_key == *new_key,
+        "pending key file {} does not match the recovered new key",
         next_path.display()
     );
+    std::fs::rename(next_path, key_path)
+        .with_context(|| format!("failed to install {}", key_path.display()))?;
+    ensure!(
+        optional_library_key(key_path)? == Some(*new_key),
+        "installed key {} did not load as the new library key",
+        key_path.display()
+    );
+    Ok(())
+}
+
+fn restore_old_key_files(
+    key_path: &Path,
+    next_path: &Path,
+    backup_path: &Path,
+    old_key: &[u8; 32],
+    new_key: &[u8; 32],
+) -> Result<()> {
+    match optional_library_key(key_path)? {
+        Some(current) if current == *old_key => {
+            if optional_library_key(next_path)? == Some(*new_key) {
+                remove_key_file(next_path)?;
+            }
+            Ok(())
+        }
+        Some(current) if current == *new_key => {
+            let backup = optional_library_key(backup_path)?
+                .context("old key backup is missing; cannot restore the previous library key")?;
+            ensure!(
+                backup == *old_key,
+                "key backup does not match the previous library key"
+            );
+            if let Some(next) = optional_library_key(next_path)? {
+                ensure!(
+                    next == *new_key,
+                    "pending key file does not match the rekey key pair; preserving key files"
+                );
+                remove_key_file(next_path)?;
+            }
+            remove_key_file(key_path)?;
+            std::fs::rename(backup_path, key_path)
+                .with_context(|| format!("failed to restore {}", key_path.display()))?;
+            ensure!(
+                optional_library_key(key_path)? == Some(*old_key),
+                "restored key {} did not load as the previous library key",
+                key_path.display()
+            );
+            Ok(())
+        }
+        Some(_) => anyhow::bail!(
+            "current key file does not match the rekey key pair; preserving key files"
+        ),
+        None => {
+            let backup = optional_library_key(backup_path)?.context(
+                "current and backup library key files are missing; cannot restore the previous key",
+            )?;
+            ensure!(
+                backup == *old_key,
+                "key backup does not match the previous library key"
+            );
+            if optional_library_key(next_path)? == Some(*new_key) {
+                remove_key_file(next_path)?;
+            }
+            std::fs::rename(backup_path, key_path)
+                .with_context(|| format!("failed to restore {}", key_path.display()))?;
+            ensure!(
+                optional_library_key(key_path)? == Some(*old_key),
+                "restored key {} did not load as the previous library key",
+                key_path.display()
+            );
+            Ok(())
+        }
+    }
+}
+
+fn ensure_current_key_file(key_path: &Path, backup_path: &Path, old_key: &[u8; 32]) -> Result<()> {
+    match optional_library_key(key_path)? {
+        Some(current) => ensure!(
+            current == *old_key,
+            "current key file does not match the pending rekey old key"
+        ),
+        None => {
+            let backup = optional_library_key(backup_path)?
+                .context("old library key file is missing; keep the key backup for recovery")?;
+            ensure!(
+                backup == *old_key,
+                "key backup does not match the pending rekey old key"
+            );
+            std::fs::rename(backup_path, key_path)
+                .with_context(|| format!("failed to restore {}", key_path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn run_rekey_command(
+    backend: &dyn cloud::CloudBackend,
+    key_path: &Path,
+    next_path: &Path,
+    backup_path: &Path,
+    json: bool,
+) -> Result<()> {
+    let mut discarded_old_key = None;
+    if cloud::pending_rekey(backend)? {
+        let (old_key, new_key) = locate_recovery_keys(key_path, next_path, backup_path)?;
+        match cloud::recover_rekey(backend, &old_key, &new_key)? {
+            cloud::RekeyRecovery::Completed(outcome) => {
+                install_new_key_files(key_path, next_path, backup_path, &old_key, &new_key)
+                    .context(
+                        "recovered rekey under the new key, but key file installation failed",
+                    )?;
+                return print_rekey_output(key_path, backup_path, &outcome.report, true, json);
+            }
+            cloud::RekeyRecovery::RolledBack => {
+                restore_old_key_files(key_path, next_path, backup_path, &old_key, &new_key)
+                    .context("recovered rekey rollback under the old key, but restoring the key files failed")?;
+                return print_rekey_rollback(key_path, json);
+            }
+            cloud::RekeyRecovery::Discarded | cloud::RekeyRecovery::None => {
+                ensure_current_key_file(key_path, backup_path, &old_key)?;
+                discarded_old_key = Some(old_key);
+            }
+        }
+    }
+
+    // A crash can lose the key file between the two swap renames or before the
+    // swap starts. Resolve the key files by verifying the full remote state,
+    // never by catalog readability alone (a missing catalog reads as empty).
+    if !key_path.exists() {
+        let backup_at = optional_library_key(backup_path)?;
+        let next_at = optional_library_key(next_path)?;
+        match (backup_at, next_at) {
+            (Some(old_key), Some(new_key)) if old_key != new_key => {
+                match cloud::verify_library_consistent(backend, &new_key) {
+                    Ok(verification) => {
+                        install_new_key_files(
+                            key_path,
+                            next_path,
+                            backup_path,
+                            &old_key,
+                            &new_key,
+                        )
+                        .context(
+                            "interrupted rekey verified under the new key, but installing the key files failed",
+                        )?;
+                        let report = report_from_verification(&verification);
+                        return print_rekey_output(key_path, backup_path, &report, true, json);
+                    }
+                    Err(new_error) => match cloud::verify_library_consistent(backend, &old_key) {
+                        Ok(_) => {
+                            std::fs::rename(backup_path, key_path).with_context(|| {
+                                format!("failed to restore {}", key_path.display())
+                            })?;
+                        }
+                        Err(old_error) => {
+                            anyhow::bail!(
+                                "interrupted rekey left the cloud library inconsistent; no key file \
+                                 was changed. new-key verification failed: {new_error:#}; \
+                                 current-key verification failed: {old_error:#}; keep {} and {} \
+                                 or restore a verified remote backup before retrying",
+                                backup_path.display(),
+                                next_path.display()
+                            );
+                        }
+                    },
+                }
+            }
+            (Some(old_key), Some(new_key)) => {
+                ensure!(
+                    old_key == new_key,
+                    "key files do not form a recoverable rekey key pair"
+                );
+                std::fs::rename(backup_path, key_path)
+                    .with_context(|| format!("failed to restore {}", key_path.display()))?;
+                if optional_library_key(next_path)? == Some(old_key) {
+                    remove_key_file(next_path)?;
+                }
+            }
+            (Some(old_key), None) => {
+                let _ = old_key;
+                std::fs::rename(backup_path, key_path)
+                    .with_context(|| format!("failed to restore {}", key_path.display()))?;
+            }
+            (None, Some(_)) => anyhow::bail!(
+                "current library key file is missing and no backup exists; preserving {}",
+                next_path.display()
+            ),
+            (None, None) => anyhow::bail!(
+                "current library key file is missing: {}",
+                key_path.display()
+            ),
+        }
+    }
+
+    let current_key = cloud::load_library_key(key_path)?;
+    if next_path.exists() {
+        let next_key = cloud::load_library_key(next_path)?;
+        if next_key != current_key {
+            match cloud::verify_library_consistent(backend, &next_key) {
+                Ok(verification) => {
+                    install_new_key_files(key_path, next_path, backup_path, &current_key, &next_key)
+                        .context(
+                            "interrupted rekey verified under the new key, but installing the key files failed",
+                        )?;
+                    let report = report_from_verification(&verification);
+                    return print_rekey_output(key_path, backup_path, &report, true, json);
+                }
+                Err(next_error) => match cloud::verify_library_consistent(backend, &current_key) {
+                    Ok(_) => {}
+                    Err(current_error) => {
+                        anyhow::bail!(
+                            "interrupted rekey left the cloud library inconsistent; refusing to \
+                             install {}. new-key verification failed: {next_error:#}; \
+                             current-key verification failed: {current_error:#}; keep {} and {} \
+                             for recovery",
+                            next_path.display(),
+                            key_path.display(),
+                            next_path.display()
+                        );
+                    }
+                },
+            }
+        }
+    }
+
     ensure!(
         !backup_path.exists(),
         "key backup already exists: {}",
         backup_path.display()
     );
-    let new_key = cloud::create_library_key(&next_path)?;
-    let outcome = match cloud::rekey(runtime.backend(), &old_key, &new_key) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            let _ = std::fs::remove_file(&next_path);
-            return Err(error);
-        }
-    };
-    let installed = std::fs::rename(&settings.key_file, &backup_path)
-        .with_context(|| format!("failed to back up {}", settings.key_file.display()))
-        .and_then(|()| {
-            std::fs::rename(&next_path, &settings.key_file)
-                .with_context(|| format!("failed to install {}", settings.key_file.display()))
-        });
-    if let Err(error) = installed {
-        let _ = std::fs::rename(&backup_path, &settings.key_file);
-        let _ = std::fs::remove_file(&next_path);
-        cloud::restore_catalog(runtime.backend(), outcome.previous_catalog.as_deref())?;
-        return Err(error.context("rekey was rolled back; the old key still decrypts the catalog"));
+    let old_key = cloud::load_library_key(key_path)?;
+    if let Some(previous) = discarded_old_key {
+        ensure!(
+            previous == old_key,
+            "pending rekey old key does not match the current key file"
+        );
     }
-    let report = outcome.report;
-    if args.json {
+    let new_key = if next_path.exists() {
+        cloud::load_library_key(next_path)?
+    } else {
+        cloud::create_library_key(next_path)?
+    };
+    ensure!(
+        old_key != new_key,
+        "temporary key already exists and matches the current key: {}",
+        next_path.display()
+    );
+    let outcome = cloud::rekey(backend, &old_key, &new_key)?;
+    let report = outcome.report.clone();
+    if let Err(verify_error) = cloud::verify_library_consistent(backend, &new_key) {
+        return match cloud::rollback_rekey(
+            backend,
+            &old_key,
+            &new_key,
+            outcome.previous_catalog.as_deref(),
+        ) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(next_path);
+                Err(verify_error.context(
+                    "rekey verification failed; the remote library was rolled back to the old key",
+                ))
+            }
+            Err(rollback) => Err(verify_error.context(format!(
+                "rekey verification failed and remote rollback did not complete: {rollback:#}; \
+                 keep {} and {}; rerun `sivtr sync rekey --yes` to recover",
+                key_path.display(),
+                next_path.display()
+            ))),
+        };
+    }
+    if let Err(error) = install_new_key_files(key_path, next_path, backup_path, &old_key, &new_key)
+    {
+        if !key_path.exists() {
+            if let Ok(Some(backup)) = optional_library_key(backup_path) {
+                if backup == old_key {
+                    let _ = std::fs::rename(backup_path, key_path);
+                }
+            }
+        }
+        return match cloud::rollback_rekey(
+            backend,
+            &old_key,
+            &new_key,
+            outcome.previous_catalog.as_deref(),
+        ) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(next_path);
+                Err(error.context(
+                    "rekey key swap failed; remote was rolled back and the old key remains current",
+                ))
+            }
+            Err(rollback) => Err(error.context(format!(
+                "rekey key swap failed and remote rollback also failed: {rollback:#}; \
+                 the pending key remains at {}; rerun `sivtr sync rekey --yes` with the old and \
+                 new key files to recover",
+                next_path.display()
+            ))),
+        };
+    }
+    print_rekey_output(key_path, backup_path, &report, outcome.recovered, json)
+}
+
+fn print_rekey_rollback(key_path: &Path, json: bool) -> Result<()> {
+    if json {
         print_json(&serde_json::json!({
-            "key_file": settings.key_file,
+            "key_file": key_path,
+            "rolled_back": true,
+        }))
+    } else {
+        println!("completed an interrupted rekey rollback; the old key remains current");
+        Ok(())
+    }
+}
+
+fn print_rekey_output(
+    key_path: &Path,
+    backup_path: &Path,
+    report: &cloud::RekeyReport,
+    recovered: bool,
+    json: bool,
+) -> Result<()> {
+    if json {
+        print_json(&serde_json::json!({
+            "key_file": key_path,
             "backup": backup_path,
             "generation": report.generation,
             "sessions": report.sessions,
             "chunks_uploaded": report.chunks_uploaded,
+            "chunks_reused": report.chunks_reused,
             "bytes_uploaded": report.bytes_uploaded,
+            "versions": report.versions,
+            "replicas": report.replicas,
+            "snapshots": report.snapshots,
+            "org_documents": report.org_documents,
+            "recovered": recovered,
         }))
     } else {
+        if recovered {
+            println!("completed an interrupted rekey");
+        }
         println!(
-            "rekeyed {} sessions to generation {} ({} chunks, {} bytes)",
-            report.sessions, report.generation, report.chunks_uploaded, report.bytes_uploaded
+            "rekeyed {} sessions to generation {} ({} chunks, {} bytes; {} versions, {} replicas, {} snapshots, {} organization documents)",
+            report.sessions,
+            report.generation,
+            report.chunks_uploaded,
+            report.bytes_uploaded,
+            report.versions,
+            report.replicas,
+            report.snapshots,
+            report.org_documents
         );
-        println!("new key: {}", settings.key_file.display());
+        println!("new key: {}", key_path.display());
         println!("old key backup: {}", backup_path.display());
         println!("run `sivtr sync gc` after verifying the new key works");
         Ok(())
@@ -241,6 +736,7 @@ pub fn execute_share(command: &ShareCommand) -> Result<()> {
         ShareAction::Accept(args) => share_accept(args),
         ShareAction::Revoke(args) => share_revoke(args),
         ShareAction::List(args) => share_list(args),
+        ShareAction::Audit(args) => share_audit(args),
         ShareAction::Refresh(args) => share_refresh(args),
         ShareAction::Device(command) => share_device(command),
         ShareAction::Grants => crate::commands::remote::share::grants_peer(),
@@ -265,6 +761,57 @@ fn share_prune_expired(args: &SharePruneArgs) -> Result<()> {
         }
         Ok(())
     }
+}
+
+fn share_audit(args: &ShareAuditArgs) -> Result<()> {
+    let report = share::audit_share(&args.capability_id)?;
+    if args.json {
+        return print_json(&report);
+    }
+    println!(
+        "share: {}\t{}\t{}\t{}",
+        report.id,
+        report.transport,
+        if report.fixed_snapshot {
+            "fixed snapshot"
+        } else {
+            "live"
+        },
+        report.status
+    );
+    if let Some(expires) = report.expires_at.as_deref() {
+        println!("expires: {expires}");
+    }
+    println!("local control records (this device, not receiver access):");
+    if report.local_events.is_empty() {
+        println!("  none");
+    } else {
+        for event in &report.local_events {
+            println!(
+                "  {}\t{}\t{}\t{}\t{}",
+                event.at,
+                event.origin,
+                event.kind,
+                event.subject,
+                event.detail.as_deref().unwrap_or_default()
+            );
+        }
+    }
+    println!("server receive access (observed by {}):", report.service);
+    if report.server_access.events.is_empty() {
+        println!("  none");
+    } else {
+        for event in &report.server_access.events {
+            println!(
+                "  {}\t{}\t{}",
+                event.at, report.server_access.origin, event.event
+            );
+        }
+        if report.server_access.truncated {
+            println!("  (newer events truncated by the share service)");
+        }
+    }
+    Ok(())
 }
 
 fn share_refresh(args: &ShareRefreshArgs) -> Result<()> {
@@ -877,7 +1424,7 @@ fn share_list(args: &ShareListArgs) -> Result<()> {
             .map(|bytes| format!("{} bytes", bytes))
             .unwrap_or_else(|| "-".to_string());
         println!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             share.id,
             share.direction.as_str(),
             share.transport.as_str(),
@@ -885,7 +1432,12 @@ fn share_list(args: &ShareListArgs) -> Result<()> {
             target,
             share.status,
             share.expires_at.as_deref().unwrap_or("-"),
-            size
+            size,
+            if share.fixed_snapshot {
+                "fixed"
+            } else {
+                "live"
+            }
         );
     }
     for (path, record) in share::recovery_records()? {
@@ -964,6 +1516,11 @@ fn print_json<T: serde::Serialize>(value: &T) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
+    use sivtr_core::cloud::CloudBackend;
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn parses_scopes() {
@@ -978,5 +1535,312 @@ mod tests {
     #[test]
     fn rejects_unknown_backend() {
         assert!(sivtr_cloud::backend_for_remote("gs://bucket", None, None, None).is_err());
+    }
+
+    fn cli_record(session_id: &str, text: &str) -> sivtr_core::record::WorkRecord {
+        use sivtr_core::record::{
+            MessageRole, WorkContent, WorkPart, WorkPartBody, WorkRecord, WorkSessionRef, WorkTime,
+            RECORD_SCHEMA_VERSION,
+        };
+        WorkRecord {
+            schema_version: RECORD_SCHEMA_VERSION,
+            work_ref: sivtr_core::record::WorkRef::terminal(session_id, 1),
+            session: WorkSessionRef {
+                canonical_id: Some(session_id.to_string()),
+                path: None,
+                provider: None,
+            },
+            cwd: None,
+            time: WorkTime::default(),
+            status: None,
+            title: session_id.to_string(),
+            parts: vec![WorkPart {
+                seq: 1,
+                occurred_at: None,
+                body: WorkPartBody::Message {
+                    role: MessageRole::Assistant,
+                    label: None,
+                    content: WorkContent::Text {
+                        content: text.to_string(),
+                        ansi: None,
+                    },
+                },
+            }],
+        }
+    }
+
+    fn configure_cli_cloud(
+        home: &Path,
+        remote: &Path,
+        old_key: &[u8; 32],
+    ) -> (
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        sivtr_core::cloud::LocalDirBackend,
+    ) {
+        let key_path = home.join("cloud.key");
+        let next_path = key_path.with_extension("key.next");
+        let backup_path = key_path.with_extension("key.bak");
+        std::fs::write(&key_path, old_key).expect("write initial key");
+        let remote_url = format!("file://{}", remote.display().to_string().replace('\\', "/"));
+        cloud::save_settings(&sivtr_core::cloud::CloudSettings {
+            remote: remote_url,
+            key_file: key_path.clone(),
+            credential_profile: None,
+            s3_region: None,
+            s3_endpoint: None,
+            include_attachments: true,
+        })
+        .expect("save cloud settings");
+        (
+            key_path,
+            next_path,
+            backup_path,
+            sivtr_core::cloud::LocalDirBackend::new(remote.to_path_buf()),
+        )
+    }
+
+    fn seed_cli_library(
+        backend: &sivtr_core::cloud::LocalDirBackend,
+        key: &[u8; 32],
+    ) -> (String, String) {
+        let conn = Connection::open_in_memory().expect("in-memory archive");
+        sivtr_core::archive::schema::init_schema(&conn).expect("archive schema");
+        let records = vec![cli_record("cli-rekey", "cli rekey payload")];
+        sivtr_core::archive::store::upsert_session(
+            &conn,
+            &sivtr_core::archive::store::SessionUpsert {
+                provider: "terminal",
+                session_id: "cli-rekey",
+                source_path: Path::new("memory://cli-rekey"),
+                cwd: None,
+                workspace_key: "",
+                title: Some("cli-rekey"),
+                stamp: (0, 0, 1),
+                fingerprint: 1,
+                records: &records,
+                usage_events: &[],
+            },
+        )
+        .expect("seed archive session");
+        sivtr_core::cloud::sync_push_excluding_with(
+            &conn,
+            backend,
+            key,
+            "cli-device",
+            &BTreeSet::new(),
+            true,
+        )
+        .expect("initial push");
+        let catalog = sivtr_core::cloud::read_catalog(backend, key).expect("catalog");
+        let entry = catalog
+            .sessions
+            .iter()
+            .find(|entry| entry.provider == "terminal" && entry.session_id == "cli-rekey")
+            .expect("catalog entry")
+            .clone();
+        let canonical_id =
+            sivtr_core::record::global_session_id_for(&entry.provider, &entry.session_id);
+        sivtr_core::cloud::publish_version(
+            backend,
+            key,
+            "cli-device",
+            &canonical_id,
+            catalog.generation,
+            &entry,
+        )
+        .expect("publish version");
+        (canonical_id, entry.content_hash)
+    }
+
+    fn rekey_args(key_path: &Path) -> SyncRekeyArgs {
+        SyncRekeyArgs {
+            key_file: Some(key_path.to_path_buf()),
+            yes: true,
+            json: false,
+        }
+    }
+
+    #[test]
+    fn cli_rekey_install_refuses_missing_catalog_and_mixed_objects() {
+        let _env = crate::test_fixtures::EnvGuard::capture(&["SIVTR_HOME"]);
+        let home = tempfile::tempdir().expect("home");
+        std::env::set_var("SIVTR_HOME", home.path());
+        let remote = tempfile::tempdir().expect("remote");
+        let old_key = [71_u8; 32];
+        let new_key = [72_u8; 32];
+        let (key_path, next_path, backup_path, backend) =
+            configure_cli_cloud(home.path(), remote.path(), &old_key);
+        let (canonical_id, content_hash) = seed_cli_library(&backend, &old_key);
+        let version_key = format!(
+            "{}{}/{}.enc",
+            sivtr_core::cloud::VERSION_PREFIX,
+            canonical_id,
+            content_hash
+        );
+        let old_version = backend
+            .get(&version_key)
+            .expect("read old version")
+            .expect("old version exists");
+
+        sivtr_core::cloud::rekey(&backend, &old_key, &new_key).expect("rekey remote");
+        backend
+            .put(&version_key, &old_version)
+            .expect("mix one old-key version into the new-key library");
+        std::fs::write(&next_path, new_key).expect("write pending new key");
+        let args = rekey_args(&key_path);
+
+        let error = sync_rekey(&args).expect_err("mixed library must not install key.next");
+        assert!(format!("{error:#}").contains("inconsistent"), "{error:#}");
+        assert_eq!(std::fs::read(&key_path).expect("key read"), old_key);
+        assert_eq!(std::fs::read(&next_path).expect("next read"), new_key);
+        assert!(!backup_path.exists(), "refusal must not create a backup");
+
+        // Crash between the two key-swap renames with a missing catalog must
+        // not be mistaken for an empty readable library.
+        std::fs::remove_file(&key_path).expect("remove current key");
+        std::fs::write(&backup_path, old_key).expect("write old key backup");
+        backend.delete("catalog.json.enc").expect("delete catalog");
+        let error = sync_rekey(&args).expect_err("missing catalog must not install key.next");
+        assert!(format!("{error:#}").contains("inconsistent"), "{error:#}");
+        assert!(
+            !key_path.exists(),
+            "missing catalog must not install the pending key"
+        );
+        assert_eq!(std::fs::read(&backup_path).expect("backup read"), old_key);
+        assert_eq!(std::fs::read(&next_path).expect("next read"), new_key);
+    }
+
+    struct CatalogFailBackend {
+        inner: sivtr_core::cloud::LocalDirBackend,
+        fail_catalog: AtomicBool,
+    }
+
+    impl CatalogFailBackend {
+        fn new(inner: sivtr_core::cloud::LocalDirBackend) -> Self {
+            Self {
+                inner,
+                fail_catalog: AtomicBool::new(true),
+            }
+        }
+    }
+
+    impl sivtr_core::cloud::CloudBackend for CatalogFailBackend {
+        fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
+            if key == "catalog.json.enc" && self.fail_catalog.swap(false, Ordering::SeqCst) {
+                anyhow::bail!("injected rollback catalog failure");
+            }
+            self.inner.put(key, bytes)
+        }
+
+        fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<bool> {
+            self.inner.put_if_absent(key, bytes)
+        }
+
+        fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+            self.inner.get(key)
+        }
+
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+
+        fn list(&self, prefix: &str) -> Result<Vec<sivtr_core::cloud::CloudObject>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    #[test]
+    fn cli_rekey_finishes_verified_interrupted_key_swap() {
+        let _env = crate::test_fixtures::EnvGuard::capture(&["SIVTR_HOME"]);
+        let home = tempfile::tempdir().expect("home");
+        std::env::set_var("SIVTR_HOME", home.path());
+        let remote = tempfile::tempdir().expect("remote");
+        let old_key = [75_u8; 32];
+        let new_key = [76_u8; 32];
+        let (key_path, next_path, backup_path, backend) =
+            configure_cli_cloud(home.path(), remote.path(), &old_key);
+        let (canonical_id, content_hash) = seed_cli_library(&backend, &old_key);
+        sivtr_core::cloud::rekey(&backend, &old_key, &new_key).expect("rekey remote");
+        std::fs::remove_file(&key_path).expect("simulate crash after backing up key");
+        std::fs::write(&backup_path, old_key).expect("write old key backup");
+        std::fs::write(&next_path, new_key).expect("write pending new key");
+        let args = rekey_args(&key_path);
+        sync_rekey(&args).expect("finish verified interrupted key swap");
+        assert_eq!(std::fs::read(&key_path).expect("key read"), new_key);
+        assert_eq!(std::fs::read(&backup_path).expect("backup read"), old_key);
+        assert!(!next_path.exists());
+        sivtr_core::cloud::verify_remote(&backend, &new_key).expect("new key verifies");
+        sivtr_core::cloud::load_version(&backend, &new_key, &canonical_id, &content_hash)
+            .expect("new version readable");
+        assert!(
+            sivtr_core::cloud::load_version(&backend, &old_key, &canonical_id, &content_hash)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cli_rekey_retry_completes_journaled_rollback_after_catalog_failure() {
+        let _env = crate::test_fixtures::EnvGuard::capture(&["SIVTR_HOME"]);
+        let home = tempfile::tempdir().expect("home");
+        std::env::set_var("SIVTR_HOME", home.path());
+        let remote = tempfile::tempdir().expect("remote");
+        let old_key = [73_u8; 32];
+        let new_key = [74_u8; 32];
+        let (key_path, next_path, _backup_path, backend) =
+            configure_cli_cloud(home.path(), remote.path(), &old_key);
+        let (canonical_id, content_hash) = seed_cli_library(&backend, &old_key);
+        let outcome = sivtr_core::cloud::rekey(&backend, &old_key, &new_key).expect("rekey");
+        let previous = outcome.previous_catalog.expect("previous catalog");
+        let fault = CatalogFailBackend::new(backend.clone());
+        let rollback = sivtr_core::cloud::rollback_rekey(
+            &fault,
+            &old_key,
+            &new_key,
+            Some(previous.as_slice()),
+        );
+        assert!(
+            rollback.is_err(),
+            "injected catalog failure must fail rollback"
+        );
+        assert!(
+            sivtr_core::cloud::pending_rekey(&backend).expect("pending check"),
+            "failed rollback must retain its journal"
+        );
+        std::fs::write(&next_path, new_key).expect("write pending new key");
+        let args = rekey_args(&key_path);
+        sync_rekey(&args).expect("retry completes the journaled rollback");
+        assert_eq!(
+            std::fs::read(&key_path).expect("key read"),
+            old_key,
+            "retry must keep the old key, not install the new key"
+        );
+        assert!(
+            !next_path.exists(),
+            "pending new key removed after rollback"
+        );
+        assert!(!sivtr_core::cloud::pending_rekey(&backend).expect("pending after"));
+        assert!(sivtr_core::cloud::read_catalog(&backend, &old_key).is_ok());
+        assert!(sivtr_core::cloud::read_catalog(&backend, &new_key).is_err());
+        sivtr_core::cloud::verify_remote(&backend, &old_key).expect("old key verifies");
+        sivtr_core::cloud::load_version(&backend, &old_key, &canonical_id, &content_hash)
+            .expect("old version readable");
+        assert!(
+            sivtr_core::cloud::load_version(&backend, &new_key, &canonical_id, &content_hash)
+                .is_err()
+        );
+
+        // A fresh rotation after the recovered rollback must produce a fully
+        // readable new-key library.
+        sync_rekey(&args).expect("fresh rekey after recovered rollback");
+        let rotated_key = sivtr_core::cloud::load_library_key(&key_path).expect("load rotated key");
+        assert_ne!(rotated_key, old_key);
+        assert!(sivtr_core::cloud::read_catalog(&backend, &rotated_key).is_ok());
+        assert!(sivtr_core::cloud::read_catalog(&backend, &old_key).is_err());
+        sivtr_core::cloud::verify_remote(&backend, &rotated_key)
+            .expect("fresh rotated key verifies");
+        sivtr_core::cloud::load_version(&backend, &rotated_key, &canonical_id, &content_hash)
+            .expect("fresh rotated version readable");
     }
 }

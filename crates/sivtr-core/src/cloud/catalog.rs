@@ -79,8 +79,18 @@ pub struct Catalog {
 }
 
 pub fn read_catalog(backend: &dyn CloudBackend, key: &[u8; 32]) -> Result<Catalog> {
+    Ok(read_catalog_if_present(backend, key)?.unwrap_or_default())
+}
+
+/// Read and decrypt the cloud catalog, distinguishing a missing catalog from
+/// one that fails authentication under `key`. Key installation and write
+/// admission must not treat a missing catalog as an empty readable library.
+pub(crate) fn read_catalog_if_present(
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+) -> Result<Option<Catalog>> {
     let Some(envelope) = backend.get(CATALOG_KEY)? else {
-        return Ok(Catalog::default());
+        return Ok(None);
     };
     let plaintext = decrypt(&envelope, key, &manifest_aad())?;
     let json =
@@ -92,7 +102,7 @@ pub fn read_catalog(backend: &dyn CloudBackend, key: &[u8; 32]) -> Result<Catalo
         "unsupported cloud catalog schema version {}",
         manifest.schema_version
     );
-    Ok(manifest)
+    Ok(Some(manifest))
 }
 
 pub(crate) fn session_hash(jsonl: &[u8], usage_json: &[u8]) -> String {

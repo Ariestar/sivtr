@@ -2,19 +2,22 @@
 //! (`qoderclicn`). The global CLI shares its home with the Qoder IDE, so one
 //! provider covers both.
 //!
-//! Layout (default `~/.qoder`):
+//! Layout (`QODER_HOME`, default `~/.qoder`):
 //! ```text
 //! projects/<cwd-slug>/<session-uuid>.jsonl
 //! ```
 //! The cwd slug replaces path separators with `--` (e.g. `D:\Coding\sivtr` →
-//! `D--Coding-sivtr`). The CN channel uses the same schema under `~/.qoder-cn`;
-//! only the home directory differs.
+//! `D--Coding-sivtr`). The CN channel uses the same schema under
+//! `QODER_CN_HOME` (default `~/.qoder-cn`); only the home directory differs.
+//! Both environment overrides treat blank values as unset, so the platform
+//! home default stays in effect unless an override names a root.
 
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::agents::paths;
 use crate::agents::{
     extract_content_text, filter_sessions_by_workspace, parse_jsonl_meta, parse_jsonl_session,
     pretty_json_value, push_block, push_tool_block, AgentBlockKind, AgentDraft, AgentSessionMeta,
@@ -85,12 +88,18 @@ fn list_recent_sessions_in(root: &Path, cwd: Option<&Path>) -> Result<SessionLis
 }
 
 pub fn qoder_home() -> PathBuf {
+    if let Some(path) = paths::env_path("QODER_HOME") {
+        return path;
+    }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".qoder")
 }
 
 pub fn qoder_cn_home() -> PathBuf {
+    if let Some(path) = paths::env_path("QODER_CN_HOME") {
+        return path;
+    }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".qoder-cn")
@@ -262,7 +271,51 @@ fn push_content_blocks(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::agents::{AgentBlockKind, AgentProvider};
+    use crate::test_fixtures::EnvGuard;
+
+    #[test]
+    fn homes_honour_env_overrides() {
+        let _guard = EnvGuard::capture(&["QODER_HOME", "QODER_CN_HOME"]);
+        let global = tempfile::tempdir().unwrap();
+        let cn = tempfile::tempdir().unwrap();
+
+        std::env::set_var("QODER_HOME", global.path());
+        std::env::set_var("QODER_CN_HOME", cn.path());
+
+        assert_eq!(qoder_home(), global.path());
+        assert_eq!(qoder_projects_dir(), global.path().join("projects"));
+        assert_eq!(qoder_cn_home(), cn.path());
+        assert_eq!(qoder_cn_projects_dir(), cn.path().join("projects"));
+
+        let bucket = qoder_projects_dir().join("repo");
+        std::fs::create_dir_all(&bucket).unwrap();
+        std::fs::write(
+            bucket.join("session.jsonl"),
+            r#"{"type":"user","sessionId":"env-1","cwd":"D:\\repo","message":{"role":"user","content":"hi"}}
+{"type":"assistant","sessionId":"env-1","cwd":"D:\\repo","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}
+"#,
+        )
+        .unwrap();
+        let listed = list(None).unwrap().0;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id.as_deref(), Some("env-1"));
+    }
+
+    #[test]
+    fn blank_home_overrides_fall_back_to_defaults() {
+        let _guard = EnvGuard::capture(&["QODER_HOME", "QODER_CN_HOME"]);
+
+        for blank in ["", "   "] {
+            std::env::set_var("QODER_HOME", blank);
+            std::env::set_var("QODER_CN_HOME", blank);
+            assert!(qoder_home().ends_with(".qoder"));
+            assert!(qoder_cn_home().ends_with(".qoder-cn"));
+            assert!(qoder_projects_dir().ends_with(PathBuf::from(".qoder").join("projects")));
+            assert!(qoder_cn_projects_dir().ends_with(PathBuf::from(".qoder-cn").join("projects")));
+        }
+    }
 
     #[test]
     fn parses_qoder_messages_and_tools() {

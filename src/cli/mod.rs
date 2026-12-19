@@ -448,6 +448,18 @@ pub enum Commands {
         name: Option<String>,
         #[arg(long, requires = "operation")]
         expected: Option<String>,
+        /// For share_snapshot: confirm publishing the exact reviewed preview
+        #[arg(long, requires = "operation")]
+        confirm: bool,
+        /// For share_snapshot: preview digest returned by a preview request
+        #[arg(long, requires = "operation")]
+        preview: Option<String>,
+        /// For share_snapshot: hosted link lifetime such as 2h, 1d, 3d, 7d, 30d
+        #[arg(long, requires = "operation")]
+        expires: Option<String>,
+        /// For share_snapshot: exclude attachment payloads
+        #[arg(long = "no-attachments", requires = "operation")]
+        no_attachments: bool,
         #[arg(long)]
         file: Option<PathBuf>,
     },

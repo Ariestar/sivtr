@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **sivtr** is a terminal output workspace that captures, browses, searches, and reuses terminal command output and AI coding assistant sessions. Agent providers are registry-driven (Codex, Claude Code, Cursor, OpenCode, OpenClaw, Grok, Hermes, Pi, …) and five shells (Bash, Zsh, Fish, PowerShell, Nushell). Cross-device remote memory uses a local daemon with Share/Grant/Mount over encrypted iroh transport.
 
-Architecture: CLI binary (`src/`) wrapping a core library (`crates/sivtr-core/`). Native sources sync into one local archive; provider adapters only discover and parse, while CLI, TUI, MCP, Web API, and exports share the archive-backed record model. Clap-based subcommands cover capture, search, usage, stats, import/export, quality, sync, session labels, remote access, and diagnostics.
+Architecture: CLI binary (`src/`) wrapping a core library (`crates/sivtr-core/`). Native sources sync into one local archive; provider adapters only discover and parse, while CLI, TUI, MCP, the native NSH desktop console (`desktop/`), and exports share the archive-backed record model. The desktop console is TSX + a Rust `nshm` extension (`desktop/ext/sivtr-native`) talking to the local daemon (protocol 8); public hosted share pages remain a separate Cloudflare Worker in `deploy/cloudflare-share`. Clap-based subcommands cover capture, search, usage, stats, import/export, quality, sync, session labels, remote access, and diagnostics.
 
 ## Development Commands
 
@@ -15,6 +15,16 @@ cargo build                                         # debug
 cargo test --workspace                              # all tests
 cargo fmt --all -- --check                          # format check
 cargo clippy --workspace --all-targets -- -D warnings # clippy (strict)
+```
+
+Desktop console (from `desktop/`; NSH 0.10.1 — Windows: `scoop install nsh`):
+
+```bash
+nsh check                                           # type check + Rust ext check
+nsh test                                            # Rust, TS and headless App tests
+nsh build                                           # bundle into .nsh/out
+nsh run                                             # native dev host
+nsh package                                         # package installable app
 ```
 
 Pre-commit gate:
@@ -63,7 +73,22 @@ src/                       ← CLI binary
   app/                     ← Shared application services (workset query + store)
   remote/                  ← Device daemon, identity, state, protocol, ipc
   tui/                     ← Terminal UI framework
+desktop/                   ← Native NSH (TSX + Rust ext) console app
+  App.tsx                  ← entry: fonts, local API transport, Window #main
+  theme.json / nsh.json    ← light/dark tokens, fonts, window defaults
+  src/app/shell.tsx        ← 208px rail + 48px header shell
+  src/screens/             ← Overview, Library, Session, Studio, Shares, Cloud, Settings
+  src/studio/              ← Studio workbench, branch/share/attachments/cloud panels
+  src/ui/                  ← NSH console primitives
+  src/api/                 ← in-process /api/* dispatcher over local daemon requests
+  src/lib/                 ← ported domain modules
+  ext/sivtr-native/        ← Rust nshm daemon IPC bridge + MessagePack decode
+deploy/cloudflare-share/   ← Public hosted share Worker (self-contained HTML renderer)
 ```
+
+The desktop console resolves `sivtr` via `SIVTR_BIN`, a sibling binary, repo
+`target/debug|release` ancestors, or `PATH`; see `desktop/README.md` for the
+operational requirement and verification/isolation notes.
 
 ## Key Data Types
 

@@ -64,7 +64,7 @@ With `sivtr`, you can:
 
 - **MCP-first agent memory**: install once with `sivtr mcp install`, then agents call search/show/zoom/filter/status/usage/stats tools instead of asking you to paste logs.
 - **Terminal capture that keeps the output**: capture commands from Bash, Zsh, Fish, PowerShell, and Nushell, including stdout, stderr, exit code, cwd, and timing; `pipe` and `run` write directly to the same archive.
-- **One local archive**: terminal and agent sessions sync into one `archive.db`; providers only discover and parse, while search, filters, exports, the TUI, MCP, and the Web API share the same record model.
+- **One local archive**: terminal and agent sessions sync into one `archive.db`; providers only discover and parse, while search, filters, exports, the TUI, MCP, and the desktop console share the same record model.
 - **40+ agent providers**: Codex, Claude Code, Cursor, Dsh, Gemini, Goose, Hermes, OpenCode, OpenClaw, Grok, Pi, Qoder, Qoder-CN, Qwen, plus JSONL, SQLite, directory, and container formats through one registry and query surface.
 - **Exact evidence, not summaries**: every hit resolves to a stable ref you can show, zoom, filter, or hand to the next agent.
 - **Named memory variables**: save result sets as `@failures`, reuse `@last`, pipe with `@`, and slice with `@failures[1,3..5]`.
@@ -350,12 +350,27 @@ bun install --frozen-lockfile
 bun run build
 ```
 
+Desktop console (Native Shell / NSH 0.10.1; on Windows install with `scoop install nsh`):
+
+```bash
+cd desktop
+nsh check
+nsh test
+nsh build
+nsh run
+nsh package
+```
+
+The desktop console is a native NSH TSX app plus Rust extension (`desktop/ext/sivtr-native`) that talks to the local daemon over protocol 8. The packaged app currently resolves the `sivtr` CLI via `SIVTR_BIN`, a sibling binary, repo `target/debug|release` ancestors, then `PATH`. Public hosted share pages remain a separate Cloudflare Worker (`deploy/cloudflare-share`). See [`desktop/README.md`](desktop/README.md).
+
 Repository layout:
 
 ```text
-crates/sivtr-core/  core model, provider parsers, archive, usage, search, config
-src/                CLI commands, TUI, shell hooks, hotkey integration
-docs-site/          Astro/Starlight documentation site
-editors/vscode/     VS Code bridge for the AI session picker
-skills/             bundled agent skills
+crates/sivtr-core/       core model, provider parsers, archive, usage, search, config
+src/                     CLI commands, TUI, shell hooks, hotkey integration
+desktop/                 native NSH desktop console (TSX + Rust extension)
+deploy/cloudflare-share/ public hosted share Cloudflare Worker
+docs-site/               Astro/Starlight documentation site
+editors/vscode/          VS Code bridge for the AI session picker
+skills/                  bundled agent skills
 ```
