@@ -3,6 +3,7 @@
 import { Bookmark, Layers, MessageSquare, Pin } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { PanelLabel } from "@/components/ui/panel";
 import {
   STUDIO_MARKS,
   markKindLabel,
@@ -48,99 +49,102 @@ export function StudioMarksPanel({
 }: StudioMarksPanelProps) {
   const currentComment = focusedMarks.find((mark) => mark.kind === "comment")?.label;
   return (
-    <section className="border border-rule bg-card">
-      <div className="flex h-10 items-center gap-2 border-b border-rule px-3">
-        <Pin className="h-3.5 w-3.5 text-muted" />
-        <h2 className="text-xs font-semibold">Marks</h2>
-        <span className="ml-auto font-mono text-[10px] text-muted">{marks.length} mark(s)</span>
+    <div className="space-y-4">
+      <h2 className="sr-only">Marks</h2>
+      <div className="flex items-center justify-between gap-2">
+        <PanelLabel>Annotations</PanelLabel>
+        <span className="font-mono text-[11px] tabular text-muted">{marks.length} mark(s)</span>
       </div>
-      <div className="space-y-2 p-3">
-        {marksError ? <p role="alert" className="text-[10px] text-danger">{marksError}</p> : null}
-        {!hasFocusedItem ? (
-          <p className="text-[10px] text-muted">Focus an item to pin, bookmark, fold, or comment on it.</p>
-        ) : (
-          <div className="space-y-1.5">
-            <div className="text-[10px] font-medium">Item #{focusPosition}</div>
-            <div className="flex flex-wrap gap-1">
-              {STUDIO_MARKS.filter((mark) => mark.kind !== "comment").map((mark) => {
-                const activeMark = focusedMarks.some((entry) => entry.kind === mark.kind);
-                return (
-                  <Button
-                    key={mark.kind}
-                    size="sm"
-                    variant={activeMark ? "primary" : "outline"}
-                    aria-pressed={activeMark}
-                    onClick={() => onToggleMark(mark.kind)}
-                    disabled={busy}
-                    title={activeMark ? `Remove ${mark.label.toLowerCase()}` : mark.description}
-                  >
-                    {mark.kind === "pin" ? (
-                      <Pin className="h-3.5 w-3.5" />
-                    ) : mark.kind === "bookmark" ? (
-                      <Bookmark className="h-3.5 w-3.5" />
-                    ) : (
-                      <Layers className="h-3.5 w-3.5" />
-                    )}
-                    {mark.label}
-                  </Button>
-                );
-              })}
-            </div>
-            <p className="text-[10px] text-muted">Fold marks collapse the item in the folded reading view; they never exclude it.</p>
-            <form
-              className="space-y-1"
-              onSubmit={(event) => {
-                event.preventDefault();
-                onAddComment();
-              }}
-            >
-              <Input
-                value={commentDraft}
-                onChange={(event) => onCommentDraftChange(event.target.value)}
-                aria-label="Comment for the focused item"
-                placeholder="Local comment"
-                maxLength={2_000}
-                className="h-7"
-              />
-              <div className="flex flex-wrap items-center gap-1">
-                <Button type="submit" size="sm" variant="outline" disabled={busy || !commentDraft.trim()}>
-                  <MessageSquare className="h-3.5 w-3.5" /> Add comment
+      {marksError ? <p role="alert" className="text-[11px] leading-5 text-danger">{marksError}</p> : null}
+      {!hasFocusedItem ? (
+        <p className="text-xs leading-5 text-muted">Focus an item to pin, bookmark, fold, or comment on it.</p>
+      ) : (
+        <div className="space-y-2.5">
+          <div className="text-[13px] font-semibold text-ink">Item #{focusPosition}</div>
+          <div className="flex flex-wrap gap-1.5">
+            {STUDIO_MARKS.filter((mark) => mark.kind !== "comment").map((mark) => {
+              const activeMark = focusedMarks.some((entry) => entry.kind === mark.kind);
+              return (
+                <Button
+                  key={mark.kind}
+                  variant="outline"
+                  className={activeMark ? "border-ink bg-surface text-ink" : undefined}
+                  aria-pressed={activeMark}
+                  onClick={() => onToggleMark(mark.kind)}
+                  disabled={busy}
+                  title={activeMark ? `Remove ${mark.label.toLowerCase()}` : mark.description}
+                >
+                  {mark.kind === "pin" ? (
+                    <Pin className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : mark.kind === "bookmark" ? (
+                    <Bookmark className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  {mark.label}
                 </Button>
-                {focusedMarks.some((mark) => mark.kind === "comment") ? (
-                  <Button type="button" size="sm" variant="ghost" onClick={onRemoveComment} disabled={busy}>
-                    Remove comment
-                  </Button>
-                ) : null}
-              </div>
-              {currentComment ? (
-                <p className="break-words text-[10px] text-muted">Current: {currentComment}</p>
-              ) : null}
-            </form>
+              );
+            })}
           </div>
-        )}
+          <p className="text-[11px] leading-5 text-muted">
+            Fold marks collapse the item in the folded reading view; they never exclude it.
+          </p>
+          <form
+            className="space-y-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              onAddComment();
+            }}
+          >
+            <Input
+              value={commentDraft}
+              onChange={(event) => onCommentDraftChange(event.target.value)}
+              aria-label="Comment for the focused item"
+              placeholder="Local comment"
+              maxLength={2_000}
+            />
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button type="submit" variant="outline" disabled={busy || !commentDraft.trim()}>
+                <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" /> Add comment
+              </Button>
+              {focusedMarks.some((mark) => mark.kind === "comment") ? (
+                <Button type="button" variant="ghost" onClick={onRemoveComment} disabled={busy}>
+                  Remove comment
+                </Button>
+              ) : null}
+            </div>
+            {currentComment ? (
+              <p className="break-words text-[11px] leading-5 text-muted">Current: {currentComment}</p>
+            ) : null}
+          </form>
+        </div>
+      )}
 
-        <div className="text-[10px] font-medium text-muted">Annotations on this revision</div>
+      <div className="space-y-2 border-t border-rule pt-3">
+        <PanelLabel>Annotations on this revision</PanelLabel>
         {marks.length === 0 ? (
-          <p className="text-[10px] text-muted">No marks on revision {revisionLabel(revision)}.</p>
+          <p className="text-xs leading-5 text-muted">No marks on revision {revisionLabel(revision)}.</p>
         ) : (
-          <ul className="divide-y divide-rule border border-rule">
+          <ul className="divide-y divide-rule border-y border-rule">
             {marks.map((mark, index) => (
               <li key={`${mark.index}-${mark.kind}-${index}`}>
                 <button
                   type="button"
                   onClick={() => onFocusMark(mark.index)}
                   disabled={busy}
-                  className="block w-full px-2 py-1 text-left hover:bg-surface"
+                  className="block w-full px-2 py-2 text-left hover:bg-surface focus-visible:bg-surface focus-visible:outline-none disabled:opacity-50"
                 >
-                  <span className="block text-[10px]">{markKindLabel(mark.kind)} on #{mark.index}</span>
-                  {mark.label ? <span className="block truncate text-[9px] text-muted">{mark.label}</span> : null}
+                  <span className="block text-xs text-ink">{markKindLabel(mark.kind)} on #{mark.index}</span>
+                  {mark.label ? <span className="block truncate font-mono text-[11px] text-muted">{mark.label}</span> : null}
                 </button>
               </li>
             ))}
           </ul>
         )}
+      </div>
+
+      <div className="space-y-2 border-t border-rule pt-3">
         <Button
-          size="sm"
           variant="outline"
           onClick={onKeepPinned}
           disabled={busy || pinnedMarks.length === 0}
@@ -148,11 +152,11 @@ export function StudioMarksPanel({
         >
           New revision from pinned items
         </Button>
-        <p className="text-[10px] text-muted">
+        <p className="text-[11px] leading-5 text-muted">
           Marks belong to revision {revisionLabel(revision)}. Editing produces a new revision, so marks do not follow
           edits; the captured source is never modified.
         </p>
       </div>
-    </section>
+    </div>
   );
 }

@@ -24,5 +24,5 @@ export function OverviewSessions({ sessions, initialCloud }: { sessions: Session
     () => sessions.map((session) => ({ ...session, state: sessionCloudState(session.id, stateIndex) })),
     [sessions, stateIndex],
   );
-  return <SessionTable sessions={enriched} />;
+  return <SessionTable sessions={enriched} compact emptyTitle="No recent sessions" emptyDescription="Captured terminal and agent sessions will appear here." />;
 }

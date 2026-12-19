@@ -3,7 +3,6 @@
 import * as React from "react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Button, type ButtonProps } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
 
 export function IconButton({
   label,
@@ -15,7 +14,7 @@ export function IconButton({
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <Button variant={variant} size="icon" aria-label={label} className={cn("h-7 w-7", className)} {...props}>
+        <Button variant={variant} size="icon" aria-label={label} className={className} {...props}>
           {children}
         </Button>
       </TooltipTrigger>

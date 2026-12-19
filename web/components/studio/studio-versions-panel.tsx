@@ -1,8 +1,9 @@
 "use client";
 
-import { History, RefreshCw } from "lucide-react";
+import { RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { PanelLabel } from "@/components/ui/panel";
 import {
   revisionLabel,
   type StudioCheckpoint,
@@ -72,47 +73,52 @@ export function StudioVersionsPanel({
   busy,
 }: StudioVersionsPanelProps) {
   return (
-    <section className="border border-rule bg-card">
-      <div className="flex h-10 items-center gap-2 border-b border-rule px-3">
-        <History className="h-3.5 w-3.5 text-muted" />
-        <h2 className="text-xs font-semibold">Versions</h2>
-        <Button size="sm" variant="ghost" className="ml-auto" onClick={onRefreshHistory} disabled={busy}>
-          <RefreshCw className="h-3 w-3" /> History
-        </Button>
-      </div>
-      <div className="p-3">
-        <div className="text-[10px] font-medium text-muted">Saved views</div>
-        {viewsError ? <p role="alert" className="mt-1 text-[10px] text-danger">{viewsError}</p> : null}
+    <div className="space-y-4">
+      <h2 className="sr-only">Versions</h2>
+
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <PanelLabel>Saved views</PanelLabel>
+        </div>
+        {viewsError ? <p role="alert" className="text-[11px] leading-5 text-danger">{viewsError}</p> : null}
         {views.length === 0 ? (
-          <p className="mt-1 text-[10px] text-muted">No saved views yet. Save the active draft to create one.</p>
+          <p className="text-xs leading-5 text-muted">No saved views yet. Save the active draft to create one.</p>
         ) : (
-          <ul className="mt-1 divide-y divide-rule border border-rule">
+          <ul className="divide-y divide-rule border-y border-rule">
             {views.map((view) => (
-              <li key={view.name} className="flex items-center gap-2 px-2 py-1.5">
+              <li key={view.name} className="flex items-center gap-2 py-2">
                 <button
                   type="button"
                   onClick={() => onLoadView(view)}
                   disabled={busy}
-                  className="min-w-0 flex-1 text-left"
+                  className="min-w-0 flex-1 text-left disabled:opacity-50"
                   title={`Load ${view.name} into the active draft`}
                 >
-                  <span className="block truncate text-[10px] font-medium">{view.name}</span>
-                  <span className="block font-mono text-[9px] text-muted">{revisionLabel(view.revision)}</span>
+                  <span className="block truncate text-xs font-medium text-ink">{view.name}</span>
+                  <span className="block font-mono text-[11px] text-muted">{revisionLabel(view.revision)}</span>
                 </button>
-                <Button size="sm" variant="outline" onClick={() => onLoadView(view)} disabled={busy}>Load</Button>
+                <Button size="sm" variant="outline" className="h-7" onClick={() => onLoadView(view)} disabled={busy}>
+                  Load
+                </Button>
               </li>
             ))}
           </ul>
         )}
+      </div>
 
-        <div className="mt-3 text-[10px] font-medium text-muted">
-          History{historyName ? ` · ${historyName}` : ""}
+      <div className="space-y-2 border-t border-rule pt-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <PanelLabel>History</PanelLabel>
+          {historyName ? <span className="min-w-0 truncate font-mono text-[11px] text-muted">{historyName}</span> : null}
+          <Button size="sm" variant="ghost" className="ml-auto h-7" onClick={onRefreshHistory} disabled={busy}>
+            <RefreshCw className="h-3 w-3" aria-hidden="true" /> History
+          </Button>
         </div>
-        {historyError ? <p role="alert" className="mt-1 text-[10px] text-danger">{historyError}</p> : null}
+        {historyError ? <p role="alert" className="text-[11px] leading-5 text-danger">{historyError}</p> : null}
         {history.length === 0 ? (
-          <p className="mt-1 text-[10px] text-muted">Save a named view or load one to see its revisions.</p>
+          <p className="text-xs leading-5 text-muted">Save a named view or load one to see its revisions.</p>
         ) : (
-          <ul className="mt-1 divide-y divide-rule border border-rule">
+          <ul className="divide-y divide-rule border-y border-rule">
             {history.map((entry, index) => {
               const detail = historyDetail(entry);
               return (
@@ -121,30 +127,32 @@ export function StudioVersionsPanel({
                     type="button"
                     onClick={() => onLoadRevision(entry)}
                     disabled={busy}
-                    className="block w-full px-2 py-1.5 text-left hover:bg-surface"
+                    className="block w-full px-2 py-2 text-left hover:bg-surface focus-visible:bg-surface focus-visible:outline-none disabled:opacity-50"
                   >
-                    <span className="block font-mono text-[10px]">{revisionLabel(entry.revision)}</span>
-                    {detail ? <span className="block truncate font-mono text-[9px] text-muted">{detail}</span> : null}
+                    <span className="block font-mono text-[11px] tabular text-ink">{revisionLabel(entry.revision)}</span>
+                    {detail ? <span className="block truncate font-mono text-[11px] text-muted">{detail}</span> : null}
                   </button>
                 </li>
               );
             })}
           </ul>
         )}
-        <p className="mt-2 text-[10px] text-muted">
-          Loading a historical revision produces an unsaved draft. Save under a new name to fork instead of moving
-          the existing view head.
+        <p className="text-[11px] leading-5 text-muted">
+          Loading a historical revision produces an unsaved draft. Save under a new name to fork instead of moving the
+          existing view head.
         </p>
+      </div>
 
-        <div className="mt-3 flex items-center gap-1">
-          <div className="text-[10px] font-medium text-muted">Checkpoints</div>
-          <Button size="sm" variant="ghost" className="ml-auto" onClick={onRefreshCheckpoints} disabled={busy}>
-            <RefreshCw className="h-3 w-3" /> Refresh
+      <div className="space-y-2 border-t border-rule pt-3">
+        <div className="flex items-center gap-2">
+          <PanelLabel>Checkpoints</PanelLabel>
+          <Button size="sm" variant="ghost" className="ml-auto h-7" onClick={onRefreshCheckpoints} disabled={busy}>
+            <RefreshCw className="h-3 w-3" aria-hidden="true" /> Refresh
           </Button>
         </div>
-        {checkpointsError ? <p role="alert" className="mt-1 text-[10px] text-danger">{checkpointsError}</p> : null}
+        {checkpointsError ? <p role="alert" className="text-[11px] leading-5 text-danger">{checkpointsError}</p> : null}
         <form
-          className="mt-1 flex gap-1"
+          className="flex gap-1.5"
           onSubmit={(event) => {
             event.preventDefault();
             onSaveCheckpoint();
@@ -156,37 +164,37 @@ export function StudioVersionsPanel({
             placeholder="Checkpoint name"
             aria-label="Checkpoint name"
             maxLength={256}
-            className="h-7"
           />
-          <Button type="submit" size="sm" variant="outline" disabled={busy || !checkpointName.trim()}>
+          <Button type="submit" variant="outline" disabled={busy || !checkpointName.trim()}>
             Save
           </Button>
         </form>
         {checkpoints.length === 0 ? (
-          <p className="mt-1 text-[10px] text-muted">No checkpoints yet. Save one to pin the working revision.</p>
+          <p className="text-xs leading-5 text-muted">No checkpoints yet. Save one to pin the working revision.</p>
         ) : (
-          <ul className="mt-1 divide-y divide-rule border border-rule">
+          <ul className="divide-y divide-rule border-y border-rule">
             {checkpoints.map((checkpoint) => (
-              <li key={checkpoint.name} className="flex items-center gap-2 px-2 py-1.5">
+              <li key={checkpoint.name} className="flex items-center gap-2 py-2">
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-[10px] font-medium">{checkpoint.name}</span>
-                  <span className="block font-mono text-[9px] text-muted">{revisionLabel(checkpoint.revision)}</span>
+                  <span className="block truncate text-xs font-medium text-ink">{checkpoint.name}</span>
+                  <span className="block font-mono text-[11px] text-muted">{revisionLabel(checkpoint.revision)}</span>
                 </span>
-                <Button size="sm" variant="outline" onClick={() => onLoadCheckpoint(checkpoint)} disabled={busy}>
+                <Button size="sm" variant="outline" className="h-7" onClick={() => onLoadCheckpoint(checkpoint)} disabled={busy}>
                   Load
                 </Button>
               </li>
             ))}
           </ul>
         )}
-        <p className="mt-1 text-[10px] text-muted">
+        <p className="text-[11px] leading-5 text-muted">
           Checkpoints pin a revision. Loading one produces an unsaved draft and never moves a view head.
         </p>
+      </div>
 
-        <div className="mt-3 flex flex-wrap items-center gap-1">
-          <div className="text-[10px] font-medium text-muted">Diff</div>
+      <div className="space-y-2 border-t border-rule pt-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <PanelLabel>Diff</PanelLabel>
           <Button
-            size="sm"
             variant="outline"
             className="ml-auto"
             onClick={onPreviewDiff}
@@ -205,6 +213,6 @@ export function StudioVersionsPanel({
           />
         ) : null}
       </div>
-    </section>
+    </div>
   );
 }

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Cloud, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Panel, PanelHeader } from "@/components/ui/panel";
 import {
   revisionLabel,
   studioCloudApi,
@@ -50,30 +51,34 @@ export function StudioCloudPanel({ source, draftRevision }: StudioCloudPanelProp
   }
 
   return (
-    <div className="space-y-3">
-      <section className="border border-rule bg-card">
-        <div className="flex min-h-10 flex-wrap items-center gap-2 border-b border-rule px-3 py-1.5">
-          <Cloud className="h-3.5 w-3.5 text-muted" />
-          <h2 className="text-xs font-semibold">Cloud drive</h2>
-          <CloudChip tone={configured === false ? "warn" : configured ? "verified" : "muted"}>
-            {configured === false ? "Not configured" : configured ? "Configured" : "Checking"}
-          </CloudChip>
-          {configured && remote ? (
-            <code className="min-w-0 break-all font-mono text-[10px] text-muted">{remote}</code>
-          ) : null}
-          <Button size="sm" variant="ghost" className="ml-auto" onClick={refreshAll}>
-            <RefreshCw className="h-3 w-3" /> Refresh cloud panels
-          </Button>
-        </div>
-        <div className="space-y-1.5 p-3">
-          <p className="text-[11px] text-muted">
+    <div className="space-y-4">
+      <Panel>
+        <PanelHeader
+          icon={Cloud}
+          title="Cloud drive"
+          actions={
+            <>
+              <CloudChip tone={configured === false ? "warn" : configured ? "verified" : "muted"}>
+                {configured === false ? "Not configured" : configured ? "Configured" : "Checking"}
+              </CloudChip>
+              <Button size="sm" variant="ghost" className="h-7" onClick={refreshAll}>
+                <RefreshCw className="h-3 w-3" aria-hidden="true" /> Refresh cloud panels
+              </Button>
+            </>
+          }
+        />
+        <div className="space-y-2.5 p-4">
+          <p className="text-xs leading-5 text-muted">
             Studio Cloud draft {revisionLabel(draftRevision)} · source{" "}
-            <code className="break-all font-mono text-[10px]">{source || "—"}</code>. Uploads, pulls, version
-            restores, policy changes, and organization sync writes each require an explicit confirmation and are
-            checked against the exact preview and expected head.
+            <code className="break-all font-mono text-[11px]">{source || "—"}</code>. Uploads, pulls, version restores,
+            policy changes, and organization sync writes each require an explicit confirmation and are checked against
+            the exact preview and expected head.
           </p>
+          {configured && remote ? (
+            <p className="min-w-0 break-all font-mono text-[11px] text-muted">{remote}</p>
+          ) : null}
           {configured === false && !error ? (
-            <p role="status" className="border border-warn/50 bg-warn/5 px-2 py-1.5 text-[10px] text-warn">
+            <p role="status" className="border-l-2 border-warn bg-warn/5 px-2.5 py-1.5 text-[11px] leading-5 text-warn">
               Cloud sync is not configured on this device. Nothing can be uploaded, pulled, or synchronized until{" "}
               <code className="font-mono">cloud.toml</code> is configured (run <code className="font-mono">sivtr sync init</code>).
               No action below reports a fake success.
@@ -81,7 +86,7 @@ export function StudioCloudPanel({ source, draftRevision }: StudioCloudPanelProp
           ) : null}
           <CloudError message={error} />
         </div>
-      </section>
+      </Panel>
 
       <StudioCloudFrozen
         draftRevision={draftRevision}

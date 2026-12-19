@@ -1,8 +1,10 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { Ban, Eye, EyeOff, Info, Lock, Shield } from "lucide-react";
+import { Ban, Eye, EyeOff, Lock, Shield } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { PanelLabel } from "@/components/ui/panel";
 import {
   studioItemJsonLength,
   studioItemStatus,
@@ -37,11 +39,11 @@ export type StudioInspectorProps = {
 
 const MAX_EDIT_TEXT = 90_000;
 
-function previewValue(text: string): string {
-  if (classifyFieldValue(text) === "encrypted") return "encrypted envelope · key required to decrypt";
+function PreviewValue({ text }: { text: string }) {
+  if (classifyFieldValue(text) === "encrypted") return <>encrypted envelope · key required to decrypt</>;
   const compact = text.replace(/\s+/g, " ").trim();
-  if (!compact) return "(empty)";
-  return compact.length > 72 ? `${compact.slice(0, 72)}…` : compact;
+  if (!compact) return <>(empty)</>;
+  return <>{compact.length > 72 ? `${compact.slice(0, 72)}…` : compact}</>;
 }
 
 export function StudioInspector({
@@ -145,94 +147,93 @@ export function StudioInspector({
   }
 
   return (
-    <section className="border border-rule bg-card">
-      <div className="flex h-10 items-center gap-2 border-b border-rule px-3">
-        <Info className="h-3.5 w-3.5 text-muted" />
-        <h2 className="text-xs font-semibold">Inspector</h2>
-        {item ? (
-          <span className="ml-auto font-mono text-[10px] text-muted">
-            item {position} / {itemCount}
-          </span>
-        ) : null}
-      </div>
+    <div className="space-y-4">
+      <h2 className="sr-only">Inspector</h2>
       {!item ? (
-        <p className="px-3 py-4 text-xs text-muted">
+        <p className="text-xs leading-5 text-muted">
           Focus an item to inspect its provenance, edit message text, select visual fields, or mask them.
         </p>
       ) : (
-        <div className="space-y-3 p-3">
-          <dl className="divide-y divide-rule border border-rule text-[10px]">
-            <div className="px-2 py-1">
+        <div className="space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <PanelLabel>Metadata</PanelLabel>
+            <span className="font-mono text-[11px] tabular text-muted">
+              item {position} / {itemCount}
+            </span>
+          </div>
+
+          <dl className="divide-y divide-rule border-y border-rule text-[11px] leading-5">
+            <div className="grid grid-cols-[116px_minmax(0,1fr)] items-start gap-3 py-1.5">
               <dt className="text-muted">display position</dt>
-              <dd className="mt-0.5 font-mono">#{position} (1-based)</dd>
+              <dd className="min-w-0 font-mono text-ink">#{position} (1-based)</dd>
             </div>
-            <div className="px-2 py-1">
+            <div className="grid grid-cols-[116px_minmax(0,1fr)] items-start gap-3 py-1.5">
               <dt className="text-muted">title</dt>
-              <dd className="mt-0.5 break-words">{itemDisplayTitle(item)}</dd>
+              <dd className="min-w-0 break-words text-ink">{itemDisplayTitle(item)}</dd>
             </div>
-            <div className="px-2 py-1">
+            <div className="grid grid-cols-[116px_minmax(0,1fr)] items-start gap-3 py-1.5">
               <dt className="text-muted">item index</dt>
-              <dd className="mt-0.5 font-mono">{item.index}</dd>
+              <dd className="min-w-0 font-mono text-ink">{item.index}</dd>
             </div>
-            <div className="px-2 py-1">
+            <div className="grid grid-cols-[116px_minmax(0,1fr)] items-start gap-3 py-1.5">
               <dt className="text-muted">kind</dt>
-              <dd className="mt-0.5 font-mono">{item.kind}</dd>
+              <dd className="min-w-0 font-mono text-ink">{item.kind}</dd>
             </div>
-            <div className="px-2 py-1">
+            <div className="grid grid-cols-[116px_minmax(0,1fr)] items-start gap-3 py-1.5">
               <dt className="text-muted">source</dt>
-              <dd className="mt-0.5 break-all font-mono">{item.source || "—"}</dd>
+              <dd className="min-w-0 break-all font-mono text-ink">{item.source || "—"}</dd>
             </div>
-            <div className="px-2 py-1">
+            <div className="grid grid-cols-[116px_minmax(0,1fr)] items-start gap-3 py-1.5">
               <dt className="text-muted">origin revision</dt>
-              <dd className="mt-0.5 break-all font-mono">{item.revision || "—"}</dd>
+              <dd className="min-w-0 break-all font-mono text-ink">{item.revision || "—"}</dd>
             </div>
             {itemRecordRef(item) ? (
-              <div className="px-2 py-1">
+              <div className="grid grid-cols-[116px_minmax(0,1fr)] items-start gap-3 py-1.5">
                 <dt className="text-muted">record reference</dt>
-                <dd className="mt-0.5 break-all font-mono">{itemRecordRef(item)}</dd>
+                <dd className="min-w-0 break-all font-mono text-ink">{itemRecordRef(item)}</dd>
               </div>
             ) : null}
-            <div className="px-2 py-1">
+            <div className="grid grid-cols-[116px_minmax(0,1fr)] items-start gap-3 py-1.5">
               <dt className="text-muted">status</dt>
-              <dd className="mt-0.5 font-mono">{studioItemStatus(item)}</dd>
+              <dd className="min-w-0 font-mono text-ink">{studioItemStatus(item)}</dd>
             </div>
-            <div className="px-2 py-1">
+            <div className="grid grid-cols-[116px_minmax(0,1fr)] items-start gap-3 py-1.5">
               <dt className="text-muted">value size</dt>
-              <dd className="mt-0.5 font-mono">{studioItemJsonLength(item)} bytes</dd>
+              <dd className="min-w-0 font-mono text-ink">{studioItemJsonLength(item)} bytes</dd>
             </div>
           </dl>
 
           {localError ? (
-            <p role="alert" className="border border-danger/40 bg-danger/5 px-2 py-1 text-[10px] text-danger">
+            <p role="alert" className="border-l-2 border-danger bg-danger/5 px-2.5 py-1.5 text-[11px] leading-5 text-danger">
               {localError}
             </p>
           ) : null}
 
-          <div>
-            <div className="flex items-center justify-between">
-              <div className="text-[10px] font-medium">Visible fields</div>
-              <span className="font-mono text-[9px] text-muted">{fields.length} editable</span>
+          <div className="space-y-2 border-t border-rule pt-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-[13px] font-semibold text-ink">Visible fields</h3>
+              <span className="font-mono text-[11px] tabular text-muted">{fields.length} editable</span>
             </div>
-            <p className="mt-0.5 text-[10px] text-muted">
+            <p className="text-[11px] leading-5 text-muted">
               Pick a field to edit its text directly, or tick checkboxes to mask several fields at once. Identity and
-              metadata fields are not editable. Masking writes <code className="font-mono">[masked]</code>, hiding
-              writes <code className="font-mono">[hidden]</code>, and encryption writes a{" "}
+              metadata fields are not editable. Masking writes <code className="font-mono">[masked]</code>, hiding writes{" "}
+              <code className="font-mono">[hidden]</code>, and encryption writes a{" "}
               <code className="font-mono">sivtr-field-v1:</code> envelope; each creates a derived revision while earlier
               revisions and the captured source keep their original bytes.
             </p>
             {fields.length === 0 ? (
-              <p className="mt-1 border border-rule px-2 py-2 text-[10px] text-muted">
+              <p className="border-y border-rule py-3 text-[11px] leading-5 text-muted">
                 No editable string fields were found in this item. Its structure and metadata stay protected.
               </p>
             ) : (
-              <ul className="mt-1 max-h-64 divide-y divide-rule overflow-y-auto border border-rule">
+              <ul className="max-h-64 divide-y divide-rule overflow-y-auto border-y border-rule">
                 {fields.map((field) => {
                   const activeFieldRow = field.path === activePath;
                   const protection = classifyFieldValue(field.text);
                   return (
                     <li
                       key={field.path}
-                      className={cn("flex items-start gap-2 px-2 py-1.5", activeFieldRow && "bg-surface")}
+                      className={cn("flex items-start gap-2 py-2", activeFieldRow && "bg-surface")}
                     >
                       <input
                         type="checkbox"
@@ -247,33 +248,29 @@ export function StudioInspector({
                         aria-pressed={activeFieldRow}
                         className="min-w-0 flex-1 text-left"
                       >
-                        <span className="flex items-center gap-1.5">
-                          <span className="truncate text-[10px] font-medium text-ink">{field.label}</span>
+                        <span className="flex flex-wrap items-center gap-1.5">
+                          <span className="truncate text-xs font-medium text-ink">{field.label}</span>
                           {protection === "masked" ? (
-                            <span
-                              className="inline-flex shrink-0 items-center gap-0.5 border border-rule px-1 text-[9px] uppercase text-muted"
-                              title="Masked with [masked] by an edit"
-                            >
-                              <EyeOff className="h-2.5 w-2.5" /> masked
-                            </span>
+                            <Badge className="gap-0.5" title="Masked with [masked] by an edit">
+                              <EyeOff className="h-2.5 w-2.5" aria-hidden="true" /> masked
+                            </Badge>
                           ) : protection === "hidden" ? (
-                            <span
-                              className="inline-flex shrink-0 items-center gap-0.5 border border-warn/40 bg-warn/5 px-1 text-[9px] uppercase text-warn"
-                              title="Hidden with [hidden] by field_hide"
-                            >
-                              <Ban className="h-2.5 w-2.5" /> hidden
-                            </span>
+                            <Badge variant="warning" className="gap-0.5" title="Hidden with [hidden] by field_hide">
+                              <Ban className="h-2.5 w-2.5" aria-hidden="true" /> hidden
+                            </Badge>
                           ) : protection === "encrypted" ? (
-                            <span
-                              className="inline-flex shrink-0 items-center gap-0.5 border border-accent/40 bg-accent/10 px-1 text-[9px] uppercase text-accent"
+                            <Badge
+                              className="gap-0.5 border-accent/40 bg-accent/10 text-accent"
                               title="Encrypted envelope (sivtr-field-v1); the key is not stored"
                             >
-                              <Lock className="h-2.5 w-2.5" /> encrypted
-                            </span>
+                              <Lock className="h-2.5 w-2.5" aria-hidden="true" /> encrypted
+                            </Badge>
                           ) : null}
                         </span>
-                        <span className="block truncate font-mono text-[9px] text-muted">{previewValue(field.text)}</span>
-                        <span className="block truncate font-mono text-[9px] text-muted/80">{field.path}</span>
+                        <span className="block truncate font-mono text-[11px] text-muted">
+                          <PreviewValue text={field.text} />
+                        </span>
+                        <span className="block truncate font-mono text-[11px] text-muted/80">{field.path}</span>
                       </button>
                     </li>
                   );
@@ -281,20 +278,18 @@ export function StudioInspector({
               </ul>
             )}
             {fields.length > 0 ? (
-              <div className="mt-1.5 flex flex-wrap items-center gap-1">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <Button
                   type="button"
-                  size="sm"
                   variant="outline"
                   onClick={maskSelected}
                   disabled={busy || checkedFields.length === 0 || checkedProtected}
                   title={checkedProtected ? "Only plain fields can be masked; protected fields keep their marker" : "Write [masked] into the selected fields in this draft"}
                 >
-                  <Shield className="h-3.5 w-3.5" /> Mask selected ({checkedFields.length})
+                  <Shield className="h-3.5 w-3.5" aria-hidden="true" /> Mask selected ({checkedFields.length})
                 </Button>
                 <Button
                   type="button"
-                  size="sm"
                   variant="ghost"
                   onClick={() => setCheckedPaths(new Set())}
                   disabled={checkedFields.length === 0}
@@ -307,18 +302,20 @@ export function StudioInspector({
 
           {activeField ? (
             <form
-              className="space-y-1.5 border-t border-rule pt-2"
+              className="space-y-2 border-t border-rule pt-3"
               onSubmit={(event) => {
                 event.preventDefault();
                 saveActiveText();
               }}
             >
               <div className="flex items-center gap-1.5">
-                <Eye className="h-3 w-3 text-muted" />
-                <div className="text-[10px] font-medium">Edit field text</div>
-                <span className="ml-auto truncate font-mono text-[9px] text-muted">{activeField.path}</span>
+                <Eye className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
+                <h3 className="text-[13px] font-semibold text-ink">Edit field text</h3>
+                <span className="ml-auto truncate font-mono text-[11px] text-muted" title={activeField.path}>
+                  {activeField.path}
+                </span>
               </div>
-              <p className="text-[10px] text-muted">
+              <p className="text-[11px] leading-5 text-muted">
                 {activeField.label}.{" "}
                 {activeEncrypted
                   ? "This field holds an encrypted envelope. Use Decrypt fields with the matching key; plain text editing is disabled so the envelope is not overwritten. Earlier revisions still hold the original value."
@@ -331,27 +328,29 @@ export function StudioInspector({
                 rows={5}
                 maxLength={MAX_EDIT_TEXT}
                 disabled={activeEncrypted}
-                className="min-h-20 w-full rounded-md border border-rule bg-paper px-2.5 py-2 font-sans text-[11px] leading-relaxed text-ink placeholder:text-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-60"
+                className="min-h-24 w-full rounded-md border border-rule bg-card px-2.5 py-2 text-xs leading-relaxed text-ink placeholder:text-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-1 focus-visible:ring-offset-paper disabled:cursor-not-allowed disabled:opacity-60"
               />
-              <div className="flex flex-wrap items-center justify-between gap-1">
-                <span className="font-mono text-[9px] text-muted">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-mono text-[11px] tabular text-muted">
                   {draftText.length} / {MAX_EDIT_TEXT} · {activeField.group}
                 </span>
-                <div className="flex flex-wrap items-center gap-1">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <Button
                     type="button"
                     size="sm"
                     variant="outline"
+                    className="h-7"
                     onClick={maskActive}
                     disabled={busy || activeProtection !== "plain"}
                     title={activeProtection === "plain" ? "Replace this plain field with [masked] in the draft" : "Only plain fields can be masked"}
                   >
-                    <Shield className="h-3.5 w-3.5" /> Mask field
+                    <Shield className="h-3.5 w-3.5" aria-hidden="true" /> Mask field
                   </Button>
                   <Button
                     type="submit"
                     size="sm"
                     variant="outline"
+                    className="h-7"
                     disabled={busy || activeEncrypted || draftText === activeField.text}
                   >
                     Save text
@@ -362,12 +361,12 @@ export function StudioInspector({
           ) : null}
 
           {fieldActions && fieldActions.length > 0 ? (
-            <div className="space-y-1.5 border-t border-rule pt-2">
-              <div className="text-[10px] font-medium">Field actions</div>
-              <p className="text-[10px] text-muted">
+            <div className="space-y-2 border-t border-rule pt-3">
+              <h3 className="text-[13px] font-semibold text-ink">Field actions</h3>
+              <p className="text-[11px] leading-5 text-muted">
                 Extra actions run on the checked fields. Only actions plugged into this workbench appear here.
               </p>
-              <div className="flex flex-wrap gap-1">
+              <div className="flex flex-wrap gap-1.5">
                 {fieldActions.map((action) => {
                   const supported = fieldActionSupportsSelection(action, item, checkedFields);
                   return (
@@ -376,6 +375,7 @@ export function StudioInspector({
                       type="button"
                       size="sm"
                       variant="outline"
+                      className="h-7"
                       onClick={() => runAction(action)}
                       disabled={busy || !supported}
                       title={action.description ?? action.label}
@@ -389,14 +389,14 @@ export function StudioInspector({
             </div>
           ) : null}
 
-          <details>
-            <summary className="cursor-pointer text-[10px] font-medium text-muted">Raw item value</summary>
-            <pre className="mt-1 max-h-56 overflow-auto whitespace-pre-wrap break-words border border-rule bg-paper p-2 font-mono text-[9px] text-ink/85">
+          <details className="border-t border-rule pt-3">
+            <summary className="cursor-pointer text-xs font-medium text-muted">Raw item value</summary>
+            <pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-sm bg-surface p-2 font-mono text-[11px] leading-5 text-ink/85">
               {studioJson(item.value)}
             </pre>
           </details>
         </div>
       )}
-    </section>
+    </div>
   );
 }

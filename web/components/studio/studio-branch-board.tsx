@@ -19,8 +19,11 @@ import {
   Unlink,
   X,
 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Panel, PanelHeader, PanelLabel } from "@/components/ui/panel";
+import { Select } from "@/components/ui/select";
 import {
   revisionLabel,
   studioApi,
@@ -634,51 +637,43 @@ export function StudioBranchBoard({
   const changedSources = compare ? compareSourceChanges(compare) : [];
 
   return (
-    <section
-      id="studio-branch-board"
-      className="border border-rule bg-card"
-      aria-label="Branch management"
-    >
-      <div className="flex flex-wrap items-center gap-2 border-b border-rule px-3 py-2">
-        <GitFork className="h-3.5 w-3.5 text-muted" />
-        <h2 className="text-xs font-semibold">Branches</h2>
-        <span className="font-mono text-[10px] text-muted">
-          {graph ? `${graph.node_count} node(s) · ${graph.edge_count} edge(s)` : "lineage not loaded"}
-        </span>
-        <span className="ml-auto flex flex-wrap items-center gap-1">
+    <Panel id="studio-branch-board" aria-label="Branch management">
+      <PanelHeader
+        icon={GitFork}
+        title="Branches"
+        meta={graph ? `${graph.node_count} node(s) · ${graph.edge_count} edge(s)` : "lineage not loaded"}
+        actions={
           <Button
             size="sm"
             variant="outline"
             onClick={() => void loadGraphState()}
             disabled={graphBusy}
           >
-            {graphBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+            {graphBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
             Refresh graph
           </Button>
-        </span>
-      </div>
+        }
+      />
       <p className="sr-only" role="status" aria-live="polite">{announce}</p>
 
-      <div className="space-y-3 p-3">
+      <div className="divide-y divide-rule">
         {/* ------------------------------------------------------------ */}
         {/* Graph                                                        */}
         {/* ------------------------------------------------------------ */}
-        <section className="border border-rule" aria-label="Branch lineage graph">
-          <div className="flex flex-wrap items-center gap-2 border-b border-rule px-3 py-2">
-            <ListTree className="h-3.5 w-3.5 text-muted" />
-            <h3 className="text-[11px] font-semibold">Lineage graph</h3>
+        <section className="space-y-3 p-4" aria-label="Branch lineage graph">
+          <div className="flex flex-wrap items-center gap-2">
+            <ListTree className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
+            <h3 className="text-sm font-semibold text-ink">Lineage graph</h3>
             {graphFocus ? (
-              <span className="border border-rule px-1.5 py-0.5 text-[9px] uppercase text-muted">
-                Focused: {graphFocus}
-              </span>
+              <Badge title={`Focused component: ${graphFocus}`}>Focused: {graphFocus}</Badge>
             ) : (
-              <span className="text-[10px] text-muted">All components</span>
+              <span className="text-[11px] text-muted">All components</span>
             )}
             {graphFocus ? (
               <Button
                 size="sm"
                 variant="outline"
-                className="ml-auto"
+                className="ml-auto h-7"
                 onClick={() => void loadGraphState()}
                 disabled={graphBusy}
               >
@@ -687,24 +682,24 @@ export function StudioBranchBoard({
             ) : null}
           </div>
 
-          <div className="space-y-2 p-3">
+          <div className="space-y-3">
             {graphError ? (
-              <div role="alert" className="flex flex-wrap items-center gap-2 border border-danger/40 bg-danger/5 px-2 py-1.5 text-[10px] text-danger">
+              <div role="alert" className="flex flex-wrap items-center gap-2 border-l-2 border-danger bg-danger/5 px-2.5 py-1.5 text-[11px] leading-5 text-danger">
                 <span className="min-w-0 flex-1 break-words">{graphError}</span>
-                <Button size="sm" variant="outline" onClick={() => void loadGraphState()} disabled={graphBusy}>
+                <Button size="sm" variant="outline" className="h-7" onClick={() => void loadGraphState()} disabled={graphBusy}>
                   Retry
                 </Button>
               </div>
             ) : null}
 
             {!graph && graphBusy ? (
-              <p className="flex items-center gap-1.5 text-[10px] text-muted">
+              <p className="flex items-center gap-1.5 text-[11px] text-muted">
                 <Loader2 className="h-3 w-3 animate-spin" /> Loading lineage graph…
               </p>
             ) : null}
 
             {graph && graph.nodes.length === 0 ? (
-              <div className="border border-dashed border-rule px-3 py-4 text-[10px] text-muted">
+              <div className="border-y border-rule px-3 py-5 text-center text-xs leading-5 text-muted">
                 No lineage nodes yet. Capture a session revision, save a named view, or create a local branch from the
                 workbench to start the branch graph.
               </div>
@@ -713,20 +708,20 @@ export function StudioBranchBoard({
             {graph && graph.nodes.length > 0 && layout ? (
               <>
                 {layout.truncated ? (
-                  <p role="note" className="border border-warn/50 bg-warn/5 px-2 py-1 text-[10px] text-warn">
+                  <p role="note" className="border-l-2 border-warn bg-warn/5 px-2.5 py-1.5 text-[11px] leading-5 text-warn">
                     Large graph constrained: showing {layout.nodes.length} of {layout.totalNodes} node(s) and{" "}
                     {layout.edges.length} of {layout.totalEdges} edge(s). Select a branch or revision node and choose
                     &ldquo;Focus component&rdquo; to narrow the view.
                   </p>
                 ) : null}
                 {graph.cycles.length > 0 || graph.duplicates.length > 0 ? (
-                  <p role="note" className="border border-warn/50 bg-warn/5 px-2 py-1 text-[10px] text-warn">
+                  <p role="note" className="border-l-2 border-warn bg-warn/5 px-2.5 py-1.5 text-[11px] leading-5 text-warn">
                     Lineage guard: {graph.cycles.length} cycle(s), {graph.duplicates.length} duplicate edge(s). Cycles
                     are reported and layout stops at cycle edges.
                   </p>
                 ) : null}
                 {graph.warnings.length > 0 ? (
-                  <ul className="space-y-0.5 text-[10px] text-muted">
+                  <ul className="space-y-0.5 text-[11px] text-muted">
                     {graph.warnings.slice(0, 5).map((warning, index) => (
                       <li key={`${warning}-${index}`} className="break-words">Warning: {warning}</li>
                     ))}
@@ -744,7 +739,7 @@ export function StudioBranchBoard({
                     visibleNodes[graphFocusIndex] ? `branch-node-${graphFocusIndex}` : undefined
                   }
                   onKeyDown={handleGraphKeyDown}
-                  className="max-h-72 overflow-y-auto border border-rule bg-paper focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                  className="max-h-72 overflow-y-auto border-y border-rule bg-card focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                 >
                   {visibleNodes.map((node, index) => {
                     const depth = layout.depthById[node.id] ?? 0;
@@ -764,7 +759,7 @@ export function StudioBranchBoard({
                         tabIndex={-1}
                         onClick={() => selectNode(node.id)}
                         className={cn(
-                          "cursor-pointer border-b border-rule/60 px-2 py-1.5 font-mono text-[10px] last:border-b-0",
+                          "cursor-pointer border-b border-rule/60 px-2 py-1.5 font-mono text-[11px] last:border-b-0",
                           focused && "bg-surface",
                           selected && "bg-accent/10",
                           focused && "ring-1 ring-inset ring-accent",
@@ -774,38 +769,32 @@ export function StudioBranchBoard({
                           <span aria-hidden="true" className="whitespace-pre text-muted">
                             {"  ".repeat(Math.min(depth, 12))}{depth > 0 ? "└─ " : ""}
                           </span>
-                          <span className="border border-rule px-1 text-[9px] uppercase text-muted">
-                            {node.kind}
-                          </span>
-                          <span className="min-w-0 break-all text-ink">{branchNodeTitle(node)}</span>
-                          {node.local_only ? (
-                            <span className="border border-rule px-1 text-[9px] text-muted">local-only</span>
-                          ) : null}
-                          {node.available === false ? (
-                            <span className="border border-rule px-1 text-[9px] text-muted">not in archive</span>
-                          ) : null}
+                          <Badge>{node.kind}</Badge>
+                          <span className="min-w-0 break-all text-xs text-ink">{branchNodeTitle(node)}</span>
+                          {node.local_only ? <Badge>local-only</Badge> : null}
+                          {node.available === false ? <Badge>not in archive</Badge> : null}
                           {typeof node.item_count === "number" ? (
-                            <span className="text-[9px] text-muted">{node.item_count} item(s)</span>
+                            <span className="text-[11px] text-muted">{node.item_count} item(s)</span>
                           ) : null}
                           {node.sources && node.sources.length > 0 ? (
-                            <span className="text-[9px] text-muted">{node.sources.length} source(s)</span>
+                            <span className="text-[11px] text-muted">{node.sources.length} source(s)</span>
                           ) : null}
                           {node.views && node.views.length > 0 ? (
-                            <span className="text-[9px] text-muted">view {node.views.join(", ")}</span>
+                            <span className="text-[11px] text-muted">view {node.views.join(", ")}</span>
                           ) : null}
                           {node.checkpoints && node.checkpoints.length > 0 ? (
-                            <span className="text-[9px] text-muted">checkpoint {node.checkpoints.join(", ")}</span>
+                            <span className="text-[11px] text-muted">checkpoint {node.checkpoints.join(", ")}</span>
                           ) : null}
                           {workspaceCountForNode > 0 ? (
-                            <span className="text-[9px] text-muted">{workspaceCountForNode} workspace link(s)</span>
+                            <span className="text-[11px] text-muted">{workspaceCountForNode} workspace link(s)</span>
                           ) : null}
                         </div>
                         {node.parents.length > 1 ? (
-                          <div className="mt-0.5 truncate text-[9px] text-muted">
+                          <div className="mt-0.5 truncate text-[11px] text-muted">
                             {node.parents.length} parents · multi-parent node
                           </div>
                         ) : node.kind === "revision" && node.revision ? (
-                          <div className="mt-0.5 truncate text-[9px] text-muted">
+                          <div className="mt-0.5 truncate text-[11px] text-muted">
                             {revisionLabel(node.revision)}
                           </div>
                         ) : null}
@@ -814,25 +803,25 @@ export function StudioBranchBoard({
                   })}
                 </div>
 
-                <p id="branch-graph-help" className="text-[10px] text-muted">
+                <p id="branch-graph-help" className="text-[11px] text-muted">
                   Keyboard: focus the list, Arrow keys or j/k move, Home/End jump, Enter or Space selects a node.{" "}
                   {layout.truncated
                     ? `${layout.hiddenNodes} node(s) and ${layout.hiddenEdges} edge(s) hidden by the large-graph limit.`
                     : "All nodes are visible."}
                 </p>
 
-                <div className="text-[10px] font-medium text-muted">
+                <PanelLabel>
                   Edges ({layout.edges.length}
                   {layout.hiddenEdges > 0 ? ` of ${layout.totalEdges}` : ""})
-                </div>
+                </PanelLabel>
                 {layout.edges.length === 0 ? (
-                  <p className="text-[10px] text-muted">No visible edges in this window.</p>
+                  <p className="text-[11px] text-muted">No visible edges in this window.</p>
                 ) : (
-                  <ul className="max-h-36 overflow-y-auto divide-y divide-rule border border-rule">
+                  <ul className="max-h-36 overflow-y-auto divide-y divide-rule border-y border-rule">
                     {layout.edges.map((edge, index) => (
                       <li
                         key={`${edge.from}-${edge.to}-${edge.relation}-${index}`}
-                        className="break-all px-2 py-1 font-mono text-[9px] text-muted"
+                        className="break-all px-2 py-1.5 font-mono text-[11px] text-muted"
                       >
                         {branchEdgeSummary(edge, labelForNodeId)}
                       </li>
@@ -840,23 +829,23 @@ export function StudioBranchBoard({
                   </ul>
                 )}
 
-                <div className="border border-rule bg-surface/50 p-2">
-                  <div className="flex flex-wrap items-center gap-1">
-                    <h4 className="text-[10px] font-semibold">Selected node</h4>
+                <div className="space-y-2 border-t border-rule pt-3">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <h4 className="text-xs font-semibold text-ink">Selected node</h4>
                     {selectedNode ? (
-                      <code className="min-w-0 break-all font-mono text-[9px] text-muted">
+                      <code className="min-w-0 break-all font-mono text-[11px] text-muted">
                         {selectedNode.id}
                       </code>
                     ) : null}
                   </div>
                   {!selectedNode ? (
-                    <p className="mt-1 text-[10px] text-muted">
+                    <p className="text-[11px] leading-5 text-muted">
                       Click a node or move with the keyboard and press Enter to inspect its sources and actions.
                     </p>
                   ) : (
-                    <div className="mt-1 space-y-1.5">
-                      <div className="text-[10px] text-ink">{branchNodeTitle(selectedNode)}</div>
-                      <div className="grid grid-cols-1 gap-1 text-[10px] text-muted sm:grid-cols-2">
+                    <div className="space-y-2">
+                      <div className="text-xs font-medium text-ink">{branchNodeTitle(selectedNode)}</div>
+                      <div className="grid grid-cols-1 gap-1 text-[11px] text-muted sm:grid-cols-2">
                         <div className="min-w-0 break-all">
                           Kind: <span className="text-ink">{selectedNode.kind}</span>
                           {selectedNode.canonical_id ? (
@@ -879,10 +868,10 @@ export function StudioBranchBoard({
                         ) : null}
                       </div>
 
-                      <div className="text-[10px]">
-                        <span className="font-medium">Sources</span>
+                      <div className="text-[11px] leading-5">
+                        <span className="font-medium text-ink">Sources</span>
                         {selectedNode.sources && selectedNode.sources.length > 0 ? (
-                          <ul className="mt-0.5 space-y-0.5 border-l-2 border-rule pl-2 font-mono text-[9px] text-muted">
+                          <ul className="mt-0.5 space-y-0.5 border-l-2 border-rule pl-2 font-mono text-[11px] text-muted">
                             {selectedNode.sources.map((sourceRef, index) => (
                               <li key={`${sourceRef.source}-${sourceRef.revision}-${index}`} className="break-all">
                                 {sourceRef.source} @ {revisionLabel(sourceRef.revision)} ·{" "}
@@ -896,9 +885,9 @@ export function StudioBranchBoard({
                       </div>
 
                       {selectedNode.workspace_checkpoints && selectedNode.workspace_checkpoints.length > 0 ? (
-                        <div className="text-[10px]">
-                          <span className="font-medium">Workspace checkpoint links</span>
-                          <ul className="mt-0.5 space-y-0.5 border-l-2 border-rule pl-2 font-mono text-[9px] text-muted">
+                        <div className="text-[11px] leading-5">
+                          <span className="font-medium text-ink">Workspace checkpoint links</span>
+                          <ul className="mt-0.5 space-y-0.5 border-l-2 border-rule pl-2 font-mono text-[11px] text-muted">
                             {selectedNode.workspace_checkpoints.map((ref, index) => (
                               <li key={`${ref.checkpoint}-${ref.source}-${index}`} className="break-all">
                                 {ref.checkpoint}
@@ -911,7 +900,7 @@ export function StudioBranchBoard({
                         </div>
                       ) : null}
 
-                      <div className="grid grid-cols-1 gap-1 text-[10px] text-muted sm:grid-cols-2">
+                      <div className="grid grid-cols-1 gap-1 text-[11px] text-muted sm:grid-cols-2">
                         <div className="min-w-0 break-all">
                           Parents:{" "}
                           {selectedNode.parents.length === 0
@@ -1024,33 +1013,33 @@ export function StudioBranchBoard({
           </div>
         </section>
 
-        <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 p-4 xl:grid-cols-2">
           {/* ---------------------------------------------------------- */}
           {/* Compare                                                    */}
           {/* ---------------------------------------------------------- */}
-          <section className="border border-rule" aria-label="Compare branches">
-            <div className="flex flex-wrap items-center gap-2 border-b border-rule px-3 py-2">
-              <GitCompare className="h-3.5 w-3.5 text-muted" />
-              <h3 className="text-[11px] font-semibold">Compare branches</h3>
+          <section className="min-w-0 space-y-3" aria-label="Compare branches">
+            <div className="flex flex-wrap items-center gap-2">
+              <GitCompare className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
+              <h3 className="text-sm font-semibold text-ink">Compare branches</h3>
               <Button
                 size="sm"
                 variant="outline"
-                className="ml-auto"
+                className="ml-auto h-7"
                 onClick={() => void runCompare()}
                 disabled={compareBusy || !compareLeft || !compareRight}
               >
-                {compareBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                {compareBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Play className="h-3.5 w-3.5" aria-hidden="true" />}
                 Compare
               </Button>
             </div>
-            <div className="space-y-2 p-3">
-              <div className="grid grid-cols-1 gap-1.5 text-[10px] sm:grid-cols-2">
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 gap-1.5 text-[11px] sm:grid-cols-2">
                 {(["left", "right"] as const).map((side) => {
                   const selector = side === "left" ? compareLeft : compareRight;
                   return (
-                    <div key={side} className="min-w-0 border border-rule px-2 py-1.5">
+                    <div key={side} className="min-w-0 rounded-sm bg-surface px-2.5 py-2">
                       <div className="flex items-center gap-1">
-                        <span className="text-[9px] uppercase text-muted">{side}</span>
+                        <PanelLabel>{side}</PanelLabel>
                         <button
                           type="button"
                           aria-label={`Clear ${side} compare selection`}
@@ -1068,7 +1057,7 @@ export function StudioBranchBoard({
                       {selector ? (
                         <>
                           <div className="break-words text-ink">{selectorLabel(selector)}</div>
-                          <code className="block break-all font-mono text-[9px] text-muted">{selector}</code>
+                          <code className="block break-all font-mono text-[11px] text-muted">{selector}</code>
                         </>
                       ) : (
                         <div className="text-muted">Select a branch or revision node and use Set as {side}.</div>
@@ -1096,17 +1085,17 @@ export function StudioBranchBoard({
                 </Button>
               </div>
               {compareError ? (
-                <p role="alert" className="border border-danger/40 bg-danger/5 px-2 py-1 text-[10px] text-danger">
+                <p role="alert" className="border-l-2 border-danger bg-danger/5 px-2.5 py-1.5 text-[11px] leading-5 text-danger">
                   {compareError}
                 </p>
               ) : null}
               {compareBusy ? (
-                <p className="flex items-center gap-1.5 text-[10px] text-muted">
+                <p className="flex items-center gap-1.5 text-[11px] text-muted">
                   <Loader2 className="h-3 w-3 animate-spin" /> Comparing…
                 </p>
               ) : null}
               {!compareResult && !compareBusy && !compareError ? (
-                <p className="text-[10px] text-muted">
+                <p className="text-[11px] text-muted">
                   Pick two branch or revision nodes from the graph. Only immutable revision and branch selectors are sent;
                   no view or checkpoint alias can shift underneath the comparison.
                 </p>
@@ -1114,26 +1103,24 @@ export function StudioBranchBoard({
               {compare ? (
                 <div className="space-y-2">
                   {compareStale ? (
-                    <p role="alert" className="border border-warn/50 bg-warn/5 px-2 py-1 text-[10px] text-warn">
+                    <p role="alert" className="border-l-2 border-warn bg-warn/5 px-2.5 py-1.5 text-[11px] leading-5 text-warn">
                       The left or right selection changed after this comparison. Run Compare again to refresh it.
                     </p>
                   ) : null}
-                  <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-                    <span className="border border-ink bg-ink px-1.5 py-0.5 text-[9px] uppercase text-paper">
-                      {compare.relationship}
-                    </span>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <Badge className="border-ink bg-ink text-paper">{compare.relationship}</Badge>
                     <span className="text-ink">{relationshipLabel(compare.relationship)}</span>
                   </div>
-                  <div className="text-[10px] text-muted">
+                  <div className="text-[11px] text-muted">
                     {forkPointLabel}
                   </div>
-                  <div className="grid grid-cols-1 gap-1 text-[10px] sm:grid-cols-2">
+                  <div className="grid grid-cols-1 gap-1 text-[11px] sm:grid-cols-2">
                     <div className="min-w-0">
                       <div className="font-medium">Fork points ({forkPoints.length})</div>
                       {forkPoints.length === 0 ? (
                         <p className="text-muted">None.</p>
                       ) : (
-                        <ul className="mt-0.5 space-y-0.5 font-mono text-[9px] text-muted">
+                        <ul className="mt-0.5 space-y-0.5 font-mono text-[11px] text-muted">
                           {forkPoints.slice(0, MAX_LISTED_REFS).map((point, index) => (
                             <li key={`${point}-${index}`} className="break-all">
                               {selectorLabel(point)}
@@ -1150,7 +1137,7 @@ export function StudioBranchBoard({
                       {compare.common_ancestors.length === 0 ? (
                         <p className="text-muted">None.</p>
                       ) : (
-                        <ul className="mt-0.5 space-y-0.5 font-mono text-[9px] text-muted">
+                        <ul className="mt-0.5 space-y-0.5 font-mono text-[11px] text-muted">
                           {compare.common_ancestors.slice(0, MAX_LISTED_REFS).map((ancestor, index) => (
                             <li key={`${ancestor}-${index}`} className="break-all">
                               {selectorLabel(ancestor)}
@@ -1164,7 +1151,7 @@ export function StudioBranchBoard({
                     </div>
                   </div>
 
-                  <div className="text-[10px]">
+                  <div className="text-[11px]">
                     <div className="font-medium">
                       Sources {compare.source_changed ? "· source snapshot changed" : "· snapshots match on shared sources"}
                     </div>
@@ -1175,20 +1162,13 @@ export function StudioBranchBoard({
                         {compare.common_sources.slice(0, MAX_LISTED_REFS).map((entry, index) => (
                           <li
                             key={`${entry.source}-${index}`}
-                            className="border border-rule px-2 py-1 font-mono text-[9px] text-muted"
+                            className="rounded-sm bg-surface px-2.5 py-2 font-mono text-[11px] leading-5 text-muted"
                           >
-                            <div className="flex flex-wrap items-center gap-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
                               <span className="break-all text-ink">{entry.source}</span>
-                              <span
-                                className={cn(
-                                  "border px-1 text-[9px] uppercase",
-                                  entry.snapshots_match
-                                    ? "border-rule text-muted"
-                                    : "border-warn/60 text-warn",
-                                )}
-                              >
+                              <Badge variant={entry.snapshots_match ? "default" : "warning"}>
                                 {entry.snapshots_match ? "match" : "changed"}
-                              </span>
+                              </Badge>
                             </div>
                             <div className="break-all">
                               left {entry.left_snapshots.map(revisionLabel).join(", ") || "—"}
@@ -1199,7 +1179,7 @@ export function StudioBranchBoard({
                           </li>
                         ))}
                         {compare.common_sources.length > MAX_LISTED_REFS ? (
-                          <li className="text-[9px] text-muted">
+                          <li className="text-[11px] text-muted">
                             …and {compare.common_sources.length - MAX_LISTED_REFS} more shared source(s).
                           </li>
                         ) : null}
@@ -1213,16 +1193,16 @@ export function StudioBranchBoard({
                   </div>
 
                   {compare.cycles.length > 0 || compare.duplicates.length > 0 ? (
-                    <p className="text-[10px] text-warn">
+                    <p className="text-[11px] text-warn">
                       Lineage guard: {compare.cycles.length} cycle(s), {compare.duplicates.length} duplicate edge(s).
                     </p>
                   ) : null}
 
                   <div>
-                    <div className="text-[10px] font-medium">Differences</div>
+                    <div className="mb-1 text-xs font-medium text-ink">Differences</div>
                     {compare.diff ? (
                       <>
-                        <p className="font-mono text-[9px] text-muted">
+                        <p className="font-mono text-[11px] text-muted">
                           diff {diffSummary(compare.diff)}
                         </p>
                         <StudioDiffView
@@ -1233,7 +1213,7 @@ export function StudioBranchBoard({
                         />
                       </>
                     ) : (
-                      <p className="text-[10px] text-muted">
+                      <p className="text-[11px] text-muted">
                         No revision-level diff is available for these nodes.
                       </p>
                     )}
@@ -1246,26 +1226,26 @@ export function StudioBranchBoard({
           {/* ---------------------------------------------------------- */}
           {/* Merge                                                      */}
           {/* ---------------------------------------------------------- */}
-          <section className="border border-rule" aria-label="Selective merge">
-            <div className="flex flex-wrap items-center gap-2 border-b border-rule px-3 py-2">
-              <GitMerge className="h-3.5 w-3.5 text-muted" />
-              <h3 className="text-[11px] font-semibold">Selective merge</h3>
-              <span className="ml-auto font-mono text-[9px] text-muted">
+          <section className="min-w-0 space-y-3 xl:border-l xl:border-rule xl:pl-4" aria-label="Selective merge">
+            <div className="flex flex-wrap items-center gap-2">
+              <GitMerge className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
+              <h3 className="text-sm font-semibold text-ink">Selective merge</h3>
+              <span className="ml-auto font-mono text-[11px] tabular text-muted">
                 base {revisionLabel(draftRevision)} · {draftItems.length} item(s)
               </span>
             </div>
-            <div className="space-y-2 p-3">
-              <p className="text-[10px] text-muted">
+            <div className="space-y-3">
+              <p className="text-[11px] text-muted">
                 Base is the active {active} draft revision {revisionLabel(draftRevision)} (immutable). Choose a donor
                 branch or revision, select exact donor turns and an insertion position, preview, then apply explicitly.
               </p>
 
               <div className="flex flex-wrap items-end gap-2">
-                <label className="min-w-0 flex-1 text-[10px] text-muted">
+                <label className="min-w-0 flex-1 text-[11px] leading-5 text-muted">
                   Donor branch or revision
-                  <select
+                  <Select
                     aria-label="Merge donor branch or revision"
-                    className="mt-0.5 h-7 w-full min-w-0 rounded-md border border-rule bg-paper px-2 text-[11px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                    className="mt-1 w-full"
                     value={donorNodeId ?? ""}
                     onChange={(event) => void loadDonor(event.target.value || null)}
                     disabled={donorBusy || mergeBusy}
@@ -1279,12 +1259,13 @@ export function StudioBranchBoard({
                         {branchNodeTitle(node)} · {revisionLabel(node.revision ?? "")}
                       </option>
                     ))}
-                  </select>
+                  </Select>
                 </label>
                 {donorRevision ? (
                   <Button
                     size="sm"
                     variant="ghost"
+                    className="h-7"
                     onClick={() => void loadDonor(null)}
                     disabled={donorBusy || mergeBusy}
                   >
@@ -1294,18 +1275,18 @@ export function StudioBranchBoard({
               </div>
 
               {donorOptions.length === 0 && !donorNodeId ? (
-                <p className="text-[10px] text-muted">
+                <p className="text-[11px] text-muted">
                   No branch or revision nodes with an immutable revision are available yet.
                 </p>
               ) : null}
 
               {donorError ? (
-                <p role="alert" className="border border-danger/40 bg-danger/5 px-2 py-1 text-[10px] text-danger">
+                <p role="alert" className="border-l-2 border-danger bg-danger/5 px-2.5 py-1.5 text-[11px] leading-5 text-danger">
                   {donorError}
                 </p>
               ) : null}
               {donorBusy ? (
-                <p className="flex items-center gap-1.5 text-[10px] text-muted">
+                <p className="flex items-center gap-1.5 text-[11px] text-muted">
                   <Loader2 className="h-3 w-3 animate-spin" /> Loading donor turns…
                 </p>
               ) : null}
@@ -1313,10 +1294,10 @@ export function StudioBranchBoard({
               {donorRevision && !donorBusy && !donorError ? (
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center gap-1">
-                    <span className="text-[10px] font-medium">
+                    <span className="text-xs font-medium text-ink">
                       Donor turns · {revisionLabel(donorRevision)}
                     </span>
-                    <span className="font-mono text-[10px] text-muted">
+                    <span className="font-mono text-[11px] text-muted">
                       {mergeSelected.length} of {donorItems.length} selected
                     </span>
                     <Button
@@ -1344,14 +1325,14 @@ export function StudioBranchBoard({
                     busy={mergeBusy || donorBusy}
                     label={`Donor turns in revision ${revisionLabel(donorRevision)}`}
                     emptyMessage="This donor revision has no turns to merge."
-                    className="max-h-56 border border-rule"
+                    className="max-h-56 border-y border-rule"
                     onStateChange={({ selected, focus }) => {
                       setMergeSelected(normalizeSelection(selected, donorItems.length));
                       setMergeFocus(focus);
                     }}
                     onAnnounce={setAnnounce}
                   />
-                  <label className="block text-[10px] text-muted">
+                  <label className="block text-[11px] text-muted">
                     Insertion position (1..{draftItems.length + 1})
                     <Input
                       type="number"
@@ -1363,18 +1344,18 @@ export function StudioBranchBoard({
                       onChange={(event) => setInsertAt(event.target.value)}
                       aria-label="Merge insertion position"
                       aria-describedby="branch-merge-insert-help"
-                      className="mt-0.5 h-7 w-28 font-mono"
+                      className="mt-1 h-8 w-28 font-mono"
                       disabled={mergeBusy}
                     />
                   </label>
-                  <p id="branch-merge-insert-help" className="text-[10px] text-muted">
+                  <p id="branch-merge-insert-help" className="text-[11px] text-muted">
                     {describeInsertPosition(insertNumber, draftItems.length)}
                   </p>
                 </div>
               ) : null}
 
               {mergeSelectionError && donorRevision && !donorBusy ? (
-                <p className="text-[10px] text-muted" role="status">{mergeSelectionError}</p>
+                <p className="text-[11px] text-muted" role="status">{mergeSelectionError}</p>
               ) : null}
 
               <div className="flex flex-wrap items-center gap-1">
@@ -1410,32 +1391,32 @@ export function StudioBranchBoard({
               </div>
 
               {mergeError ? (
-                <p role="alert" className="border border-danger/40 bg-danger/5 px-2 py-1 text-[10px] text-danger">
+                <p role="alert" className="border-l-2 border-danger bg-danger/5 px-2.5 py-1.5 text-[11px] leading-5 text-danger">
                   {mergeError}
                 </p>
               ) : null}
               {mergeNotice ? (
-                <p role="status" className="border border-verified/40 bg-verified/10 px-2 py-1 text-[10px] text-ink">
+                <p role="status" className="border-l-2 border-verified bg-verified/5 px-2.5 py-1.5 text-[11px] leading-5 text-ink">
                   {mergeNotice}
                 </p>
               ) : null}
 
               {preview ? (
-                <div className="space-y-1.5 border border-rule bg-surface/40 p-2">
-                  <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-                    <span className="border border-ink px-1 text-[9px] uppercase text-ink">Preview only</span>
+                <div className="space-y-2 border-t border-rule pt-3">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <Badge className="border-ink text-ink">Preview only</Badge>
                     <span className="text-muted">nothing written</span>
-                    <span className="ml-auto font-mono text-[10px] text-ink">
+                    <span className="ml-auto font-mono text-[11px] tabular text-ink">
                       {revisionLabel(preview.result.revision)}
                     </span>
                   </div>
                   {previewStale ? (
-                    <p role="alert" className="border border-warn/50 bg-warn/5 px-2 py-1 text-[10px] text-warn">
+                    <p role="alert" className="border-l-2 border-warn bg-warn/5 px-2.5 py-1.5 text-[11px] leading-5 text-warn">
                       Inputs changed since this preview, or the current selection is invalid. Run Preview merge again
                       before applying; the draft was not changed.
                     </p>
                   ) : null}
-                  <div className="text-[10px] text-muted">
+                  <div className="text-[11px] text-muted">
                     {preview.result.item_count} item(s) ·{" "}
                     {preview.result.would_create_revision === false
                       ? "existing revision reused"
@@ -1444,10 +1425,10 @@ export function StudioBranchBoard({
                       `turns ${entry.indices.join(",")} at ${entry.at} from ${revisionLabel(entry.revision)}`
                     )).join("; ")}
                   </div>
-                  <div className="text-[10px] text-muted">
+                  <div className="text-[11px] text-muted">
                     Parents: {preview.result.lineage.parents.map((parent) => `${parent.kind}:${parent.id}`).join(" · ") || "none"}
                   </div>
-                  <p className="font-mono text-[9px] text-muted">diff {diffSummary(preview.result.diff)}</p>
+                  <p className="font-mono text-[11px] text-muted">diff {diffSummary(preview.result.diff)}</p>
                   <StudioDiffView
                     left={preview.result.diff.left}
                     right={preview.result.diff.right}
@@ -1458,19 +1439,17 @@ export function StudioBranchBoard({
               ) : null}
 
               {mergeResult ? (
-                <div className="space-y-1.5 border border-rule bg-card p-2">
-                  <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-                    <span className="border border-verified/60 px-1 text-[9px] uppercase text-verified">
-                      Applied
-                    </span>
-                    <span className="min-w-0 break-all font-mono text-[10px] text-ink">
+                <div className="space-y-2 border-t border-rule pt-3">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <Badge variant="verified">Applied</Badge>
+                    <span className="min-w-0 break-all font-mono text-[11px] text-ink">
                       {revisionLabel(mergeResult.revision)}
                     </span>
                     <span className="text-muted">
                       {mergeResult.created ? "new revision" : "existing revision reused"} · {mergeResult.item_count} item(s)
                     </span>
                   </div>
-                  <div className="text-[10px] text-muted">
+                  <div className="text-[11px] text-muted">
                     Base {revisionLabel(mergeResult.base.revision)}
                     {mergeResult.base.revision !== draftRevision
                       ? ` (applied against an earlier draft revision; current draft is ${revisionLabel(draftRevision)})`
@@ -1483,7 +1462,7 @@ export function StudioBranchBoard({
                     right={mergeResult.diff.right}
                     changes={mergeResult.diff.changes}
                   />
-                  <div className="flex flex-wrap items-center gap-1 border-t border-rule pt-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5 border-t border-rule pt-2">
                     <Button
                       size="sm"
                       variant="outline"
@@ -1509,10 +1488,10 @@ export function StudioBranchBoard({
                     </Button>
                   </div>
 
-                  <div className="border-t border-rule pt-1.5">
-                    <div className="text-[10px] font-medium">Save result as a named version</div>
+                  <div className="border-t border-rule pt-3">
+                    <div className="text-xs font-medium text-ink">Save result as a named version</div>
                     <form
-                      className="mt-1 flex flex-wrap items-end gap-1"
+                      className="mt-1.5 flex flex-wrap items-end gap-2"
                       onSubmit={(event) => {
                         event.preventDefault();
                         requestSaveResultVersion();
@@ -1524,7 +1503,7 @@ export function StudioBranchBoard({
                         placeholder={draftName || "Version name"}
                         aria-label="Named version for merged result"
                         maxLength={256}
-                        className="h-7 min-w-0 flex-1"
+                        className="min-w-0 flex-1"
                         disabled={saveBusy}
                       />
                       <Button
@@ -1537,7 +1516,7 @@ export function StudioBranchBoard({
                         Save version
                       </Button>
                     </form>
-                    <p className="mt-1 text-[10px] text-muted">
+                    <p className="mt-1 text-[11px] text-muted">
                       Checks the current saved head first and uses compare-and-swap; a conflict keeps the draft and this
                       result intact.
                     </p>
@@ -1545,7 +1524,7 @@ export function StudioBranchBoard({
                       <div
                         role="alertdialog"
                         aria-label="Confirm replacing saved view head"
-                        className="mt-1 space-y-1 border border-warn/50 bg-warn/5 p-2 text-[10px] text-warn"
+                        className="mt-2 space-y-2 border-l-2 border-warn bg-warn/5 px-2.5 py-2 text-[11px] leading-5 text-warn"
                       >
                         <p>
                           Saved view &ldquo;{saveConfirm.name}&rdquo; is at {revisionLabel(saveConfirm.head)}. Saving
@@ -1573,10 +1552,10 @@ export function StudioBranchBoard({
                       </div>
                     ) : null}
                     {saveError ? (
-                      <p role="alert" className="mt-1 break-words text-[10px] text-danger">{saveError}</p>
+                      <p role="alert" className="mt-1 break-words text-[11px] text-danger">{saveError}</p>
                     ) : null}
                     {saveMessage ? (
-                      <p role="status" className="mt-1 break-words text-[10px] text-verified">{saveMessage}</p>
+                      <p role="status" className="mt-1 break-words text-[11px] text-verified">{saveMessage}</p>
                     ) : null}
                   </div>
                 </div>
@@ -1590,13 +1569,13 @@ export function StudioBranchBoard({
         {/* ------------------------------------------------------------ */}
         <section
           id="studio-workspace-panel"
-          className="border border-rule"
+          className="space-y-3 p-4"
           aria-label="Workspace checkpoint links"
         >
-          <div className="flex flex-wrap items-center gap-2 border-b border-rule px-3 py-2">
-            <FolderGit2 className="h-3.5 w-3.5 text-muted" />
-            <h3 className="text-[11px] font-semibold">Workspace checkpoints</h3>
-            <span className="font-mono text-[9px] text-muted">
+          <div className="flex flex-wrap items-center gap-2">
+            <FolderGit2 className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
+            <h3 className="text-sm font-semibold text-ink">Workspace checkpoints</h3>
+            <span className="font-mono text-[11px] tabular text-muted">
               {workspaceLinks === null ? "not loaded" : `${workspaceCount} link(s)`} ·{" "}
               {workspaceScope === "all" ? "all links" : "filtered by target"}
             </span>
@@ -1604,15 +1583,17 @@ export function StudioBranchBoard({
               <Button
                 size="sm"
                 variant="outline"
+                className="h-7"
                 onClick={() => void loadWorkspaceState("all")}
                 disabled={workspaceBusy}
               >
-                {workspaceBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                {workspaceBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
                 List all
               </Button>
               <Button
                 size="sm"
                 variant="outline"
+                className="h-7"
                 onClick={() => void loadWorkspaceState("target")}
                 disabled={workspaceBusy}
               >
@@ -1620,20 +1601,20 @@ export function StudioBranchBoard({
               </Button>
             </span>
           </div>
-          <div className="space-y-2 p-3">
-            <p className="text-[10px] text-muted">
+          <div className="space-y-3">
+            <p className="text-[11px] text-muted">
               Link, view, and unlink existing workspace checkpoints only. Web restore is disabled and no files or
               repositories are written. Repository paths are never sent to the browser.
             </p>
-            <div className="flex flex-wrap items-center gap-1 border border-rule px-2 py-1.5 text-[10px]">
+            <div className="flex flex-wrap items-center gap-2 rounded-sm bg-surface px-3 py-2 text-[11px]">
               <span className="text-muted">Target</span>
               <span className="break-words text-ink">{selectorLabel(effectiveWorkspaceTarget)}</span>
-              <code className="break-all font-mono text-[9px] text-muted">{effectiveWorkspaceTarget}</code>
+              <code className="break-all font-mono text-[11px] text-muted">{effectiveWorkspaceTarget}</code>
               {workspaceTarget ? (
                 <Button
                   size="sm"
                   variant="ghost"
-                  className="ml-auto"
+                  className="ml-auto h-7"
                   onClick={() => {
                     chooseWorkspaceTarget(null);
                     void loadWorkspaceState("target", `revision:${draftRevision}`);
@@ -1643,18 +1624,18 @@ export function StudioBranchBoard({
                   Use active draft revision
                 </Button>
               ) : (
-                <span className="ml-auto text-[9px] text-muted">active {active} draft</span>
+                <span className="ml-auto text-[11px] text-muted">active {active} draft</span>
               )}
             </div>
 
             <form
-              className="flex flex-wrap items-end gap-1"
+              className="flex flex-wrap items-end gap-2"
               onSubmit={(event) => {
                 event.preventDefault();
                 void linkCheckpoint();
               }}
             >
-              <label className="min-w-0 flex-1 text-[10px] text-muted">
+              <label className="min-w-0 flex-1 text-[11px] leading-5 text-muted">
                 Workspace checkpoint id
                 <Input
                   value={checkpointInput}
@@ -1662,7 +1643,7 @@ export function StudioBranchBoard({
                   placeholder="Paste an existing workspace checkpoint id"
                   aria-label="Workspace checkpoint id"
                   maxLength={256}
-                  className="mt-0.5 h-7 font-mono text-[11px]"
+                  className="mt-1 font-mono text-[11px]"
                   disabled={workspaceBusy}
                 />
               </label>
@@ -1678,35 +1659,35 @@ export function StudioBranchBoard({
             </form>
 
             {workspaceError ? (
-              <p role="alert" className="border border-danger/40 bg-danger/5 px-2 py-1 text-[10px] text-danger">
+              <p role="alert" className="border-l-2 border-danger bg-danger/5 px-2.5 py-1.5 text-[11px] leading-5 text-danger">
                 {workspaceError}
               </p>
             ) : null}
             {workspaceNotice ? (
-              <p role="status" className="border border-verified/40 bg-verified/10 px-2 py-1 text-[10px] text-ink">
+              <p role="status" className="border-l-2 border-verified bg-verified/5 px-2.5 py-1.5 text-[11px] leading-5 text-ink">
                 {workspaceNotice}
               </p>
             ) : null}
 
             {workspaceLinks === null ? (
-              <p className="text-[10px] text-muted">
+              <p className="text-[11px] leading-5 text-muted">
                 {workspaceBusy ? "Loading workspace checkpoint links…" : "Choose List all or List for target to view links."}
               </p>
             ) : workspaceLinks.length === 0 ? (
-              <div className="border border-dashed border-rule px-3 py-3 text-[10px] text-muted">
+              <div className="border-y border-rule px-3 py-5 text-center text-xs leading-5 text-muted">
                 No workspace checkpoint links were returned for this view. Link an existing checkpoint above or switch
                 to List all; restore remains unavailable here.
               </div>
             ) : (
-              <ul className="divide-y divide-rule border border-rule">
+              <ul className="divide-y divide-rule border-y border-rule">
                 {workspaceLinks.map((link, index) => {
                   const linkSelector = workspaceSelectorForLink(link);
                   return (
-                    <li key={`${link.checkpoint}-${link.target.kind}-${link.target.id}-${index}`} className="px-2 py-1.5">
+                    <li key={`${link.checkpoint}-${link.target.kind}-${link.target.id}-${index}`} className="py-2.5">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <code className="min-w-0 break-all font-mono text-[10px] text-ink">{link.checkpoint}</code>
-                        {link.label ? <span className="text-[10px] text-ink">{link.label}</span> : null}
-                        <span className="border border-rule px-1 text-[9px] uppercase text-muted">{link.source}</span>
+                        <code className="min-w-0 break-all font-mono text-[11px] text-ink">{link.checkpoint}</code>
+                        {link.label ? <span className="text-xs text-ink">{link.label}</span> : null}
+                        <Badge>{link.source}</Badge>
                         <Button
                           size="sm"
                           variant="outline"
@@ -1722,7 +1703,7 @@ export function StudioBranchBoard({
                           <Unlink className="h-3.5 w-3.5" /> Unlink
                         </Button>
                       </div>
-                      <div className="mt-0.5 break-all font-mono text-[9px] text-muted">
+                      <div className="mt-0.5 break-all font-mono text-[11px] text-muted">
                         target {link.target.kind}:{link.target.id}
                         {" · "}revision {revisionLabel(link.revision)}
                         {link.branch ? ` · git ${link.branch}` : ""}
@@ -1735,11 +1716,11 @@ export function StudioBranchBoard({
               </ul>
             )}
             {workspaceBusy ? (
-              <p className="flex items-center gap-1.5 text-[10px] text-muted">
+              <p className="flex items-center gap-1.5 text-[11px] text-muted">
                 <Loader2 className="h-3 w-3 animate-spin" /> Updating workspace checkpoint links…
               </p>
             ) : null}
-            <p className="text-[10px] text-muted">
+            <p className="text-[11px] text-muted">
               <Info className="mr-1 inline h-3 w-3" />
               Associations are local metadata between a Studio version or branch and an existing workspace checkpoint.
               The web console never restores or writes workspace files.
@@ -1747,6 +1728,6 @@ export function StudioBranchBoard({
           </div>
         </section>
       </div>
-    </section>
+    </Panel>
   );
 }

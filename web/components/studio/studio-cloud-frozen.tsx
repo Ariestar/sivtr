@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Cloud, Eye, RefreshCw, Upload } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Panel, PanelHeader } from "@/components/ui/panel";
 import {
   studioApi,
   studioItemBody,
@@ -257,37 +258,46 @@ export function StudioCloudFrozen({
       setBusy(false);
     }
   }
-
   return (
-    <section className="border border-rule bg-card">
-      <div className="flex min-h-10 flex-wrap items-center gap-2 border-b border-rule px-3 py-1.5">
-        <Cloud className="h-3.5 w-3.5 text-muted" />
-        <h2 className="text-xs font-semibold">Frozen Cloud draft</h2>
-        <CloudChip tone={frozenState.tone}>{frozenState.label}</CloudChip>
-        <Button size="sm" variant="ghost" className="ml-auto" onClick={() => void loadReplicas()} disabled={busy || configured !== true}>
-          <RefreshCw className="h-3 w-3" /> Remote replicas
-        </Button>
-      </div>
-      <div className="space-y-2 p-3">
-        <p className="text-[11px] text-muted">
+    <Panel>
+      <PanelHeader
+        icon={Cloud}
+        title="Frozen Cloud draft"
+        actions={
+          <>
+            <CloudChip tone={frozenState.tone}>{frozenState.label}</CloudChip>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7"
+              onClick={() => void loadReplicas()}
+              disabled={busy || configured !== true}
+            >
+              <RefreshCw className="h-3 w-3" aria-hidden="true" /> Remote replicas
+            </Button>
+          </>
+        }
+      />
+      <div className="space-y-3 p-4">
+        <p className="text-xs leading-5 text-muted">
           The Cloud destination draft is an immutable content-addressed Studio revision. Uploading sends only the
           exact frozen revision you preview here; saving a view or editing the draft never uploads anything.
         </p>
-        <div className="flex flex-wrap items-center gap-2 border border-rule bg-paper px-2 py-1.5">
-          <span className="text-[10px] text-muted">Active Cloud draft</span>
-          <code className="break-all font-mono text-[10px] text-ink">{draftRevision || "—"}</code>
+        <div className="flex flex-wrap items-center gap-2 rounded-sm bg-surface px-3 py-2">
+          <span className="text-[11px] text-muted">Active Cloud draft</span>
+          <code className="min-w-0 break-all font-mono text-[11px] text-ink">{draftRevision || "—"}</code>
           <Button
             size="sm"
             variant="outline"
-            className="ml-auto"
+            className="ml-auto h-7"
             onClick={() => void previewRevision()}
             disabled={busy || !draftRevision}
           >
-            <Eye className="h-3.5 w-3.5" /> Preview exact frozen revision
+            <Eye className="h-3.5 w-3.5" aria-hidden="true" /> Preview exact frozen revision
           </Button>
         </div>
         {stale ? (
-          <p role="alert" className="border border-warn/50 bg-warn/5 px-2 py-1 text-[10px] text-warn">
+          <p role="alert" className="border-l-2 border-warn bg-warn/5 px-2.5 py-1.5 text-[11px] leading-5 text-warn">
             {localPreview && localPreview.revision !== draftRevision
               ? `The revision preview belongs to ${revisionLabel(localPreview.revision)}; the active Cloud draft is now ${revisionLabel(draftRevision)}.`
               : `The upload plan belongs to ${revisionLabel(plan?.revision)}; the active Cloud draft changed to ${revisionLabel(draftRevision)}.`}{" "}
@@ -298,33 +308,33 @@ export function StudioCloudFrozen({
         <CloudNotice message={notice} onDismiss={() => setNotice(null)} />
 
         {localPreview ? (
-          <div className="space-y-1.5 border border-rule bg-paper p-2">
-            <div className="flex flex-wrap items-center gap-2 text-[10px]">
-              <span className="font-medium">Exact frozen version preview</span>
+          <div className="space-y-2 border-t border-rule pt-3">
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <span className="text-xs font-medium text-ink">Exact frozen version preview</span>
               <CloudChip tone={previewCurrent ? "verified" : "warn"}>
                 {previewCurrent ? "Current draft revision" : "Stale preview"}
               </CloudChip>
-              <span className="ml-auto font-mono text-muted">
+              <span className="ml-auto font-mono text-[11px] tabular text-muted">
                 sha256 {localPreview.revision.slice(0, 16)}… · {localPreview.items.length} item(s)
               </span>
             </div>
-            <div className="text-[10px] text-muted">
+            <div className="text-[11px] leading-5 text-muted">
               Built from the local studio store with manifest integrity verification at revision{" "}
               <code className="font-mono">{localPreview.revision}</code>. This preview is the exact frozen bytes the
               replica would carry (no provider command runs and nothing has been uploaded).
             </div>
             {localPreview.items.length === 0 ? (
-              <p className="text-[10px] text-muted">This revision has no items.</p>
+              <p className="text-[11px] text-muted">This revision has no items.</p>
             ) : (
-              <ul className="space-y-1">
+              <ul className="divide-y divide-rule border-y border-rule">
                 {localPreview.items.slice(0, PREVIEW_ITEM_LIMIT).map((item, index) => (
-                  <li key={`${item.revision}-${item.index}-${index}`} className="border border-rule/70 bg-card">
-                    <div className="flex flex-wrap items-center gap-1.5 border-b border-rule/70 px-2 py-1 text-[10px]">
-                      <span className="font-mono text-muted">#{index + 1}</span>
-                      <span className="min-w-0 truncate font-medium">{studioItemTitle(item)}</span>
-                      <span className="ml-auto shrink-0 font-mono text-muted">{item.kind}</span>
+                  <li key={`${item.revision}-${item.index}-${index}`} className="py-2">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <span className="font-mono text-[11px] tabular text-muted">#{index + 1}</span>
+                      <span className="min-w-0 truncate text-xs font-medium text-ink">{studioItemTitle(item)}</span>
+                      <span className="ml-auto shrink-0 font-mono text-[11px] text-muted">{item.kind}</span>
                     </div>
-                    <pre className="max-h-28 overflow-auto whitespace-pre-wrap break-words p-2 font-mono text-[10px] text-ink/85">
+                    <pre className="mt-1.5 max-h-28 overflow-auto whitespace-pre-wrap break-words rounded-sm bg-surface p-2 font-mono text-[11px] leading-5 text-ink/85">
                       {itemPreviewText(item)}
                     </pre>
                   </li>
@@ -332,19 +342,19 @@ export function StudioCloudFrozen({
               </ul>
             )}
             {localPreview.items.length > PREVIEW_ITEM_LIMIT ? (
-              <p className="text-[10px] text-muted">
+              <p className="text-[11px] text-muted">
                 Showing the first {PREVIEW_ITEM_LIMIT} of {localPreview.items.length} items in the frozen preview.
               </p>
             ) : null}
           </div>
         ) : (
-          <p className="border border-rule px-2 py-3 text-[10px] text-muted">
+          <p className="border-y border-rule px-2 py-5 text-center text-xs text-muted">
             Preview the exact frozen revision before planning an upload. The preview comes from the local studio
             store; it does not contact the cloud.
           </p>
         )}
 
-        <div className="flex flex-wrap items-center gap-1.5 border-t border-rule pt-2">
+        <div className="flex flex-wrap items-center gap-1.5 border-t border-rule pt-3">
           <Button
             size="sm"
             variant="outline"
@@ -358,15 +368,15 @@ export function StudioCloudFrozen({
                   : "Build the encrypted upload plan without uploading"
             }
           >
-            <Upload className="h-3.5 w-3.5" /> Preview upload plan
+            <Upload className="h-3.5 w-3.5" aria-hidden="true" /> Preview upload plan
           </Button>
           {planCurrent && plan ? (
             <Button size="sm" variant="primary" onClick={requestUpload} disabled={busy || configured !== true}>
-              <Upload className="h-3.5 w-3.5" /> Upload frozen revision…
+              <Upload className="h-3.5 w-3.5" aria-hidden="true" /> Upload frozen revision…
             </Button>
           ) : null}
           {configured === false ? (
-            <span className="text-[10px] text-warn">
+            <span className="text-[11px] leading-5 text-warn">
               Cloud sync is not configured on this device. Configure cloud.toml with <code className="font-mono">sivtr sync init</code>;
               uploads and pulls are disabled.
             </span>
@@ -374,11 +384,11 @@ export function StudioCloudFrozen({
         </div>
 
         {planCurrent && plan ? (
-          <div className="space-y-1.5 border border-rule bg-paper p-2">
-            <div className="flex flex-wrap items-center gap-2 text-[10px]">
-              <span className="font-medium">Upload plan preview</span>
+          <div className="space-y-2 border-t border-rule pt-3">
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <span className="text-xs font-medium text-ink">Upload plan preview</span>
               <CloudChip tone="warn">Not uploaded</CloudChip>
-              <span className="ml-auto font-mono text-muted">{revisionLabel(plan.revision)}</span>
+              <span className="ml-auto font-mono text-[11px] tabular text-muted">{revisionLabel(plan.revision)}</span>
             </div>
             <CloudDetails
               rows={[
@@ -392,50 +402,50 @@ export function StudioCloudFrozen({
                 { label: "status", value: plan.response.results[0].status },
               ]}
             />
-            <p className="text-[10px] text-muted">
+            <p className="text-[11px] leading-5 text-muted">
               Confirming re-checks this exact plan against the backend before writing; a changed preview is rejected.
             </p>
           </div>
         ) : null}
 
-        <div className="border-t border-rule pt-2">
-          <div className="mb-1 flex flex-wrap items-center gap-2 text-[10px]">
-            <span className="font-medium text-muted">Remote frozen replicas</span>
+        <div className="space-y-2 border-t border-rule pt-3">
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <span className="text-xs font-medium text-ink">Remote frozen replicas</span>
             {configured === true && replicaRemote ? (
-              <code className="break-all font-mono text-[9px] text-muted">{replicaRemote}</code>
+              <code className="min-w-0 break-all font-mono text-[11px] text-muted">{replicaRemote}</code>
             ) : null}
           </div>
           <CloudError message={listError} />
           {configured === false ? (
-            <p className="text-[10px] text-muted">Cloud sync is not configured; remote replicas are unavailable.</p>
+            <p className="text-[11px] text-muted">Cloud sync is not configured; remote replicas are unavailable.</p>
           ) : configured === null ? (
-            <p className="text-[10px] text-muted">Checking cloud configuration…</p>
+            <p className="text-[11px] text-muted">Checking cloud configuration…</p>
           ) : replicas === null ? (
-            !listError ? <p className="text-[10px] text-muted">Loading remote replicas…</p> : null
+            !listError ? <p className="text-[11px] text-muted">Loading remote replicas…</p> : null
           ) : replicas.length === 0 ? (
-            <p className="text-[10px] text-muted">
+            <p className="text-[11px] text-muted">
               No frozen replicas on the configured remote yet. Upload a frozen revision to create one.
             </p>
           ) : (
-            <ul className="divide-y divide-rule border border-rule">
+            <ul className="divide-y divide-rule border-y border-rule">
               {replicas.map((row) => (
-                <li key={row.revision} className="flex flex-wrap items-center gap-2 px-2 py-1.5">
+                <li key={row.revision} className="flex flex-wrap items-center gap-2 py-2">
                   <div className="min-w-0 flex-1">
-                    <div className="break-all font-mono text-[10px]" title={row.revision}>
+                    <div className="break-all font-mono text-[11px] text-ink" title={row.revision}>
                       {revisionLabel(row.revision)}
                     </div>
-                    <div className="font-mono text-[9px] text-muted">
+                    <div className="font-mono text-[11px] text-muted">
                       {row.item_count} item(s) · {row.attachment_count} attachment(s) · {formatBytes(row.bytes)}
                     </div>
                   </div>
                   <CloudChip tone={row.local ? "verified" : "warn"}>{row.local ? "Local" : "Cloud only"}</CloudChip>
                   {!row.local ? (
-                    <Button size="sm" variant="outline" onClick={() => requestPull(row)} disabled={busy}>
+                    <Button size="sm" variant="outline" className="h-7" onClick={() => requestPull(row)} disabled={busy}>
                       Pull…
                     </Button>
                   ) : null}
                   {row.revision === draftRevision ? (
-                    <span className="font-mono text-[9px] text-muted">active draft</span>
+                    <span className="font-mono text-[11px] text-muted">active draft</span>
                   ) : null}
                 </li>
               ))}
@@ -445,6 +455,6 @@ export function StudioCloudFrozen({
       </div>
 
       <CloudConfirmDialog spec={confirm} busy={busy} onCancel={() => setConfirm(null)} />
-    </section>
+    </Panel>
   );
 }

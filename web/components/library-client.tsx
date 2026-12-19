@@ -6,7 +6,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bot, ChevronLeft, ChevronRight, FileStack, FolderGit2, Search, X } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { EmptyState } from "@/components/ui/empty-state";
 import { Input } from "@/components/ui/input";
+import { Panel, PanelHeader } from "@/components/ui/panel";
+import { Select } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { SessionTable } from "@/components/session-table";
 import { cloudStateIndex, sessionCloudState } from "@/lib/session-state";
@@ -145,80 +148,174 @@ export function LibraryClient() {
     updateQuery({ workspace: key === "all" ? null : key });
   }
 
+  function clearAllFilters() {
+    setWorkspace("all");
+    setProvider("all");
+    setState("active");
+    setDraft("");
+    setQuery("");
+    setPage(0);
+    updateQuery({ workspace: null, provider: null, state: null, q: null });
+  }
+
   return (
-    <div className="grid grid-cols-1 border border-rule bg-card xl:h-[calc(100vh-5rem)] xl:grid-cols-[224px_minmax(0,1fr)]">
-      <aside className="hidden min-h-0 flex-col border-r border-rule xl:flex">
-        <div className="flex h-10 items-center justify-between border-b border-rule px-3">
-          <div className="flex items-center gap-2"><FolderGit2 className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Workspaces</h2></div>
-          <span className="font-mono text-[10px] text-muted">{filteredWorkspaces.length === workspaces.length ? workspaces.length : `${filteredWorkspaces.length}/${workspaces.length}`}</span>
+    <Panel className="grid grid-cols-1 xl:h-[calc(100vh-5rem)] xl:grid-cols-[240px_minmax(0,1fr)]">
+      <aside className="hidden min-h-0 min-w-0 flex-col border-r border-rule xl:flex">
+        <PanelHeader
+          icon={FolderGit2}
+          title="Workspaces"
+          meta={filteredWorkspaces.length === workspaces.length ? workspaces.length : `${filteredWorkspaces.length}/${workspaces.length}`}
+        />
+        <div className="border-b border-rule p-2">
+          <Input
+            name="workspaceFilter"
+            value={workspaceFilter}
+            onChange={(event) => { setWorkspaceFilter(event.target.value); setWorkspacePage(0); }}
+            placeholder="Filter workspaces"
+            aria-label="Filter workspaces"
+            className="h-7 text-xs"
+          />
         </div>
-        <div className="border-b border-rule p-2"><Input name="workspaceFilter" value={workspaceFilter} onChange={(event) => { setWorkspaceFilter(event.target.value); setWorkspacePage(0); }} placeholder="Filter workspaces" aria-label="Filter workspaces" className="h-7 text-[11px]" /></div>
         <div className="scroll-pane min-h-0 flex-1 overflow-y-auto p-2">
-          <button onClick={() => chooseWorkspace("all")} className={`flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[11px] ${workspace === "all" ? "bg-surface text-ink" : "text-muted hover:bg-surface hover:text-ink"}`}><FileStack className="h-3.5 w-3.5" /><span className="truncate">All sessions</span><span className="ml-auto font-mono text-[10px]">{total}</span></button>
-          {visibleWorkspaces.map((item) => (
-            <button key={item.key} title={item.label} onClick={() => chooseWorkspace(item.key)} className={`flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[11px] ${workspace === item.key ? "bg-surface text-ink" : "text-muted hover:bg-surface hover:text-ink"}`}><FolderGit2 className="h-3.5 w-3.5 shrink-0" /><span className="truncate">{item.label}</span><span className="ml-auto font-mono text-[10px]">{item.count}</span></button>
-          ))}
-          {visibleWorkspaces.length === 0 ? <p className="px-2 py-4 text-[11px] text-muted">No workspace matches.</p> : null}
+          <div className="space-y-0.5">
+            <button
+              type="button"
+              onClick={() => chooseWorkspace("all")}
+              className={`flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-xs transition-colors ${workspace === "all" ? "bg-surface text-ink shadow-[inset_2px_0_0_0_rgb(var(--accent))]" : "text-muted hover:bg-surface hover:text-ink"}`}
+            >
+              <FileStack className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">All sessions</span>
+              <span className="ml-auto shrink-0 font-mono text-[11px] tabular">{total}</span>
+            </button>
+            {visibleWorkspaces.map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                title={item.label}
+                onClick={() => chooseWorkspace(item.key)}
+                className={`flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-xs transition-colors ${workspace === item.key ? "bg-surface text-ink shadow-[inset_2px_0_0_0_rgb(var(--accent))]" : "text-muted hover:bg-surface hover:text-ink"}`}
+              >
+                <FolderGit2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="truncate">{item.label}</span>
+                <span className="ml-auto shrink-0 font-mono text-[11px] tabular">{item.count}</span>
+              </button>
+            ))}
+          </div>
+          {visibleWorkspaces.length === 0 ? <p className="px-2 py-4 text-xs text-muted">No workspace matches.</p> : null}
         </div>
         {workspacePageCount > 1 ? (
           <div className="flex items-center justify-between border-t border-rule px-2 py-1.5">
-            <Button size="icon" variant="ghost" className="h-6 w-6" aria-label="Previous workspace page" disabled={currentWorkspacePage === 0} onClick={() => setWorkspacePage(currentWorkspacePage - 1)}><ChevronLeft className="h-3.5 w-3.5" /></Button>
-            <span className="font-mono text-[10px] text-muted">{currentWorkspacePage + 1} / {workspacePageCount}</span>
-            <Button size="icon" variant="ghost" className="h-6 w-6" aria-label="Next workspace page" disabled={currentWorkspacePage >= workspacePageCount - 1} onClick={() => setWorkspacePage(currentWorkspacePage + 1)}><ChevronRight className="h-3.5 w-3.5" /></Button>
+            <Button size="icon" variant="ghost" className="h-7 w-7" aria-label="Previous workspace page" title="Previous workspace page" disabled={currentWorkspacePage === 0} onClick={() => setWorkspacePage(currentWorkspacePage - 1)}><ChevronLeft className="h-3.5 w-3.5" /></Button>
+            <span className="font-mono text-[11px] tabular text-muted">{currentWorkspacePage + 1} / {workspacePageCount}</span>
+            <Button size="icon" variant="ghost" className="h-7 w-7" aria-label="Next workspace page" title="Next workspace page" disabled={currentWorkspacePage >= workspacePageCount - 1} onClick={() => setWorkspacePage(currentWorkspacePage + 1)}><ChevronRight className="h-3.5 w-3.5" /></Button>
           </div>
         ) : null}
       </aside>
 
-      <section className="flex min-h-0 min-w-0 flex-col">
-        <div className="flex flex-wrap items-center gap-2 border-b border-rule px-3 py-2">
-          <form className="flex w-full min-w-0 items-center gap-1 sm:w-auto sm:flex-1" onSubmit={(event) => { event.preventDefault(); setPage(0); setQuery(draft); updateQuery({ q: draft.trim() || null }); }}>
-            <div className="relative min-w-0 flex-1"><Search className="pointer-events-none absolute left-2 top-2 h-3.5 w-3.5 text-muted" /><Input name="q" value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="Search titles and workspaces" aria-label="Search titles and workspaces" className="h-8 pl-8 text-xs" /></div>
-            <button type="submit" className="grid h-8 w-8 place-items-center rounded-md bg-accent text-accent-ink" aria-label="Search"><Search className="h-3.5 w-3.5" /></button>
-          </form>
-          <select name="provider" value={provider} onChange={(event) => { const value = event.target.value; setProvider(value); setPage(0); updateQuery({ provider: value === "all" ? null : value }); }} aria-label="Provider" className="h-8 w-28 rounded-md border border-rule bg-paper px-2 text-[10px]"><option value="all">All sources</option>{providers.map((name) => <option key={name} value={name}>{name}</option>)}</select>
-          <select name="state" value={state} onChange={(event) => { const value = stateFromParam(event.target.value); setState(value); setPage(0); updateQuery({ state: value === "active" ? null : value }); }} aria-label="Library state" className="h-8 w-28 rounded-md border border-rule bg-paper px-2 text-[10px]">{STATES.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>
-          <select name="workspace" value={workspace} onChange={(event) => { chooseWorkspace(event.target.value); }} aria-label="Workspace" className="h-8 w-40 rounded-md border border-rule bg-paper px-2 text-[10px] xl:hidden"><option value="all">All workspaces</option>{workspaces.map((item) => <option key={item.key} value={item.key}>{item.label}</option>)}</select>
-          <select name="sort" value={sort} onChange={(event) => { setSort(event.target.value as SortKey); setPage(0); }} aria-label="Sort sessions" className="h-8 w-24 rounded-md border border-rule bg-paper px-2 text-[10px]">{SORTS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>
+      <div className="flex min-h-0 min-w-0 flex-col">
+        <div className="border-b border-rule">
+          <div className="flex flex-wrap items-center gap-2 px-4 py-2.5">
+            <form
+              className="flex min-w-[200px] flex-1 items-center gap-1.5"
+              onSubmit={(event) => { event.preventDefault(); setPage(0); setQuery(draft); updateQuery({ q: draft.trim() || null }); }}
+            >
+              <div className="relative min-w-0 flex-1">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" aria-hidden="true" />
+                <Input name="q" value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="Search titles and workspaces" aria-label="Search titles and workspaces" className="pl-8" />
+              </div>
+              <Button type="submit" variant="primary" size="icon" aria-label="Search" title="Search">
+                <Search className="h-3.5 w-3.5" aria-hidden="true" />
+              </Button>
+            </form>
+            <Select
+              name="provider"
+              value={provider}
+              onChange={(event) => { const value = event.target.value; setProvider(value); setPage(0); updateQuery({ provider: value === "all" ? null : value }); }}
+              aria-label="Provider"
+              className="w-32"
+            >
+              <option value="all">All sources</option>
+              {providers.map((name) => <option key={name} value={name}>{name}</option>)}
+            </Select>
+            <Select
+              name="state"
+              value={state}
+              onChange={(event) => { const value = stateFromParam(event.target.value); setState(value); setPage(0); updateQuery({ state: value === "active" ? null : value }); }}
+              aria-label="Library state"
+              className="w-32"
+            >
+              {STATES.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+            </Select>
+            <Select
+              name="workspace"
+              value={workspace}
+              onChange={(event) => { chooseWorkspace(event.target.value); }}
+              aria-label="Workspace"
+              className="w-40 xl:hidden"
+            >
+              <option value="all">All workspaces</option>
+              {workspaces.map((item) => <option key={item.key} value={item.key}>{item.label}</option>)}
+            </Select>
+            <Select
+              name="sort"
+              value={sort}
+              onChange={(event) => { setSort(event.target.value as SortKey); setPage(0); }}
+              aria-label="Sort sessions"
+              className="w-28"
+            >
+              {SORTS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+            </Select>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-rule bg-surface/50 px-4 py-2 text-xs text-muted">
+            <span><span className="font-mono text-[11px] tabular text-ink">{total}</span> sessions</span>
+            <span><span className="font-mono text-[11px] tabular text-ink">{workspaces.length}</span> workspaces</span>
+            <span><span className="font-mono text-[11px] tabular text-ink">{providers.length}</span> sources</span>
+            <span className="inline-flex items-center gap-1"><Bot className="h-3.5 w-3.5" aria-hidden="true" /><span className="font-mono text-[11px] tabular text-ink">{cloudReady}</span> in cloud</span>
+            {activeFilters.length > 0 ? (
+              <span className="flex flex-wrap items-center gap-1.5">
+                {activeFilters.map((filter) => (
+                  <button
+                    key={filter.key}
+                    type="button"
+                    onClick={filter.clear}
+                    aria-label={`Remove filter ${filter.label}`}
+                    className="inline-flex h-6 items-center gap-1 rounded-sm border border-rule bg-card px-1.5 font-mono text-[10px] uppercase tracking-[0.06em] text-muted hover:border-ink/30 hover:text-ink"
+                  >
+                    {filter.label}
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                ))}
+              </span>
+            ) : null}
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-rule px-3 py-1.5 text-[10px] text-muted">
-          <span><span className="font-mono tabular text-ink">{total}</span> sessions</span>
-          <span><span className="font-mono tabular text-ink">{workspaces.length}</span> workspaces</span>
-          <span><span className="font-mono tabular text-ink">{providers.length}</span> sources</span>
-          <span className="inline-flex items-center gap-1"><Bot className="h-3 w-3" /><span className="font-mono tabular text-ink">{cloudReady}</span> in cloud</span>
-          {activeFilters.length > 0 ? (
-            <span className="flex flex-wrap items-center gap-1">
-              {activeFilters.map((filter) => (
-                <button key={filter.key} onClick={filter.clear} className="inline-flex items-center gap-1 rounded-sm border border-rule px-1.5 py-0.5 text-[10px] text-muted hover:text-ink">
-                  {filter.label}<X className="h-2.5 w-2.5" />
-                </button>
-              ))}
-            </span>
-          ) : null}
-        </div>
-
-        {pageQuery.isLoading ? <Skeleton className="m-3 h-96" /> : pageQuery.isError ? (
-          <div className="p-6 text-xs text-muted">Could not load sessions.</div>
+        {pageQuery.isLoading ? (
+          <div className="p-4"><Skeleton className="h-96 w-full" /></div>
+        ) : pageQuery.isError ? (
+          <EmptyState
+            icon={FileStack}
+            title="Could not load sessions"
+            description="The session list could not be read from the local archive."
+            action={<Button size="sm" variant="outline" onClick={() => void pageQuery.refetch()}>Retry</Button>}
+          />
         ) : (
           <>
             <div className="scroll-pane min-h-0 flex-1 overflow-y-auto">
               <SessionTable
                 sessions={sessions}
-                empty={query ? "No matching sessions" : state === "active" ? "No sessions" : `No ${state} sessions`}
+                emptyTitle={query ? "No matching sessions" : state === "active" ? "No sessions" : `No ${state} sessions`}
+                emptyDescription={activeFilters.length > 0 ? "No sessions match the current filters." : "Captured terminal and agent sessions will appear here."}
+                emptyAction={activeFilters.length > 0 ? <Button size="sm" variant="outline" onClick={clearAllFilters}>Clear filters</Button> : undefined}
                 onRestore={(session) => restore.mutate(session)}
                 restoringId={restore.isPending ? restore.variables?.id ?? null : null}
               />
-              {total === 0 && activeFilters.length > 0 ? (
-                <div className="flex items-center justify-between border-t border-rule px-3 py-2 text-[11px] text-muted">
-                  <span>No sessions match these filters.</span>
-                  <Button size="sm" variant="outline" onClick={() => { setWorkspace("all"); setProvider("all"); setState("active"); setDraft(""); setQuery(""); setPage(0); updateQuery({ workspace: null, provider: null, state: null, q: null }); }}>Clear filters</Button>
-                </div>
-              ) : null}
             </div>
             {total > SESSION_PAGE_SIZE ? (
-              <div className="flex items-center justify-between border-t border-rule px-3 py-2">
-                <span className="font-mono text-[10px] text-muted">{currentPage + 1} / {pageCount} ({total} sessions, {SESSION_PAGE_SIZE} per page)</span>
-                <div className="flex gap-1">
+              <div className="flex items-center justify-between gap-3 border-t border-rule px-4 py-2.5">
+                <span className="font-mono text-[11px] tabular text-muted">{currentPage + 1} / {pageCount} ({total} sessions, {SESSION_PAGE_SIZE} per page)</span>
+                <div className="flex gap-1.5">
                   <Button size="sm" variant="outline" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>Previous</Button>
                   <Button size="sm" variant="outline" disabled={currentPage >= pageCount - 1} onClick={() => setPage(currentPage + 1)}>Next</Button>
                 </div>
@@ -226,7 +323,7 @@ export function LibraryClient() {
             ) : null}
           </>
         )}
-      </section>
-    </div>
+      </div>
+    </Panel>
   );
 }

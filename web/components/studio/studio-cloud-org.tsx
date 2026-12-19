@@ -3,6 +3,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { GitMerge, RefreshCw, ShieldAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Panel, PanelHeader } from "@/components/ui/panel";
+import { Select } from "@/components/ui/select";
 import {
   conflictCandidateSummary,
   conflictKeyLabel,
@@ -63,23 +66,23 @@ function ConflictCandidateRow({
 }) {
   const collision = isNameCollisionCandidate(candidate);
   return (
-    <li className="space-y-1 px-2 py-1.5">
+    <li className="space-y-2 py-2.5">
       <div className="flex flex-wrap items-center gap-1.5">
         <CloudChip tone={candidate.action === "delete" ? "danger" : "warn"}>{candidate.action}</CloudChip>
-        <span className="min-w-0 flex-1 break-words text-[10px]">{conflictCandidateSummary(candidate)}</span>
-        {candidate.op ? <code className="font-mono text-[9px] text-muted">{candidate.op}</code> : null}
+        <span className="min-w-0 flex-1 break-words text-xs text-ink">{conflictCandidateSummary(candidate)}</span>
+        {candidate.op ? <code className="font-mono text-[11px] text-muted">{candidate.op}</code> : null}
       </div>
       {candidate.value !== undefined ? (
-        <details className="text-[9px] text-muted">
+        <details className="text-[11px] leading-5 text-muted">
           <summary className="cursor-pointer">Raw candidate value</summary>
-          <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-words border border-rule bg-paper p-1.5 font-mono text-[9px]">
+          <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-words rounded-sm bg-surface p-2 font-mono text-[11px] leading-5">
             {formatConflictValue(candidate.value)}
           </pre>
         </details>
       ) : null}
-      <div className="flex flex-wrap gap-1">
+      <div className="flex flex-wrap gap-1.5">
         {candidate.op ? (
-          <Button size="sm" variant="outline" onClick={() => onChoose(candidate)}>
+          <Button size="sm" variant="outline" className="h-7" onClick={() => onChoose(candidate)}>
             Choose this candidate…
           </Button>
         ) : null}
@@ -88,12 +91,13 @@ function ConflictCandidateRow({
             <Button
               size="sm"
               variant="outline"
+              className="h-7"
               onClick={() => onAction(candidate, "set")}
               disabled={candidate.value === null || typeof candidate.value !== "object" || Array.isArray(candidate.value)}
             >
               Rename this collection…
             </Button>
-            <Button size="sm" variant="outline" onClick={() => onAction(candidate, "delete")}>
+            <Button size="sm" variant="outline" className="h-7" onClick={() => onAction(candidate, "delete")}>
               Remove this collection…
             </Button>
           </>
@@ -186,11 +190,11 @@ export function StudioCloudOrg({ configured, refreshToken, onChanged }: StudioCl
         { label: "Withheld now", value: `${status.withheld.comments} comment(s) · ${status.withheld.local_only} local-only item(s)` },
       ],
       extra: enabled && includeComments ? (
-        <p className="border border-warn/50 bg-warn/5 px-2 py-1 text-[10px] text-warn">
+        <p className="border-l-2 border-warn bg-warn/5 px-2.5 py-1.5 text-[11px] leading-5 text-warn">
           Private comments are opted in for organization sync and may be uploaded after you confirm.
         </p>
       ) : (
-        <p className="border border-verified/40 bg-verified/10 px-2 py-1 text-[10px] text-verified">
+        <p className="border-l-2 border-verified bg-verified/5 px-2.5 py-1.5 text-[11px] leading-5 text-verified">
           Private comments are not uploaded by default. Leaving the opt-in unchecked keeps comments local.
         </p>
       ),
@@ -329,15 +333,14 @@ export function StudioCloudOrg({ configured, refreshToken, onChanged }: StudioCl
         { label: "Device id", value: status.device_id },
       ],
       extra: action === "set" ? (
-        <label className="block space-y-1 text-[10px] text-muted">
+        <label className="block space-y-1 text-[11px] leading-5 text-muted">
           <span>New collection name</span>
-          <input
+          <Input
             type="text"
             defaultValue={currentName}
             onChange={(event) => {
               renameDraft.current = event.target.value;
             }}
-            className="h-7 w-full rounded-md border border-rule bg-card px-2 text-[10px] text-ink"
           />
         </label>
       ) : undefined,
@@ -429,70 +432,76 @@ export function StudioCloudOrg({ configured, refreshToken, onChanged }: StudioCl
 
   if (configured === false) {
     return (
-      <section className="border border-rule bg-card">
-        <div className="flex h-10 items-center gap-2 border-b border-rule px-3">
-          <GitMerge className="h-3.5 w-3.5 text-muted" />
-          <h2 className="text-xs font-semibold">Organization sync</h2>
-          <CloudChip tone="warn">Not configured</CloudChip>
+      <Panel>
+        <PanelHeader
+          icon={GitMerge}
+          title="Organization sync"
+          actions={<CloudChip tone="warn">Not configured</CloudChip>}
+        />
+        <div className="space-y-2 p-4 text-xs leading-5 text-muted">
+          <p>
+            Cloud sync is not configured on this device, so organization sync cannot be previewed or toggled. Configure{" "}
+            <code className="font-mono">cloud.toml</code> with <code className="font-mono">sivtr sync init</code>; nothing
+            was enabled or uploaded.
+          </p>
         </div>
-        <div className="p-3 text-[11px] text-muted">
-          Cloud sync is not configured on this device, so organization sync cannot be previewed or toggled. Configure{" "}
-          <code className="font-mono">cloud.toml</code> with <code className="font-mono">sivtr sync init</code>; nothing
-          was enabled or uploaded.
-        </div>
-      </section>
+      </Panel>
     );
   }
 
   return (
-    <section className="border border-rule bg-card">
-      <div className="flex min-h-10 flex-wrap items-center gap-2 border-b border-rule px-3 py-1.5">
-        <GitMerge className="h-3.5 w-3.5 text-muted" />
-        <h2 className="text-xs font-semibold">Organization sync</h2>
-        {status ? (
+    <Panel>
+      <PanelHeader
+        icon={GitMerge}
+        title="Organization sync"
+        actions={
           <>
-            <CloudChip tone={status.enabled ? "verified" : "muted"}>
-              {status.enabled ? "Enabled" : "Disabled"}
-            </CloudChip>
-            <CloudChip tone={status.include_comments ? "danger" : "verified"}>
-              {status.include_comments ? "Comments opted in" : "Comments local"}
-            </CloudChip>
-            {status.conflicts.length > 0 ? (
-              <CloudChip tone="danger">{status.conflicts.length} conflict(s)</CloudChip>
+            {status ? (
+              <>
+                <CloudChip tone={status.enabled ? "verified" : "muted"}>
+                  {status.enabled ? "Enabled" : "Disabled"}
+                </CloudChip>
+                <CloudChip tone={status.include_comments ? "danger" : "verified"}>
+                  {status.include_comments ? "Comments opted in" : "Comments local"}
+                </CloudChip>
+                {status.conflicts.length > 0 ? (
+                  <CloudChip tone="danger">{status.conflicts.length} conflict(s)</CloudChip>
+                ) : null}
+              </>
             ) : null}
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7"
+              onClick={() => void loadStatus()}
+              disabled={busy || configured !== true}
+            >
+              <RefreshCw className="h-3 w-3" aria-hidden="true" /> Refresh
+            </Button>
           </>
-        ) : null}
-        <Button
-          size="sm"
-          variant="ghost"
-          className="ml-auto"
-          onClick={() => void loadStatus()}
-          disabled={busy || configured !== true}
-        >
-          <RefreshCw className="h-3 w-3" /> Refresh
-        </Button>
-      </div>
-      <div className="space-y-2 p-3">
-        <p className="text-[11px] text-muted">
+        }
+      />
+      <div className="space-y-4 p-4">
+        <p className="text-xs leading-5 text-muted">
           Opt-in cross-device sync of views, checkpoints, annotations, and library organization. Off by default;
           every push, pull, and resolution requires confirmation and re-validates the preview. Local-only sessions and
           attachment-stripped revisions are blocked, never uploaded.
         </p>
 
         {configured === null ? (
-          <p className="text-[10px] text-muted">Checking cloud configuration…</p>
+          <p className="text-[11px] text-muted">Checking cloud configuration…</p>
         ) : null}
         <CloudError message={error} />
         <CloudNotice message={notice} onDismiss={() => setNotice(null)} />
 
         {status ? (
           <>
-            <div className="space-y-1.5 border border-rule bg-paper p-2">
-              <div className="flex flex-wrap items-center gap-2 text-[10px]">
-                <span className="font-medium">
+            <div className="space-y-3 border-t border-rule pt-3">
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                <span className="text-xs font-medium text-ink">
                   {orgCommentLabel(status.enabled, status.include_comments)}
                 </span>
-                <span className="ml-auto font-mono text-muted">
+                <span className="ml-auto font-mono text-[11px] text-muted">
                   withheld: {status.withheld.comments} comment(s) · {status.withheld.local_only} local-only item(s)
                 </span>
               </div>
@@ -509,18 +518,18 @@ export function StudioCloudOrg({ configured, refreshToken, onChanged }: StudioCl
                 ]}
               />
               {status.blocked.length > 0 ? (
-                <p className="border border-warn/50 bg-warn/5 px-2 py-1 text-[10px] text-warn">
+                <p className="border-l-2 border-warn bg-warn/5 px-2.5 py-1.5 text-[11px] leading-5 text-warn">
                   Blocked from sync ({status.blocked.length}): {blockedRows(status.blocked)}
                 </p>
               ) : null}
-              <div className="flex flex-wrap items-center gap-1.5 border-t border-rule pt-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {status.enabled ? (
-                  <Button size="sm" variant="outline" onClick={() => requestToggle(false)} disabled={busy}>
+                  <Button variant="outline" onClick={() => requestToggle(false)} disabled={busy}>
                     Disable organization sync…
                   </Button>
                 ) : (
                   <>
-                    <label className="flex items-center gap-1.5 text-[10px] text-muted">
+                    <label className="flex items-center gap-2 text-[11px] leading-5 text-muted">
                       <input
                         type="checkbox"
                         checked={enableComments}
@@ -528,7 +537,7 @@ export function StudioCloudOrg({ configured, refreshToken, onChanged }: StudioCl
                       />
                       Also upload private comments (off by default)
                     </label>
-                    <Button size="sm" variant="outline" onClick={() => requestToggle(true)} disabled={busy}>
+                    <Button variant="outline" onClick={() => requestToggle(true)} disabled={busy}>
                       Enable organization sync…
                     </Button>
                   </>
@@ -536,23 +545,22 @@ export function StudioCloudOrg({ configured, refreshToken, onChanged }: StudioCl
               </div>
             </div>
 
-            <div className="space-y-1.5 border border-rule bg-paper p-2">
+            <div className="space-y-3 border-t border-rule pt-3">
               <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-[11px] font-semibold">Sync preview</h3>
-                <select
+                <h3 className="text-sm font-semibold text-ink">Sync preview</h3>
+                <Select
                   aria-label="Preview direction"
                   value={direction}
                   onChange={(event) => {
                     setDirection(event.target.value as OrgPreviewDirection);
                     setPreview(null);
                   }}
-                  className="h-7 rounded-md border border-rule bg-card px-2 text-[10px] text-ink"
+                  className="w-64"
                 >
                   <option value="sync">Sync preview (merge + plan upload)</option>
                   <option value="pull">Pull preview (merge + download only)</option>
-                </select>
+                </Select>
                 <Button
-                  size="sm"
                   variant="outline"
                   className="ml-auto"
                   onClick={() => void previewSync()}
@@ -562,18 +570,18 @@ export function StudioCloudOrg({ configured, refreshToken, onChanged }: StudioCl
                 </Button>
               </div>
               {!preview ? (
-                <p className="text-[10px] text-muted">
+                <p className="text-[11px] leading-5 text-muted">
                   Preview reads local and remote organization metadata and reports what would change. It writes nothing
                   and uploads nothing.
                 </p>
               ) : (
-                <div className="space-y-1.5 border border-rule bg-card p-2">
-                  <div className="flex flex-wrap items-center gap-2 text-[10px]">
-                    <span className="font-medium">
+                <div className="space-y-2.5 border-t border-rule pt-3">
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    <span className="text-xs font-medium text-ink">
                       {preview.direction === "pull" ? "Pull preview" : "Sync preview"}
                     </span>
                     <CloudChip tone="warn">Preview only · not written</CloudChip>
-                    <span className="ml-auto font-mono text-muted">
+                    <span className="ml-auto font-mono text-[11px] text-muted">
                       {preview.direction} · enabled {preview.view.enabled ? "yes" : "no"}
                     </span>
                   </div>
@@ -596,14 +604,13 @@ export function StudioCloudOrg({ configured, refreshToken, onChanged }: StudioCl
                     ]}
                   />
                   {preview.direction === "sync" && !status.enabled ? (
-                    <p className="border border-warn/50 bg-warn/5 px-2 py-1 text-[10px] text-warn">
+                    <p className="border-l-2 border-warn bg-warn/5 px-2.5 py-1.5 text-[11px] leading-5 text-warn">
                       Organization sync is disabled. Enable it before confirming a push.
                     </p>
                   ) : null}
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
                     {preview.direction === "sync" ? (
                       <Button
-                        size="sm"
                         variant="primary"
                         onClick={() => requestRun(true)}
                         disabled={busy || !status.enabled}
@@ -613,7 +620,6 @@ export function StudioCloudOrg({ configured, refreshToken, onChanged }: StudioCl
                       </Button>
                     ) : (
                       <Button
-                        size="sm"
                         variant="primary"
                         onClick={() => requestRun(false)}
                         disabled={busy || !status.enabled}
@@ -622,7 +628,7 @@ export function StudioCloudOrg({ configured, refreshToken, onChanged }: StudioCl
                         Confirm pull…
                       </Button>
                     )}
-                    <span className="text-[10px] text-muted">
+                    <span className="text-[11px] leading-5 text-muted">
                       Confirming re-checks this preview against the backend; a changed preview is rejected.
                     </span>
                   </div>
@@ -630,35 +636,35 @@ export function StudioCloudOrg({ configured, refreshToken, onChanged }: StudioCl
               )}
             </div>
 
-            <div className="space-y-1.5 border border-rule bg-paper p-2">
+            <div className="space-y-3 border-t border-rule pt-3">
               <div className="flex flex-wrap items-center gap-2">
-                <ShieldAlert className="h-3.5 w-3.5 text-muted" />
-                <h3 className="text-[11px] font-semibold">Organization conflicts</h3>
+                <ShieldAlert className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
+                <h3 className="text-sm font-semibold text-ink">Organization conflicts</h3>
                 <CloudChip tone={status.conflicts.length > 0 ? "danger" : "verified"}>
                   {status.conflicts.length === 0 ? "No conflicts" : `${status.conflicts.length} unresolved`}
                 </CloudChip>
               </div>
               {status.conflicts.length === 0 ? (
-                <p className="text-[10px] text-muted">
+                <p className="text-[11px] leading-5 text-muted">
                   No concurrent organization edits need a decision. New conflicts appear here after a preview or merge.
                 </p>
               ) : (
-                <ul className="space-y-2">
+                <ul className="space-y-4">
                   {status.conflicts.map((conflict) => (
-                    <li key={conflict.key} className="border border-danger/40 bg-card">
-                      <div className="space-y-1 border-b border-rule px-2 py-1.5">
-                        <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-                          <span className="font-medium">{conflictKeyLabel(conflict.key)}</span>
+                    <li key={conflict.key} className="space-y-2 border-t border-rule pt-3 first:border-t-0 first:pt-0">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                          <span className="text-xs font-medium text-ink">{conflictKeyLabel(conflict.key)}</span>
                           <CloudChip tone="danger">{conflict.kind}</CloudChip>
-                          <span className="ml-auto font-mono text-[9px] text-muted">winner: {conflict.winner ?? "—"}</span>
+                          <span className="ml-auto font-mono text-[11px] text-muted">winner: {conflict.winner ?? "—"}</span>
                         </div>
-                        <div className="break-all font-mono text-[9px] text-muted">{conflict.key}</div>
-                        <div className="text-[10px] text-muted">
+                        <div className="break-all font-mono text-[11px] text-muted">{conflict.key}</div>
+                        <div className="text-[11px] leading-5 text-muted">
                           Effective: {conflict.effective.action}
                           {conflict.effective.action === "set" ? ` · ${formatConflictValue(conflict.effective.value)}` : ""}
                         </div>
                       </div>
-                      <ul className="divide-y divide-rule">
+                      <ul className="divide-y divide-rule border-y border-rule">
                         {(Array.isArray(conflict.candidates) ? conflict.candidates : []).map((candidate, index) => (
                           <ConflictCandidateRow
                             key={candidate.op ?? candidate.key ?? `${conflict.key}-${index}`}
@@ -675,11 +681,11 @@ export function StudioCloudOrg({ configured, refreshToken, onChanged }: StudioCl
             </div>
           </>
         ) : configured === true && !error ? (
-          <p className="text-[10px] text-muted">Loading organization sync status…</p>
+          <p className="text-[11px] text-muted">Loading organization sync status…</p>
         ) : null}
         {configured === true && error && !status ? (
           <div>
-            <Button size="sm" variant="outline" onClick={() => void loadStatus()} disabled={busy}>
+            <Button variant="outline" onClick={() => void loadStatus()} disabled={busy}>
               Retry organization status
             </Button>
           </div>
@@ -687,6 +693,6 @@ export function StudioCloudOrg({ configured, refreshToken, onChanged }: StudioCl
       </div>
 
       <CloudConfirmDialog spec={confirm} busy={busy} onCancel={() => setConfirm(null)} />
-    </section>
+    </Panel>
   );
 }

@@ -1,8 +1,15 @@
 "use client";
 
 import { useState } from "react";
-import Link from "next/link";
-import { Info, Layers, Loader2, RefreshCw } from "lucide-react";
+import {
+  BookOpen,
+  Eye,
+  Info,
+  Layers,
+  Loader2,
+  Paperclip,
+  RefreshCw,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -11,6 +18,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Panel, PanelHeader } from "@/components/ui/panel";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { revisionLabel } from "@/lib/studio";
 import { DEFAULT_STUDIO_FIELD_ACTIONS } from "@/lib/studio-field-actions";
 import {
@@ -24,6 +33,7 @@ import { StudioContextPanel } from "@/components/studio/studio-context-panel";
 import { StudioDraftHeader } from "@/components/studio/studio-draft-header";
 import { StudioFieldActionDialog } from "@/components/studio/studio-field-action-dialog";
 import { StudioInspector } from "@/components/studio/studio-inspector";
+import { StudioLanding } from "@/components/studio/studio-landing";
 import { StudioMarksPanel } from "@/components/studio/studio-marks-panel";
 import { StudioPreview } from "@/components/studio/studio-preview";
 import { StudioReader } from "@/components/studio/studio-reader";
@@ -32,6 +42,22 @@ import { StudioCloudPanel } from "@/components/studio/studio-cloud-panel";
 import { StudioSharePanel } from "@/components/studio/studio-share-panel";
 import { StudioVersionsPanel } from "@/components/studio/studio-versions-panel";
 import { useStudioWorkbench } from "@/components/studio/use-studio-workbench";
+
+const PANEL_TABS = [
+  { value: "inspect", label: "Inspect", title: "Inspector" },
+  { value: "marks", label: "Marks", title: "Marks" },
+  { value: "versions", label: "Versions", title: "Versions" },
+  { value: "compose", label: "Compose", title: "Compose sessions" },
+  { value: "context", label: "Context", title: "Context preview" },
+];
+
+const OUTPUT_TABS = [
+  { value: "preview", label: "Preview", icon: Eye },
+  { value: "reader", label: "Reader", icon: BookOpen },
+  { value: "attachments", label: "Attachments", icon: Paperclip },
+];
+
+const TAB_CONTENT_CLASS = "p-4 focus-visible:outline-none data-[state=inactive]:hidden";
 
 export function StudioWorkbench({
   source,
@@ -46,41 +72,40 @@ export function StudioWorkbench({
   const [showBranches, setShowBranches] = useState(false);
 
   if (phase === "idle") {
-    return (
-      <section className="border border-rule bg-card p-5">
-        <div className="flex items-center gap-2 text-xs font-semibold"><Layers className="h-3.5 w-3.5 text-muted" /> Session Studio</div>
-        <p className="mt-2 max-w-xl text-xs text-muted">
-          Studio opens from a real session. Pick one in the library, then choose Studio to capture its history and build
-          independent branch, cloud, and share drafts with previews.
-        </p>
-        <Button asChild variant="outline" size="sm" className="mt-3"><Link href="/library">Browse sessions</Link></Button>
-      </section>
-    );
+    return <StudioLanding />;
   }
 
   const draft = studio.draft;
 
   if (phase === "loading" || phase === "error" || !draft) {
+    const loading = phase === "loading";
     return (
-      <section className="border border-rule bg-card p-5">
-        <div className="flex items-center gap-2 text-xs font-semibold">
-          {phase === "loading" ? <Loader2 className="h-3.5 w-3.5 animate-spin text-muted" /> : <Info className="h-3.5 w-3.5 text-danger" />}
-          {phase === "loading" ? "Capturing session" : "Studio could not open this session"}
+      <Panel>
+        <PanelHeader
+          icon={loading ? Layers : Info}
+          title={loading ? "Capturing session" : "Studio could not open this session"}
+        />
+        <div className="space-y-3 p-4">
+          {loading ? (
+            <p className="flex items-center gap-1.5 text-xs text-muted">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> Loading the local capture…
+            </p>
+          ) : null}
+          <p className="break-all font-mono text-[11px] text-muted">{source || "No source session"}</p>
+          {actionError ? <p role="alert" className="text-xs leading-5 text-danger">{actionError}</p> : null}
+          {phase === "error" ? (
+            <Button variant="outline" size="sm" onClick={studio.reload}>
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" /> Retry capture
+            </Button>
+          ) : null}
         </div>
-        <p className="mt-2 break-all font-mono text-[10px] text-muted">{source || "No source session"}</p>
-        {actionError ? <p role="alert" className="mt-2 text-xs text-danger">{actionError}</p> : null}
-        {phase === "error" ? (
-          <Button variant="outline" size="sm" className="mt-3" onClick={studio.reload}>
-            <RefreshCw className="h-3.5 w-3.5" /> Retry capture
-          </Button>
-        ) : null}
-      </section>
+      </Panel>
     );
   }
 
   const confirm = studio.confirm;
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
       <StudioDraftHeader
         source={source}
         seedRevision={studio.seedRevision}
@@ -128,8 +153,8 @@ export function StudioWorkbench({
         />
       ) : null}
 
-      <div className="grid grid-cols-1 gap-3 xl:grid-cols-[minmax(0,1fr)_380px]">
-        <div className="min-w-0 space-y-3">
+      <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_400px]">
+        <div className="min-w-0 space-y-4">
           <StudioSessionStage
             draft={{
               destination: studio.active,
@@ -167,24 +192,52 @@ export function StudioWorkbench({
             onAnnounce={studio.setAnnounce}
           />
 
-          <StudioPreview destination={studio.active} revision={draft.revision} items={draft.items} />
-
-          <StudioAttachmentsPanel
-            revision={draft.revision}
-            items={draft.items}
-            source={source}
-            busy={busy}
-            onAttach={studio.attachAttachment}
-            onDetach={studio.detachAttachment}
-          />
-
-          <StudioReader
-            items={draft.items}
-            marks={studio.marks}
-            busy={busy}
-            onFocusPosition={studio.focusPosition}
-            onToggleFold={(position) => studio.toggleMarkAt(position, "fold")}
-          />
+          <Panel>
+            <Tabs defaultValue="preview">
+              <TabsList className="grid grid-cols-3" aria-label="Output tools">
+                {OUTPUT_TABS.map(({ value, label, icon: Icon }) => (
+                  <TabsTrigger key={value} value={value} className="flex h-11 items-center justify-center gap-1.5 border-r-0 px-3 py-0">
+                    <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                    {label}
+                  </TabsTrigger>
+                ))}
+              </TabsList>
+              <TabsContent
+                value="preview"
+                forceMount
+                className={`${TAB_CONTENT_CLASS} max-h-[640px] overflow-y-auto`}
+              >
+                <StudioPreview destination={studio.active} revision={draft.revision} items={draft.items} />
+              </TabsContent>
+              <TabsContent
+                value="reader"
+                forceMount
+                className={`${TAB_CONTENT_CLASS} max-h-[640px] overflow-y-auto`}
+              >
+                <StudioReader
+                  items={draft.items}
+                  marks={studio.marks}
+                  busy={busy}
+                  onFocusPosition={studio.focusPosition}
+                  onToggleFold={(position) => studio.toggleMarkAt(position, "fold")}
+                />
+              </TabsContent>
+              <TabsContent
+                value="attachments"
+                forceMount
+                className={`${TAB_CONTENT_CLASS} max-h-[720px] overflow-y-auto`}
+              >
+                <StudioAttachmentsPanel
+                  revision={draft.revision}
+                  items={draft.items}
+                  source={source}
+                  busy={busy}
+                  onAttach={studio.attachAttachment}
+                  onDetach={studio.detachAttachment}
+                />
+              </TabsContent>
+            </Tabs>
+          </Panel>
 
           {studio.active === "cloud" ? (
             <StudioCloudPanel source={source} draftRevision={draft.revision} />
@@ -203,89 +256,111 @@ export function StudioWorkbench({
           ) : null}
         </div>
 
-        <aside className="min-w-0 space-y-3">
-          <StudioInspector
-            item={studio.focusedItem}
-            position={draft.focus >= 0 ? draft.focus + 1 : 0}
-            itemCount={draft.items.length}
-            revision={draft.revision}
-            busy={busy}
-            fieldActions={actions}
-            onReplaceField={studio.replaceFieldText}
-            onMaskFields={studio.maskFields}
-            onRunFieldAction={studio.runFieldAction}
-          />
-
-          <StudioMarksPanel
-            marks={studio.marks}
-            marksError={studio.marksError}
-            hasFocusedItem={studio.focusedItem !== null}
-            focusPosition={draft.focus + 1}
-            focusedMarks={studio.focusedMarks}
-            pinnedMarks={studio.pinnedMarks}
-            commentDraft={studio.commentDraft}
-            revision={draft.revision}
-            busy={busy}
-            onCommentDraftChange={studio.setCommentDraft}
-            onToggleMark={studio.toggleMark}
-            onAddComment={studio.addComment}
-            onRemoveComment={studio.removeComment}
-            onFocusMark={(position) => studio.focusPosition(position)}
-            onKeepPinned={studio.keepPinned}
-          />
-
-          <StudioVersionsPanel
-            views={studio.views}
-            viewsError={studio.viewsError}
-            history={studio.history}
-            historyName={studio.historyName}
-            historyError={studio.historyError}
-            checkpoints={studio.checkpoints}
-            checkpointsError={studio.checkpointsError}
-            checkpointName={studio.checkpointName}
-            onCheckpointNameChange={studio.setCheckpointName}
-            onSaveCheckpoint={studio.saveCheckpoint}
-            onRefreshHistory={studio.refreshActiveHistory}
-            onRefreshCheckpoints={studio.refreshCheckpoints}
-            onLoadView={studio.loadView}
-            onLoadRevision={studio.loadRevision}
-            onLoadCheckpoint={studio.loadCheckpoint}
-            diffResult={studio.diffResult}
-            diffStale={studio.diffStale}
-            canDiff={studio.canDiff}
-            diffDisabledTitle={studio.viewHead ? "Compare the saved head with the current draft" : "Save a named version before comparing"}
-            onPreviewDiff={studio.previewDiff}
-            busy={busy}
-          />
-
-          <StudioContextPanel
-            contextBudget={studio.contextBudget}
-            onContextBudgetChange={studio.setContextBudget}
-            contextPreview={studio.contextPreview}
-            stale={studio.contextStale}
-            busy={busy}
-            onPreviewContext={studio.previewContext}
-          />
-
-          <StudioComposePanel
-            active={studio.active}
-            composeParts={studio.composeParts}
-            composeInput={studio.composeInput}
-            onComposeInputChange={studio.setComposeInput}
-            onAddComposeSource={studio.addComposeSource}
-            onAddActiveRevision={studio.addActiveRevision}
-            activeDraftAvailable={Boolean(draft)}
-            options={studio.panes.map((pane) => ({
-              source: pane.source,
-              revision: pane.revision,
-              itemCount: pane.items.length,
-            }))}
-            onAddOption={studio.addPaneToCompose}
-            onMovePart={studio.moveComposePart}
-            onRemovePart={studio.removeComposePart}
-            onCompose={studio.composeDraft}
-            busy={busy}
-          />
+        <aside className="min-w-0" aria-label="Studio panels">
+          <Panel>
+            <Tabs defaultValue="inspect">
+              <TabsList className="grid grid-cols-5" aria-label="Studio tools">
+                {PANEL_TABS.map((tab) => (
+                  <TabsTrigger
+                    key={tab.value}
+                    value={tab.value}
+                    title={tab.title}
+                    className="flex items-center justify-center border-r-0 px-1 py-2.5 text-xs"
+                  >
+                    {tab.label}
+                  </TabsTrigger>
+                ))}
+              </TabsList>
+              <TabsContent value="inspect" forceMount className={TAB_CONTENT_CLASS}>
+                <StudioInspector
+                  item={studio.focusedItem}
+                  position={draft.focus >= 0 ? draft.focus + 1 : 0}
+                  itemCount={draft.items.length}
+                  revision={draft.revision}
+                  busy={busy}
+                  fieldActions={actions}
+                  onReplaceField={studio.replaceFieldText}
+                  onMaskFields={studio.maskFields}
+                  onRunFieldAction={studio.runFieldAction}
+                />
+              </TabsContent>
+              <TabsContent value="marks" forceMount className={TAB_CONTENT_CLASS}>
+                <StudioMarksPanel
+                  marks={studio.marks}
+                  marksError={studio.marksError}
+                  hasFocusedItem={studio.focusedItem !== null}
+                  focusPosition={draft.focus + 1}
+                  focusedMarks={studio.focusedMarks}
+                  pinnedMarks={studio.pinnedMarks}
+                  commentDraft={studio.commentDraft}
+                  revision={draft.revision}
+                  busy={busy}
+                  onCommentDraftChange={studio.setCommentDraft}
+                  onToggleMark={studio.toggleMark}
+                  onAddComment={studio.addComment}
+                  onRemoveComment={studio.removeComment}
+                  onFocusMark={(position) => studio.focusPosition(position)}
+                  onKeepPinned={studio.keepPinned}
+                />
+              </TabsContent>
+              <TabsContent value="versions" forceMount className={TAB_CONTENT_CLASS}>
+                <StudioVersionsPanel
+                  views={studio.views}
+                  viewsError={studio.viewsError}
+                  history={studio.history}
+                  historyName={studio.historyName}
+                  historyError={studio.historyError}
+                  checkpoints={studio.checkpoints}
+                  checkpointsError={studio.checkpointsError}
+                  checkpointName={studio.checkpointName}
+                  onCheckpointNameChange={studio.setCheckpointName}
+                  onSaveCheckpoint={studio.saveCheckpoint}
+                  onRefreshHistory={studio.refreshActiveHistory}
+                  onRefreshCheckpoints={studio.refreshCheckpoints}
+                  onLoadView={studio.loadView}
+                  onLoadRevision={studio.loadRevision}
+                  onLoadCheckpoint={studio.loadCheckpoint}
+                  diffResult={studio.diffResult}
+                  diffStale={studio.diffStale}
+                  canDiff={studio.canDiff}
+                  diffDisabledTitle={studio.viewHead ? "Compare the saved head with the current draft" : "Save a named version before comparing"}
+                  onPreviewDiff={studio.previewDiff}
+                  busy={busy}
+                />
+              </TabsContent>
+              <TabsContent value="compose" forceMount className={TAB_CONTENT_CLASS}>
+                <StudioComposePanel
+                  active={studio.active}
+                  composeParts={studio.composeParts}
+                  composeInput={studio.composeInput}
+                  onComposeInputChange={studio.setComposeInput}
+                  onAddComposeSource={studio.addComposeSource}
+                  onAddActiveRevision={studio.addActiveRevision}
+                  activeDraftAvailable={Boolean(draft)}
+                  options={studio.panes.map((pane) => ({
+                    source: pane.source,
+                    revision: pane.revision,
+                    itemCount: pane.items.length,
+                  }))}
+                  onAddOption={studio.addPaneToCompose}
+                  onMovePart={studio.moveComposePart}
+                  onRemovePart={studio.removeComposePart}
+                  onCompose={studio.composeDraft}
+                  busy={busy}
+                />
+              </TabsContent>
+              <TabsContent value="context" forceMount className={TAB_CONTENT_CLASS}>
+                <StudioContextPanel
+                  contextBudget={studio.contextBudget}
+                  onContextBudgetChange={studio.setContextBudget}
+                  contextPreview={studio.contextPreview}
+                  stale={studio.contextStale}
+                  busy={busy}
+                  onPreviewContext={studio.previewContext}
+                />
+              </TabsContent>
+            </Tabs>
+          </Panel>
         </aside>
       </div>
 
@@ -301,7 +376,7 @@ export function StudioWorkbench({
                   provider command runs, and nothing is uploaded or shared.
                 </DialogDescription>
               </DialogHeader>
-              <div className="flex justify-end gap-1">
+              <div className="flex justify-end gap-2">
                 <Button variant="outline" onClick={studio.cancelConfirm}>Cancel</Button>
                 <Button variant="primary" onClick={studio.confirmFork} disabled={busy}>Create branch</Button>
               </div>
@@ -316,7 +391,7 @@ export function StudioWorkbench({
                   other views are unchanged.
                 </DialogDescription>
               </DialogHeader>
-              <div className="flex justify-end gap-1">
+              <div className="flex justify-end gap-2">
                 <Button variant="outline" onClick={studio.cancelConfirm}>Cancel</Button>
                 <Button variant="primary" onClick={studio.confirmSaveHead} disabled={busy}>Replace head</Button>
               </div>

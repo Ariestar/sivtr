@@ -54,13 +54,13 @@ function FieldActionDialogForm({
           {confirmation?.description ?? pending.action.description}
         </DialogDescription>
       </DialogHeader>
-      <p className="text-[10px] text-muted">
+      <p className="mt-3 text-[11px] leading-5 text-muted">
         Target: item #{pending.context.position}, {pending.context.fields.length} field(s) on revision{" "}
         <span className="font-mono">{pending.context.revision.slice(0, 12)}</span>. The current revision and captured
         source stay stored and addressable.
       </p>
       {requiresKey ? (
-        <label className="mt-3 block text-[10px] text-muted">
+        <label className="mt-3 block text-[11px] leading-5 text-muted">
           Field key (64 hexadecimal characters = 32 raw bytes)
           <Input
             type="password"
@@ -75,14 +75,14 @@ function FieldActionDialogForm({
             maxLength={64}
             className="mt-1 font-mono"
           />
-          <span className="mt-1 block text-[10px] text-muted">
+          <span className="mt-1 block text-[11px] leading-5 text-muted">
             {key.length > 0 && !keyReady
               ? `Enter exactly 64 hexadecimal characters (${key.length}/64).`
               : "Kept only for this request in memory: cleared on submit, never stored, logged, or placed in a URL."}
           </span>
         </label>
       ) : null}
-      <div className="mt-4 flex justify-end gap-1">
+      <div className="mt-4 flex justify-end gap-2">
         <Button type="button" variant="outline" onClick={onCancel} disabled={busy}>
           Cancel
         </Button>

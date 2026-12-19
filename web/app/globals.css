@@ -90,6 +90,80 @@ textarea {
   background-clip: padding-box;
 }
 
+/* Session-detail wrapper: bump the shared conversation markup to the app's
+   readable 11-13px scale without changing the public share page styles. */
+.session-conversation .conversation-root {
+  font-size: 13px;
+}
+.session-conversation .conversation-toolbar {
+  gap: 6px;
+  padding-bottom: 10px;
+  margin-bottom: 2px;
+}
+.session-conversation .conversation-filter {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 3px;
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+  font-size: 11px;
+}
+.session-conversation .conversation-total {
+  font-size: 11px;
+}
+.session-conversation .conversation-record {
+  padding: 10px 0;
+}
+.session-conversation .conversation-record-summary {
+  font-size: 12px;
+}
+.session-conversation .conversation-record-index {
+  width: 34px;
+  padding-top: 2px;
+  font-size: 11px;
+}
+.session-conversation .conversation-record-title {
+  font-size: 13px;
+  line-height: 1.4;
+}
+.session-conversation .conversation-record-ref {
+  margin-top: 1px;
+  font-size: 11px;
+}
+.session-conversation .conversation-record-time,
+.session-conversation .conversation-record-status {
+  font-size: 11px;
+}
+.session-conversation .conversation-part-summary {
+  gap: 6px;
+  font-size: 11px;
+}
+.session-conversation .conversation-part-label {
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.session-conversation .conversation-part-title {
+  font-size: 11px;
+}
+.session-conversation .conversation-pre {
+  margin-top: 8px;
+  padding: 10px;
+  border-radius: 3px;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.session-conversation .conversation-pre-output {
+  background: rgb(var(--surface));
+  border-color: rgb(var(--rule));
+}
+.session-conversation .conversation-empty {
+  font-size: 12px;
+}
+.session-conversation .conversation-record-status {
+  gap: 4px;
+}
+
 .clamp-2 {
   display: -webkit-box;
   -webkit-line-clamp: 2;

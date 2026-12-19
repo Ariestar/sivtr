@@ -10,6 +10,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { Bookmark, GripVertical, Layers, Link2, Pin, Unlink } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import {
   markKindLabel,
   studioItemAt,
@@ -310,7 +311,7 @@ export function StudioItemList({
             onDrop={(event) => handleDrop(event, position)}
             style={rowShadow ? { boxShadow: rowShadow } : undefined}
             className={cn(
-              "flex cursor-pointer select-none items-start gap-2 border-b border-rule/60 px-3 py-2 text-[11px]",
+              "flex cursor-pointer select-none items-start gap-2 border-b border-rule/60 px-3 py-2 text-xs",
               focused && "bg-surface",
               isSelected && "bg-accent/10",
             )}
@@ -339,54 +340,49 @@ export function StudioItemList({
               aria-label={`Select item ${position}`}
               className="mt-0.5"
             />
-            <span className="w-8 shrink-0 pt-0.5 font-mono text-[10px] text-muted">#{position}</span>
-            <span className="mt-0.5 shrink-0 border border-rule px-1 text-[9px] uppercase text-muted">{item.kind}</span>
-            {folded ? (
-              <span className="mt-0.5 shrink-0 border border-rule bg-surface px-1 text-[9px] uppercase text-muted">Folded</span>
-            ) : null}
+            <span className="w-8 shrink-0 pt-0.5 font-mono text-[11px] tabular text-muted">#{position}</span>
+            <Badge className="mt-0.5">{item.kind}</Badge>
+            {folded ? <Badge className="mt-0.5">Folded</Badge> : null}
             {pair?.role ? (
               pair.pairedPositions.length > 0 ? (
-                <span
-                  className="mt-0.5 inline-flex shrink-0 items-center gap-0.5 border border-accent/40 bg-accent/10 px-1 text-[9px] text-accent"
+                <Badge
+                  className="mt-0.5 gap-0.5 border-accent/40 bg-accent/10 text-accent"
                   title={`${pair.role === "call" ? "Tool call" : "Tool result"} paired by call_id ${pair.pairingId ?? ""} with #${pair.pairedPositions.join(", #")}`}
                 >
-                  <Link2 className="h-2.5 w-2.5" />
+                  <Link2 className="h-2.5 w-2.5" aria-hidden="true" />
                   {pair.role === "call" ? "Call" : "Result"} ↔ #{pair.pairedPositions.join(", #")}
-                </span>
+                </Badge>
               ) : (
-                <span
-                  className="mt-0.5 inline-flex shrink-0 items-center gap-0.5 border border-rule px-1 text-[9px] text-muted"
-                  title={pair.hint ?? "No paired item found."}
-                >
-                  <Unlink className="h-2.5 w-2.5" />
+                <Badge className="mt-0.5 gap-0.5" title={pair.hint ?? "No paired item found."}>
+                  <Unlink className="h-2.5 w-2.5" aria-hidden="true" />
                   Unpaired
-                </span>
+                </Badge>
               )
             ) : null}
             {itemMarks.length > 0 ? (
-              <span
-                className="mt-0.5 shrink-0 border border-accent/40 bg-accent/10 px-1 text-[9px] text-accent"
+              <Badge
+                className="mt-0.5 gap-0.5 border-accent/40 bg-accent/10 text-accent"
                 title={itemMarks
                   .map((mark) => `${markKindLabel(mark.kind)}${mark.label ? `: ${mark.label}` : ""}`)
                   .join("\n")}
               >
                 {itemMarks.map((mark) => {
-                  if (mark.kind === "pin") return <Pin key={mark.kind} className="h-2.5 w-2.5" />;
-                  if (mark.kind === "bookmark") return <Bookmark key={mark.kind} className="h-2.5 w-2.5" />;
-                  return <Layers key={mark.kind} className="h-2.5 w-2.5" />;
+                  if (mark.kind === "pin") return <Pin key={mark.kind} className="h-2.5 w-2.5" aria-hidden="true" />;
+                  if (mark.kind === "bookmark") return <Bookmark key={mark.kind} className="h-2.5 w-2.5" aria-hidden="true" />;
+                  return <Layers key={mark.kind} className="h-2.5 w-2.5" aria-hidden="true" />;
                 })}
-              </span>
+              </Badge>
             ) : null}
             <span className="min-w-0 flex-1">
-              <span className="block truncate font-medium text-ink">{itemDisplayTitle(item)}</span>
-              <span className="block truncate font-mono text-[10px] text-muted">
+              <span className="block truncate text-xs font-medium text-ink">{itemDisplayTitle(item)}</span>
+              <span className="block truncate font-mono text-[11px] text-muted">
                 {item.source || "—"} · origin #{item.index}
               </span>
               {pair?.hint ? (
-                <span className="mt-0.5 block truncate text-[9px] text-muted" title={pair.hint}>{pair.hint}</span>
+                <span className="mt-0.5 block truncate text-[11px] text-muted" title={pair.hint}>{pair.hint}</span>
               ) : null}
             </span>
-            <span className="shrink-0 font-mono text-[10px] text-muted">{studioItemAt(item)}</span>
+            <span className="shrink-0 font-mono text-[11px] tabular text-muted">{studioItemAt(item)}</span>
           </div>
         );
       })}

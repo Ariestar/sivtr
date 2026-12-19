@@ -52,7 +52,7 @@ export function SessionConversation({ id }: { id: string }) {
 
   if (error && records.length === 0) {
     return (
-      <div className="flex items-center justify-between gap-2 border border-rule px-3 py-2 text-xs text-muted">
+      <div className="flex items-center justify-between gap-3 rounded-sm bg-surface px-3 py-2 text-xs text-muted">
         <span>{error}</span>
         <Button size="sm" variant="outline" onClick={() => void load(offset, false)}>Retry</Button>
       </div>
@@ -62,14 +62,16 @@ export function SessionConversation({ id }: { id: string }) {
   return (
     <div>
       {error ? (
-        <div className="mb-2 flex items-center justify-between gap-2 border border-rule px-3 py-2 text-xs text-muted">
+        <div className="mb-2 flex items-center justify-between gap-3 rounded-sm bg-surface px-3 py-2 text-xs text-muted">
           <span>{error}</span>
           <Button size="sm" variant="outline" onClick={() => void load(offset, true)}>Retry</Button>
         </div>
       ) : null}
-      <ConversationView records={records} />
-      <div className="mt-2 flex items-center justify-between border-t border-rule pt-2">
-        <span className="font-mono text-[10px] text-muted">{records.length} / {total} records</span>
+      <div className="session-conversation">
+        <ConversationView records={records} />
+      </div>
+      <div className="mt-3 flex items-center justify-between gap-3 border-t border-rule pt-3">
+        <span className="font-mono text-[11px] tabular text-muted">{records.length} / {total} records</span>
         {records.length < total ? (
           <Button size="sm" variant="outline" disabled={loading} onClick={() => void load(offset, true)}>
             {loading ? "Loading…" : "Load more"}

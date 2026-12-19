@@ -4,13 +4,27 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { Cloud, Database, FileStack, FolderGit2, HardDrive, KeyRound, Layers3, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
+import {
+  Cloud,
+  Cpu,
+  Database,
+  KeyRound,
+  Keyboard,
+  Layers3,
+  RefreshCw,
+  SlidersHorizontal,
+  Terminal,
+  Trash2,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Input } from "@/components/ui/input";
+import { Panel, PanelHeader } from "@/components/ui/panel";
+import { Select } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { fetchJson, formatBytes } from "@/lib/utils";
+import { cn, fetchJson, formatBytes } from "@/lib/utils";
 import type { AppConfig } from "@/lib/app-config";
-import type { CloudStatus, LibraryStats } from "@/lib/types";
+import type { CloudStatus } from "@/lib/types";
 
 type SystemInfo = {
   home: string;
@@ -32,7 +46,10 @@ type SystemInfo = {
     s3Region: string | null;
     s3Endpoint: string | null;
   };
-  stats: LibraryStats;
+  stats: {
+    records: number;
+    workspaces: number;
+  };
 };
 
 type OffloadedSession = {
@@ -63,18 +80,45 @@ const defaults: AppConfig = {
   ptyProxy: { enabled: true },
 };
 
-function Detail({ Icon, label, value }: { Icon: typeof Cloud; label: string; value: string }) {
+const sections = [
+  { href: "#settings-cloud", label: "Cloud" },
+  { href: "#settings-storage", label: "Object storage" },
+  { href: "#settings-credentials", label: "Credentials" },
+  { href: "#settings-capture", label: "Capture" },
+  { href: "#settings-editor", label: "Editor & hotkey" },
+  { href: "#settings-mcp", label: "MCP & embedding" },
+  { href: "#settings-diagnostics", label: "Local archive" },
+];
+
+function DetailRow({ label, value }: { label: string; value: ReactNode }) {
   return (
-    <div className="grid grid-cols-[24px_88px_minmax(0,1fr)] items-start gap-2 px-3 py-2.5">
-      <Icon className="mt-0.5 h-3.5 w-3.5 text-muted" aria-hidden="true" />
-      <span className="text-[10px] text-muted">{label}</span>
-      <span className="break-all font-mono text-[10px] text-ink">{value}</span>
+    <div className="grid grid-cols-[100px_minmax(0,1fr)] items-start gap-3 px-4 py-2.5 sm:grid-cols-[140px_minmax(0,1fr)]">
+      <span className="text-[11px] leading-5 text-muted">{label}</span>
+      <span className="min-w-0 break-all font-mono text-[11px] leading-5 text-ink">{value}</span>
     </div>
   );
 }
 
-function Field({ label, children }: { label: string; children: ReactNode }) {
-  return <label className="grid grid-cols-[120px_minmax(0,1fr)] items-center gap-2 px-3 py-2"><span className="text-[10px] text-muted">{label}</span>{children}</label>;
+function Field({
+  label,
+  htmlFor,
+  help,
+  children,
+}: {
+  label: string;
+  htmlFor?: string;
+  help?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="grid gap-1.5 px-4 py-3 sm:grid-cols-[172px_minmax(0,1fr)] sm:items-start sm:gap-4">
+      <div className="min-w-0">
+        <label htmlFor={htmlFor} className="text-xs font-medium leading-5 text-ink">{label}</label>
+        {help ? <p className="mt-0.5 text-[11px] leading-4 text-muted">{help}</p> : null}
+      </div>
+      <div className="min-w-0 max-w-md">{children}</div>
+    </div>
+  );
 }
 
 export default function SettingsPage() {
@@ -103,6 +147,7 @@ export default function SettingsPage() {
   formRef.current = form;
   const loadedConfig = useRef<AppConfig | null>(null);
   const [credentialForm, setCredentialForm] = useState({ profile: "default", accessKeyId: "", secretAccessKey: "", sessionToken: "" });
+  const [confirmAction, setConfirmAction] = useState<"vacuum" | "prune-cache" | null>(null);
   useEffect(() => {
     const incoming = configQuery.data?.config;
     if (!incoming) return;
@@ -233,140 +278,246 @@ export default function SettingsPage() {
     return Number.isSafeInteger(value) && value >= minimum ? value : fallback;
   };
 
+  const configStatus = configQuery.isError && !configQuery.data
+    ? "Configuration could not load"
+    : configQuery.isLoading
+      ? "Loading configuration…"
+      : dirty
+        ? "Unsaved changes"
+        : "Configuration loaded";
+  const configStatusClass = configQuery.isError && !configQuery.data
+    ? "text-danger"
+    : dirty
+      ? "font-medium text-ink"
+      : "text-muted";
+  const confirmCopy = confirmAction === "vacuum"
+    ? {
+        title: "Vacuum archive database?",
+        description: "Rebuilds the local archive database to reclaim unused space. Large archives may take a moment.",
+        confirmLabel: "Vacuum archive",
+      }
+    : {
+        title: "Delete cache files?",
+        description: "Deletes the listing and BM25 cache files. They are rebuilt as needed by later searches and syncs.",
+        confirmLabel: "Prune caches",
+      };
+
   return (
-    <div className="max-w-4xl space-y-3">
-      <nav aria-label="Settings sections" className="scroll-pane flex gap-1 overflow-x-auto border border-rule bg-card p-1">
-        {[
-          { href: "#settings-cloud", label: "Cloud" },
-          { href: "#settings-storage", label: "Storage" },
-          { href: "#settings-credentials", label: "Credentials" },
-          { href: "#settings-capture", label: "Capture" },
-          { href: "#settings-editor", label: "Editor" },
-          { href: "#settings-mcp", label: "MCP" },
-          { href: "#settings-diagnostics", label: "Diagnostics" },
-        ].map((item) => (
-          <a key={item.href} href={item.href} className="shrink-0 rounded-sm px-2 py-1 text-[10px] text-muted hover:bg-surface hover:text-ink">{item.label}</a>
-        ))}
-      </nav>
-      <div className="flex items-center justify-between">
-        <span className="text-[10px] text-muted">{configQuery.isError && !configQuery.data ? "Configuration could not load" : configQuery.isLoading ? "Loading configuration…" : dirty ? "Unsaved changes" : "Configuration loaded"}</span>
-        <div className="flex items-center gap-2">
-          {configQuery.isError && !configQuery.data ? <Button size="sm" variant="outline" onClick={() => void configQuery.refetch()}>Retry</Button> : null}
-          <Button size="sm" variant="primary" disabled={!dirty || save.isPending} onClick={() => save.mutate(form)}>{save.isPending ? "Saving…" : "Save settings"}</Button>
+    <>
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[220px_minmax(0,1fr)]">
+        <Panel className="self-start lg:sticky lg:top-0">
+          <div className="hidden h-11 items-center gap-2 border-b border-rule px-4 lg:flex">
+            <SlidersHorizontal className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
+            <h2 className="text-sm font-semibold text-ink">Sections</h2>
+          </div>
+          <nav aria-label="Settings sections" className="scroll-pane flex gap-1 overflow-x-auto p-2 lg:flex-col lg:overflow-visible">
+            {sections.map((item) => (
+              <a
+                key={item.href}
+                href={item.href}
+                className="flex h-8 shrink-0 items-center whitespace-nowrap rounded-md px-2.5 text-xs text-muted transition-colors hover:bg-surface hover:text-ink focus-visible:bg-surface focus-visible:outline-none"
+              >
+                {item.label}
+              </a>
+            ))}
+          </nav>
+        </Panel>
+
+        <div className="min-w-0 space-y-4">
+          <div className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-2 border border-rule bg-card px-4 py-2.5">
+            <span role="status" className={cn("text-xs", configStatusClass)}>{configStatus}</span>
+            <div className="flex items-center gap-2">
+              {configQuery.isError && !configQuery.data ? (
+                <Button size="sm" variant="outline" onClick={() => void configQuery.refetch()}>Retry</Button>
+              ) : null}
+              <Button size="sm" variant="primary" disabled={!dirty || save.isPending} onClick={() => save.mutate(form)}>
+                {save.isPending ? "Saving…" : "Save settings"}
+              </Button>
+            </div>
+          </div>
+
+          <Panel id="settings-cloud" className="scroll-mt-16">
+            <PanelHeader icon={Cloud} title="Cloud" />
+            <div className="divide-y divide-rule">
+              <DetailRow label="Remote" value={cloud.isLoading ? "checking…" : cloud.isError ? "unavailable" : status?.remote ?? "not configured"} />
+              <DetailRow label="Generation" value={status ? `#${status.generation}` : "—"} />
+              <DetailRow label="Device" value={status?.deviceId ?? "—"} />
+              <DetailRow label="Config" value={system.data?.cloudConfigPath ?? "—"} />
+            </div>
+            <div className="flex flex-wrap gap-2 border-t border-rule px-4 py-3">
+              <Button size="sm" variant="outline" disabled={sync.isPending || !status} onClick={() => sync.mutate()}>
+                <RefreshCw className={cn("h-3.5 w-3.5", sync.isPending && "animate-spin")} aria-hidden="true" /> Sync now
+              </Button>
+              <Button size="sm" variant="outline" asChild><Link href="/cloud">Open cloud</Link></Button>
+            </div>
+          </Panel>
+
+          <Panel id="settings-storage" className="scroll-mt-16">
+            <PanelHeader icon={Layers3} title="Object storage" />
+            <div className="divide-y divide-rule">
+              <DetailRow label="Backend" value={isS3 ? "S3-compatible" : remote ? "Local folder" : "not configured"} />
+              <DetailRow label="Bucket" value={isS3 ? bucket : "—"} />
+              <DetailRow label="Prefix" value={isS3 ? (prefix || "—") : "—"} />
+              <DetailRow label="Region" value={isS3 ? (system.data?.s3.region ?? "auto") : "not required"} />
+              <DetailRow label="Endpoint" value={isS3 ? (system.data?.s3.endpoint ?? "AWS default") : "not required"} />
+              <DetailRow label="Credentials" value={credentialSource} />
+            </div>
+            {isS3 ? (
+              <p className="border-t border-rule px-4 py-3 text-[11px] leading-5 text-muted">
+                Credentials are read from the OS keychain or the server environment. Secrets are never returned to this page.
+              </p>
+            ) : null}
+          </Panel>
+
+          <Panel id="settings-credentials" className="scroll-mt-16">
+            <PanelHeader icon={KeyRound} title="Credentials" />
+            <p className="border-b border-rule px-4 py-2.5 text-[11px] leading-5 text-muted">
+              S3 credentials are stored in the OS keychain. Secrets are never returned to this page.
+            </p>
+            <form onSubmit={(event) => event.preventDefault()} className="divide-y divide-rule">
+              <Field label="Profile" htmlFor="field-profile">
+                <Input id="field-profile" name="profile" value={credentialForm.profile} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, profile: event.target.value })} className="w-40" />
+              </Field>
+              <Field label="Access key" htmlFor="field-access-key">
+                <Input id="field-access-key" name="accessKeyId" value={credentialForm.accessKeyId} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, accessKeyId: event.target.value })} autoComplete="off" />
+              </Field>
+              <Field label="Secret key" htmlFor="field-secret-key">
+                <Input id="field-secret-key" name="secretAccessKey" type="password" value={credentialForm.secretAccessKey} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, secretAccessKey: event.target.value })} autoComplete="new-password" />
+              </Field>
+              <Field label="Session token" htmlFor="field-session-token">
+                <Input id="field-session-token" name="sessionToken" value={credentialForm.sessionToken} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, sessionToken: event.target.value })} autoComplete="off" placeholder="optional" />
+              </Field>
+              <div className="flex flex-wrap items-center gap-2 px-4 py-3">
+                <Button type="button" size="sm" variant="primary" disabled={saveCredentials.isPending || !credentialForm.accessKeyId.trim() || !credentialForm.secretAccessKey.trim()} onClick={() => saveCredentials.mutate(credentialForm)}>{saveCredentials.isPending ? "Saving…" : "Save credentials"}</Button>
+                <Button type="button" size="sm" variant="outline" className="border-danger/40 text-danger hover:bg-danger/5" disabled={deleteCredentials.isPending || !credentials.data?.configured} onClick={() => deleteCredentials.mutate()}><Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> Remove</Button>
+                <span className="font-mono text-[11px] text-muted">{credentials.data?.configured ? "configured in OS keychain" : "not configured"}</span>
+              </div>
+            </form>
+          </Panel>
+
+          <Panel id="settings-capture" className="scroll-mt-16">
+            <PanelHeader icon={Terminal} title="Capture & sync" />
+            <div className="divide-y divide-rule">
+              <Field label="Terminal capture" htmlFor="field-capture" help="Routes shell sessions through the pty proxy so commands are recorded. Restart the shell after changing.">
+                <span className="flex items-center gap-2">
+                  <input id="field-capture" type="checkbox" name="capture" checked={form.ptyProxy.enabled} onChange={(event) => update("ptyProxy", { enabled: event.target.checked })} className="h-4 w-4 accent-current" />
+                  <span className="text-xs text-muted" aria-hidden="true">{form.ptyProxy.enabled ? "Enabled" : "Disabled"}</span>
+                </span>
+              </Field>
+              <Field label="Max age" htmlFor="field-max-age" help="Seconds a source sync stays fresh, so rapid successive searches skip re-scanning.">
+                <Input id="field-max-age" name="maxAgeSecs" type="number" min={0} value={form.sync.maxAgeSecs} onChange={(event) => update("sync", { maxAgeSecs: numberFromInput(event.target.value, defaults.sync.maxAgeSecs) })} className="w-28" />
+              </Field>
+            </div>
+          </Panel>
+
+          <Panel id="settings-editor" className="scroll-mt-16">
+            <PanelHeader icon={Keyboard} title="Editor & hotkey" />
+            <div className="divide-y divide-rule">
+              <Field label="Editor" htmlFor="field-editor" help="Editor command used when opening files; leave blank to auto-detect.">
+                <Input id="field-editor" name="editor" value={form.editor.command} onChange={(event) => update("editor", { command: event.target.value })} placeholder="auto-detect" />
+              </Field>
+              <Field label="Hotkey" htmlFor="field-hotkey">
+                <Input id="field-hotkey" name="hotkey" value={form.hotkey.chord} onChange={(event) => update("hotkey", { chord: event.target.value })} className="w-48" />
+              </Field>
+              <Field label="TUI theme" htmlFor="field-theme">
+                <Select id="field-theme" name="themeMode" value={form.theme.mode} onChange={(event) => update("theme", { mode: event.target.value as AppConfig["theme"]["mode"] })} className="w-32">
+                  <option value="auto">auto</option>
+                  <option value="dark">dark</option>
+                  <option value="light">light</option>
+                </Select>
+              </Field>
+            </div>
+          </Panel>
+
+          <Panel id="settings-mcp" className="scroll-mt-16">
+            <PanelHeader icon={Cpu} title="MCP & embedding" />
+            <div className="divide-y divide-rule">
+              <Field label="MCP idle" htmlFor="field-mcp-idle" help="Seconds without activity before the MCP server exits.">
+                <Input id="field-mcp-idle" name="mcpIdleSecs" type="number" min={0} value={form.mcp.idleExitSecs} onChange={(event) => update("mcp", { idleExitSecs: numberFromInput(event.target.value, defaults.mcp.idleExitSecs) })} className="w-28" />
+              </Field>
+              <Field label="Endpoint" htmlFor="field-embedding-endpoint">
+                <Input id="field-embedding-endpoint" name="embeddingEndpoint" value={form.embedding.endpoint} onChange={(event) => update("embedding", { ...form.embedding, endpoint: event.target.value })} placeholder="OpenAI-compatible /embeddings endpoint" />
+              </Field>
+              <Field label="Model" htmlFor="field-embedding-model">
+                <Input id="field-embedding-model" name="embeddingModel" value={form.embedding.model} onChange={(event) => update("embedding", { ...form.embedding, model: event.target.value })} />
+              </Field>
+              <Field label="Key env" htmlFor="field-embedding-key-env" help="Environment variable that holds the embeddings API key.">
+                <Input id="field-embedding-key-env" name="embeddingKeyEnv" value={form.embedding.apiKeyEnv} onChange={(event) => update("embedding", { ...form.embedding, apiKeyEnv: event.target.value })} />
+              </Field>
+              <Field label="Batch" htmlFor="field-embedding-batch">
+                <Input id="field-embedding-batch" name="embeddingBatchSize" type="number" min={1} value={form.embedding.batchSize} onChange={(event) => update("embedding", { ...form.embedding, batchSize: numberFromInput(event.target.value, defaults.embedding.batchSize, 1) })} className="w-28" />
+              </Field>
+            </div>
+          </Panel>
+
+          <Panel id="settings-diagnostics" className="scroll-mt-16">
+            <PanelHeader icon={Database} title="Local archive" meta={system.data ? formatBytes(system.data.archiveBytes) : undefined} />
+            <div className="divide-y divide-rule">
+              {system.isLoading ? (
+                <div className="space-y-2 p-4"><Skeleton className="h-3 w-full" /><Skeleton className="h-3 w-full" /></div>
+              ) : (
+                <>
+                  <DetailRow label="Archive" value={system.data?.archiveDb ?? "—"} />
+                  <DetailRow label="Home" value={system.data?.home ?? "—"} />
+                  <DetailRow label="Size" value={system.data ? formatBytes(system.data.archiveBytes) : "—"} />
+                  <DetailRow label="Records" value={system.data ? String(system.data.stats.records) : "—"} />
+                  <DetailRow label="Workspaces" value={system.data ? String(system.data.stats.workspaces) : "—"} />
+                  <DetailRow label="Reclaimable" value={storage.data ? formatBytes(storage.data.storage.reclaimable_bytes) : "—"} />
+                </>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 border-t border-rule px-4 py-3">
+              <Button size="sm" variant="outline" disabled={storageAction.isPending} onClick={() => setConfirmAction("vacuum")}>Vacuum archive</Button>
+              <Button size="sm" variant="outline" disabled={storageAction.isPending} onClick={() => setConfirmAction("prune-cache")}><Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> Prune caches</Button>
+            </div>
+            <div className="border-t border-rule">
+              <div className="flex items-center justify-between gap-2 px-4 pb-2 pt-3">
+                <h3 className="text-[13px] font-semibold text-ink">Offloaded sessions</h3>
+                <span className="font-mono text-[11px] tabular text-muted">{storage.data?.storage.offloaded_sessions?.length ?? 0}</span>
+              </div>
+              {storage.isLoading ? (
+                <div className="space-y-2 px-4 pb-4"><Skeleton className="h-3 w-full" /><Skeleton className="h-3 w-full" /></div>
+              ) : storage.isError ? (
+                <div className="flex items-center justify-between gap-3 px-4 pb-4">
+                  <span className="text-[11px] leading-5 text-danger">Could not load offloaded sessions.</span>
+                  <Button size="sm" variant="outline" onClick={() => void storage.refetch()}>Retry</Button>
+                </div>
+              ) : (storage.data?.storage.offloaded_sessions?.length ?? 0) === 0 ? (
+                <p className="px-4 pb-4 text-[11px] leading-5 text-muted">No sessions are offloaded. Sessions removed from the local archive while their cloud copy stays appear here.</p>
+              ) : (
+                <div className="divide-y divide-rule border-t border-rule">
+                  {storage.data?.storage.offloaded_sessions?.map((session) => (
+                    <div key={`${session.provider}/${session.session_id}`} className="flex items-center gap-3 px-4 py-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[13px] font-medium text-ink" title={session.title || "Untitled session"}>{session.title || "Untitled session"}</div>
+                        <div className="mt-0.5 truncate font-mono text-[11px] text-muted">{session.provider}/{session.session_id}</div>
+                      </div>
+                      <span className="shrink-0 font-mono text-[11px] tabular text-muted">{formatBytes(session.size_bytes)}</span>
+                      <Button size="sm" variant="outline" disabled={restore.isPending} onClick={() => restore.mutate(session)}>Restore</Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </Panel>
         </div>
       </div>
 
-      <section id="settings-cloud" className="scroll-mt-4 border border-rule bg-card">
-        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><Cloud className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Cloud</h2></div>
-        <div className="divide-y divide-rule">
-          <Detail Icon={Cloud} label="Remote" value={cloud.isLoading ? "checking…" : cloud.isError ? "unavailable" : status?.remote ?? "not configured"} />
-          <Detail Icon={Layers3} label="Generation" value={status ? `#${status.generation}` : "—"} />
-          <Detail Icon={KeyRound} label="Device" value={status?.deviceId ?? "—"} />
-          <Detail Icon={Database} label="Config" value={system.data?.cloudConfigPath ?? "—"} />
-        </div>
-        <div className="flex gap-2 border-t border-rule p-3">
-          <Button size="sm" variant="outline" disabled={sync.isPending || !status} onClick={() => sync.mutate()}><RefreshCw className={`h-3.5 w-3.5 ${sync.isPending ? "animate-spin" : ""}`} /> Sync now</Button>
-          <Button size="sm" variant="outline" asChild><Link href="/cloud">Open cloud</Link></Button>
-        </div>
-      </section>
-
-      <section id="settings-storage" className="scroll-mt-4 border border-rule bg-card">
-        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><Cloud className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Storage backend</h2></div>
-        <div className="divide-y divide-rule">
-          <Detail Icon={Cloud} label="Backend" value={isS3 ? "S3-compatible" : remote ? "Local folder" : "not configured"} />
-          <Detail Icon={Layers3} label="Bucket" value={isS3 ? bucket : "—"} />
-          <Detail Icon={FolderGit2} label="Prefix" value={isS3 ? (prefix || "—") : "—"} />
-          <Detail Icon={Cloud} label="Region" value={isS3 ? (system.data?.s3.region ?? "auto") : "not required"} />
-          <Detail Icon={Cloud} label="Endpoint" value={isS3 ? (system.data?.s3.endpoint ?? "AWS default") : "not required"} />
-          <Detail Icon={KeyRound} label="Credentials" value={credentialSource} />
-        </div>
-        {isS3 ? <p className="border-t border-rule px-3 py-2 text-[10px] text-muted">Credentials are read from the OS keychain or the server environment. Secrets are never returned to this page.</p> : null}
-      </section>
-
-      <section id="settings-credentials" className="scroll-mt-4 border border-rule bg-card">
-        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><KeyRound className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">S3 credentials</h2></div>
-        <form onSubmit={(event) => event.preventDefault()}>
-          <Field label="Profile"><Input name="profile" value={credentialForm.profile} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, profile: event.target.value })} className="h-8 w-40 text-xs" /></Field>
-          <Field label="Access key"><Input name="accessKeyId" value={credentialForm.accessKeyId} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, accessKeyId: event.target.value })} autoComplete="off" className="h-8 text-xs" /></Field>
-          <Field label="Secret key"><Input name="secretAccessKey" type="password" value={credentialForm.secretAccessKey} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, secretAccessKey: event.target.value })} autoComplete="new-password" className="h-8 text-xs" /></Field>
-          <Field label="Session token"><Input name="sessionToken" value={credentialForm.sessionToken} disabled={saveCredentials.isPending} onChange={(event) => setCredentialForm({ ...credentialForm, sessionToken: event.target.value })} autoComplete="off" placeholder="optional" className="h-8 text-xs" /></Field>
-          <div className="flex items-center gap-2 border-t border-rule p-3">
-            <Button type="button" size="sm" variant="outline" disabled={saveCredentials.isPending || !credentialForm.accessKeyId.trim() || !credentialForm.secretAccessKey.trim()} onClick={() => saveCredentials.mutate(credentialForm)}>{saveCredentials.isPending ? "Saving…" : "Save credentials"}</Button>
-            <Button type="button" size="sm" variant="outline" disabled={deleteCredentials.isPending || !credentials.data?.configured} onClick={() => deleteCredentials.mutate()}><Trash2 className="h-3.5 w-3.5" /> Remove</Button>
-            <span className="font-mono text-[10px] text-muted">{credentials.data?.configured ? "configured in OS keychain" : "not configured"}</span>
-          </div>
-        </form>
-      </section>
-
-      <section id="settings-capture" className="scroll-mt-4 border border-rule bg-card">
-        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><Layers3 className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Capture & sync</h2></div>
-        <Field label="Capture"><input type="checkbox" name="capture" checked={form.ptyProxy.enabled} onChange={(event) => update("ptyProxy", { enabled: event.target.checked })} className="h-4 w-4 accent-current" /></Field>
-        <Field label="Max age"><Input name="maxAgeSecs" type="number" min={0} value={form.sync.maxAgeSecs} onChange={(event) => update("sync", { maxAgeSecs: numberFromInput(event.target.value, defaults.sync.maxAgeSecs) })} className="h-8 w-28" /></Field>
-      </section>
-
-      <section id="settings-editor" className="scroll-mt-4 border border-rule bg-card">
-        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><HardDrive className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Editor & hotkey</h2></div>
-        <Field label="Editor"><Input name="editor" value={form.editor.command} onChange={(event) => update("editor", { command: event.target.value })} placeholder="auto-detect" className="h-8 text-xs" /></Field>
-        <Field label="Hotkey"><Input name="hotkey" value={form.hotkey.chord} onChange={(event) => update("hotkey", { chord: event.target.value })} className="h-8 w-48 text-xs" /></Field>
-        <Field label="TUI theme"><select name="themeMode" value={form.theme.mode} onChange={(event) => update("theme", { mode: event.target.value as AppConfig["theme"]["mode"] })} className="h-8 w-32 rounded-md border border-rule bg-paper px-2 text-xs"><option value="auto">auto</option><option value="dark">dark</option><option value="light">light</option></select></Field>
-      </section>
-
-      <section id="settings-mcp" className="scroll-mt-4 border border-rule bg-card">
-        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><KeyRound className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">MCP & embedding</h2></div>
-        <Field label="MCP idle"><Input name="mcpIdleSecs" type="number" min={0} value={form.mcp.idleExitSecs} onChange={(event) => update("mcp", { idleExitSecs: numberFromInput(event.target.value, defaults.mcp.idleExitSecs) })} className="h-8 w-28" /></Field>
-        <Field label="Endpoint"><Input name="embeddingEndpoint" value={form.embedding.endpoint} onChange={(event) => update("embedding", { ...form.embedding, endpoint: event.target.value })} placeholder="OpenAI-compatible /embeddings endpoint" className="h-8 text-xs" /></Field>
-        <Field label="Model"><Input name="embeddingModel" value={form.embedding.model} onChange={(event) => update("embedding", { ...form.embedding, model: event.target.value })} className="h-8 text-xs" /></Field>
-        <Field label="Key env"><Input name="embeddingKeyEnv" value={form.embedding.apiKeyEnv} onChange={(event) => update("embedding", { ...form.embedding, apiKeyEnv: event.target.value })} className="h-8 text-xs" /></Field>
-        <Field label="Batch"><Input name="embeddingBatchSize" type="number" min={1} value={form.embedding.batchSize} onChange={(event) => update("embedding", { ...form.embedding, batchSize: numberFromInput(event.target.value, defaults.embedding.batchSize, 1) })} className="h-8 w-28" /></Field>
-      </section>
-
-      <section id="settings-diagnostics" className="scroll-mt-4 border border-rule bg-card">
-        <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><Database className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Storage & diagnostics</h2></div>
-        {system.isLoading ? <div className="space-y-2 p-3"><Skeleton className="h-3 w-full" /><Skeleton className="h-3 w-full" /></div> : (
-          <div className="divide-y divide-rule">
-            <Detail Icon={Database} label="Archive" value={system.data?.archiveDb ?? "—"} />
-            <Detail Icon={HardDrive} label="Size" value={system.data ? formatBytes(system.data.archiveBytes) : "—"} />
-            <Detail Icon={FileStack} label="Records" value={system.data ? String(system.data.stats.records) : "—"} />
-            <Detail Icon={FolderGit2} label="Workspaces" value={system.data ? String(system.data.stats.workspaces) : "—"} />
-            <Detail Icon={ShieldCheck} label="Reclaimable" value={storage.data ? formatBytes(storage.data.storage.reclaimable_bytes) : "—"} />
-          </div>
-        )}
-        <div className="flex flex-wrap gap-2 border-t border-rule p-3">
-          <Button size="sm" variant="outline" disabled={storageAction.isPending} onClick={() => { if (window.confirm("Vacuum the archive database?")) storageAction.mutate("vacuum"); }}>Vacuum archive</Button>
-          <Button size="sm" variant="outline" disabled={storageAction.isPending} onClick={() => { if (window.confirm("Delete listing and BM25 cache files?")) storageAction.mutate("prune-cache"); }}><Trash2 className="h-3.5 w-3.5" /> Prune caches</Button>
-          <span className="self-center font-mono text-[10px] text-muted">{system.data?.home ?? ""}</span>
-        </div>
-      </section>
-
-      <section className="border border-rule bg-card">
-        <div className="flex h-10 items-center justify-between border-b border-rule px-3">
-          <div className="flex items-center gap-2"><HardDrive className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Offloaded sessions</h2></div>
-          <span className="font-mono text-[10px] text-muted">{storage.data?.storage.offloaded_sessions?.length ?? 0}</span>
-        </div>
-        {storage.isLoading ? (
-          <div className="space-y-2 p-3"><Skeleton className="h-3 w-full" /><Skeleton className="h-3 w-full" /></div>
-        ) : storage.isError ? (
-          <div className="flex items-center justify-between gap-3 p-3">
-            <span className="text-[11px] text-danger">Could not load offloaded sessions.</span>
-            <Button size="sm" variant="outline" onClick={() => void storage.refetch()}>Retry</Button>
-          </div>
-        ) : (storage.data?.storage.offloaded_sessions?.length ?? 0) === 0 ? (
-          <p className="p-3 text-[11px] text-muted">No sessions are offloaded. Sessions removed from the local archive while their cloud copy stays appear here.</p>
-        ) : (
-          <div className="divide-y divide-rule">
-            {storage.data?.storage.offloaded_sessions?.map((session) => (
-              <div key={`${session.provider}/${session.session_id}`} className="flex items-center gap-3 px-3 py-2.5">
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-xs text-ink">{session.title || "Untitled session"}</div>
-                  <div className="mt-0.5 truncate font-mono text-[10px] text-muted">{session.provider}/{session.session_id}</div>
-                </div>
-                <span className="font-mono text-[10px] tabular text-muted">{formatBytes(session.size_bytes)}</span>
-                <Button size="sm" variant="outline" disabled={restore.isPending} onClick={() => restore.mutate(session)}>Restore</Button>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-    </div>
+      <ConfirmDialog
+        open={confirmAction !== null}
+        onOpenChange={(open) => { if (!open && !storageAction.isPending) setConfirmAction(null); }}
+        title={confirmCopy.title}
+        description={confirmCopy.description}
+        confirmLabel={confirmCopy.confirmLabel}
+        pendingLabel="Working…"
+        destructive={confirmAction === "prune-cache"}
+        pending={storageAction.isPending}
+        onConfirm={() => {
+          if (confirmAction) {
+            storageAction.mutate(confirmAction, { onSettled: () => setConfirmAction(null) });
+          }
+        }}
+      />
+    </>
   );
 }

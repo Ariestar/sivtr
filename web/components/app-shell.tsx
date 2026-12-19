@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
+  Clapperboard,
   Cloud,
   Database,
   GitBranch,
@@ -16,13 +17,11 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   RefreshCw,
-  Search,
   Settings,
   Share2,
 } from "lucide-react";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { Button } from "@/components/ui/button";
-import { IconButton } from "@/components/ui/icon-button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn, fetchJson } from "@/lib/utils";
 import type { CloudStatus } from "@/lib/types";
@@ -30,6 +29,7 @@ import type { CloudStatus } from "@/lib/types";
 const nav = [
   { href: "/", label: "Overview", icon: LayoutDashboard },
   { href: "/library", label: "Library", icon: LibraryBig },
+  { href: "/studio", label: "Studio", icon: Clapperboard },
   { href: "/shares", label: "Shares", icon: Share2 },
   { href: "/cloud", label: "Cloud", icon: Cloud },
   { href: "/settings", label: "Settings", icon: Settings },
@@ -45,7 +45,8 @@ function titleFor(pathname: string) {
 
 function isActive(pathname: string, href: string) {
   if (href === "/") return pathname === "/";
-  if (href === "/library") return pathname.startsWith("/library") || pathname.startsWith("/sessions") || pathname.startsWith("/studio");
+  if (href === "/library") return pathname.startsWith("/library") || pathname.startsWith("/sessions");
+  if (href === "/studio") return pathname.startsWith("/studio");
   return pathname.startsWith(href);
 }
 
@@ -92,7 +93,11 @@ export function AppShell({
         : pending > 0
           ? `${pending} pending`
           : "in sync";
-  const cloudTone = status ? (pending > 0 ? "text-warn" : "text-verified") : "text-muted";
+  const cloudChipTone = !status
+    ? "border-rule bg-surface text-muted"
+    : pending > 0
+      ? "border-warn/30 bg-warn/5 text-warn"
+      : "border-verified/30 bg-verified/5 text-verified";
 
   return (
     <div className={cn("h-screen overflow-hidden md:grid", collapsed ? "md:grid-cols-[56px_1fr]" : "md:grid-cols-[208px_1fr]")}>
@@ -104,14 +109,14 @@ export function AppShell({
             {!collapsed && "sivtr"}
           </Link>
           {!collapsed && (
-            <button type="button" onClick={() => setCollapsed(true)} aria-label="Collapse sidebar" className="rounded-sm p-1 text-white/45 hover:bg-white/5 hover:text-white">
+            <button type="button" onClick={() => setCollapsed(true)} aria-label="Collapse sidebar" title="Collapse sidebar" className="rounded-sm p-1 text-white/45 hover:bg-white/5 hover:text-white">
               <PanelLeftClose className="h-3.5 w-3.5" />
             </button>
           )}
         </div>
         <nav className="flex-1 space-y-0.5 p-2">
           {collapsed && (
-            <button type="button" onClick={() => setCollapsed(false)} aria-label="Expand sidebar" className="mb-2 flex h-8 w-full items-center justify-center rounded-md text-white/45 hover:bg-white/5 hover:text-white">
+            <button type="button" onClick={() => setCollapsed(false)} aria-label="Expand sidebar" title="Expand sidebar" className="mb-2 flex h-8 w-full items-center justify-center rounded-md text-white/45 hover:bg-white/5 hover:text-white">
               <PanelLeftOpen className="h-3.5 w-3.5" />
             </button>
           )}
@@ -125,6 +130,7 @@ export function AppShell({
                     href={item.href}
                     aria-label={item.label}
                     title={item.label}
+                    aria-current={active ? "page" : undefined}
                     className={cn(
                       "flex h-8 items-center rounded-md text-xs text-white/65 transition-colors hover:bg-white/5 hover:text-white",
                       collapsed ? "justify-center px-0" : "gap-2.5 px-2.5",
@@ -161,35 +167,38 @@ export function AppShell({
       <div className="flex h-screen min-h-0 min-w-0 flex-col">
         <header className="z-30 shrink-0 border-b border-rule bg-card">
           <div className="flex h-12 items-center gap-2 px-3 md:px-4">
-            <h1 className="text-sm font-semibold text-ink">{titleFor(pathname)}</h1>
+            <h1 className="shrink-0 text-sm font-semibold text-ink">{titleFor(pathname)}</h1>
             <Tooltip>
               <TooltipTrigger asChild>
-                <Link href="/cloud" className="flex min-w-0 items-center gap-1 truncate font-mono text-[10px] text-muted hover:text-ink">
-                  {status || cloud.isLoading || cloud.isError ? <Cloud className={`h-3 w-3 shrink-0 ${cloudTone}`} /> : <HardDrive className="h-3 w-3 shrink-0" />}
+                <Link
+                  href="/cloud"
+                  aria-label={`Cloud status: ${cloudLabel}. Open cloud`}
+                  className={cn(
+                    "inline-flex h-6 min-w-0 max-w-[160px] items-center gap-1.5 rounded-sm border px-2 font-mono text-[10px] uppercase leading-4 tracking-[0.06em] transition-colors hover:border-ink/30 sm:max-w-[220px]",
+                    cloudChipTone,
+                  )}
+                >
+                  {status || cloud.isLoading || cloud.isError ? <Cloud className="h-3 w-3 shrink-0" aria-hidden="true" /> : <HardDrive className="h-3 w-3 shrink-0" aria-hidden="true" />}
                   <span className="truncate">{cloudLabel}</span>
                 </Link>
               </TooltipTrigger>
               <TooltipContent>{remote ?? cloudLabel}</TooltipContent>
             </Tooltip>
-            <div className="ml-auto flex items-center gap-1">
+            <div className="ml-auto flex items-center gap-1.5">
               <ThemeToggle />
-              <IconButton label="Sync now" variant="primary" onClick={() => sync.mutate()} disabled={sync.isPending}>
-                <RefreshCw className={cn("h-3.5 w-3.5", sync.isPending && "animate-spin")} />
-              </IconButton>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button variant="outline" size="icon" asChild aria-label="Search">
-                    <Link href="/library"><Search className="h-3.5 w-3.5" /></Link>
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>Search</TooltipContent>
-              </Tooltip>
+              <Button
+                variant="primary"
+                onClick={() => sync.mutate()}
+                disabled={sync.isPending}
+                aria-label="Sync now"
+                title="Sync now"
+              >
+                <RefreshCw className={cn("h-3.5 w-3.5", sync.isPending && "animate-spin")} aria-hidden="true" />
+                <span className="hidden sm:inline">Sync</span>
+              </Button>
             </div>
           </div>
-          <nav className="flex h-9 items-center gap-1 overflow-x-auto border-t border-rule px-2 md:hidden">
-            <IconButton label="Sync now" variant="primary" className="order-first h-6 w-7 shrink-0" onClick={() => sync.mutate()} disabled={sync.isPending}>
-              <RefreshCw className={cn("h-3 w-3", sync.isPending && "animate-spin")} />
-            </IconButton>
+          <nav className="flex h-10 items-center gap-1 overflow-x-auto border-t border-rule px-2 md:hidden" aria-label="Mobile navigation">
             {nav.map((item) => {
               const active = isActive(pathname, item.href);
               const Icon = item.icon;
@@ -199,12 +208,13 @@ export function AppShell({
                     <Link
                       href={item.href}
                       aria-label={item.label}
+                      aria-current={active ? "page" : undefined}
                       className={cn(
-                        "grid h-7 w-8 shrink-0 place-items-center rounded-sm",
+                        "grid h-8 w-9 shrink-0 place-items-center rounded-sm",
                         active ? "bg-ink text-paper" : "text-muted hover:text-ink",
                       )}
                     >
-                      <Icon className="h-3.5 w-3.5" />
+                      <Icon className="h-4 w-4" />
                     </Link>
                   </TooltipTrigger>
                   <TooltipContent>{item.label}</TooltipContent>

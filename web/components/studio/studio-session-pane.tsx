@@ -2,6 +2,7 @@
 
 import { useMemo } from "react";
 import { Copy, Eye, Layers, X } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   revisionLabel,
@@ -37,21 +38,21 @@ function panePreviewText(item: StudioItem) {
 export function StudioPanePreview({ item }: { item: StudioItem | null }) {
   if (!item) {
     return (
-      <p className="border-t border-rule px-3 py-3 text-[10px] text-muted">
+      <p className="border-t border-rule px-3 py-3 text-[11px] leading-5 text-muted">
         Select or focus an item in this pane to preview its text beside the other sessions.
       </p>
     );
   }
   return (
-    <div className="border-t border-rule bg-paper">
-      <div className="flex flex-wrap items-center gap-2 border-b border-rule/70 px-3 py-1 text-[10px]">
-        <Eye className="h-3 w-3 shrink-0 text-muted" />
-        <span className="min-w-0 truncate font-medium text-ink">{itemDisplayTitle(item)}</span>
-        <span className="ml-auto shrink-0 font-mono text-muted">
+    <div className="border-t border-rule">
+      <div className="flex flex-wrap items-center gap-2 border-b border-rule/70 bg-surface/40 px-3 py-1.5 text-[11px]">
+        <Eye className="h-3 w-3 shrink-0 text-muted" aria-hidden="true" />
+        <span className="min-w-0 truncate text-xs font-medium text-ink">{itemDisplayTitle(item)}</span>
+        <span className="ml-auto shrink-0 font-mono text-[11px] text-muted">
           {item.kind} · origin #{item.index}
         </span>
       </div>
-      <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words px-3 py-2 font-mono text-[10px] text-ink/85">
+      <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words bg-surface/30 px-3 py-2 font-mono text-[11px] leading-5 text-ink/85">
         {panePreviewText(item)}
       </pre>
     </div>
@@ -62,6 +63,7 @@ export type StudioSourcePaneCardProps = {
   pane: StudioSourcePane;
   linkPairs: boolean;
   busy: boolean;
+  className?: string;
   onSelectionChange: (selected: number[], focus: number) => void;
   onRemove: () => void;
   onCopy: () => void;
@@ -72,6 +74,7 @@ export function StudioSourcePaneCard({
   pane,
   linkPairs,
   busy,
+  className,
   onSelectionChange,
   onRemove,
   onCopy,
@@ -86,28 +89,38 @@ export function StudioSourcePaneCard({
   }
 
   return (
-    <section className="min-w-0 border border-rule bg-card" aria-label={`Session pane ${pane.source}`}>
+    <section className={cn("min-w-0 bg-card", className)} aria-label={`Session pane ${pane.source}`}>
       <div className="flex flex-wrap items-center gap-2 border-b border-rule px-3 py-2">
-        <span className="border border-rule px-1 text-[9px] uppercase text-muted">Session</span>
-        <code className="min-w-0 flex-1 truncate font-mono text-[10px] text-ink" title={pane.source}>{pane.source}</code>
-        <span className="font-mono text-[10px] text-muted">{revisionLabel(pane.revision)}</span>
+        <Badge>Session</Badge>
+        <code className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink" title={pane.source}>
+          {pane.source}
+        </code>
+        <span className="font-mono text-[11px] tabular text-muted">{revisionLabel(pane.revision)}</span>
         <button
           type="button"
           onClick={onRemove}
           disabled={busy}
           aria-label={`Close session pane ${pane.source}`}
           title="Close this session pane; captured revisions stay untouched"
-          className="rounded-sm p-0.5 text-muted hover:bg-surface hover:text-ink disabled:opacity-50"
+          className="rounded-sm p-1 text-muted hover:bg-surface hover:text-ink disabled:opacity-50"
         >
-          <X className="h-3.5 w-3.5" />
+          <X className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
       </div>
-      <div className="flex flex-wrap items-center gap-1 border-b border-rule px-3 py-1.5 text-[10px]">
-        <span className="font-mono text-muted">{pane.items.length} item(s) · {selected.length} selected</span>
+      <div className="flex flex-wrap items-center gap-1 border-b border-rule bg-surface/40 px-3 py-1.5 text-[11px]">
+        <span className="font-mono text-[11px] tabular text-muted">
+          {pane.items.length} item(s) · {selected.length} selected
+        </span>
         <div className="ml-auto flex flex-wrap items-center gap-1">
-          <Button size="sm" variant="ghost" onClick={() => setSelection(allPositions(pane.items.length))} disabled={pane.items.length === 0}>All</Button>
-          <Button size="sm" variant="ghost" onClick={() => setSelection([])} disabled={selected.length === 0}>None</Button>
-          <Button size="sm" variant="ghost" onClick={() => setSelection(invertSelection(selected, pane.items.length))} disabled={pane.items.length === 0}>Invert</Button>
+          <Button size="sm" variant="ghost" className="h-7" onClick={() => setSelection(allPositions(pane.items.length))} disabled={pane.items.length === 0}>
+            All
+          </Button>
+          <Button size="sm" variant="ghost" className="h-7" onClick={() => setSelection([])} disabled={selected.length === 0}>
+            None
+          </Button>
+          <Button size="sm" variant="ghost" className="h-7" onClick={() => setSelection(invertSelection(selected, pane.items.length))} disabled={pane.items.length === 0}>
+            Invert
+          </Button>
         </div>
       </div>
       <StudioItemList
@@ -124,13 +137,20 @@ export function StudioSourcePaneCard({
       />
       <StudioPanePreview item={focusedItem} />
       <div className="flex flex-wrap items-center gap-1 border-t border-rule px-3 py-2">
-        <Button size="sm" variant="outline" onClick={onCopy} disabled={busy || selected.length === 0}>
-          <Copy className="h-3.5 w-3.5" /> Copy selection
+        <Button size="sm" variant="outline" className="h-7" onClick={onCopy} disabled={busy || selected.length === 0}>
+          <Copy className="h-3.5 w-3.5" aria-hidden="true" /> Copy selection
         </Button>
-        <Button size="sm" variant="ghost" onClick={onAddToCompose} disabled={busy || pane.items.length === 0} title="Add this whole captured revision to the compose queue">
-          <Layers className="h-3.5 w-3.5" /> Add to compose
+        <Button
+          size="sm"
+          variant="ghost"
+          className="h-7"
+          onClick={onAddToCompose}
+          disabled={busy || pane.items.length === 0}
+          title="Add this whole captured revision to the compose queue"
+        >
+          <Layers className="h-3.5 w-3.5" aria-hidden="true" /> Add to compose
         </Button>
-        <span className={cn("ml-auto text-[9px] text-muted", selected.length === 0 && "opacity-70")}>
+        <span className={cn("ml-auto text-[11px] leading-4 text-muted", selected.length === 0 && "opacity-70")}>
           Captured panes are read-only; copy items into the draft or compose.
         </span>
       </div>

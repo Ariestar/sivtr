@@ -11,10 +11,13 @@ import {
   Scissors,
   X,
 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Panel, PanelHeader } from "@/components/ui/panel";
 import {
   STUDIO_DESTINATIONS,
+  revisionLabel,
   type StudioDestination,
   type StudioItem,
   type StudioLibrarySession,
@@ -81,6 +84,13 @@ function destinationLabel(destination: StudioDestination) {
   return STUDIO_DESTINATIONS.find((entry) => entry.key === destination)?.label ?? destination;
 }
 
+/** Hairline separation between draft and pane cells across 1-col and xl 2-col grids. */
+function paneCellBorder(index: number): string | undefined {
+  if (index === 0) return undefined;
+  if (index === 1) return "border-t border-rule xl:border-t-0 xl:border-l xl:border-rule";
+  return cn("border-t border-rule", index % 2 === 1 && "xl:border-l xl:border-rule");
+}
+
 export function StudioSessionStage({
   draft,
   marks,
@@ -112,6 +122,7 @@ export function StudioSessionStage({
 }: StudioSessionStageProps) {
   const [sessionInput, setSessionInput] = useState("");
   const [adding, setAdding] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
   const [showLibrary, setShowLibrary] = useState(false);
 
   const selected = normalizeSelection(draft.selected, draft.items.length);
@@ -145,133 +156,207 @@ export function StudioSessionStage({
   }
 
   return (
-    <div className="space-y-3">
-      <section className="border border-rule bg-card">
-        <div className="flex flex-wrap items-center gap-2 border-b border-rule px-3 py-2">
-          <Layers className="h-3.5 w-3.5 text-muted" />
-          <h2 className="text-xs font-semibold">Sessions side by side</h2>
-          <span className="font-mono text-[10px] text-muted">
-            {panes.length + 1} pane(s) · active draft {destinationLabel(draft.destination)}
-          </span>
+    <Panel className="min-w-0">
+      <PanelHeader
+        icon={Layers}
+        title="Working draft"
+        meta={`${destinationLabel(draft.destination)} · ${panes.length + 1} pane(s)`}
+        actions={
           <Button
             size="sm"
             variant="outline"
-            className="ml-auto"
-            onClick={() => {
-              setShowLibrary((current) => !current);
-              if (!showLibrary && librarySessions.length === 0 && !libraryBusy) onLoadLibrary();
-            }}
-            disabled={busy || libraryBusy}
+            aria-expanded={addOpen}
+            aria-controls="studio-add-session"
+            onClick={() => setAddOpen((open) => !open)}
+            title="Open another captured session beside this draft"
           >
-            {libraryBusy ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-            Load real sessions
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" /> Add session
           </Button>
-        </div>
-        <form
-          className="flex flex-wrap items-end gap-2 px-3 py-2"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void submitSessionInput();
-          }}
-        >
-          <label className="min-w-0 flex-1 text-[10px] text-muted">
-            Add another session pane (provider/sessionId or canonical source)
-            <Input
-              value={sessionInput}
-              onChange={(event) => setSessionInput(event.target.value)}
-              placeholder="provider/sessionId"
-              aria-label="Session source to open side by side"
-              className="mt-0.5 h-7 font-mono text-[11px]"
-            />
-          </label>
-          <Button type="submit" size="sm" variant="outline" disabled={busy || adding || !sessionInput.trim()}>
-            <Plus className="h-3.5 w-3.5" /> Add pane
-          </Button>
-        </form>
-        {showLibrary ? (
-          <div className="border-t border-rule px-3 py-2">
-            <div className="flex items-center gap-2 text-[10px] text-muted">
-              <span>Real library sessions</span>
-              <Button size="sm" variant="ghost" className="ml-auto" onClick={onLoadLibrary} disabled={libraryBusy}>
-                <RefreshCw className="h-3 w-3" /> Refresh list
-              </Button>
-            </div>
-            {libraryError ? <p role="alert" className="mt-1 text-[10px] text-danger">{libraryError}</p> : null}
-            {librarySessions.length === 0 ? (
-              <p className="mt-1 text-[10px] text-muted">
-                {libraryBusy ? "Loading sessions from the local library…" : "No active library sessions were returned."}
-              </p>
-            ) : (
-              <ul className="mt-1 max-h-40 divide-y divide-rule overflow-y-auto border border-rule">
-                {librarySessions.slice(0, 40).map((session) => {
-                  const reference = session.session || [session.provider, session.session_id].filter(Boolean).join("/");
-                  const open = openSources.has(reference);
-                  return (
-                    <li key={`${session.global_id || reference}-${session.session_id}`} className="flex items-center gap-2 px-2 py-1.5">
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-[10px] font-medium">{session.title || session.session_id || reference}</span>
-                        <span className="block truncate font-mono text-[9px] text-muted">
-                          {reference} · {session.record_count} record(s)
-                        </span>
-                      </span>
-                      {open ? (
-                        <span className="shrink-0 border border-rule px-1.5 py-0.5 text-[9px] uppercase text-muted">Open</span>
-                      ) : (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => void addFromLibrary(session)}
-                          disabled={busy || adding || !reference}
-                        >
-                          Add pane
-                        </Button>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-            <p className="mt-1 text-[10px] text-muted">
-              Opening a pane captures that source at its current local revision; the library list does not touch any
-              provider or remote service.
-            </p>
-          </div>
-        ) : null}
-      </section>
+        }
+      />
 
-      <div className={cn("grid grid-cols-1 gap-3", panes.length > 0 && "xl:grid-cols-2")}>
-        <section className="min-w-0 border border-rule bg-card" aria-label="Active draft items">
+      {addOpen ? (
+        <div id="studio-add-session" className="space-y-3 border-b border-rule bg-surface/40 px-4 py-3">
+          <form
+            className="flex flex-wrap items-end gap-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submitSessionInput();
+            }}
+          >
+            <label className="min-w-0 flex-1 basis-56 text-[11px] leading-5 text-muted">
+              Add another session pane (provider/sessionId or canonical source)
+              <Input
+                value={sessionInput}
+                onChange={(event) => setSessionInput(event.target.value)}
+                placeholder="provider/sessionId"
+                aria-label="Session source to open side by side"
+                className="mt-1 h-8 font-mono text-[11px]"
+              />
+            </label>
+            <Button type="submit" size="sm" variant="outline" disabled={busy || adding || !sessionInput.trim()}>
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" /> Add pane
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setShowLibrary((current) => !current);
+                if (!showLibrary && librarySessions.length === 0 && !libraryBusy) onLoadLibrary();
+              }}
+              disabled={busy || libraryBusy}
+              aria-expanded={showLibrary}
+              aria-controls="studio-library-sessions"
+            >
+              {libraryBusy ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              Load real sessions
+            </Button>
+          </form>
+          {showLibrary ? (
+            <div id="studio-library-sessions" className="space-y-2 border-t border-rule pt-3">
+              <div className="flex items-center gap-2 text-[11px] text-muted">
+                <span className="font-medium text-ink">Real library sessions</span>
+                <Button size="sm" variant="ghost" className="ml-auto h-7" onClick={onLoadLibrary} disabled={libraryBusy}>
+                  <RefreshCw className="h-3 w-3" aria-hidden="true" /> Refresh list
+                </Button>
+              </div>
+              {libraryError ? (
+                <p role="alert" className="text-[11px] text-danger">{libraryError}</p>
+              ) : null}
+              {librarySessions.length === 0 ? (
+                <p className="text-[11px] text-muted">
+                  {libraryBusy ? "Loading sessions from the local library…" : "No active library sessions were returned."}
+                </p>
+              ) : (
+                <ul className="max-h-44 divide-y divide-rule overflow-y-auto border-y border-rule">
+                  {librarySessions.slice(0, 40).map((session) => {
+                    const reference = session.session || [session.provider, session.session_id].filter(Boolean).join("/");
+                    const open = openSources.has(reference);
+                    return (
+                      <li
+                        key={`${session.global_id || reference}-${session.session_id}`}
+                        className="flex items-center gap-3 py-2"
+                      >
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-xs font-medium text-ink">
+                            {session.title || session.session_id || reference}
+                          </span>
+                          <span className="block truncate font-mono text-[11px] text-muted">
+                            {reference} · {session.record_count} record(s)
+                          </span>
+                        </span>
+                        {open ? (
+                          <Badge>Open</Badge>
+                        ) : (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-7"
+                            onClick={() => void addFromLibrary(session)}
+                            disabled={busy || adding || !reference}
+                          >
+                            Add pane
+                          </Button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+              <p className="text-[11px] leading-5 text-muted">
+                Opening a pane captures that source at its current local revision; the library list does not touch any
+                provider or remote service.
+              </p>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      <div className={cn("grid grid-cols-1", panes.length > 0 && "xl:grid-cols-2")}>
+        <section className={cn("min-w-0 bg-card", paneCellBorder(0))} aria-label="Active draft items">
           <div className="flex flex-wrap items-center gap-2 border-b border-rule px-3 py-2">
-            <span className="border border-ink bg-ink px-1 text-[9px] uppercase text-paper">Draft</span>
-            <h2 className="text-xs font-semibold">{destinationLabel(draft.destination)} draft</h2>
-            <code className="min-w-0 max-w-full truncate font-mono text-[10px] text-muted" title={draft.source}>
+            <Badge className="border-ink bg-ink text-paper">Draft</Badge>
+            <h3 className="text-[13px] font-semibold text-ink">{destinationLabel(draft.destination)} draft</h3>
+            <code
+              className="min-w-0 max-w-full truncate font-mono text-[11px] text-muted"
+              title={draft.source}
+            >
               {draft.source || "—"}
             </code>
-            <span className="ml-auto font-mono text-[10px] text-muted">
-              {draft.items.length} items · {draft.revision.slice(0, 12)}
+            <span className="ml-auto shrink-0 font-mono text-[11px] tabular text-muted">
+              {draft.items.length} items · {revisionLabel(draft.revision)}
             </span>
           </div>
-          <div className="flex flex-wrap items-center gap-1 border-b border-rule px-3 py-1.5">
-            <Button size="sm" variant="outline" onClick={() => onDraftStateChange({ selected: allPositions(draft.items.length), focus: draft.focus })} disabled={draft.items.length === 0}>All</Button>
-            <Button size="sm" variant="outline" onClick={() => onDraftStateChange({ selected: [], focus: draft.focus })} disabled={selected.length === 0}>None</Button>
-            <Button size="sm" variant="outline" onClick={() => onDraftStateChange({ selected: invertSelection(selected, draft.items.length), focus: draft.focus })} disabled={draft.items.length === 0}>Invert</Button>
-            <span className="mx-1 h-4 w-px bg-rule" />
-            <Button size="sm" variant="outline" onClick={onDraftKeep} disabled={busy || selected.length === 0} title="Keep only the selected items in a new derived draft revision">Keep selected</Button>
-            <Button size="sm" variant="outline" onClick={onDraftExclude} disabled={busy || selected.length === 0} title="Exclude the selected items from the draft; captured sources stay unchanged">Exclude selected</Button>
+          <div className="flex flex-wrap items-center gap-1 border-b border-rule bg-surface/40 px-3 py-1.5">
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7"
+              onClick={() => onDraftStateChange({ selected: allPositions(draft.items.length), focus: draft.focus })}
+              disabled={draft.items.length === 0}
+            >
+              All
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7"
+              onClick={() => onDraftStateChange({ selected: [], focus: draft.focus })}
+              disabled={selected.length === 0}
+            >
+              None
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7"
+              onClick={() => onDraftStateChange({ selected: invertSelection(selected, draft.items.length), focus: draft.focus })}
+              disabled={draft.items.length === 0}
+            >
+              Invert
+            </Button>
+            <span className="mx-1 h-4 w-px bg-rule" aria-hidden="true" />
             <Button
               size="sm"
               variant="outline"
+              className="h-7"
+              onClick={onDraftKeep}
+              disabled={busy || selected.length === 0}
+              title="Keep only the selected items in a new derived draft revision"
+            >
+              Keep selected
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7"
+              onClick={onDraftExclude}
+              disabled={busy || selected.length === 0}
+              title="Exclude the selected items from the draft; captured sources stay unchanged"
+            >
+              Exclude selected
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 w-7 px-0"
               onClick={() => {
                 if (draft.focus > 0) onDraftReorder(draft.focus + 1, draft.focus);
               }}
               disabled={busy || draft.focus <= 0}
               title="Move the focused item up (Alt+Up or drag handle)"
             >
-              <ArrowUp className="h-3.5 w-3.5" />
+              <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
             </Button>
             <Button
               size="sm"
               variant="outline"
+              className="h-7 w-7 px-0"
               onClick={() => {
                 if (draft.focus >= 0 && draft.focus < draft.items.length - 1) {
                   onDraftReorder(draft.focus + 1, draft.focus + 2);
@@ -280,22 +365,33 @@ export function StudioSessionStage({
               disabled={busy || draft.focus < 0 || draft.focus >= draft.items.length - 1}
               title="Move the focused item down (Alt+Down or drag handle)"
             >
-              <ArrowDown className="h-3.5 w-3.5" />
+              <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
             </Button>
-            <span className="mx-1 h-4 w-px bg-rule" />
-            <Button size="sm" variant="outline" onClick={onDraftCopy} disabled={busy || selected.length === 0} title="Copy references to the internal clipboard">
-              <Copy className="h-3.5 w-3.5" /> Copy
+            <span className="mx-1 h-4 w-px bg-rule" aria-hidden="true" />
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7"
+              onClick={onDraftCopy}
+              disabled={busy || selected.length === 0}
+              title="Copy references to the internal clipboard"
+            >
+              <Copy className="h-3.5 w-3.5" aria-hidden="true" /> Copy
             </Button>
             <Button
               size="sm"
               variant="outline"
+              className="h-7"
               onClick={onDraftCut}
               disabled={busy || selected.length === 0}
               title="Copy references to the internal clipboard, then exclude them from this draft only. The captured source revision is never modified."
             >
-              <Scissors className="h-3.5 w-3.5" /> Cut
+              <Scissors className="h-3.5 w-3.5" aria-hidden="true" /> Cut
             </Button>
-            <label className="ml-auto flex items-center gap-1.5 text-[10px] text-muted" title="Selecting a tool call or result also selects its counterpart when both share a non-empty call_id">
+            <label
+              className="ml-auto flex items-center gap-1.5 text-[11px] text-muted"
+              title="Selecting a tool call or result also selects its counterpart when both share a non-empty call_id"
+            >
               <input
                 type="checkbox"
                 checked={linkPairs}
@@ -322,7 +418,7 @@ export function StudioSessionStage({
               />
               Link tool pairs
             </label>
-            <span className="font-mono text-[10px] text-muted">{selected.length} selected</span>
+            <span className="font-mono text-[11px] tabular text-muted">{selected.length} selected</span>
           </div>
           <StudioItemList
             items={draft.items}
@@ -343,20 +439,24 @@ export function StudioSessionStage({
             onAnnounce={onAnnounce}
           />
           <StudioPanePreview item={focusedItem} />
-          <p className="border-t border-rule px-3 py-1.5 text-[10px] text-muted">
-            Click or drag to select a range, Shift+click/Shift+arrows to extend. Arrow keys or j/k move focus, Space toggles,
-            a selects all, i inverts, x excludes, Alt+Up/Down reorders, or drag the handle. Indices in edit requests are
-            1-based display positions. Link tool pairs links a call or result to its counterpart only when both share a
-            call_id; unpaired items show a hint and are never guessed.
-          </p>
+          <details className="border-t border-rule px-3 py-2 text-[11px] leading-5 text-muted">
+            <summary className="cursor-pointer font-medium text-ink/80">Selection &amp; keyboard help</summary>
+            <p className="mt-1">
+              Click or drag to select a range, Shift+click/Shift+arrows to extend. Arrow keys or j/k move focus, Space
+              toggles, a selects all, i inverts, x excludes, Alt+Up/Down reorders, or drag the handle. Indices in edit
+              requests are 1-based display positions. Link tool pairs links a call or result to its counterpart only when
+              both share a call_id; unpaired items show a hint and are never guessed.
+            </p>
+          </details>
         </section>
 
-        {panes.map((pane) => (
+        {panes.map((pane, index) => (
           <StudioSourcePaneCard
             key={pane.source}
             pane={pane}
             linkPairs={linkPairs}
             busy={busy}
+            className={paneCellBorder(index + 1)}
             onSelectionChange={(nextSelected, nextFocus) =>
               onPaneStateChange(pane.source, { selected: nextSelected, focus: nextFocus })
             }
@@ -368,9 +468,9 @@ export function StudioSessionStage({
       </div>
 
       {panes.length > 0 ? (
-        <p className="text-[10px] text-muted">
-          <X className="mr-1 inline h-3 w-3" /> Closing a session pane only removes it from this view. Captured revisions
-          stay addressable and drafts are unaffected.
+        <p className="border-t border-rule px-4 py-2 text-[11px] leading-5 text-muted">
+          <X className="mr-1 inline h-3 w-3" aria-hidden="true" /> Closing a session pane only removes it from this view.
+          Captured revisions stay addressable and drafts are unaffected.
         </p>
       ) : null}
 
@@ -384,6 +484,6 @@ export function StudioSessionStage({
         onPaste={onPaste}
         onClear={onClearClipboard}
       />
-    </div>
+    </Panel>
   );
 }

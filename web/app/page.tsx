@@ -1,8 +1,9 @@
 import { Suspense } from "react";
 import Link from "next/link";
-import { Activity, ArrowUpRight, Bot, CalendarClock, Database, FileStack, FolderGit2, ShieldAlert, Star, Timer } from "lucide-react";
+import { Activity, ArrowUpRight, Bot, CalendarClock, Database, FolderGit2, ShieldAlert, Star, Timer } from "lucide-react";
 import { OverviewSessions } from "@/components/overview-sessions";
 import { SyncPanel, SyncPanelFallback } from "@/components/sync-panel";
+import { Panel, PanelHeader, PanelLabel } from "@/components/ui/panel";
 import { getCloudEnrichment, getLibraryStats, getSessionPage } from "@/lib/sivtr";
 import { sessionTime, workspaceKey, workspaceLabel } from "@/lib/utils";
 
@@ -38,11 +39,13 @@ export default async function HomePage() {
     }
   }
   const workspaces = [...workspaceCounts.values()].sort((left, right) => right.sessions - left.sessions || left.label.localeCompare(right.label));
-  const metrics = [
-    { Icon: FileStack, label: "Sessions", value: compact.format(stats.sessions) },
-    { Icon: Activity, label: "Records", value: compact.format(stats.records) },
-    { Icon: FolderGit2, label: "Workspaces", value: compact.format(stats.workspaces) },
-    { Icon: Bot, label: "Providers", value: compact.format(stats.providers.length) },
+  const primaryMetrics = [
+    { label: "Sessions", value: compact.format(stats.sessions) },
+    { label: "Records", value: compact.format(stats.records) },
+    { label: "Workspaces", value: compact.format(stats.workspaces) },
+    { label: "Providers", value: compact.format(stats.providers.length) },
+  ];
+  const secondaryMetrics = [
     { Icon: CalendarClock, label: "Active days", value: compact.format(stats.activeDays) },
     { Icon: Timer, label: "Duration", value: formatDuration(stats.totalDurationMs) },
     { Icon: ShieldAlert, label: "Findings", value: compact.format(stats.secretFindings) },
@@ -63,91 +66,158 @@ export default async function HomePage() {
     return {
       key,
       label: date.toLocaleDateString("en-GB", { month: "short", day: "2-digit" }),
-      day: String(date.getDate()),
       count: counts.get(key) ?? 0,
     };
   });
+  const peakDay = days.reduce((best, day) => (day.count > best.count ? day : best), days[0]);
   const peak = Math.max(1, ...days.map((day) => day.count));
   const recentTotal = days.reduce((sum, day) => sum + day.count, 0);
   const providerPeak = Math.max(1, ...stats.providers.map((provider) => provider.sessions));
+  const chartLabel = `Sessions per day over the last 14 days: ${recentTotal} total${recentTotal > 0 ? `, peak ${peakDay.count} on ${peakDay.label}` : ""}.`;
 
   return (
-    <div className="space-y-3">
-      <section className="grid grid-cols-2 gap-px border border-rule bg-rule sm:grid-cols-4">
-        {metrics.map(({ Icon, label, value }) => (
-          <div key={label} className="flex min-w-0 items-center gap-2 bg-card px-3 py-2.5">
-            <Icon className="h-3.5 w-3.5 shrink-0 text-muted" />
-            <div className="min-w-0"><div className="truncate font-mono text-xs tabular text-ink">{value}</div><div className="truncate text-[10px] text-muted">{label}</div></div>
-          </div>
-        ))}
-      </section>
-
-      <section className="border border-rule bg-card">
-        <div className="flex h-10 items-center justify-between border-b border-rule px-3">
-          <div className="flex items-center gap-2"><Activity className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Activity</h2></div>
-          <span className="font-mono text-[10px] text-muted">{recentTotal} sessions in the last 14 days</span>
-        </div>
-        <div className="flex h-24 items-end gap-1 px-3 pb-1 pt-3">
-          {days.map((day) => (
-            <div key={day.key} className="flex h-full min-w-0 flex-1 flex-col items-center justify-end" title={`${day.label}: ${day.count} sessions`}>
-              <span className="w-full rounded-sm bg-ink/70 transition-colors hover:bg-ink" style={{ height: `${Math.max(3, Math.round((day.count / peak) * 100))}%` }} />
+    <div className="space-y-4">
+      <Panel>
+        <div className="grid grid-cols-2 gap-px bg-rule sm:grid-cols-4" role="group" aria-label="Library totals">
+          {primaryMetrics.map((metric) => (
+            <div key={metric.label} className="min-w-0 bg-card px-4 py-3">
+              <div className="font-mono text-[10px] uppercase leading-4 tracking-[0.08em] text-muted">{metric.label}</div>
+              <div className="mt-1 truncate font-mono text-xl font-semibold leading-7 tabular text-ink">{metric.value}</div>
             </div>
           ))}
         </div>
-        <div className="flex gap-1 border-t border-rule px-3 py-1">
-          {days.map((day, index) => (
-            <span key={day.key} className="flex-1 text-center font-mono text-[10px] text-muted">{index % 2 === 0 ? day.day : ""}</span>
+        <div className="grid grid-cols-2 gap-x-6 gap-y-1.5 border-t border-rule bg-surface/50 px-4 py-2.5 sm:grid-cols-4">
+          {secondaryMetrics.map(({ Icon, label, value }) => (
+            <div key={label} className="flex min-w-0 items-center gap-2">
+              <Icon className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
+              <span className="truncate text-xs text-muted">{label}</span>
+              <span className="ml-auto shrink-0 font-mono text-[11px] tabular text-ink">{value}</span>
+            </div>
           ))}
         </div>
-      </section>
+      </Panel>
 
-      <div className="grid grid-cols-1 gap-3 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)]">
-        <Suspense fallback={<SyncPanelFallback />}>
-          <SyncPanel />
-        </Suspense>
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_360px]">
+        <div className="min-w-0 space-y-4">
+          <Panel>
+            <PanelHeader
+              icon={Activity}
+              title="Activity"
+              meta={`${recentTotal} sessions · last 14 days`}
+            />
+            <div className="px-4 pb-3 pt-4">
+              <div className="flex h-24 items-end gap-1" role="img" aria-label={chartLabel}>
+                {days.map((day) => (
+                  <div
+                    key={day.key}
+                    className="flex h-full min-w-0 flex-1 items-end"
+                    title={`${day.label}: ${day.count} ${day.count === 1 ? "session" : "sessions"}`}
+                  >
+                    <span
+                      className={`block w-full rounded-sm transition-colors ${day.count === 0 ? "bg-ink/15" : "bg-ink/75 hover:bg-ink"}`}
+                      style={{ height: `${Math.max(3, Math.round((day.count / peak) * 100))}%` }}
+                    />
+                  </div>
+                ))}
+              </div>
+              <div className="mt-2 flex gap-1 border-t border-rule pt-1.5" aria-hidden="true">
+                {days.map((day, index) => (
+                  <span key={day.key} className="min-w-0 flex-1 whitespace-nowrap text-center font-mono text-[11px] tabular text-muted">
+                    {index % 2 === 0 ? day.label : ""}
+                  </span>
+                ))}
+              </div>
+              {recentTotal === 0 ? (
+                <p className="mt-2 text-[11px] text-muted">No sessions recorded in the last 14 days.</p>
+              ) : null}
+            </div>
+          </Panel>
 
-        <section className="border border-rule bg-card">
-          <div className="flex h-10 items-center justify-between border-b border-rule px-3">
-            <div className="flex items-center gap-2"><Bot className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Providers</h2></div>
-            <span className="font-mono text-[10px] text-muted">{stats.providers.length}</span>
-          </div>
-          <div className="divide-y divide-rule">
-            {stats.providers.slice(0, 7).map((provider) => (
-              <Link key={provider.key} href={`/library?provider=${encodeURIComponent(provider.key)}`} className="grid grid-cols-[64px_minmax(0,1fr)_44px] items-center gap-2 px-3 py-2 text-[11px] hover:bg-surface focus-visible:bg-surface focus-visible:outline-none">
-                <span className="truncate font-mono text-[10px]">{provider.key}</span>
-                <span className="h-1.5 overflow-hidden rounded-full bg-surface"><span className="block h-full rounded-full bg-ink/70" style={{ width: `${Math.max(4, Math.round((provider.sessions / providerPeak) * 100))}%` }} /></span>
-                <span className="text-right font-mono text-[10px] tabular text-muted">{compact.format(provider.sessions)}</span>
-              </Link>
-            ))}
-          </div>
-        </section>
-
-        <section className="border border-rule bg-card">
-          <div className="flex h-10 items-center justify-between border-b border-rule px-3">
-            <div className="flex items-center gap-2"><FolderGit2 className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Workspaces</h2></div>
-            <Link href="/library" className="text-muted hover:text-ink" aria-label="Open library"><ArrowUpRight className="h-3.5 w-3.5" /></Link>
-          </div>
-          <div className="divide-y divide-rule">
-            {workspaces.slice(0, 7).map((workspace) => (
-              <Link key={workspace.key} href={`/library?workspace=${encodeURIComponent(workspace.key)}`} className="grid grid-cols-[minmax(0,1fr)_44px] items-center gap-2 px-3 py-2 text-[11px] hover:bg-surface focus-visible:bg-surface focus-visible:outline-none">
-                <span className="truncate font-mono text-[10px]" title={workspace.key}>{workspace.label}</span>
-                <span className="text-right font-mono text-[10px] tabular text-muted">{compact.format(workspace.sessions)}</span>
-              </Link>
-            ))}
-          </div>
-        </section>
-      </div>
-
-      <section className="border border-rule bg-card">
-        <div className="flex h-10 items-center justify-between border-b border-rule px-3">
-          <div className="flex items-center gap-2"><Database className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Recent sessions</h2></div>
-          <div className="flex items-center gap-3">
-            {stats.starredSessions > 0 ? <span className="flex items-center gap-1 text-[10px] text-muted"><Star className="h-3 w-3" /><span className="font-mono tabular">{stats.starredSessions}</span> starred</span> : null}
-            <Link href="/library" className="flex items-center gap-1 text-[10px] text-muted hover:text-ink">Open library <ArrowUpRight className="h-3 w-3" /></Link>
-          </div>
+          <Panel>
+            <PanelHeader
+              icon={Database}
+              title="Recent sessions"
+              actions={
+                <>
+                  {stats.starredSessions > 0 ? (
+                    <span className="hidden items-center gap-1 text-[11px] text-muted sm:inline-flex">
+                      <Star className="h-3 w-3" aria-hidden="true" />
+                      <span className="font-mono tabular">{stats.starredSessions}</span> starred
+                    </span>
+                  ) : null}
+                  <Link href="/library" className="inline-flex items-center gap-1 text-xs text-muted hover:text-ink">
+                    Open library <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  </Link>
+                </>
+              }
+            />
+            <OverviewSessions sessions={sessions.slice(0, 7)} initialCloud={cloud} />
+          </Panel>
         </div>
-        <OverviewSessions sessions={sessions.slice(0, 7)} initialCloud={cloud} />
-      </section>
+
+        <aside className="min-w-0 space-y-4" aria-label="Sync and library map">
+          <Suspense fallback={<SyncPanelFallback />}>
+            <SyncPanel />
+          </Suspense>
+
+          <Panel>
+            <PanelHeader icon={FolderGit2} title="Library map" />
+            <div className="divide-y divide-rule">
+              <div>
+                <div className="flex items-center justify-between gap-2 px-4 pb-1 pt-3">
+                  <PanelLabel>
+                    <span className="inline-flex items-center gap-1.5"><Bot className="h-3 w-3" aria-hidden="true" />Providers</span>
+                  </PanelLabel>
+                  <span className="font-mono text-[11px] tabular text-muted">{stats.providers.length}</span>
+                </div>
+                {stats.providers.length === 0 ? (
+                  <p className="px-4 pb-3 text-xs text-muted">No provider activity yet.</p>
+                ) : (
+                  <div>
+                    {stats.providers.slice(0, 6).map((provider) => (
+                      <Link
+                        key={provider.key}
+                        href={`/library?provider=${encodeURIComponent(provider.key)}`}
+                        className="grid grid-cols-[minmax(0,96px)_minmax(0,1fr)_40px] items-center gap-2.5 px-4 py-2 text-xs hover:bg-surface focus-visible:bg-surface focus-visible:outline-none"
+                      >
+                        <span className="truncate font-mono text-[11px] text-ink" title={provider.key}>{provider.key}</span>
+                        <span className="h-1.5 overflow-hidden rounded-sm bg-surface">
+                          <span className="block h-full rounded-sm bg-ink/70" style={{ width: `${Math.max(4, Math.round((provider.sessions / providerPeak) * 100))}%` }} />
+                        </span>
+                        <span className="text-right font-mono text-[11px] tabular text-muted">{compact.format(provider.sessions)}</span>
+                      </Link>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <div>
+                <div className="flex items-center justify-between gap-2 px-4 pb-1 pt-3">
+                  <PanelLabel>
+                    <span className="inline-flex items-center gap-1.5"><FolderGit2 className="h-3 w-3" aria-hidden="true" />Workspaces</span>
+                  </PanelLabel>
+                  <span className="font-mono text-[11px] tabular text-muted">{stats.workspaces}</span>
+                </div>
+                {workspaces.length === 0 ? (
+                  <p className="px-4 pb-3 text-xs text-muted">No workspaces yet.</p>
+                ) : (
+                  <div>
+                    {workspaces.slice(0, 6).map((workspace) => (
+                      <Link
+                        key={workspace.key}
+                        href={`/library?workspace=${encodeURIComponent(workspace.key)}`}
+                        className="grid grid-cols-[minmax(0,1fr)_40px] items-center gap-2.5 px-4 py-2 text-xs hover:bg-surface focus-visible:bg-surface focus-visible:outline-none"
+                      >
+                        <span className="truncate font-mono text-[11px] text-ink" title={workspace.key}>{workspace.label}</span>
+                        <span className="text-right font-mono text-[11px] tabular text-muted">{compact.format(workspace.sessions)}</span>
+                      </Link>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </Panel>
+        </aside>
+      </div>
     </div>
   );
 }

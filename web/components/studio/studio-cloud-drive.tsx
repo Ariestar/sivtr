@@ -4,12 +4,13 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Cloud, History, RefreshCw, Settings2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Panel, PanelHeader, PanelLabel } from "@/components/ui/panel";
+import { Select } from "@/components/ui/select";
 import { formatBytes } from "@/lib/utils";
 import {
   describePolicyFields,
   driveStateCounts,
   driveStateInfo,
-  driveToneClass,
   policyDraftFromEffective,
   policyFieldSummary,
   policyFieldsFromDraft,
@@ -146,7 +147,7 @@ export function StudioCloudDrive({
         ...(configured === true ? [{ label: "Cloud remote (unchanged)", value: cloudRemote ?? "configured remote" }] : []),
       ],
       extra: view.policy.reasons.length > 0 ? (
-        <p className="border border-warn/50 bg-warn/5 px-2 py-1 text-[10px] text-warn">
+        <p className="border-l-2 border-warn bg-warn/5 px-2.5 py-1.5 text-[11px] leading-5 text-warn">
           Account restrictions: {view.policy.reasons.join("; ")}
         </p>
       ) : undefined,
@@ -309,42 +310,41 @@ export function StudioCloudDrive({
 
   const sessionTotal = report?.sessions.length ?? 0;
   const visibleSessions = sortedSessions.slice(0, SESSION_LIMIT);
-
   return (
-    <section className="border border-rule bg-card">
-      <div className="flex min-h-10 flex-wrap items-center gap-2 border-b border-rule px-3 py-1.5">
-        <Cloud className="h-3.5 w-3.5 text-muted" />
-        <h2 className="text-xs font-semibold">Session cloud drive</h2>
-        <CloudChip tone={configured === false ? "warn" : cloudConfigured ? "verified" : "muted"}>
-          {configured === false ? "Not configured" : cloudConfigured ? "Cloud configured" : "Local policy only"}
-        </CloudChip>
-        <Button size="sm" variant="ghost" className="ml-auto" onClick={() => void refreshAll()} disabled={busy}>
-          <RefreshCw className="h-3 w-3" /> Refresh status
-        </Button>
-      </div>
-      <div className="space-y-2 p-3">
-        <p className="text-[11px] text-muted">
+    <Panel>
+      <PanelHeader
+        icon={Cloud}
+        title="Session cloud drive"
+        actions={
+          <>
+            <CloudChip tone={configured === false ? "warn" : cloudConfigured ? "verified" : "muted"}>
+              {configured === false ? "Not configured" : cloudConfigured ? "Cloud configured" : "Local policy only"}
+            </CloudChip>
+            <Button size="sm" variant="ghost" className="h-7" onClick={() => void refreshAll()} disabled={busy}>
+              <RefreshCw className="h-3 w-3" aria-hidden="true" /> Refresh status
+            </Button>
+          </>
+        }
+      />
+      <div className="space-y-3 p-4">
+        <p className="text-xs leading-5 text-muted">
           Per-session states come from the drive policy decision point. Local-only sessions never upload; switching an
           existing synced session to local-only does not delete the cloud copy.
         </p>
 
         {report ? (
-          <div className="space-y-1.5">
+          <div className="space-y-2.5">
             <div className="flex flex-wrap items-center gap-1.5">
               {counts.length === 0 ? (
                 <CloudChip tone="muted">No sessions</CloudChip>
               ) : counts.map((row) => (
-                <span
-                  key={row.key}
-                  title={driveStateInfo(row.key).description}
-                  className={`inline-flex items-center gap-1 border px-1.5 py-0.5 font-mono text-[9px] ${driveToneClass(row.tone)}`}
-                >
+                <CloudChip key={row.key} tone={row.tone} title={driveStateInfo(row.key).description}>
                   {row.label}: {row.count}
-                </span>
+                </CloudChip>
               ))}
             </div>
             {report.cloud.configured ? (
-              <div className="border border-rule bg-paper px-2 py-1.5">
+              <div className="rounded-sm bg-surface px-3 py-2.5">
                 <CloudDetails
                   rows={[
                     { label: "remote", value: report.cloud.remote ?? "—" },
@@ -355,7 +355,7 @@ export function StudioCloudDrive({
                 />
               </div>
             ) : (
-              <p role="status" className="border border-warn/50 bg-warn/5 px-2 py-1.5 text-[10px] text-warn">
+              <p role="status" className="border-l-2 border-warn bg-warn/5 px-2.5 py-1.5 text-[11px] leading-5 text-warn">
                 Cloud sync is not configured on this device. Session policies remain editable locally, but pull,
                 version history, and restore are disabled until <code className="font-mono">cloud.toml</code> is
                 configured with <code className="font-mono">sivtr sync init</code>.
@@ -363,14 +363,14 @@ export function StudioCloudDrive({
             )}
           </div>
         ) : !error ? (
-          <p className="text-[10px] text-muted">Loading session drive status…</p>
+          <p className="text-[11px] text-muted">Loading session drive status…</p>
         ) : null}
 
         <CloudError message={error} />
         <CloudNotice message={notice} onDismiss={() => setNotice(null)} />
 
         {restoredBranch ? (
-          <div className="flex flex-wrap items-center gap-2 border border-verified/40 bg-verified/10 px-2 py-1.5 text-[10px]">
+          <div className="flex flex-wrap items-center gap-2 border-l-2 border-verified bg-verified/5 px-2.5 py-2 text-[11px] leading-5">
             <span className="min-w-0 flex-1 break-words">
               Local-only branch <code className="font-mono">{restoredBranch.canonical_id}</code> created from{" "}
               <code className="font-mono">{revisionLabel(restoredBranch.content_hash)}</code>.
@@ -385,83 +385,83 @@ export function StudioCloudDrive({
         ) : null}
 
         {policyEdit ? (
-          <div className="space-y-2 border border-rule bg-paper p-2">
+          <div className="space-y-3 border-t border-rule pt-3">
             <div className="flex flex-wrap items-center gap-2">
-              <Settings2 className="h-3.5 w-3.5 text-muted" />
-              <h3 className="text-[11px] font-semibold">
+              <Settings2 className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
+              <h3 className="text-sm font-semibold text-ink">
                 Policy · {policyEdit.view.provider}/{policyEdit.view.session_id}
               </h3>
               <CloudChip tone="muted">expected revision {policyEdit.view.revision}</CloudChip>
               <Button
                 size="sm"
                 variant="ghost"
-                className="ml-auto"
+                className="ml-auto h-7"
                 onClick={() => { setPolicyEdit(null); setPolicyError(null); }}
                 disabled={busy}
               >
                 Close
               </Button>
             </div>
-            <p className="break-all font-mono text-[9px] text-muted">{policyEdit.view.canonical_id}</p>
+            <p className="break-all font-mono text-[11px] text-muted">{policyEdit.view.canonical_id}</p>
             {policyEdit.view.policy.sync !== "local-only" && policyEdit.view.policy.sync !== "encrypted-cloud" ? (
-              <p role="alert" className="border border-warn/50 bg-warn/5 px-2 py-1 text-[10px] text-warn">
+              <p role="alert" className="border-l-2 border-warn bg-warn/5 px-2.5 py-1.5 text-[11px] leading-5 text-warn">
                 Current effective sync mode is <code className="font-mono">{policyEdit.view.policy.sync}</code>, which is
                 managed outside this web bridge. Saving a policy here replaces it with the mode selected below.
               </p>
             ) : null}
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <label className="flex flex-col gap-1 text-[10px] text-muted">
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <label className="flex flex-col gap-1 text-[11px] leading-5 text-muted">
                 Sync mode
-                <select
+                <Select
                   aria-label="Sync mode"
                   value={policyEdit.draft.sync}
                   onChange={(event) => patchDraft({ sync: event.target.value as PolicyDraft["sync"] })}
-                  className="h-8 rounded-md border border-rule bg-card px-2 text-[11px] text-ink"
+                  className="w-full"
                 >
                   <option value="encrypted-cloud">Encrypted cloud</option>
                   <option value="local-only">Local only (never upload)</option>
-                </select>
+                </Select>
               </label>
-              <label className="flex flex-col gap-1 text-[10px] text-muted">
+              <label className="flex flex-col gap-1 text-[11px] leading-5 text-muted">
                 Local placement
-                <select
+                <Select
                   aria-label="Placement"
                   value={policyEdit.draft.placement}
                   onChange={(event) => patchDraft({ placement: event.target.value as PolicyDraft["placement"] })}
-                  className="h-8 rounded-md border border-rule bg-card px-2 text-[11px] text-ink"
+                  className="w-full"
                 >
                   <option value="keep">Keep local copy</option>
                   <option value="evictable">Evictable (retention may offload)</option>
                   <option value="pinned">Offline pinned</option>
-                </select>
+                </Select>
               </label>
-              <label className="flex flex-col gap-1 text-[10px] text-muted">
+              <label className="flex flex-col gap-1 text-[11px] leading-5 text-muted">
                 Attachments
-                <select
+                <Select
                   aria-label="Attachments policy"
                   value={policyEdit.draft.attachments}
                   onChange={(event) => patchDraft({ attachments: event.target.value as PolicyDraft["attachments"] })}
-                  className="h-8 rounded-md border border-rule bg-card px-2 text-[11px] text-ink"
+                  className="w-full"
                 >
                   <option value="include">Include payloads</option>
                   <option value="strip">Strip payloads (privacy floor)</option>
-                </select>
+                </Select>
               </label>
-              <label className="flex flex-col gap-1 text-[10px] text-muted">
+              <label className="flex flex-col gap-1 text-[11px] leading-5 text-muted">
                 Retention
-                <select
+                <Select
                   aria-label="Retention policy"
                   value={policyEdit.draft.retentionMode}
                   onChange={(event) => patchDraft({ retentionMode: event.target.value as PolicyDraft["retentionMode"] })}
-                  className="h-8 rounded-md border border-rule bg-card px-2 text-[11px] text-ink"
+                  className="w-full"
                 >
                   <option value="keep">Keep local</option>
                   <option value="forever">Keep local + keep cloud forever</option>
                   <option value="days">Allow offload after N days</option>
-                </select>
+                </Select>
               </label>
               {policyEdit.draft.retentionMode === "days" ? (
-                <label className="flex flex-col gap-1 text-[10px] text-muted">
+                <label className="flex flex-col gap-1 text-[11px] leading-5 text-muted">
                   Retention days (1–36500)
                   <Input
                     aria-label="Retention days"
@@ -473,7 +473,7 @@ export function StudioCloudDrive({
                   />
                 </label>
               ) : null}
-              <label className="flex items-center gap-2 pt-5 text-[10px] text-muted">
+              <label className="flex items-center gap-2 pt-5 text-[11px] leading-5 text-muted">
                 <input
                   type="checkbox"
                   checked={policyEdit.draft.auto_sync}
@@ -481,7 +481,7 @@ export function StudioCloudDrive({
                 />
                 Automatic sync includes this session
               </label>
-              <label className="flex items-center gap-2 pt-5 text-[10px] text-muted">
+              <label className="flex items-center gap-2 pt-5 text-[11px] leading-5 text-muted">
                 <input
                   type="checkbox"
                   checked={policyEdit.draft.versioning}
@@ -491,37 +491,37 @@ export function StudioCloudDrive({
               </label>
             </div>
             {policyEdit.view.policy.reasons.length > 0 ? (
-              <p className="border border-warn/50 bg-warn/5 px-2 py-1 text-[10px] text-warn">
+              <p className="border-l-2 border-warn bg-warn/5 px-2.5 py-1.5 text-[11px] leading-5 text-warn">
                 Effective policy restrictions: {policyEdit.view.policy.reasons.join("; ")}
               </p>
             ) : null}
             <CloudError message={policyError} />
-            <div className="flex flex-wrap items-center gap-1">
-              <Button size="sm" variant="primary" onClick={requestPolicySave} disabled={busy}>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button variant="primary" onClick={requestPolicySave} disabled={busy}>
                 Review policy change…
               </Button>
-              <span className="text-[10px] text-muted">Nothing changes until you confirm the reviewed diff.</span>
+              <span className="text-[11px] leading-5 text-muted">Nothing changes until you confirm the reviewed diff.</span>
             </div>
           </div>
         ) : null}
 
         {history ? (
-          <div className="space-y-2 border border-rule bg-paper p-2">
+          <div className="space-y-3 border-t border-rule pt-3">
             <div className="flex flex-wrap items-center gap-2">
-              <History className="h-3.5 w-3.5 text-muted" />
-              <h3 className="text-[11px] font-semibold">
+              <History className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
+              <h3 className="text-sm font-semibold text-ink">
                 Cloud history · {history.view.provider}/{history.view.session_id}
               </h3>
               <Button
                 size="sm"
                 variant="ghost"
-                className="ml-auto"
+                className="ml-auto h-7"
                 onClick={() => void openHistory(history.sessionRef)}
                 disabled={busy}
               >
-                <RefreshCw className="h-3 w-3" /> Refresh history
+                <RefreshCw className="h-3 w-3" aria-hidden="true" /> Refresh history
               </Button>
-              <Button size="sm" variant="ghost" onClick={() => setHistory(null)} disabled={busy}>
+              <Button size="sm" variant="ghost" className="h-7" onClick={() => setHistory(null)} disabled={busy}>
                 Close
               </Button>
             </div>
@@ -534,17 +534,17 @@ export function StudioCloudDrive({
               ]}
             />
             {history.view.versions.length === 0 ? (
-              <p className="border border-rule px-2 py-3 text-[10px] text-muted">
+              <p className="border-y border-rule px-2 py-5 text-center text-xs text-muted">
                 No frozen cloud versions exist for this session yet. Version history is published by trusted CLI
                 pushes when the session policy enables versioning.
               </p>
             ) : (
-              <ul className="divide-y divide-rule border border-rule">
+              <ul className="divide-y divide-rule border-y border-rule">
                 {history.view.versions.map((version) => {
                   const current = version.content_hash === history.view.remote_current;
                   const selected = selectedVersion === version.content_hash;
                   return (
-                    <li key={version.content_hash} className="px-2 py-1.5">
+                    <li key={version.content_hash} className="py-2">
                       <label className="flex flex-wrap items-start gap-2">
                         <input
                           type="radio"
@@ -555,13 +555,13 @@ export function StudioCloudDrive({
                         />
                         <span className="min-w-0 flex-1">
                           <span className="flex flex-wrap items-center gap-1.5">
-                            <code className="break-all font-mono text-[10px]" title={version.content_hash}>
+                            <code className="break-all font-mono text-[11px] text-ink" title={version.content_hash}>
                               {revisionLabel(version.content_hash)}
                             </code>
                             {current ? <CloudChip tone="verified">Remote current</CloudChip> : null}
-                            <span className="font-mono text-[9px] text-muted">generation {version.generation}</span>
+                            <span className="font-mono text-[11px] text-muted">generation {version.generation}</span>
                           </span>
-                          <span className="mt-0.5 block font-mono text-[9px] text-muted">
+                          <span className="mt-0.5 block font-mono text-[11px] text-muted">
                             {version.record_count} record(s) · {formatBytes(version.bytes)} · {version.saved_at || "—"} ·{" "}
                             {version.device_id || "—"}
                           </span>
@@ -572,9 +572,8 @@ export function StudioCloudDrive({
                 })}
               </ul>
             )}
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-2">
               <Button
-                size="sm"
                 variant="outline"
                 onClick={requestRestore}
                 disabled={busy || !selectedVersion || !cloudConfigured}
@@ -588,7 +587,7 @@ export function StudioCloudDrive({
               >
                 Restore selected as local-only branch…
               </Button>
-              <span className="text-[10px] text-muted">
+              <span className="text-[11px] leading-5 text-muted">
                 Restores create a new local-only branch; the current head and cloud catalog stay unchanged.
               </span>
             </div>
@@ -596,44 +595,42 @@ export function StudioCloudDrive({
         ) : null}
 
         {report && visibleSessions.length === 0 ? (
-          <p className="border border-rule px-2 py-3 text-[10px] text-muted">
+          <p className="border-y border-rule px-2 py-5 text-center text-xs text-muted">
             No sessions are tracked by the drive policy yet.
           </p>
         ) : null}
 
         {visibleSessions.length > 0 ? (
-          <div>
-            <div className="mb-1 flex items-center justify-between text-[10px] text-muted">
-              <span>Sessions</span>
-              <span className="font-mono">
+          <div className="space-y-2 border-t border-rule pt-3">
+            <div className="flex items-center justify-between gap-2 text-[11px] text-muted">
+              <PanelLabel>Sessions</PanelLabel>
+              <span className="font-mono tabular">
                 showing {visibleSessions.length} of {sessionTotal}
               </span>
             </div>
-            <ul className="divide-y divide-rule border border-rule">
+            <ul className="divide-y divide-rule border-y border-rule">
               {visibleSessions.map((row) => {
                 const stateInfo = driveStateInfo(row.state);
                 const isSource = row.canonical_id === source || `${row.provider}/${row.session_id}` === source;
                 const canPull = cloudConfigured && row.remote && row.state !== "synced" && row.policy.sync !== "local-only";
                 return (
-                  <li key={row.canonical_id} className={`space-y-1 px-2 py-1.5 ${isSource ? "bg-surface" : ""}`}>
+                  <li key={row.canonical_id} className={`space-y-1.5 py-2.5 ${isSource ? "bg-surface" : ""}`}>
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="min-w-0 break-all text-[11px] font-medium">
+                      <span className="min-w-0 break-all text-xs font-medium text-ink">
                         {row.provider}/{row.session_id}
                       </span>
                       {isSource ? <CloudChip tone="muted">active source</CloudChip> : null}
-                      <span
-                        title={stateInfo.description}
-                        className={`inline-flex items-center border px-1.5 py-0.5 font-mono text-[9px] ${driveToneClass(stateInfo.tone)}`}
-                      >
+                      <CloudChip tone={stateInfo.tone} title={stateInfo.description}>
                         {stateInfo.label}
-                      </span>
+                      </CloudChip>
                       <span className="ml-auto flex flex-wrap items-center gap-1">
-                        <Button size="sm" variant="outline" onClick={() => void openPolicy(row.canonical_id)} disabled={busy}>
+                        <Button size="sm" variant="outline" className="h-7" onClick={() => void openPolicy(row.canonical_id)} disabled={busy}>
                           Policy
                         </Button>
                         <Button
                           size="sm"
                           variant="outline"
+                          className="h-7"
                           onClick={() => void openHistory(row.canonical_id)}
                           disabled={busy || !cloudConfigured}
                           title={cloudConfigured ? "Browse frozen cloud versions and restore a local-only branch" : "Cloud sync is not configured"}
@@ -641,20 +638,20 @@ export function StudioCloudDrive({
                           History
                         </Button>
                         {canPull ? (
-                          <Button size="sm" variant="outline" onClick={() => requestPullSession(row)} disabled={busy}>
+                          <Button size="sm" variant="outline" className="h-7" onClick={() => requestPullSession(row)} disabled={busy}>
                             Pull…
                           </Button>
                         ) : null}
                       </span>
                     </div>
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[9px] text-muted">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-muted">
                       <span>{row.local ? "local" : row.offloaded ? "local offloaded" : "no local row"}</span>
                       <span>·</span>
                       <span>{row.remote ? "cloud copy present" : "no cloud copy"}</span>
                       <span>·</span>
                       <span>{policyFieldSummary(row.policy)}</span>
                     </div>
-                    <div className="break-all font-mono text-[9px] text-muted">
+                    <div className="break-all font-mono text-[11px] text-muted">
                       stored revision {row.stored_revision ?? "—"} · head {revisionLabel(row.head)} · {row.canonical_id}
                     </div>
                   </li>
@@ -666,6 +663,6 @@ export function StudioCloudDrive({
       </div>
 
       <CloudConfirmDialog spec={confirm} busy={busy} onCancel={() => setConfirm(null)} />
-    </section>
+    </Panel>
   );
 }

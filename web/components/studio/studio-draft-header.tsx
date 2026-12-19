@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import {
+  ArrowLeft,
   Cloud,
   GitBranch,
   GitFork,
@@ -14,8 +15,11 @@ import {
   Undo2,
   X,
 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Panel, PanelHeader, PanelLabel } from "@/components/ui/panel";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   STUDIO_DESTINATIONS,
   revisionLabel,
@@ -56,6 +60,9 @@ function destinationIcon(destination: StudioDestination) {
   return Share2;
 }
 
+const INDEPENDENT_DRAFTS_HELP =
+  "Branch, Cloud, and Share are independent drafts. Switching tabs keeps each draft's items, revision, and saved view head; edits only affect the active draft.";
+
 export function StudioDraftHeader({
   source,
   seedRevision,
@@ -83,62 +90,78 @@ export function StudioDraftHeader({
   onDismissBranchResult,
 }: StudioDraftHeaderProps) {
   return (
-    <section className="border border-rule bg-card">
-      <div className="flex flex-wrap items-center gap-2 border-b border-rule px-3 py-2">
-        <span className="text-[10px] uppercase tracking-wide text-muted">Source</span>
-        <code className="min-w-0 break-all font-mono text-[11px] text-ink">{source}</code>
-        <span className="font-mono text-[10px] text-muted">captured revision {revisionLabel(seedRevision)}</span>
-        <div className="ml-auto flex flex-wrap items-center gap-1">
+    <Panel>
+      <PanelHeader
+        actions={
           <Button size="sm" variant="outline" onClick={onRefreshViews} disabled={busy}>
-            <RefreshCw className="h-3.5 w-3.5" /> Views
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" /> Views
           </Button>
+        }
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <Link
+            href={`/sessions/${encodeURIComponent(source)}`}
+            aria-label="Back to session"
+            title="Back to session"
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted hover:bg-surface hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+          >
+            <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+          </Link>
+          <PanelLabel className="hidden sm:inline">Source</PanelLabel>
+          <code className="min-w-0 truncate font-mono text-[11px] text-ink" title={source}>
+            {source || "—"}
+          </code>
+          <span className="hidden shrink-0 font-mono text-[11px] tabular text-muted sm:inline">
+            Captured {revisionLabel(seedRevision)}
+          </span>
         </div>
-      </div>
+      </PanelHeader>
 
-      <div className="flex flex-wrap items-center gap-2 px-3 py-2">
-        <div className="flex flex-wrap gap-1" role="tablist" aria-label="Studio destinations">
-          {STUDIO_DESTINATIONS.map((destination) => {
-            const Icon = destinationIcon(destination.key);
-            const revision = destinationRevisions[destination.key];
-            const selected = active === destination.key;
-            return (
-              <button
-                key={destination.key}
-                type="button"
-                role="tab"
-                aria-selected={selected}
-                title={destination.description}
-                onClick={() => onSelectDestination(destination.key)}
-                className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition-colors ${
-                  selected
-                    ? "border-ink bg-ink text-paper"
-                    : "border-rule bg-card text-ink hover:bg-surface"
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5" />
-                {destination.label}
-                <span className="font-mono text-[10px] opacity-70">
-                  {revision ? revisionLabel(revision) : "—"}
-                </span>
-              </button>
-            );
-          })}
+      <Tabs value={active} onValueChange={(value) => onSelectDestination(value as StudioDestination)}>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rule px-4">
+          <TabsList aria-label="Studio destinations" className="flex border-b-0">
+            {STUDIO_DESTINATIONS.map((destination) => {
+              const Icon = destinationIcon(destination.key);
+              return (
+                <TabsTrigger
+                  key={destination.key}
+                  value={destination.key}
+                  title={destination.description}
+                  className="h-10 gap-1.5 border-r-0 border-b-2 border-b-transparent px-3 py-0 hover:bg-transparent"
+                >
+                  <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                  {destination.label}
+                </TabsTrigger>
+              );
+            })}
+          </TabsList>
+          <span
+            className="inline-flex min-w-0 items-center gap-1.5 text-[11px] text-muted"
+            title={INDEPENDENT_DRAFTS_HELP}
+          >
+            <Info className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span className="truncate">Independent drafts — edits affect the active destination only</span>
+          </span>
         </div>
-        <label className="ml-auto flex items-center gap-1.5 text-[10px] text-muted">
-          Version name
+        {STUDIO_DESTINATIONS.map((destination) => (
+          <TabsContent key={destination.key} value={destination.key} forceMount className="hidden" />
+        ))}
+      </Tabs>
+
+      <div className="flex flex-wrap items-center gap-1.5 px-4 py-2">
+        <label className="flex items-center gap-1.5 text-[11px] text-muted">
+          <span className="hidden sm:inline">Version</span>
           <Input
             value={draftName}
             onChange={(event) => onRenameDraft(event.target.value)}
             aria-label="Version name"
-            className="h-7 w-52"
+            className="h-7 w-44 text-xs sm:w-56"
           />
         </label>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-1 border-t border-rule px-3 py-2">
         <Button size="sm" variant="primary" onClick={onRequestSaveVersion} disabled={busy}>
-          <Save className="h-3.5 w-3.5" /> Save version
+          <Save className="h-3.5 w-3.5" aria-hidden="true" /> Save version
         </Button>
+        <span className="mx-0.5 h-4 w-px bg-rule" aria-hidden="true" />
         <Button
           size="sm"
           variant="outline"
@@ -146,7 +169,7 @@ export function StudioDraftHeader({
           disabled={busy || !canStep}
           title={canStep ? "Move the saved view head back" : "Save the working revision before undoing"}
         >
-          <Undo2 className="h-3.5 w-3.5" /> Undo
+          <Undo2 className="h-3.5 w-3.5" aria-hidden="true" /> Undo
         </Button>
         <Button
           size="sm"
@@ -155,8 +178,9 @@ export function StudioDraftHeader({
           disabled={busy || !canStep}
           title={canStep ? "Move the saved view head forward" : "Save the working revision before redoing"}
         >
-          <Redo2 className="h-3.5 w-3.5" /> Redo
+          <Redo2 className="h-3.5 w-3.5" aria-hidden="true" /> Redo
         </Button>
+        <span className="mx-0.5 h-4 w-px bg-rule" aria-hidden="true" />
         <Button
           size="sm"
           variant="outline"
@@ -164,54 +188,71 @@ export function StudioDraftHeader({
           disabled={busy || !canFork}
           title="Create a new local archive session from the active draft revision"
         >
-          <GitBranch className="h-3.5 w-3.5" /> Create local branch
+          <GitBranch className="h-3.5 w-3.5" aria-hidden="true" /> Create local branch
         </Button>
         <Button
           size="sm"
-          variant={branchesOpen ? "primary" : "outline"}
+          variant="outline"
+          className={branchesOpen ? "border-ink bg-surface" : undefined}
           onClick={onToggleBranches}
           aria-expanded={branchesOpen}
           aria-controls="studio-branch-board"
           title="Open the multi-parent branch graph, compare branches, merge selected turns and inspect checkpoint links"
         >
-          <GitFork className="h-3.5 w-3.5" /> Branch graph
+          <GitFork className="h-3.5 w-3.5" aria-hidden="true" /> Branch graph
         </Button>
         {busy ? (
-          <span className="inline-flex items-center gap-1 text-[10px] text-muted">
-            <Loader2 className="h-3 w-3 animate-spin" /> Working…
+          <span className="inline-flex items-center gap-1 text-[11px] text-muted" role="status">
+            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /> Working…
           </span>
         ) : null}
-        <span className="ml-auto font-mono text-[10px] text-muted">
-          draft {revisionLabel(draftRevision)} · view head {revisionLabel(viewHead)}
+        <span className="ml-auto font-mono text-[11px] tabular text-muted">
+          Draft {revisionLabel(draftRevision)} · Head {revisionLabel(viewHead)}
         </span>
       </div>
 
-      <p className="border-t border-rule px-3 py-1.5 text-[10px] text-muted">
-        Branch, Cloud, and Share are independent drafts. Switching tabs keeps each draft&apos;s items, revision, and saved
-        view head; edits only affect the active draft.
-      </p>
-
       {actionError ? (
-        <div role="alert" className="flex items-start gap-2 border-t border-danger/40 bg-danger/5 px-3 py-2 text-[11px] text-danger">
-          <Info className="mt-0.5 h-3 w-3 shrink-0" />
+        <div
+          role="alert"
+          className="flex items-start gap-2 border-t border-rule bg-danger/5 px-4 py-2 text-[11px] leading-5 text-danger"
+        >
+          <Badge variant="danger" className="mt-0.5">Error</Badge>
           <span className="min-w-0 flex-1 break-words">{actionError}</span>
-          <button type="button" aria-label="Dismiss error" onClick={onDismissError} className="shrink-0"><X className="h-3 w-3" /></button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="-my-0.5 h-6 w-6 px-0 text-danger hover:bg-danger/10"
+            aria-label="Dismiss error"
+            onClick={onDismissError}
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </Button>
         </div>
       ) : null}
       {notice ? (
-        <div className="flex items-start gap-2 border-t border-rule bg-surface px-3 py-2 text-[11px] text-muted">
-          <Info className="mt-0.5 h-3 w-3 shrink-0" />
+        <div className="flex items-start gap-2 border-t border-rule bg-surface/50 px-4 py-2 text-[11px] leading-5 text-muted">
+          <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span className="min-w-0 flex-1 break-words">{notice}</span>
-          <button type="button" aria-label="Dismiss notice" onClick={onDismissNotice} className="shrink-0"><X className="h-3 w-3" /></button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="-my-0.5 h-6 w-6 px-0"
+            aria-label="Dismiss notice"
+            onClick={onDismissNotice}
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </Button>
         </div>
       ) : null}
       {branchResult ? (
-        <div className="flex items-start gap-2 border-t border-rule bg-verified/10 px-3 py-2 text-[11px] text-ink">
-          <GitBranch className="mt-0.5 h-3 w-3 shrink-0 text-verified" />
+        <div className="flex flex-wrap items-start gap-2 border-t border-rule bg-verified/5 px-4 py-2 text-[11px] leading-5 text-ink">
+          <Badge variant="verified" className="mt-0.5">Local branch</Badge>
           <span className="min-w-0 flex-1 break-words">
             Local branch session{" "}
-            <code className="break-all font-mono text-[10px]">{branchResult.session_id}</code> was created from{" "}
-            <span className="font-mono text-[10px]">{revisionLabel(branchResult.revision)}</span>. It was written to the
+            <code className="break-all font-mono text-[11px]">{branchResult.session_id}</code> was created from{" "}
+            <span className="font-mono text-[11px]">{revisionLabel(branchResult.revision)}</span>. It was written to the
             local archive; nothing was uploaded, shared, or sent to a provider by this action.
           </span>
           <Link
@@ -220,9 +261,18 @@ export function StudioDraftHeader({
           >
             Open branch
           </Link>
-          <button type="button" aria-label="Dismiss branch result" onClick={onDismissBranchResult} className="shrink-0"><X className="h-3 w-3" /></button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="-my-0.5 h-6 w-6 px-0"
+            aria-label="Dismiss branch result"
+            onClick={onDismissBranchResult}
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </Button>
         </div>
       ) : null}
-    </section>
+    </Panel>
   );
 }

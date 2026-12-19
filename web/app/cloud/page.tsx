@@ -8,26 +8,22 @@ import { toast } from "sonner";
 import {
   AlertTriangle,
   ArrowLeftRight,
-  CalendarClock,
   Check,
   CheckCircle2,
   Cloud,
   CloudDownload,
   CloudOff,
   Copy,
-  GitBranch,
   HardDrive,
-  KeyRound,
   LockKeyhole,
   RefreshCw,
-  ShieldCheck,
-  type LucideIcon,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { IconButton } from "@/components/ui/icon-button";
+import { Panel, PanelHeader } from "@/components/ui/panel";
 import { Skeleton } from "@/components/ui/skeleton";
-import { fetchJson, formatBytes } from "@/lib/utils";
+import { cn, fetchJson, formatBytes } from "@/lib/utils";
 import type { CloudStatus, Session } from "@/lib/types";
 
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
@@ -47,35 +43,66 @@ function dateLabel(value: string | null) {
   return value ? value.slice(0, 10) : "—";
 }
 
-function SyncPill({ loading, error, connected, pending, syncing }: {
+function CloudStatusBadge({
+  loading,
+  error,
+  connected,
+  pending,
+  syncing,
+}: {
   loading: boolean;
   error: boolean;
   connected: boolean;
   pending: number;
   syncing: boolean;
 }) {
-  if (loading) return <Badge><RefreshCw className="h-3 w-3 animate-spin" /> checking</Badge>;
-  if (error) return <Badge variant="danger"><CloudOff className="h-3 w-3" /> unavailable</Badge>;
-  if (!connected) return <Badge><CloudOff className="h-3 w-3" /> offline</Badge>;
-  if (syncing) return <Badge><RefreshCw className="h-3 w-3 animate-spin" /> syncing</Badge>;
-  if (pending > 0) return <Badge variant="warning"><AlertTriangle className="h-3 w-3" /><span className="tabular">{pending}</span><span className="sr-only">pending changes</span></Badge>;
-  return <Badge variant="verified"><Check className="h-3 w-3" /> synced</Badge>;
+  if (loading) return <Badge><RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />Checking</Badge>;
+  if (error) return <Badge variant="danger"><CloudOff className="h-3 w-3" aria-hidden="true" />Unavailable</Badge>;
+  if (!connected) return <Badge><CloudOff className="h-3 w-3" aria-hidden="true" />Not connected</Badge>;
+  if (syncing) return <Badge><RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />Syncing</Badge>;
+  if (pending > 0) return <Badge variant="warning"><AlertTriangle className="h-3 w-3" aria-hidden="true" />Connected · {pending} pending</Badge>;
+  return <Badge variant="verified"><Check className="h-3 w-3" aria-hidden="true" />Connected</Badge>;
 }
 
-function Detail({ Icon, label, value, action }: {
-  Icon: LucideIcon;
-  label: string;
-  value: string;
-  action?: ReactNode;
-}) {
+function SummaryRow({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="flex min-w-0 items-start gap-2 px-3 py-2.5">
-      <Icon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
-      <div className="min-w-0 flex-1">
-        <div className="text-[10px] text-muted">{label}</div>
-        <div className="mt-0.5 break-all font-mono text-[10px] text-ink">{value}</div>
-      </div>
-      {action}
+    <div className="flex items-start justify-between gap-3 text-[11px]">
+      <dt className="shrink-0 leading-5 text-muted">{label}</dt>
+      <dd className="min-w-0 text-right leading-5 text-ink">{children}</dd>
+    </div>
+  );
+}
+
+function ConnectionRow({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="grid grid-cols-[88px_minmax(0,1fr)] items-start gap-3 px-4 py-2.5">
+      <dt className="text-[11px] leading-5 text-muted">{label}</dt>
+      <dd className="min-w-0 break-all font-mono text-[11px] leading-5 text-ink">{children}</dd>
+    </div>
+  );
+}
+
+function LoadingPanels() {
+  return (
+    <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.4fr)_minmax(320px,.6fr)]">
+      <Panel className="flex flex-col">
+        <PanelHeader icon={ArrowLeftRight} title="Queue" actions={<div className="flex gap-1"><Skeleton className="h-4 w-9" /><Skeleton className="h-4 w-9" /></div>} />
+        <div className="flex-1 space-y-3 p-4">
+          <Skeleton className="h-10 w-full" />
+          <Skeleton className="h-10 w-full" />
+          <Skeleton className="h-10 w-full" />
+          <Skeleton className="h-10 w-full" />
+        </div>
+      </Panel>
+      <Panel>
+        <PanelHeader icon={LockKeyhole} title="Connection" />
+        {[0, 1, 2, 3, 4].map((row) => (
+          <div key={row} className="border-t border-rule px-4 py-2.5 first:border-t-0">
+            <Skeleton className="h-2.5 w-16" />
+            <Skeleton className="mt-1.5 h-3 w-32" />
+          </div>
+        ))}
+      </Panel>
     </div>
   );
 }
@@ -152,170 +179,209 @@ export default function CloudPage() {
   const busy = sync.isPending || cloudQuery.isFetching;
 
   return (
-    <div className="space-y-3">
-      <section className="border border-rule bg-card">
-        <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.1fr)_180px_minmax(0,1fr)]">
-          <div className="flex min-w-0 flex-col justify-between gap-6 p-4">
-            <div className="flex min-w-0 items-center gap-2.5">
-              <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full border border-rule text-muted"><Cloud className="h-4 w-4" aria-hidden="true" /></span>
-              <div className="min-w-0">
-                <div className="text-xs font-semibold">Cloud</div>
-                <div className="truncate text-[10px] text-muted">{cloudQuery.isLoading ? "checking remote" : cloudQuery.isError ? "status unavailable" : remoteKind(cloud?.remote)}</div>
-              </div>
+    <div className="space-y-4">
+      <Panel>
+        <PanelHeader
+          icon={Cloud}
+          title="Cloud library"
+          actions={
+            <CloudStatusBadge
+              loading={cloudQuery.isLoading}
+              error={cloudQuery.isError}
+              connected={Boolean(cloud)}
+              pending={issuesPending}
+              syncing={sync.isPending}
+            />
+          }
+        />
+
+        {cloudQuery.isError ? (
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-4">
+            <p role="alert" className="flex items-center gap-2 text-xs text-danger">
+              <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+              Cloud status unavailable. Local sessions remain available.
+            </p>
+            <Button size="sm" variant="outline" disabled={cloudQuery.isFetching} onClick={() => cloudQuery.refetch()}>
+              <RefreshCw className={cn("h-3.5 w-3.5", cloudQuery.isFetching && "animate-spin")} aria-hidden="true" /> Retry
+            </Button>
+          </div>
+        ) : cloudQuery.isLoading ? (
+          <div className="grid grid-cols-1 divide-y divide-rule md:grid-cols-2 md:divide-x md:divide-y-0">
+            <div className="space-y-3 p-4">
+              <Skeleton className="h-4 w-32" />
+              <Skeleton className="h-6 w-24" />
+              <Skeleton className="h-3 w-full" />
+              <Skeleton className="h-3 w-2/3" />
             </div>
-            <div className="flex items-end gap-2">
-              {cloudQuery.isLoading ? <Skeleton className="h-8 w-16" /> : <span className="font-mono text-3xl font-semibold leading-none tabular text-ink">{cloud ? compact.format(cloud.remoteSessions) : "—"}</span>}
-              <span className="pb-0.5 text-[10px] text-muted">sessions</span>
+            <div className="space-y-3 p-4">
+              <Skeleton className="h-4 w-28" />
+              <Skeleton className="h-6 w-24" />
+              <Skeleton className="h-3 w-full" />
+              <Skeleton className="h-3 w-2/3" />
             </div>
           </div>
-
-          <div className="relative flex flex-col items-center justify-center gap-2 border-y border-rule px-3 py-4 lg:border-x lg:border-y-0">
-            <div className="relative flex w-full items-center justify-center">
-              <div className="absolute inset-x-0 top-1/2 border-t border-dashed border-rule" />
-              <span className="relative bg-paper px-2 text-muted"><ArrowLeftRight className="h-4 w-4" aria-hidden="true" /></span>
+        ) : !cloud ? (
+          <>
+            <div className="space-y-3 px-4 py-4">
+              <div className="max-w-2xl space-y-1">
+                <p className="text-[13px] font-medium text-ink">This device is local-only</p>
+                <p className="text-xs leading-5 text-muted">
+                  Sessions stay in the local archive on this device. Initialize an encrypted remote to sync and restore them across devices, or connect an existing remote from the CLI.
+                </p>
+              </div>
+              <div className="flex min-w-0 items-center gap-1.5">
+                <code className="min-w-0 flex-1 truncate rounded-md border border-rule bg-surface px-2.5 py-1.5 font-mono text-[11px] text-ink" title={setupCommand}>{setupCommand}</code>
+                <IconButton label="Copy command" className="h-8 w-8 shrink-0" onClick={copySetup}>
+                  <Copy className="h-3.5 w-3.5" />
+                </IconButton>
+              </div>
             </div>
-            <SyncPill loading={cloudQuery.isLoading} error={cloudQuery.isError} connected={Boolean(cloud)} pending={issuesPending} syncing={sync.isPending} />
-            {cloudQuery.isLoading ? null : cloud ? (
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => sync.mutate()}>
-                <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} /> Sync now
-              </Button>
-            ) : (
+            <div className="flex items-center gap-2 border-t border-rule px-4 py-3">
               <Button size="sm" variant="outline" disabled={cloudQuery.isFetching} onClick={() => cloudQuery.refetch()}>
-                <RefreshCw className={`h-3.5 w-3.5 ${cloudQuery.isFetching ? "animate-spin" : ""}`} /> Retry
+                <RefreshCw className={cn("h-3.5 w-3.5", cloudQuery.isFetching && "animate-spin")} aria-hidden="true" /> Retry
               </Button>
-            )}
-          </div>
-
-          <div className="flex min-w-0 flex-col justify-between gap-6 p-4">
-            <div className="flex items-center gap-2.5">
-              <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full border border-rule text-muted"><HardDrive className="h-4 w-4" aria-hidden="true" /></span>
-              <div>
-                <div className="text-xs font-semibold">This device</div>
-                <div className="text-[10px] text-muted">local archive</div>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="grid grid-cols-1 divide-y divide-rule md:grid-cols-2 md:divide-x md:divide-y-0">
+              <div className="min-w-0 p-4">
+                <div className="flex items-center gap-2">
+                  <Cloud className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
+                  <h2 className="text-[13px] font-semibold text-ink">Remote library</h2>
+                  <span className="ml-auto truncate text-[11px] text-muted">{remoteKind(cloud.remote)}</span>
+                </div>
+                <div className="mt-3 flex items-baseline justify-between gap-3 border-b border-rule pb-2.5">
+                  <span className="text-xs text-muted">Sessions in remote</span>
+                  <span className="font-mono text-base font-semibold leading-6 tabular text-ink">{compact.format(cloud.remoteSessions)}</span>
+                </div>
+                <dl className="mt-3 space-y-1.5">
+                  <SummaryRow label="Generation"><span className="font-mono tabular">#{cloud.generation}</span></SummaryRow>
+                </dl>
               </div>
-              {local.isError ? <Badge variant="danger" className="ml-auto">unavailable</Badge> : null}
-            </div>
-            <div className="flex items-end justify-between gap-3">
-              <div className="flex items-end gap-2">
-                {local.isLoading ? <Skeleton className="h-8 w-16" /> : <span className="font-mono text-3xl font-semibold leading-none tabular text-ink">{local.isError ? "—" : compact.format(summary.sessions)}</span>}
-                <span className="pb-0.5 text-[10px] text-muted">sessions</span>
-              </div>
-              {local.isLoading ? <Skeleton className="mb-1 h-3 w-14" /> : <span className="pb-1 font-mono text-[10px] text-muted">{local.isError ? "—" : formatBytes(summary.bytes)}</span>}
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {cloudQuery.isError ? (
-        <section className="flex items-center justify-between border border-rule bg-card px-3 py-2.5">
-          <div className="flex items-center gap-2 text-xs text-muted"><AlertTriangle className="h-4 w-4 text-danger" /> cloud status unavailable</div>
-          <IconButton label="Retry" onClick={() => cloudQuery.refetch()}><RefreshCw className="h-3.5 w-3.5" /></IconButton>
-        </section>
-      ) : cloudQuery.isLoading ? (
-        <div className="grid grid-cols-1 gap-3 xl:grid-cols-[minmax(0,1.4fr)_minmax(320px,.6fr)]">
-          <section className="flex flex-col border border-rule bg-card">
-            <div className="flex h-10 items-center justify-between border-b border-rule px-3">
-              <div className="flex items-center gap-2"><ArrowLeftRight className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Queue</h2></div>
-              <div className="flex gap-1"><Skeleton className="h-4 w-9" /><Skeleton className="h-4 w-9" /></div>
-            </div>
-            <div className="flex-1 space-y-2 p-3"><Skeleton className="h-10 w-full" /><Skeleton className="h-10 w-full" /><Skeleton className="h-10 w-full" /><Skeleton className="h-10 w-full" /></div>
-          </section>
-          <section className="border border-rule bg-card">
-            <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><LockKeyhole className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Connection</h2></div>
-            {[0, 1, 2, 3, 4].map((row) => (
-              <div key={row} className="border-t border-rule px-3 py-2.5">
-                <Skeleton className="h-2.5 w-16" />
-                <Skeleton className="mt-1.5 h-3 w-32" />
-              </div>
-            ))}
-          </section>
-        </div>
-      ) : !cloud ? (
-        <section className="border border-rule bg-card">
-          <div className="flex h-10 items-center justify-between border-b border-rule px-3">
-            <div className="flex items-center gap-2"><CloudOff className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Connect</h2></div>
-            <Badge>offline</Badge>
-          </div>
-          <div className="flex flex-col gap-3 p-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex min-w-0 items-center gap-3">
-              <span className="grid h-10 w-10 shrink-0 place-items-center rounded-full border border-dashed border-rule text-muted"><CloudOff className="h-4 w-4" /></span>
-              <div><div className="text-xs font-medium">No remote</div><div className="text-[10px] text-muted">Initialize an encrypted library</div></div>
-            </div>
-            <div className="flex min-w-0 items-center gap-1">
-              <code className="truncate rounded-sm border border-rule bg-surface px-2 py-1 font-mono text-[10px] text-ink">{setupCommand}</code>
-              <IconButton label="Copy command" onClick={copySetup}><Copy className="h-3.5 w-3.5" /></IconButton>
-            </div>
-          </div>
-        </section>
-      ) : (
-        <div className="grid grid-cols-1 gap-3 xl:grid-cols-[minmax(0,1.4fr)_minmax(320px,.6fr)]">
-          <section className="flex flex-col border border-rule bg-card">
-            <div className="flex h-10 items-center justify-between border-b border-rule px-3">
-              <div className="flex items-center gap-2"><ArrowLeftRight className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Queue</h2></div>
-              <div className="flex items-center gap-1">
-                <Badge variant={cloud.changed.length ? "warning" : "default"}><AlertTriangle className="h-3 w-3" /><span className="tabular">{cloud.changed.length}</span><span className="sr-only">changed</span></Badge>
-                <Badge variant={cloud.missing.length ? "danger" : "default"}><CloudOff className="h-3 w-3" /><span className="tabular">{cloud.missing.length}</span><span className="sr-only">missing</span></Badge>
-                <Badge><CloudDownload className="h-3 w-3" /><span className="tabular">{cloudOnly}</span><span className="sr-only">cloud only</span></Badge>
-              </div>
-            </div>
-            {issues.length === 0 && cloudOnly === 0 ? (
-              <div className="relative flex min-h-[160px] flex-1 flex-col gap-2 items-center justify-center" role="status">
-                <div className="absolute inset-x-12 top-1/2 border-t border-dashed border-rule/70" />
-                <Cloud className="absolute left-10 top-1/2 h-4 w-4 -translate-y-1/2 text-muted/30" aria-hidden="true" />
-                <HardDrive className="absolute right-10 top-1/2 h-4 w-4 -translate-y-1/2 text-muted/30" aria-hidden="true" />
-                <span className="relative grid h-10 w-10 place-items-center rounded-full border border-rule bg-paper text-muted"><CheckCircle2 className="h-5 w-5" aria-hidden="true" /></span>
-                <div className="relative mt-2 text-center">
-                  <p className="text-xs font-medium text-ink">No pending changes</p>
-                  <p className="mt-0.5 text-[10px] text-muted">Local and cloud match at generation {cloud.generation}.</p>
+              <div className="min-w-0 p-4">
+                <div className="flex items-center gap-2">
+                  <HardDrive className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
+                  <h2 className="text-[13px] font-semibold text-ink">This device</h2>
+                  <span className="ml-auto text-[11px] text-muted">local archive</span>
+                  {local.isError ? <Badge variant="danger">Unavailable</Badge> : null}
+                </div>
+                <div className="mt-3 flex items-baseline justify-between gap-3 border-b border-rule pb-2.5">
+                  <span className="text-xs text-muted">Local sessions</span>
+                  <span className="flex items-baseline gap-2">
+                    {local.isLoading ? (
+                      <Skeleton className="h-6 w-16" />
+                    ) : (
+                      <span className="font-mono text-base font-semibold leading-6 tabular text-ink">{local.isError ? "—" : compact.format(summary.sessions)}</span>
+                    )}
+                    {local.isLoading ? <Skeleton className="h-3 w-12" /> : <span className="font-mono text-[11px] tabular text-muted">{local.isError ? "—" : formatBytes(summary.bytes)}</span>}
+                  </span>
+                </div>
+                <div className="mt-3">
+                  <div className="flex items-center justify-between gap-3 text-[11px]">
+                    <span className="text-muted">In cloud</span>
+                    <span className="font-mono tabular text-ink">{localInCloud} / {cloud.localSessions}</span>
+                  </div>
+                  <div className="mt-1.5 h-1.5 overflow-hidden rounded-sm bg-surface">
+                    <div className="h-full rounded-sm bg-ink/70" style={{ width: `${coverage}%` }} />
+                  </div>
                 </div>
               </div>
+            </div>
+            <div className="flex items-center gap-2 border-t border-rule px-4 py-3">
+              <Button variant="primary" size="sm" disabled={busy} onClick={() => sync.mutate()}>
+                <RefreshCw className={cn("h-3.5 w-3.5", busy && "animate-spin")} aria-hidden="true" />
+                {sync.isPending ? "Syncing…" : "Sync now"}
+              </Button>
+            </div>
+          </>
+        )}
+      </Panel>
+
+      {cloudQuery.isError ? null : cloudQuery.isLoading ? (
+        <LoadingPanels />
+      ) : !cloud ? null : (
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.4fr)_minmax(320px,.6fr)]">
+          <Panel className="flex flex-col">
+            <PanelHeader
+              icon={ArrowLeftRight}
+              title="Queue"
+              actions={
+                <div className="flex items-center gap-1.5">
+                  <Badge variant={cloud.changed.length ? "warning" : "default"}>
+                    <AlertTriangle className="h-3 w-3" aria-hidden="true" /><span className="tabular">{cloud.changed.length}</span><span className="sr-only">changed</span>
+                  </Badge>
+                  <Badge variant={cloud.missing.length ? "danger" : "default"}>
+                    <CloudOff className="h-3 w-3" aria-hidden="true" /><span className="tabular">{cloud.missing.length}</span><span className="sr-only">missing</span>
+                  </Badge>
+                  <Badge>
+                    <CloudDownload className="h-3 w-3" aria-hidden="true" /><span className="tabular">{cloudOnly}</span><span className="sr-only">cloud only</span>
+                  </Badge>
+                </div>
+              }
+            />
+            {issues.length === 0 && cloudOnly === 0 ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-1.5 px-6 py-10 text-center" role="status">
+                <CheckCircle2 className="h-5 w-5 text-muted" aria-hidden="true" />
+                <p className="mt-1 text-[13px] font-medium text-ink">No pending changes</p>
+                <p className="text-xs text-muted">Local and cloud match at generation {cloud.generation}.</p>
+              </div>
             ) : (
-              <div className="max-h-[280px] overflow-auto scroll-pane">
-                {cloudOnly > 0 ? (
-                  <div className="flex items-start gap-2 border-b border-rule/70 px-3 py-2.5">
-                    <CloudDownload className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" />
-                    <div className="min-w-0 flex-1">
-                      <div className="text-xs text-ink">Cloud only</div>
-                      <div className="mt-0.5 text-[10px] text-muted">{cloudOnly} sessions available only in the cloud</div>
+              <div className="scroll-pane max-h-[340px] overflow-auto">
+                <div className="divide-y divide-rule">
+                  {cloudOnly > 0 ? (
+                    <div className="flex items-start gap-2.5 px-4 py-3">
+                      <CloudDownload className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[13px] font-medium text-ink">Cloud only</div>
+                        <div className="mt-0.5 text-[11px] text-muted">{cloudOnly} {cloudOnly === 1 ? "session" : "sessions"} available only in the cloud</div>
+                      </div>
+                      <span className="font-mono text-[11px] tabular text-muted">{cloudOnly}</span>
                     </div>
-                    <span className="font-mono text-[10px] tabular text-muted">{cloudOnly}</span>
-                  </div>
-                ) : null}
-                {issues.map((issue) => (
-                  <div key={`${issue.kind}-${issue.id}`} className="flex items-start gap-2 border-b border-rule/70 px-3 py-2.5 last:border-b-0">
-                    {issue.kind === "changed" ? <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn" /> : <CloudOff className="mt-0.5 h-3.5 w-3.5 shrink-0 text-danger" />}
-                    <div className="min-w-0 flex-1">
-                      {issue.session ? (
-                        <Link href={`/sessions/${encodeURIComponent(issue.session.id)}`} className="block truncate text-xs text-ink hover:underline">{issue.session.title}</Link>
+                  ) : null}
+                  {issues.map((issue) => (
+                    <div key={`${issue.kind}-${issue.id}`} className="flex items-start gap-2.5 px-4 py-3">
+                      {issue.kind === "changed" ? (
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn" aria-hidden="true" />
                       ) : (
-                        <div className="truncate text-xs text-ink">{issue.id}</div>
+                        <CloudOff className="mt-0.5 h-3.5 w-3.5 shrink-0 text-danger" aria-hidden="true" />
                       )}
-                      <div className="mt-0.5 truncate font-mono text-[10px] text-muted">{issue.session?.callNumber ?? issue.id}{issue.session ? `, ${issue.session.provider}` : ""}</div>
+                      <div className="min-w-0 flex-1">
+                        {issue.session ? (
+                          <Link href={`/sessions/${encodeURIComponent(issue.session.id)}`} className="block truncate text-[13px] font-medium text-ink hover:underline" title={issue.session.title}>{issue.session.title}</Link>
+                        ) : (
+                          <div className="truncate text-[13px] font-medium text-ink" title={issue.id}>{issue.id}</div>
+                        )}
+                        <div className="mt-0.5 truncate font-mono text-[11px] text-muted">{issue.session?.callNumber ?? issue.id}{issue.session ? `, ${issue.session.provider}` : ""}</div>
+                      </div>
+                      <Badge variant={issue.kind === "changed" ? "warning" : "danger"}>{issue.kind}</Badge>
                     </div>
-                    <span className="font-mono text-[10px] text-muted">{issue.kind}</span>
-                  </div>
-                ))}
+                  ))}
+                </div>
               </div>
             )}
-          </section>
+          </Panel>
 
-          <section className="border border-rule bg-card">
-            <div className="flex h-10 items-center gap-2 border-b border-rule px-3"><LockKeyhole className="h-3.5 w-3.5 text-muted" /><h2 className="text-xs font-semibold">Connection</h2></div>
-            <Detail Icon={Cloud} label="Remote" value={cloud.remote ?? "—"} action={<IconButton label="Copy remote path" onClick={copyRemote}><Copy className="h-3.5 w-3.5" /></IconButton>} />
-            <div className="border-t border-rule"><Detail Icon={GitBranch} label="Generation" value={`#${cloud.generation}`} /></div>
-            <div className="border-t border-rule"><Detail Icon={KeyRound} label="Device" value={cloud.deviceId ?? "—"} /></div>
-            <div className="border-t border-rule"><Detail Icon={CalendarClock} label="Created" value={dateLabel(cloud.createdAt)} /></div>
-            <div className="border-t border-rule"><Detail Icon={ShieldCheck} label="Cipher" value="AES-256-GCM" /></div>
-            <div className="border-t border-rule px-3 py-2.5">
-              <div className="flex items-center justify-between text-[10px]"><span className="text-muted">Coverage</span><span className="font-mono tabular text-ink">{localInCloud} / {cloud.localSessions}</span></div>
-              <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-surface"><div className="h-full rounded-full bg-ink/70" style={{ width: `${coverage}%` }} /></div>
-            </div>
-            <div className="border-t border-rule"><Detail Icon={HardDrive} label="Content" value={formatBytes(cloud.logicalBytes ?? 0)} /></div>
-            <div className="border-t border-rule"><Detail Icon={CloudDownload} label="Chunks" value={`${formatBytes(cloud.storedBytes ?? 0)} in ${cloud.uniqueChunks ?? 0} chunks`} /></div>
-          </section>
+          <Panel>
+            <PanelHeader icon={LockKeyhole} title="Connection" />
+            <dl className="divide-y divide-rule">
+              <ConnectionRow label="Remote">
+                <span className="flex items-start justify-between gap-2">
+                  <span className="min-w-0 break-all">{cloud.remote ?? "—"}</span>
+                  <IconButton label="Copy remote path" className="h-7 w-7 shrink-0" onClick={copyRemote}>
+                    <Copy className="h-3.5 w-3.5" />
+                  </IconButton>
+                </span>
+              </ConnectionRow>
+              <ConnectionRow label="Device">{cloud.deviceId ?? "—"}</ConnectionRow>
+              <ConnectionRow label="Created">{dateLabel(cloud.createdAt)}</ConnectionRow>
+              <ConnectionRow label="Cipher">AES-256-GCM</ConnectionRow>
+              <ConnectionRow label="Content">{formatBytes(cloud.logicalBytes ?? 0)}</ConnectionRow>
+              <ConnectionRow label="Chunks">{formatBytes(cloud.storedBytes ?? 0)} in {cloud.uniqueChunks ?? 0} chunks</ConnectionRow>
+            </dl>
+          </Panel>
         </div>
       )}
-
     </div>
   );
 }

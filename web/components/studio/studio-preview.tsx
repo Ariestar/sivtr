@@ -1,6 +1,7 @@
 "use client";
 
 import { Eye } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import {
   revisionLabel,
   studioItemBody,
@@ -35,39 +36,47 @@ export type StudioPreviewProps = {
 export function StudioPreview({ destination, revision, items }: StudioPreviewProps) {
   const previewItems = items.slice(0, PREVIEW_ITEM_LIMIT);
   return (
-    <section className="border border-rule bg-card">
-      <div className="flex h-10 flex-wrap items-center gap-2 border-b border-rule px-3">
-        <Eye className="h-3.5 w-3.5 text-muted" />
-        <h2 className="text-xs font-semibold">Preview</h2>
-        <span className="border border-warn px-1.5 py-0.5 font-mono text-[9px] uppercase text-warn">Not sent</span>
-        <span className="ml-auto font-mono text-[10px] text-muted">{revisionLabel(revision)}</span>
+    <div className="space-y-3">
+      <h2 className="sr-only">Preview</h2>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-ink">
+          <Eye className="h-3.5 w-3.5 text-muted" aria-hidden="true" /> Preview
+        </span>
+        <Badge variant="warning">Not sent</Badge>
+        <span className="ml-auto font-mono text-[11px] tabular text-muted">
+          {revisionLabel(revision)} · {items.length} item(s)
+        </span>
       </div>
-      <div className="space-y-2 p-3">
-        <p className="text-[11px] text-muted">{DESTINATION_PREVIEW[destination]}</p>
-        <p className="font-mono text-[10px] text-muted">
-          Projection of the daemon-returned items below. The original source revision stays unchanged, and this
-          preview is not export bytes.
-        </p>
-        {previewItems.length === 0 ? (
-          <p className="border border-rule px-3 py-4 text-xs text-muted">Nothing to preview.</p>
-        ) : (
-          previewItems.map((item, index) => (
-            <article key={`${index}-${item.revision}-${item.index}`} className="border border-rule/70 bg-paper">
-              <header className="flex flex-wrap items-center gap-2 border-b border-rule/70 px-2 py-1 text-[10px]">
-                <span className="font-mono text-muted">#{index + 1}</span>
-                <span className="min-w-0 truncate font-medium">{itemDisplayTitle(item)}</span>
-                <span className="ml-auto shrink-0 font-mono text-muted">{item.kind} · {item.source || "—"}</span>
+      <p className="text-xs leading-5 text-muted">{DESTINATION_PREVIEW[destination]}</p>
+      <p className="font-mono text-[11px] leading-5 text-muted">
+        Projection of the daemon-returned items below. The original source revision stays unchanged, and this preview is
+        not export bytes.
+      </p>
+      {previewItems.length === 0 ? (
+        <p className="border-y border-rule px-3 py-6 text-center text-xs text-muted">Nothing to preview.</p>
+      ) : (
+        <div className="divide-y divide-rule border-y border-rule">
+          {previewItems.map((item, index) => (
+            <article key={`${index}-${item.revision}-${item.index}`} className="py-3">
+              <header className="flex flex-wrap items-center gap-2 text-[11px]">
+                <span className="font-mono text-[11px] tabular text-muted">#{index + 1}</span>
+                <span className="min-w-0 truncate text-xs font-medium text-ink">{itemDisplayTitle(item)}</span>
+                <span className="ml-auto shrink-0 font-mono text-[11px] text-muted">
+                  {item.kind} · {item.source || "—"}
+                </span>
               </header>
-              <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words p-2 font-mono text-[10px] text-ink/85">{previewText(item)}</pre>
+              <pre className="mt-1.5 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-sm bg-surface px-3 py-2 font-mono text-[11px] leading-5 text-ink/85">
+                {previewText(item)}
+              </pre>
             </article>
-          ))
-        )}
-        {items.length > previewItems.length ? (
-          <p className="text-[10px] text-muted">
-            Showing the first {PREVIEW_ITEM_LIMIT} of {items.length} items in the preview.
-          </p>
-        ) : null}
-      </div>
-    </section>
+          ))}
+        </div>
+      )}
+      {items.length > previewItems.length ? (
+        <p className="text-[11px] text-muted">
+          Showing the first {PREVIEW_ITEM_LIMIT} of {items.length} items in the preview.
+        </p>
+      ) : null}
+    </div>
   );
 }
