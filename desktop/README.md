@@ -126,15 +126,18 @@ detached daemon never keeps the NSH host's pipes open after `serve start` exits.
 The extension resolves the `sivtr` binary in this order:
 
 1. `SIVTR_BIN` environment variable.
-2. A sibling of the current executable.
+2. A sibling `sivtr-cli(.exe)`, then `bin/sivtr(.exe)`, then a sibling `sivtr(.exe)` unless
+   that path is the running app itself (the packaged app is also named `sivtr.exe`, so a
+   same-named sibling would recurse and is skipped).
 3. Walking ancestors of cwd and the executable for
    `target/debug/sivtr(.exe)` / `target/release/sivtr(.exe)`.
 4. `PATH`.
 
-Scratch binaries live in the repo's `target/debug/sivtr.exe`. The packaged app therefore
-currently needs either a `sivtr` binary on `PATH`, a sibling binary, or `SIVTR_BIN` set;
-running from the repo with a built `target/debug` or `target/release` binary works without
-extra setup.
+Scratch binaries live in the repo's `target/debug/sivtr.exe`. Running from the repo with a built
+`target/debug` or `target/release` binary works without extra setup. A packaged build currently
+needs either `sivtr` on `PATH`, `SIVTR_BIN` set, or the CLI copied beside the app as
+`sivtr-cli.exe` (or into `bin/sivtr.exe`); the package command does not yet embed the sidecar
+automatically.
 
 ## Local API layer
 

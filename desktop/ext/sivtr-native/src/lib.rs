@@ -340,22 +340,53 @@ fn binary_name() -> &'static str {
     if cfg!(windows) { "sivtr.exe" } else { "sivtr" }
 }
 
+fn binary_cli_name() -> &'static str {
+    if cfg!(windows) { "sivtr-cli.exe" } else { "sivtr-cli" }
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        left.to_string_lossy().eq_ignore_ascii_case(&right.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn binary_candidates(current_exe: Option<&Path>, cwd: Option<&Path>) -> Vec<PathBuf> {
     let name = binary_name();
+    let cli_name = binary_cli_name();
     let mut candidates = Vec::new();
+    let mut push = |path: PathBuf| {
+        if current_exe.is_some_and(|current| same_path(current, &path)) {
+            return;
+        }
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    };
     if let Some(current) = current_exe {
         if let Some(parent) = current.parent() {
-            candidates.push(parent.join(name));
+            // The packaged app itself is named like the CLI on Windows, so check
+            // distinct sidecar names before the generic sibling path.
+            push(parent.join(cli_name));
+            push(parent.join("bin").join(name));
+            push(parent.join(name));
         }
         for ancestor in current.ancestors().skip(1) {
-            candidates.push(ancestor.join("target").join("debug").join(name));
-            candidates.push(ancestor.join("target").join("release").join(name));
+            push(ancestor.join("target").join("debug").join(name));
+            push(ancestor.join("target").join("release").join(name));
         }
     }
     if let Some(cwd) = cwd {
         for ancestor in cwd.ancestors() {
-            candidates.push(ancestor.join("target").join("debug").join(name));
-            candidates.push(ancestor.join("target").join("release").join(name));
+            push(ancestor.join("target").join("debug").join(name));
+            push(ancestor.join("target").join("release").join(name));
         }
     }
     candidates
@@ -785,6 +816,16 @@ mod tests {
             .join("debug")
             .join(binary_name());
         assert!(candidates.contains(&expected));
+    }
+
+    #[test]
+    fn binary_candidates_skip_the_running_app_and_allow_cli_sidecar_names() {
+        let out = Path::new("/work/tree/desktop/.nsh/out");
+        let current = out.join(binary_name());
+        let candidates = binary_candidates(Some(&current), Some(Path::new("/work/tree/desktop")));
+        assert!(!candidates.contains(&current));
+        assert!(candidates.contains(&out.join(binary_cli_name())));
+        assert!(candidates.contains(&out.join("bin").join(binary_name())));
     }
 
     #[test]
