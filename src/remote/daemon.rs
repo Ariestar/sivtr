@@ -496,6 +496,12 @@ async fn process_local(
             })
             .await?,
         ),
+        LocalRequest::Thread { request } => LocalResponse::WebJson(
+            blocking(move || {
+                crate::thread_api::execute_request(&sivtr_core::archive::open()?, request)
+            })
+            .await?,
+        ),
         LocalRequest::StudioCloud { request } => LocalResponse::WebJson(
             blocking(move || {
                 crate::remote::studio_cloud::execute(&sivtr_core::archive::open()?, request)

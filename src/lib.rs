@@ -14,6 +14,7 @@ pub mod pty;
 pub mod remote;
 mod studio_replica;
 mod studio_share;
+pub mod thread_api;
 pub mod tui;
 
 #[cfg(test)]
@@ -132,6 +133,9 @@ fn run() -> Result<()> {
         }
         Some(Commands::Share(command)) => {
             commands::system::cloud::execute_share(&command)?;
+        }
+        Some(Commands::Thread(command)) => {
+            commands::system::thread::execute(command)?;
         }
         Some(Commands::Studio {
             operation,

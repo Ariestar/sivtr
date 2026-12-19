@@ -14,11 +14,13 @@ mod cloud;
 mod mcp;
 mod pty;
 mod remote;
+mod thread;
 pub use acp::*;
 pub use cloud::*;
 pub use mcp::*;
 pub use pty::*;
 pub use remote::*;
+pub use thread::*;
 
 /// After-help for `copy`, generated once from the agent registry.
 static COPY_AFTER_HELP: LazyLock<String> = LazyLock::new(|| {
@@ -432,6 +434,12 @@ pub enum Commands {
 
     /// Manage archived session labels and listings
     Session(SessionCommand),
+
+    /// Manage Threads, Versions, Turns, bindings, shares and cloud sync
+    #[command(
+        after_help = "Examples:\n  sivtr thread list --json\n  sivtr thread show thread/<id> --limit 20 --json\n  sivtr thread fork thread/<id> --title fork --json\n  sivtr thread versions thread/<id> --json\n  sivtr thread share thread/<id>@<version> --json"
+    )]
+    Thread(ThreadCommand),
 
     /// Edit frozen session revisions; read a Studio JSON request from stdin or a file
     #[command(

@@ -292,6 +292,11 @@ pub enum LocalRequest {
     Studio {
         request: serde_json::Value,
     },
+    /// Thread model operations (Spaces, Threads, Versions, Turns, bindings,
+    /// shares and sync). Local control listener and trusted adapters only.
+    Thread {
+        request: serde_json::Value,
+    },
     /// Restricted Studio cloud-drive and organization-sync bridge for the
     /// local desktop console. Only the local control listener handles this
     /// variant; remote peers and MCP clients cannot reach it.

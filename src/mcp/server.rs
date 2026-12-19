@@ -35,7 +35,13 @@ impl Default for SivtrMcp {
 
 #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 struct StudioParams {
-    /// Local view request, for example {"op":"views"}.
+    /// Legacy Studio adapter request over the same revision/Thread core, for example {"op":"views"}.
+    request: serde_json::Value,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct ThreadParams {
+    /// Thread model request, for example {"op":"thread_list"} or {"op":"thread_show","thread":"thread/<id>"}.
     request: serde_json::Value,
 }
 
@@ -49,6 +55,16 @@ impl SivtrMcp {
         Parameters(params): Parameters<StudioParams>,
     ) -> Result<CallToolResult, McpError> {
         ok_json(run_tool("studio", &params)?)
+    }
+
+    #[tool(
+        description = "Thread model operations: list/show/spaces/search Threads, inspect Versions, resolve Thread and legacy capture refs, fork/merge/compose/split/edit/exclude/reorder/undo/restore Version manifests, and label/archive/delete Threads. Returns Thread/Version/Turn refs. Never launches providers or commands, reads arbitrary files, accesses field keys, mutates cloud/shares, or publishes."
+    )]
+    fn sivtr_thread(
+        &self,
+        Parameters(params): Parameters<ThreadParams>,
+    ) -> Result<CallToolResult, McpError> {
+        ok_json(run_tool("thread", &params)?)
     }
 
     pub fn new() -> Self {
@@ -319,7 +335,16 @@ fn tool_error(error: impl std::fmt::Display) -> McpError {
         || message.starts_with("unknown scope")
         || message.starts_with("unknown show mode")
         || message.starts_with("Unknown MCP state tool")
-        || message.starts_with("semantic and hybrid");
+        || message.starts_with("semantic and hybrid")
+        || message.starts_with("head_conflict")
+        || message.starts_with("invalid_")
+        || message.starts_with("not_found")
+        || message.starts_with("binding_")
+        || message.starts_with("lease_")
+        || message.starts_with("execution_rejected")
+        || message.starts_with("forbidden_scope")
+        || message.starts_with("corrupt_content")
+        || message.starts_with("operation `");
     if user_error {
         McpError::invalid_params(message, None)
     } else {

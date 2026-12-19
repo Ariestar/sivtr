@@ -411,6 +411,12 @@ fn local_load_mode(selector: &str, filter: &Filter) -> LoadMode {
 }
 
 fn run_local(source: &str, root: &Path, filter: Filter, mode: LoadMode) -> Result<WorkSet> {
+    let mut set = run_local_raw(source, root, filter, mode)?;
+    sivtr_core::thread::map_workset_refs(&mut set)?;
+    Ok(set)
+}
+
+fn run_local_raw(source: &str, root: &Path, filter: Filter, mode: LoadMode) -> Result<WorkSet> {
     if let Some((query, limit)) = filter.ranked_window() {
         if selector_unconstrained(source) {
             if let Some(result) =

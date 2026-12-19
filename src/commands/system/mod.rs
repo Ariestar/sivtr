@@ -15,6 +15,7 @@ pub mod setup;
 pub mod skill;
 pub mod stats;
 pub mod storage;
+pub mod thread;
 pub mod update;
 pub mod usage;
 pub mod version;

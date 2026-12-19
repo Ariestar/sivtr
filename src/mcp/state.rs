@@ -25,6 +25,11 @@ fn run_tool(tool: &str, params: serde_json::Value) -> anyhow::Result<serde_json:
             &sivtr_core::archive::open()?,
             params["request"].clone(),
         ),
+        "thread" => {
+            let request = params["request"].clone();
+            validate_mcp_thread_request(&request)?;
+            sivtr_core::thread::execute(&sivtr_core::archive::open()?, request)
+        }
         "search" => {
             let params: SearchParams = serde_json::from_value(params)?;
             let detail = params.detail.clone();
@@ -249,6 +254,77 @@ fn warnings_since(before: &[String]) -> Vec<String> {
     }
 }
 
+const MCP_THREAD_OPS: &[&str] = &[
+    "space_list",
+    "spaces",
+    "thread_list",
+    "list",
+    "thread_show",
+    "show",
+    "thread_versions",
+    "versions",
+    "thread_resolve",
+    "resolve",
+    "thread_search",
+    "thread_create",
+    "thread_new",
+    "thread_import",
+    "thread_append",
+    "thread_fork",
+    "thread_merge",
+    "thread_compose",
+    "thread_split",
+    "thread_edit",
+    "thread_mask",
+    "thread_replace",
+    "thread_exclude",
+    "thread_reorder",
+    "thread_undo",
+    "thread_restore",
+    "thread_label",
+    "thread_update",
+    "thread_archive",
+    "thread_delete",
+];
+
+/// MCP exposes only local read/selection/version operations. Runtime bindings,
+/// process execution, publishing, cloud network mutation and field-key access
+/// stay unavailable on this surface.
+fn validate_mcp_thread_request(request: &serde_json::Value) -> anyhow::Result<()> {
+    let Some(object) = request.as_object() else {
+        anyhow::bail!("thread request must be a JSON object with an `op` field");
+    };
+    let op = object
+        .get("op")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("thread request is missing the `op` field"))?;
+    anyhow::ensure!(
+        MCP_THREAD_OPS.contains(&op),
+        "operation `{op}` is not available through MCP; it requires an explicit node target or cloud publish flow"
+    );
+    for forbidden in [
+        "command",
+        "node",
+        "consent",
+        "live",
+        "producer",
+        "binding_provider",
+        "binding_session_id",
+        "lease_holder",
+        "execute",
+    ] {
+        anyhow::ensure!(
+            !object.contains_key(forbidden),
+            "`{forbidden}` is a local execution field and is not available through MCP"
+        );
+    }
+    anyhow::ensure!(
+        object.get("live").is_none(),
+        "live Thread creation is not available through MCP"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,6 +490,44 @@ mod tests {
         let after = sivtr_core::diagnostics::log();
         if after.len() > before.len() {
             assert!(warnings_since(&before).iter().any(|line| line == marker));
+        }
+    }
+}
+
+#[cfg(test)]
+mod thread_tests {
+    use super::validate_mcp_thread_request;
+    use serde_json::json;
+
+    #[test]
+    fn mcp_thread_allowlist_exposes_only_local_read_and_version_ops() {
+        for op in [
+            "thread_list",
+            "thread_show",
+            "thread_versions",
+            "thread_search",
+            "thread_resolve",
+            "thread_fork",
+            "thread_merge",
+            "thread_compose",
+            "thread_split",
+            "thread_edit",
+            "thread_restore",
+        ] {
+            validate_mcp_thread_request(&json!({"op": op}))
+                .unwrap_or_else(|error| panic!("{op} should be allowed: {error:#}"));
+        }
+        for request in [
+            json!({"op": "thread_continue", "thread": "t"}),
+            json!({"op": "thread_continue_plan", "thread": "t"}),
+            json!({"op": "thread_bind", "thread": "t"}),
+            json!({"op": "thread_share", "thread": "t"}),
+            json!({"op": "thread_sync"}),
+            json!({"op": "thread_live_create"}),
+            json!({"op": "thread_list", "command": ["ls"]}),
+            json!({"op": "thread_create", "live": true}),
+        ] {
+            assert!(validate_mcp_thread_request(&request).is_err(), "{request}");
         }
     }
 }
