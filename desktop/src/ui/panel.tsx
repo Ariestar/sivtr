@@ -3,7 +3,7 @@ import { Text, View } from "nsh";
 import { cn } from "../lib/utils";
 import { Icon, type IconName } from "./icon";
 
-/** Flat, square data surface: 1px rule border, card fill, no shadow. */
+/** Quiet data surface: hairline rule, card fill, no shadow. */
 export function Panel(props: {
   class?: string;
   children?: JSX.Element;
@@ -21,7 +21,7 @@ export function Panel(props: {
   );
 }
 
-/** Uniform 44px panel header with a 14px icon, semibold title, optional mono meta and actions. */
+/** Compact panel header with a 14px icon, semibold title, optional meta and actions. */
 export function PanelHeader(props: {
   icon?: IconName;
   title?: string;
@@ -39,13 +39,13 @@ export function PanelHeader(props: {
           </If>
           <If when={props.title}>
             {(title) => (
-              <Text class="min-w-0 shrink truncate text-sm font-semibold text-ink">
+              <Text class="min-w-0 shrink truncate text-[13px] font-semibold text-ink">
                 {title()}
               </Text>
             )}
           </If>
           <If when={props.meta}>
-            {(meta) => <Text class="shrink-0 font-mono text-[11px] tabular-nums text-muted">{meta()}</Text>}
+            {(meta) => <Text class="shrink-0 text-[11px] tabular-nums text-muted">{meta()}</Text>}
           </If>
         </View>
       )}
@@ -63,7 +63,7 @@ export function PanelBody(props: {
   return <View class={cn("min-w-0", props.class)}>{props.children}</View>;
 }
 
-/** Small uppercase mono label for sub-sections inside a panel. */
+/** Small label for sub-sections inside a panel (Studio uses this micro-label style). */
 export function PanelLabel(props: {
   class?: string;
   children?: JSX.Element;

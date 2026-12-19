@@ -25,7 +25,7 @@ function pushToast(message: string, tone: ToastTone) {
   setTimeout(() => dismissToast(id), tone === "error" ? 6000 : 4000);
 }
 
-/** Sonner-style global toast helpers used by ported screen actions. */
+/** Global toast helpers used by console actions. */
 export const toast = {
   success(message: string) {
     pushToast(message, "success");
@@ -64,7 +64,7 @@ export function ToastHost() {
         {(item) => (
           <View
             class={cn(
-              "flex-row items-start gap-2 rounded-md border bg-card px-3 py-2.5 shadow-overlay",
+              "flex-row items-start gap-2 rounded-lg border bg-popover px-3 py-2.5 shadow-overlay",
               toneMeta(item().tone).border,
             )}
             accessibilityLabel={`${item().tone}: ${item().message}`}
@@ -76,7 +76,7 @@ export function ToastHost() {
               tone={toneMeta(item().tone).tone}
               class="mt-0.5"
             />
-            <Text class="min-w-0 flex-1 shrink text-xs leading-5 text-ink">{item().message}</Text>
+            <Text class="min-w-0 flex-1 shrink text-[13px] leading-5 text-ink">{item().message}</Text>
           </View>
         )}
       </Each>

@@ -339,13 +339,13 @@ function fixture(options: { cloud?: unknown } = {}) {
   return { calls, state, modules };
 }
 
-test("library renders sessions, honors workspace filters and opens session detail", async () => {
+test("library renders sessions, honors workspace filters and updates the session reader", async () => {
   const { calls, modules } = fixture();
   const app = await open("../../App.tsx", { width: 1280, height: 820, modules });
-  await app.waitFor("text:Recent sessions");
-  await app.press("id:nav-library");
+  await app.waitFor("id:library-screen");
   await app.waitFor("text:All sessions");
   expect(app.texts()).toContain("Fix the overview");
+  expect(app.texts()).toContain("Review the patch");
   expect(app.texts()).toContain("2 sessions");
   expect(app.texts()).toContain("Workspaces");
 
@@ -360,7 +360,7 @@ test("library renders sessions, honors workspace filters and opens session detai
           "/home/dev/demo/app",
     ),
   );
-  expect(app.texts()).toContain("home/dev/demo/app");
+  expect(app.texts().join("\n")).toContain("home/dev/demo/app");
   const beforeClear = calls.length;
   await app.press("label:Remove filter home/dev/demo/app");
   await app.waitUntil(() =>
@@ -376,17 +376,24 @@ test("library renders sessions, honors workspace filters and opens session detai
       ),
   );
 
-  await app.press("id:library-session-codex/demo");
+  // Master-detail auto-selects the first session in the reader pane.
   await app.waitFor("text:Conversation");
   await app.waitFor("text:First turn");
   expect(app.texts()).toContain("Open Studio");
-  expect(app.texts()).toContain("managed / server-decrypted");
+  expect(app.texts()).toContain("Inspect the patch");
+
+  // Message parts read as prose by default and still collapse on press.
+  await app.press("label:User message");
+  await app.waitFor("text:Inspect the patch", { state: "gone" });
+  await app.press("label:User message");
+  await app.waitFor("text:Inspect the patch");
+
+  // Provenance, sharing and local storage live in the Details tab.
+  await app.press("text:Details");
+  await app.waitFor("text:managed / server-decrypted");
   expect(app.texts()).toContain("Provenance");
   expect(app.texts()).toContain("Sharing");
   expect(app.texts()).toContain("Local storage");
-
-  await app.press("label:User message");
-  await app.waitFor("text:Inspect the patch");
 
   await app.press("text:Create share");
   await app.waitFor("text:Link lifetime");
@@ -401,16 +408,21 @@ test("library renders sessions, honors workspace filters and opens session detai
         "WebHostedShareCreate" in call,
     ),
   ).toBe(true);
+
+  // Selecting another row updates the reader in place.
+  await app.press("id:library-session-claude/second");
+  await app.waitUntil(() => app.texts().join("\n").includes("SIV-SECOND · claude"));
+  await app.waitFor("text:Conversation");
 });
 
 test("shares screen lists and revokes a hosted capability", async () => {
   const { calls, modules } = fixture();
   const app = await open("../../App.tsx", { width: 1280, height: 820, modules });
-  await app.waitFor("text:Recent sessions");
+  await app.waitFor("id:library-screen");
   await app.press("id:nav-shares");
   await app.waitFor("text:cap-web-abc");
   expect(app.texts()).toContain("Shares");
-  expect(app.texts()).toContain("ACTIVE");
+  expect(app.texts()).toContain("active");
   expect(app.texts()).toContain("1 active");
   expect(app.texts()).toContain("https://share.example/demo");
 
@@ -429,7 +441,7 @@ test("shares screen lists and revokes a hosted capability", async () => {
 test("cloud screen shows queue details and syncs with the daemon", async () => {
   const { calls, modules } = fixture();
   const app = await open("../../App.tsx", { width: 1280, height: 820, modules });
-  await app.waitFor("text:Recent sessions");
+  await app.waitFor("id:library-screen");
   await app.press("id:nav-cloud");
   await app.waitFor("text:Cloud library");
   await app.waitFor("text:Connection");
@@ -454,7 +466,7 @@ test("cloud screen shows queue details and syncs with the daemon", async () => {
 test("cloud disconnected state shows the setup command and retry", async () => {
   const { calls, modules } = fixture({ cloud: null });
   const app = await open("../../App.tsx", { width: 1280, height: 820, modules });
-  await app.waitFor("text:Recent sessions");
+  await app.waitFor("id:library-screen");
   await app.press("id:nav-cloud");
   await app.waitFor("text:This device is local-only");
   expect(app.texts()).toContain("NOT CONNECTED");
@@ -486,11 +498,11 @@ test("cloud disconnected state shows the setup command and retry", async () => {
 test("narrow windows keep the console screens usable", async () => {
   const { modules } = fixture();
   const app = await open("../../App.tsx", { width: 390, height: 844, modules });
-  await app.waitFor("text:Recent sessions");
-  await app.press("id:mobile-nav-library");
+  await app.waitFor("id:library-screen");
   await app.waitFor("text:All workspaces");
   await app.waitFor("text:Fix the overview");
   await app.press("id:library-session-codex/demo");
+  await app.waitFor("id:session-screen");
   await app.waitFor("text:Conversation");
   await app.waitFor("text:First turn");
   await app.press("id:mobile-nav-cloud");
@@ -505,7 +517,7 @@ test("narrow windows keep the console screens usable", async () => {
 test("settings saves config, stores credentials and restores an offloaded session", async () => {
   const { calls, state, modules } = fixture();
   const app = await open("../../App.tsx", { width: 1280, height: 820, modules });
-  await app.waitFor("text:Recent sessions");
+  await app.waitFor("id:library-screen");
   await app.press("id:nav-settings");
   await app.waitFor("text:Configuration loaded");
   expect(app.texts()).toContain("Object storage");

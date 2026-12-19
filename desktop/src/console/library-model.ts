@@ -21,6 +21,13 @@ export const LIBRARY_STATES: { value: SessionStateFilter; label: string }[] = [
   { value: "all", label: "All states" },
 ];
 
+/** Primary Library navigation entries: every one is backed by the API state filter. */
+export const LIBRARY_NAV_STATES: { value: SessionStateFilter; label: string }[] = [
+  { value: "active", label: "All sessions" },
+  { value: "archived", label: "Archived" },
+  { value: "trashed", label: "Trashed" },
+];
+
 export function stateFromParam(value: string | null | undefined): SessionStateFilter {
   return value === "archived" || value === "trashed" || value === "all" ? value : "active";
 }

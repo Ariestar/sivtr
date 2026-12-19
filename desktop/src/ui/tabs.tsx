@@ -8,7 +8,7 @@ export type TabItem = {
   disabled?: boolean;
 };
 
-/** Underlined tab bar matching the console's 12px horizontal tab style. */
+/** Underlined native tab bar. */
 export function Tabs(props: {
   items: TabItem[];
   value: string;
@@ -20,7 +20,7 @@ export function Tabs(props: {
     <BaseTabs
       orientation="horizontal"
       accessibilityLabel={props.accessibilityLabel}
-      indicatorClass="bottom-0 h-[2px] bg-accent"
+      indicatorClass="bottom-0 h-[2px] bg-ink"
       class={cn("shrink-0 flex-row border-b border-rule", props.class)}
     >
       <Each of={props.items} key={(item) => item.value}>
@@ -29,9 +29,9 @@ export function Tabs(props: {
             selected={item().value === props.value}
             disabled={item().disabled}
             onPress={() => props.onChange(item().value)}
-            class="px-3 py-2 text-xs font-medium text-muted hover:text-ink selected:text-ink disabled:opacity-50"
+            class="px-3 py-2.5 text-[13px] font-medium text-muted hover:text-ink selected:text-ink disabled:opacity-50"
           >
-            <Text class="text-xs font-medium">{item().label}</Text>
+            <Text class="text-[13px] font-medium">{item().label}</Text>
           </Tab>
         )}
       </Each>
@@ -60,9 +60,9 @@ export function Segmented(props: {
             selected={item().value === props.value}
             disabled={item().disabled}
             onPress={() => props.onChange(item().value)}
-            class="h-7 items-center rounded-sm px-2.5 text-xs font-medium text-muted selected:text-ink disabled:opacity-50"
+            class="h-7 items-center rounded-sm px-2.5 text-[13px] font-medium text-muted selected:text-ink disabled:opacity-50"
           >
-            <Text class="text-xs font-medium">{item().label}</Text>
+            <Text class="text-[13px] font-medium">{item().label}</Text>
           </Tab>
         )}
       </Each>

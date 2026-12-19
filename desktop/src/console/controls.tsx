@@ -1,11 +1,10 @@
 import type { JSX } from "nsh";
 import { Text, View } from "nsh";
-import { Input as BaseInput } from "nsh/base";
-import { Tooltip } from "nsh/base";
+import { Input as BaseInput, Tooltip } from "nsh/base";
 import { cn } from "../lib/utils";
 import { Icon } from "../ui/icon";
 
-/** Tooltip bubble matching the console chrome; use as a view's `tooltip` prop. */
+/** Tooltip bubble matching the native shell; use as a view's `tooltip` prop. */
 export function tooltipBubble(
   text: string,
   placement: "top" | "bottom" | "right" = "top",
@@ -13,7 +12,7 @@ export function tooltipBubble(
   return (
     <Tooltip
       placement={placement}
-      class="rounded-sm border border-rule bg-card px-2 py-1 shadow-overlay"
+      class="rounded-md border border-rule bg-popover px-2 py-1 shadow-overlay"
     >
       <Text class="text-[11px] text-ink">{text}</Text>
     </Tooltip>
@@ -43,7 +42,7 @@ export function MaskedInput(props: {
       testID={props.testID}
       accessibilityLabel={props.accessibilityLabel}
       class={cn(
-        "h-8 w-full min-w-0 rounded-md border border-rule bg-card px-2.5 text-xs text-ink placeholder:text-muted caret-accent focus:border-accent disabled:opacity-50",
+        "h-8 w-full min-w-0 rounded-md border border-rule bg-card px-2.5 text-[13px] text-ink placeholder:text-muted caret-accent focus:border-accent disabled:opacity-50",
         props.class,
       )}
     />
@@ -84,7 +83,7 @@ export function CheckRow(props: {
           <Icon name="Check" size={11} tone="accent-ink" />
         </If>
       </View>
-      <Text class="text-xs text-muted">{props.text ?? props.label}</Text>
+      <Text class="text-[13px] text-muted">{props.text ?? props.label}</Text>
     </View>
   );
 }
@@ -98,7 +97,7 @@ export function FieldRow(props: {
   return (
     <View class="grid grid-cols-1 gap-1.5 border-b border-rule px-4 py-3 last:border-b-0 sm:grid-cols-[172px_minmax(0,1fr)] sm:items-start sm:gap-4">
       <View class="min-w-0">
-        <Text class="text-xs font-medium leading-5 text-ink">{props.label}</Text>
+        <Text class="text-[13px] font-medium leading-5 text-ink">{props.label}</Text>
         <If when={props.help}>
           {(help) => <Text class="mt-0.5 text-[11px] leading-4 text-muted">{help()}</Text>}
         </If>
@@ -121,13 +120,13 @@ export function DetailRow(props: {
         props.class,
       )}
     >
-      <Text class="text-[11px] leading-5 text-muted">{props.label}</Text>
+      <Text class="text-[12px] leading-5 text-muted">{props.label}</Text>
       <Text class="min-w-0 font-mono text-[11px] leading-5 text-ink">{props.value}</Text>
     </View>
   );
 }
 
-/** Small uppercase mono label used for card sub-headings. */
+/** Small section heading used for card sub-headings. */
 export function SectionTitle(props: { children?: JSX.Element }) {
   return <Text class="text-[13px] font-semibold text-ink">{props.children}</Text>;
 }

@@ -15,57 +15,55 @@ type StampMeta = {
 
 const STAMPS: Record<SessionState, StampMeta> = {
   loading: {
-    label: "CHECK",
+    label: "Checking",
     description: "checking cloud state",
     icon: "LoaderCircle",
     tone: "muted",
-    className: "border-rule bg-surface text-muted",
+    className: "text-muted",
     spin: true,
   },
   synced: {
-    label: "BOTH",
+    label: "Synced",
     description: "synced locally and in cloud",
     icon: "CheckCircle2",
     tone: "verified",
-    className: "border-verified/30 bg-verified/5 text-verified",
+    className: "text-verified",
   },
   changed: {
-    label: "BOTH*",
+    label: "Pending",
     description: "local changes pending upload",
     icon: "TriangleAlert",
     tone: "warn",
-    className: "border-warn/30 bg-warn/5 text-warn",
+    className: "text-warn",
   },
   local: {
-    label: "LOCAL",
+    label: "Local",
     description: "local only",
     icon: "HardDrive",
     tone: "muted",
-    className: "border-rule bg-surface text-muted",
+    className: "text-muted",
   },
   unavailable: {
-    label: "N/A",
+    label: "Unknown",
     description: "cloud state unavailable",
     icon: "CloudOff",
     tone: "muted",
-    className: "border-rule bg-surface text-muted",
+    className: "text-muted",
   },
 };
 
+/** Quiet inline cloud-state indicator used on rows and in the reader header. */
 export function StatusStamp(props: { state: SessionState }) {
   const meta = (): StampMeta => STAMPS[props.state] ?? STAMPS.unavailable;
   return (
     <View
       accessibilityLabel={meta().description}
       tooltip={
-        <Tooltip class="rounded-sm border border-rule bg-card px-2 py-1 shadow-overlay">
+        <Tooltip class="rounded-md border border-rule bg-popover px-2 py-1 shadow-overlay">
           <Text class="text-[11px] text-ink">{meta().description}</Text>
         </Tooltip>
       }
-      class={cn(
-        "shrink-0 flex-row items-center gap-1 rounded-sm border px-1.5 py-0.5",
-        meta().className,
-      )}
+      class={cn("shrink-0 flex-row items-center gap-1", meta().className)}
     >
       <Icon
         name={meta().icon}
@@ -73,7 +71,7 @@ export function StatusStamp(props: { state: SessionState }) {
         tone={meta().tone}
         class={meta().spin ? "animate-spin" : undefined}
       />
-      <Text class="font-mono text-[10px] uppercase leading-4 tracking-[0.06em]">{meta().label}</Text>
+      <Text class={cn("text-[11px] leading-4", meta().className)}>{meta().label}</Text>
     </View>
   );
 }

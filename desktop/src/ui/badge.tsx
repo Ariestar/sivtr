@@ -7,11 +7,11 @@ export type BadgeVariant = "default" | "verified" | "warning" | "danger";
 function variantClass(variant: BadgeVariant | undefined): string {
   switch (variant) {
     case "verified":
-      return "border-verified/30 bg-verified/5 text-verified";
+      return "border-verified/30 bg-verified/10 text-verified";
     case "warning":
-      return "border-warn/30 bg-warn/5 text-warn";
+      return "border-warn/30 bg-warn/10 text-warn";
     case "danger":
-      return "border-danger/30 bg-danger/5 text-danger";
+      return "border-danger/30 bg-danger/10 text-danger";
     default:
       return "border-rule bg-surface text-muted";
   }
@@ -26,13 +26,13 @@ export function Badge(props: {
   return (
     <View
       class={cn(
-        "shrink-0 flex-row items-center gap-1 rounded-sm border px-1.5 py-0.5",
+        "shrink-0 flex-row items-center gap-1 rounded-full border px-2 py-0.5",
         variantClass(props.variant),
         props.class,
       )}
     >
       {props.label !== undefined ? (
-        <Text class="font-mono text-[10px] uppercase leading-4 tracking-[0.06em]">
+        <Text class="text-[11px] font-medium leading-4">
           {props.label}
         </Text>
       ) : (

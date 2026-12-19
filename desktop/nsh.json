@@ -13,7 +13,7 @@
   },
   "tailwind": {
     "fontFamily": {
-      "sans": "Inter",
+      "sans": "system-ui, sans-serif",
       "mono": "IBM Plex Mono"
     },
     "shadow": {

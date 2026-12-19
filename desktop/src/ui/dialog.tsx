@@ -17,7 +17,7 @@ export type ModalProps = {
   role?: "dialog" | "alertdialog";
 };
 
-/** Console-styled modal surface over the native NSH Dialog layer. */
+/** Native dialog surface over the NSH Dialog layer. */
 export function Modal(props: ModalProps) {
   return (
     <Dialog
@@ -26,15 +26,15 @@ export function Modal(props: ModalProps) {
       accessibilityLabel={props.title}
       accessibilityDescription={props.description}
       role={props.role ?? "dialog"}
-      backdropClass="bg-rail/40"
+      backdropClass="bg-ink/20"
       style={{ width: 520, maxWidth: "92%" }}
-      class={cn("rounded-lg border border-rule bg-card p-5 shadow-overlay", props.class)}
+      class={cn("rounded-xl border border-rule bg-card p-5 shadow-overlay", props.class)}
     >
       <View class="gap-4">
         <View class="gap-1">
           <Text class="text-base font-semibold text-ink">{props.title}</Text>
           <If when={props.description}>
-            {(description) => <Text class="text-xs leading-5 text-muted">{description()}</Text>}
+            {(description) => <Text class="text-[13px] leading-5 text-muted">{description()}</Text>}
           </If>
         </View>
         {props.children}
@@ -72,7 +72,7 @@ export function ConfirmDialog(props: {
       footer={
         <View class="flex-row gap-2">
           <Button variant="outline" disabled={props.pending} onPress={() => props.onOpenChange(false)}>
-            <Text class="text-xs font-medium">{props.cancelLabel ?? "Cancel"}</Text>
+            <Text class="text-[13px] font-medium">{props.cancelLabel ?? "Cancel"}</Text>
           </Button>
           <Button
             variant={props.destructive ? "danger-outline" : "primary"}
@@ -80,7 +80,7 @@ export function ConfirmDialog(props: {
             busy={props.pending}
             onPress={props.onConfirm}
           >
-            <Text class="text-xs font-medium">
+            <Text class="text-[13px] font-medium">
               {props.pending ? (props.pendingLabel ?? "Working…") : props.confirmLabel}
             </Text>
           </Button>

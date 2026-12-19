@@ -2,8 +2,8 @@ import { describe, expect, test } from "nsh/test";
 import type { AppConfig } from "../lib/app-config";
 import type { Capability, CloudStatus, Session, SessionRecord } from "../lib/types";
 import type { SessionAttachment } from "../lib/sivtr";
-import { cloudBadge, cloudDerived, cloudOnlyCopy, cloudSyncToast } from "./cloud-model";
-import { activeFilterChips, emptyLibraryCopy, libraryQueryFromKey, libraryQueryKey, normalizeProviderParam, normalizeWorkspaceParam, pageWindow, stateFromParam, workspaceFacets } from "./library-model";
+import { cloudBadge, cloudDerived, cloudOnlyCopy, cloudSyncToast, syncStatusSummary } from "./cloud-model";
+import { LIBRARY_NAV_STATES, activeFilterChips, emptyLibraryCopy, libraryQueryFromKey, libraryQueryKey, normalizeProviderParam, normalizeWorkspaceParam, pageWindow, stateFromParam, workspaceFacets } from "./library-model";
 import { imageAttachments, offloadedNotice, recordLoadFooter, relevantSessionShares, sessionFacts, sessionScope, sessionShareActionLabel, sessionSharePayload, shareSubtitle } from "./session-model";
 import { canRevokeShare, shareCounts, shareModeText, shareStatusDotClass, shareStatusVariant } from "./shares-model";
 import { cloneConfig, configStatusInfo, confirmCopyFor, credentialSourceText, isValidIntegerText, numberFromInput, s3Target } from "./settings-model";
@@ -141,6 +141,16 @@ describe("library model helpers", () => {
       page: 2,
       version: 4,
     });
+    expect(LIBRARY_NAV_STATES.map((item) => item.value)).toEqual([
+      "active",
+      "archived",
+      "trashed",
+    ]);
+    expect(LIBRARY_NAV_STATES.map((item) => item.label)).toEqual([
+      "All sessions",
+      "Archived",
+      "Trashed",
+    ]);
     expect(libraryQueryFromKey(key)).toMatchObject({
       query: "patch",
       workspace: "/a",
@@ -280,6 +290,34 @@ describe("cloud model helpers", () => {
     expect(derived.coverage).toBe(50);
     expect(derived.issuesPending).toBe(5);
     expect(cloudOnlyCopy(1)).toBe("1 session available only in the cloud");
+  });
+
+  test("summarizes sync status for the shell toolbar", () => {
+    expect(syncStatusSummary(undefined)).toMatchObject({ loading: true, label: "Checking cloud" });
+    expect(syncStatusSummary({ available: false, status: null })).toMatchObject({
+      available: false,
+      label: "Cloud unavailable",
+    });
+    expect(syncStatusSummary({ available: true, status: null })).toMatchObject({
+      connected: false,
+      label: "Local only",
+    });
+    expect(syncStatusSummary({ available: true, status: cloudStatus })).toMatchObject({
+      connected: true,
+      label: "5 pending",
+      changed: 1,
+      missing: 1,
+      cloudOnly: 3,
+      pending: 5,
+      generation: 7,
+      remote: "s3://bucket/sivtr/dev",
+    });
+    expect(
+      syncStatusSummary({
+        available: true,
+        status: { ...cloudStatus, missing: [], changed: [], remoteSessions: 2, localSessions: 2 },
+      }),
+    ).toMatchObject({ connected: true, label: "In sync", pending: 0 });
   });
 
   test("chooses status badges and sync toasts", () => {

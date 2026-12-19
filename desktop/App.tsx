@@ -1,11 +1,8 @@
 import { mount } from "nsh";
 import { Window } from "nsh/desktop";
 
-// Fonts are registered before the first frame; theme.json names the same families.
-import "./assets/fonts/inter-latin-400-normal.woff2";
-import "./assets/fonts/inter-latin-500-normal.woff2";
-import "./assets/fonts/inter-latin-600-normal.woff2";
-import "./assets/fonts/inter-latin-700-normal.woff2";
+// The interface uses the system UI font; only data (commands, IDs, paths and
+// tool payloads) uses the bundled IBM Plex Mono faces.
 import "./assets/fonts/ibm-plex-mono-latin-400-normal.woff2";
 import "./assets/fonts/ibm-plex-mono-latin-600-normal.woff2";
 
@@ -15,7 +12,7 @@ import { AppShell } from "./src/app/shell";
 
 function App() {
   return (
-    <Window id="main">
+    <Window id="main" title="sivtr">
       <AppShell />
     </Window>
   );

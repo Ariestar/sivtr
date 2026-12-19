@@ -185,8 +185,10 @@ test("studio landing lists recent sessions and opens the workbench", async () =>
     height: 820,
     modules,
   });
-  await app.waitFor("text:Recent sessions");
-  await app.press("id:nav-studio");
+  await app.waitFor("id:library-screen");
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:palette-item-open-studio");
+  await app.press("id:palette-item-open-studio");
   await app.waitFor("text:Session Studio");
   let texts = app.texts();
   expect(texts).toContain("Choose a session");
@@ -211,8 +213,10 @@ test("studio output and panel tabs render preview, reader, attachments, versions
     height: 820,
     modules,
   });
-  await app.waitFor("text:Recent sessions");
-  await app.press("id:nav-studio");
+  await app.waitFor("id:library-screen");
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:palette-item-open-studio");
+  await app.press("id:palette-item-open-studio");
   await app.waitFor("text:Session Studio");
   await app.press("id:studio-open-codex/demo");
   await app.waitFor("text:Working draft");
@@ -249,8 +253,10 @@ test("studio branch graph opens with lineage, compare, merge and workspace check
     height: 820,
     modules,
   });
-  await app.waitFor("text:Recent sessions");
-  await app.press("id:nav-studio");
+  await app.waitFor("id:library-screen");
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:palette-item-open-studio");
+  await app.press("id:palette-item-open-studio");
   await app.waitFor("text:Session Studio");
   await app.press("id:studio-open-codex/demo");
   await app.waitFor("text:Working draft");
@@ -281,8 +287,10 @@ test("studio item list supports row clicks and keyboard selection shortcuts", as
     platform: "macos",
     modules,
   });
-  await app.waitFor("text:Recent sessions");
-  await app.press("id:nav-studio");
+  await app.waitFor("id:library-screen");
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:palette-item-open-studio");
+  await app.press("id:palette-item-open-studio");
   await app.waitFor("text:Session Studio");
   await app.press("id:studio-open-codex/demo");
   await app.waitFor("text:Working draft");
@@ -465,8 +473,10 @@ test("studio draft edits, save version CAS, field action dialog and share handof
     height: 820,
     modules: { "sivtr-native": { "Backend.request": handler } },
   });
-  await app.waitFor("text:Recent sessions");
-  await app.press("id:nav-studio");
+  await app.waitFor("id:library-screen");
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:palette-item-open-studio");
+  await app.press("id:palette-item-open-studio");
   await app.waitFor("text:Session Studio");
   await app.press("id:studio-open-codex/demo");
   await app.waitFor("text:Working draft");
@@ -667,8 +677,10 @@ test("studio attachments pick, hash, attach, verify, list references and detach 
     height: 820,
     modules: { "sivtr-native": { "Backend.request": handler } },
   });
-  await app.waitFor("text:Recent sessions");
-  await app.press("id:nav-studio");
+  await app.waitFor("id:library-screen");
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:palette-item-open-studio");
+  await app.press("id:palette-item-open-studio");
   await app.waitFor("text:Session Studio");
   await app.press("id:studio-open-codex/demo");
   await app.waitFor("text:Working draft");

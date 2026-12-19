@@ -1,5 +1,5 @@
 /** Pure cloud queue/status helpers for the Cloud console screen. */
-import type { CloudStatus, Session } from "../lib/types";
+import type { CloudEnrichment, CloudStatus, Session } from "../lib/types";
 import type { BadgeTone } from "./common";
 
 export const CLOUD_SETUP_COMMAND = "sivtr sync init --remote file:///path/to/sivtr-cloud";
@@ -117,4 +117,83 @@ export function queueSummaryLabel(input: {
 
 export function cloudOnlyCopy(count: number): string {
   return `${count} ${count === 1 ? "session" : "sessions"} available only in the cloud`;
+}
+
+export type SyncStatusSummary = {
+  loading: boolean;
+  available: boolean;
+  connected: boolean;
+  label: string;
+  pending: number;
+  changed: number;
+  missing: number;
+  cloudOnly: number;
+  generation: number;
+  remote: string | null;
+};
+
+/** Compact sync summary shared by the toolbar status control and the sidebar. */
+export function syncStatusSummary(enrichment: CloudEnrichment | undefined): SyncStatusSummary {
+  if (enrichment === undefined) {
+    return {
+      loading: true,
+      available: true,
+      connected: false,
+      label: "Checking cloud",
+      pending: 0,
+      changed: 0,
+      missing: 0,
+      cloudOnly: 0,
+      generation: 0,
+      remote: null,
+    };
+  }
+  if (!enrichment.available) {
+    return {
+      loading: false,
+      available: false,
+      connected: false,
+      label: "Cloud unavailable",
+      pending: 0,
+      changed: 0,
+      missing: 0,
+      cloudOnly: 0,
+      generation: 0,
+      remote: null,
+    };
+  }
+  const status = enrichment.status;
+  if (!status) {
+    return {
+      loading: false,
+      available: true,
+      connected: false,
+      label: "Local only",
+      pending: 0,
+      changed: 0,
+      missing: 0,
+      cloudOnly: 0,
+      generation: 0,
+      remote: null,
+    };
+  }
+  const changed = status.changed.length;
+  const missing = status.missing.length;
+  const cloudOnly = Math.max(
+    0,
+    status.remoteSessions - Math.max(0, status.localSessions - missing),
+  );
+  const pending = changed + missing + cloudOnly;
+  return {
+    loading: false,
+    available: true,
+    connected: true,
+    label: pending > 0 ? `${pending} pending` : "In sync",
+    pending,
+    changed,
+    missing,
+    cloudOnly,
+    generation: status.generation,
+    remote: status.remote,
+  };
 }

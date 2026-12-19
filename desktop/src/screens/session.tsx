@@ -1,9 +1,13 @@
-import { computed, effect, Image, resource, signal, Text, View } from "nsh";
+import { computed, effect, Image, resource, signal, Text, View, windowSize } from "nsh";
 import { cloudState, refreshVersion } from "../app/cloud-state";
+import { libraryFocusedRowId, librarySelectedId } from "../app/library-state";
 import { goBack, navigate } from "../app/router";
+import { SyncStatus } from "../app/sync-status";
+import { SidebarToggle } from "../app/toolbar";
 import { copyText } from "../console/clipboard";
 import { CheckRow, tooltipBubble } from "../console/controls";
-import { errorText } from "../console/common";
+import { errorText, errorTextOr } from "../console/common";
+import { offloadLocalCopy, restoreLibrarySession } from "../console/session-actions";
 import {
   RECORD_PAGE_SIZE,
   decodeSessionId,
@@ -37,17 +41,17 @@ import {
   getSessionRecordPage,
   type SessionAttachment,
 } from "../lib/sivtr";
-import type { Capability, PartCategory, Session, SessionRecord } from "../lib/types";
+import type { Capability, ConversationPart, PartCategory, Session, SessionRecord } from "../lib/types";
 import { cn, fetchJson } from "../lib/utils";
-import { Button, IconButton } from "../ui/button";
+import { Button } from "../ui/button";
 import { ConfirmDialog, Modal } from "../ui/dialog";
 import { EmptyState, ErrorState, Skeleton } from "../ui/empty-state";
 import { Icon, type IconName } from "../ui/icon";
 import { TextInput } from "../ui/input";
-import { Panel, PanelHeader } from "../ui/panel";
-import { PageScroll, ScrollArea } from "../ui/scroll";
+import { ScrollArea } from "../ui/scroll";
 import { Select } from "../ui/select";
 import { StatusStamp } from "../ui/status-stamp";
+import { Tabs } from "../ui/tabs";
 import { toast } from "../ui/toast";
 
 const PART_ICONS: Record<PartCategory, IconName> = {
@@ -69,6 +73,15 @@ function partLabel(category: PartCategory): string {
   return partCategoryLabel(category) || category;
 }
 
+function isProseCategory(category: PartCategory): boolean {
+  return (
+    category === "user" ||
+    category === "assistant" ||
+    category === "thinking" ||
+    category === "skill"
+  );
+}
+
 function StatusGlyph(props: { tone: "success" | "failure" | "pending" }) {
   const icon = (): IconName =>
     props.tone === "failure" ? "TriangleAlert" : props.tone === "success" ? "CheckCircle2" : "Timer";
@@ -83,30 +96,23 @@ function StatusGlyph(props: { tone: "success" | "failure" | "pending" }) {
 
 function ProvenanceRow(props: { label: string; value: string }) {
   return (
-    <View class="grid grid-cols-[76px_minmax(0,1fr)] items-start gap-2">
-      <Text class="font-mono text-[10px] uppercase leading-5 tracking-[0.06em] text-muted">
-        {props.label}
-      </Text>
+    <View class="grid grid-cols-[96px_minmax(0,1fr)] items-start gap-3">
+      <Text class="text-[12px] leading-5 text-muted">{props.label}</Text>
       <Text class="min-w-0 font-mono text-[11px] leading-5 text-ink">{props.value}</Text>
     </View>
   );
 }
 
-function FactsStrip(props: { facts: SessionFact[] }) {
+function FactsList(props: { facts: SessionFact[] }) {
   return (
-    <View
-      class="grid grid-cols-2 border-b border-rule sm:grid-cols-3 lg:grid-cols-4"
-      accessibilityLabel="Session metadata"
-    >
+    <View accessibilityLabel="Session metadata" class="gap-0">
       <Each of={props.facts} key={(fact) => fact.label}>
         {(fact) => (
-          <View class="min-w-0 border-b border-r border-rule/70 bg-card px-4 py-2.5">
-            <Text class="truncate font-mono text-[10px] uppercase leading-4 tracking-[0.06em] text-muted">
-              {fact().label}
-            </Text>
+          <View class="grid grid-cols-[120px_minmax(0,1fr)] items-start gap-3 py-1.5">
+            <Text class="text-[12px] leading-5 text-muted">{fact().label}</Text>
             <Text
-              class="mt-1 truncate font-mono text-[11px] leading-5 text-ink"
-              tooltip={tooltipBubble(fact().title ?? fact().value)}
+              class="min-w-0 truncate font-mono text-[11px] leading-5 text-ink"
+              tooltip={fact().title ? tooltipBubble(fact().title ?? fact().value) : undefined}
             >
               {fact().value}
             </Text>
@@ -119,26 +125,61 @@ function FactsStrip(props: { facts: SessionFact[] }) {
 
 function ImagesSection(props: { images: ImageAttachment[] }) {
   return (
-    <View class="border-b border-rule p-4">
-      <View class="mb-2.5 flex-row items-center gap-2">
+    <View class="gap-2">
+      <View class="flex-row items-center gap-2">
         <Icon name="Image" size={14} tone="muted" />
-        <Text class="text-[13px] font-semibold text-ink">Images</Text>
-        <Text class="font-mono text-[11px] tabular-nums text-muted">{props.images.length}</Text>
+        <Text class="text-[12px] font-medium text-ink">Images</Text>
+        <Text class="text-[11px] tabular-nums text-muted">{props.images.length}</Text>
       </View>
       <View class="grid grid-cols-2 gap-2 sm:grid-cols-3">
-        <Each
-          of={props.images}
-          key={(image, index) => `${image.at ?? ""}-${index}`}
-        >
+        <Each of={props.images} key={(image, index) => `${image.at ?? ""}-${index}`}>
           {(image, index) => (
             <Image
               src={image().dataUrl}
               accessibilityLabel={image().name ?? `Session image ${index() + 1}`}
-              class="h-40 w-full rounded-sm border border-rule bg-surface object-contain"
+              class="h-36 w-full rounded-md border border-rule bg-surface object-contain"
             />
           )}
         </Each>
       </View>
+    </View>
+  );
+}
+
+function CodeBlock(props: { text: string }) {
+  return (
+    <ScrollArea class="max-h-[320px] rounded-md border border-rule bg-surface" contentClass="p-2.5">
+      <View selectable>
+        <Text class="font-mono text-[11px] leading-relaxed text-ink/85">{props.text}</Text>
+      </View>
+    </ScrollArea>
+  );
+}
+
+function PartContent(props: { part: ConversationPart }) {
+  const prose = () => isProseCategory(props.part.category);
+  return (
+    <View class="mt-1.5 gap-1.5 pl-6">
+      <If when={props.part.input.length > 0}>
+        <If
+          when={prose()}
+          else={<CodeBlock text={props.part.input} />}
+        >
+          <View selectable class="py-0.5">
+            <Text
+              class={cn(
+                "text-[14px] leading-6",
+                props.part.category === "thinking" ? "text-muted" : "text-ink",
+              )}
+            >
+              {props.part.input}
+            </Text>
+          </View>
+        </If>
+      </If>
+      <If when={props.part.output.length > 0}>
+        <CodeBlock text={props.part.output} />
+      </If>
     </View>
   );
 }
@@ -162,16 +203,19 @@ function ConversationView(props: { records: SessionRecord[] }) {
     }));
   }
 
-  function togglePart(key: string) {
-    openParts.update((current) => ({ ...current, [key]: !current[key] }));
+  function togglePart(key: string, defaultOpen: boolean) {
+    openParts.update((current) => ({
+      ...current,
+      [key]: !(current[key] ?? defaultOpen),
+    }));
   }
 
   return (
     <If
       when={props.records.length === 0}
       else={
-        <View>
-          <View class="flex-row flex-wrap items-center gap-1 border-b border-rule pb-2">
+        <View class="gap-3">
+          <View class="flex-row flex-wrap items-center gap-1.5">
             <Each of={filters()} key={(option) => option.key}>
               {(option) => (
                 <View
@@ -180,18 +224,32 @@ function ConversationView(props: { records: SessionRecord[] }) {
                   accessibilityState={{ pressed: activeFilter() === option().key }}
                   onPress={() => filter.set(option().key)}
                   class={cn(
-                    "h-6 flex-row items-center gap-1 rounded-sm border px-2 active:opacity-80",
+                    "h-6 flex-row items-center gap-1 rounded-full border px-2.5 active:opacity-80",
                     activeFilter() === option().key
-                      ? "border-ink bg-ink text-paper"
-                      : "border-rule bg-transparent text-muted",
+                      ? "border-transparent bg-ink"
+                      : "border-rule bg-transparent hover:bg-surface",
                   )}
                 >
-                  <Text class="text-[10px]">{option().label}</Text>
-                  <Text class="font-mono text-[10px] tabular-nums">{option().count}</Text>
+                  <Text
+                    class={cn(
+                      "text-[12px]",
+                      activeFilter() === option().key ? "text-paper" : "text-muted",
+                    )}
+                  >
+                    {option().label}
+                  </Text>
+                  <Text
+                    class={cn(
+                      "text-[11px] tabular-nums",
+                      activeFilter() === option().key ? "text-paper/80" : "text-muted",
+                    )}
+                  >
+                    {option().count}
+                  </Text>
                 </View>
               )}
             </Each>
-            <Text class="ml-auto font-mono text-[10px] tabular-nums text-muted">
+            <Text class="ml-auto text-[11px] tabular-nums text-muted">
               {`${filtered().visibleParts} / ${filtered().total} parts`}
             </Text>
           </View>
@@ -199,77 +257,76 @@ function ConversationView(props: { records: SessionRecord[] }) {
           <If
             when={filtered().records.length === 0}
             else={
-              <Each
-                of={filtered().records}
-                key={(record) => `${record.idx}-${record.workRef}`}
-              >
-                {(record, recordIndex) => {
-                  const recordKey = () => `${record().idx}-${record().workRef}`;
-                  const recordOpen = () =>
-                    openRecords()[recordKey()] ?? recordIndex() === 0;
-                  return (
-                    <View class="border-b border-rule/70 py-2 last:border-b-0">
-                      <View
-                        role="button"
-                        accessibilityLabel={`Record ${record().idx + 1} ${record().title}`}
-                        accessibilityState={{ expanded: recordOpen() }}
-                        onPress={() => toggleRecord(recordKey(), recordIndex() === 0)}
-                        class="flex-row items-start gap-2 active:opacity-90"
-                      >
-                        <Icon
-                          name="ChevronRight"
-                          size={12}
-                          tone="muted"
-                          class={cn("mt-0.5 transition-transform", recordOpen() ? "rotate-90" : "")}
-                        />
-                        <Text class="w-[28px] shrink-0 pt-0.5 font-mono text-[10px] text-muted">
-                          {`#${record().idx + 1}`}
-                        </Text>
-                        <View class="min-w-0 flex-1">
-                          <Text class="text-[13px] font-medium leading-5 text-ink">
+              <View class="gap-1">
+                <Each
+                  of={filtered().records}
+                  key={(record) => `${record.idx}-${record.workRef}`}
+                >
+                  {(record, recordIndex) => {
+                    const recordKey = () => `${record().idx}-${record().workRef}`;
+                    const recordOpen = () =>
+                      openRecords()[recordKey()] ?? recordIndex() === 0;
+                    return (
+                      <View class="gap-0">
+                        <View
+                          role="button"
+                          accessibilityLabel={`Record ${record().idx + 1} ${record().title}`}
+                          accessibilityState={{ expanded: recordOpen() }}
+                          onPress={() => toggleRecord(recordKey(), recordIndex() === 0)}
+                          class="flex-row items-center gap-2 rounded-md py-1.5 hover:bg-surface active:opacity-90"
+                        >
+                          <Icon
+                            name="ChevronRight"
+                            size={12}
+                            tone="muted"
+                            class={cn("transition-transform", recordOpen() ? "rotate-90" : "")}
+                          />
+                          <Text class="w-[26px] shrink-0 text-[11px] tabular-nums text-muted">
+                            {`#${record().idx + 1}`}
+                          </Text>
+                          <Text class="min-w-0 flex-1 shrink truncate text-[13px] font-medium text-ink">
                             {record().title}
                           </Text>
-                          <Text class="mt-0.5 font-mono text-[10px] leading-4 text-muted">
-                            {record().workRef}
+                          <Text class="hidden shrink-0 whitespace-nowrap text-[11px] text-muted sm:block">
+                            {record().at}
                           </Text>
+                          <If when={record().outcome !== "unknown"}>
+                            <View class="shrink-0 flex-row items-center gap-1">
+                              <StatusGlyph
+                                tone={partStatusLabel({
+                                  status: record().outcome,
+                                  exitCode: record().exitCode,
+                                })}
+                              />
+                              <Text class="text-[11px] text-muted">{record().outcome}</Text>
+                            </View>
+                          </If>
                         </View>
-                        <Text class="hidden shrink-0 whitespace-nowrap font-mono text-[10px] text-muted sm:block">
-                          {record().at}
-                        </Text>
-                        <If when={record().outcome !== "unknown"}>
-                          <View class="shrink-0 flex-row items-center gap-1">
-                            <StatusGlyph
-                              tone={partStatusLabel({
-                                status: record().outcome,
-                                exitCode: record().exitCode,
-                              })}
-                            />
-                            <Text class="font-mono text-[10px] text-muted">
-                              {record().outcome}
-                            </Text>
-                          </View>
-                        </If>
-                      </View>
 
-                      <If when={recordOpen()}>
-                        <View class="ml-5 mt-1 border-l border-rule pl-3">
-                          <If
-                            when={record().parts.length === 0}
-                            else={
+                        <If when={recordOpen()}>
+                          <View class="ml-[18px] mt-0.5 border-l border-rule pb-2 pl-3">
+                            <Text class="mb-1 text-[11px] text-muted">{record().workRef}</Text>
+                            <If when={record().parts.length === 0}>
+                              <Text class="py-1.5 text-[12px] text-muted">No parts in this record.</Text>
+                            </If>
+                            <If when={record().parts.length > 0}>
                               <Each
                                 of={record().parts}
                                 key={(part, partIndex) => `${record().idx}-${partIndex}`}
                               >
                                 {(part, partIndex) => {
                                   const partKey = () => `${record().idx}:${partIndex()}`;
-                                  const partOpen = () => openParts()[partKey()] === true;
+                                  const defaultPartOpen = () =>
+                                    part().kind === "message" && isProseCategory(part().category);
+                                  const partOpen = () =>
+                                    openParts()[partKey()] ?? defaultPartOpen();
                                   return (
-                                    <View class="border-b border-rule/50 py-1.5 last:border-b-0">
+                                    <View class="py-1.5">
                                       <View
                                         role="button"
                                         accessibilityLabel={`${partLabel(part().category)} ${part().target}`}
                                         accessibilityState={{ expanded: partOpen() }}
-                                        onPress={() => togglePart(partKey())}
+                                        onPress={() => togglePart(partKey(), defaultPartOpen())}
                                         class="flex-row flex-wrap items-center gap-2 active:opacity-90"
                                       >
                                         <Icon
@@ -283,66 +340,45 @@ function ConversationView(props: { records: SessionRecord[] }) {
                                         />
                                         <Icon
                                           name={partIcon(part().category)}
-                                          size={12}
+                                          size={13}
                                           tone={part().category === "error" ? "danger" : "muted"}
                                         />
-                                        <Text class="text-[10px] font-medium text-ink">
+                                        <Text class="text-[12px] font-medium text-ink">
                                           {partLabel(part().category)}
                                         </Text>
-                                        <Text class="min-w-0 font-mono text-[10px] text-muted">
-                                          {part().target}
-                                        </Text>
+                                        <If when={part().kind !== "message"}>
+                                          <Text class="min-w-0 truncate font-mono text-[11px] text-muted">
+                                            {part().target}
+                                          </Text>
+                                        </If>
                                         <If when={part().title.length > 0}>
-                                          <Text class="min-w-0 max-w-[45%] truncate text-[10px] text-muted">
+                                          <Text class="min-w-0 max-w-[45%] truncate text-[12px] text-muted">
                                             {part().title}
                                           </Text>
                                         </If>
-                                        <Text class="ml-auto shrink-0 whitespace-nowrap font-mono text-[10px] text-muted">
+                                        <Text class="ml-auto shrink-0 whitespace-nowrap text-[11px] text-muted">
                                           {part().at}
                                         </Text>
                                         <StatusGlyph tone={partStatusLabel(part())} />
                                       </View>
                                       <If when={partOpen()}>
-                                        <View class="mt-1.5 gap-1.5">
-                                          <If when={part().input.length > 0}>
-                                            <ScrollArea
-                                              class="max-h-[360px] rounded-sm bg-surface"
-                                              contentClass="p-2"
-                                            >
-                                              <Text class="select-text font-mono text-[10px] leading-relaxed text-ink/80">
-                                                {part().input}
-                                              </Text>
-                                            </ScrollArea>
-                                          </If>
-                                          <If when={part().output.length > 0}>
-                                            <ScrollArea
-                                              class="max-h-[360px] rounded-sm border border-rule bg-card"
-                                              contentClass="p-2"
-                                            >
-                                              <Text class="select-text font-mono text-[10px] leading-relaxed text-ink/80">
-                                                {part().output}
-                                              </Text>
-                                            </ScrollArea>
-                                          </If>
-                                        </View>
+                                        <PartContent part={part()} />
                                       </If>
                                     </View>
                                   );
                                 }}
                               </Each>
-                            }
-                          >
-                            <Text class="py-1.5 text-[10px] text-muted">No parts in this record.</Text>
-                          </If>
-                        </View>
-                      </If>
-                    </View>
-                  );
-                }}
-              </Each>
+                            </If>
+                          </View>
+                        </If>
+                      </View>
+                    );
+                  }}
+                </Each>
+              </View>
             }
           >
-            <Text class="py-6 text-center text-xs text-muted">
+            <Text class="py-6 text-center text-[13px] text-muted">
               No parts match this filter in the loaded records.
             </Text>
           </If>
@@ -359,11 +395,13 @@ function ConversationView(props: { records: SessionRecord[] }) {
   );
 }
 
-function SessionDetail(props: {
+function SessionDetailView(props: {
   session: Session;
   attachments: SessionAttachment[];
   requestedId: string;
+  variant: "pane" | "route";
 }) {
+  const tab = signal<"conversation" | "details">("conversation");
   const facts = computed(() => sessionFacts(props.session));
   const images = computed(() => imageAttachments(props.attachments));
   const statusState = computed(() => {
@@ -427,10 +465,10 @@ function SessionDetail(props: {
     value: option.value,
     title: option.label,
   }));
-  const canCreate = () =>
-    shareMode() === "hosted" || recipient().trim().length > 0;
+  const canCreate = () => shareMode() === "hosted" || recipient().trim().length > 0;
 
   function openCreateShare() {
+    libraryFocusedRowId.set(null);
     recipient.set("");
     createError.set(null);
     createOpen.set(true);
@@ -492,27 +530,32 @@ function SessionDetail(props: {
     if (offloadPending()) return;
     offloadPending.set(true);
     try {
-      const data = await fetchJson<{ output?: { offloaded?: { size_bytes?: number } } }>(
-        "/api/session/offload",
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            provider: props.session.provider,
-            sessionId: nativeSessionId(props.session),
-          }),
-        },
-      );
-      const freed = data.output?.offloaded?.size_bytes ?? 0;
+      const freed = await offloadLocalCopy(props.session);
       offloadOpen.set(false);
+      if (librarySelectedId() === props.session.id) librarySelectedId.set(null);
       toast.success(offloadedNotice(freed));
-      refreshVersion.update((version) => version + 1);
       navigate({ name: "library" });
+      refreshVersion.update((version) => version + 1);
     } catch (error) {
       offloadOpen.set(false);
-      toast.error(error instanceof Error && error.message ? error.message : "Offload failed");
+      toast.error(errorTextOr(error, "Offload failed"));
     } finally {
       offloadPending.set(false);
+    }
+  }
+
+  // --- Restore archived/trashed --------------------------------------------
+  const restorePending = signal(false);
+
+  async function confirmRestore() {
+    if (restorePending()) return;
+    restorePending.set(true);
+    try {
+      await restoreLibrarySession(props.session);
+    } catch (error) {
+      toast.error(errorTextOr(error, "Restore failed"));
+    } finally {
+      restorePending.set(false);
     }
   }
 
@@ -592,90 +635,48 @@ function SessionDetail(props: {
     void loadRecordsFor(props.session.id, append ? recordOffset() : 0, append);
   }
 
-  return (
-    <>
-      <View class="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_360px]">
-        <Panel class="min-w-0">
-          <View class="flex-row flex-wrap items-start justify-between gap-3 border-b border-rule px-4 py-3">
-            <View class="min-w-0 flex-row items-start gap-2">
-              <IconButton
-                icon="ArrowLeft"
-                label="Back to library"
-                variant="ghost"
-                class="-ml-1.5 h-8 w-8 shrink-0"
-                onPress={() => goBack({ name: "library" })}
-              />
-              <View class="min-w-0">
-                <Text
-                  role="header"
-                  accessibilityLevel={1}
-                  class="text-lg font-semibold leading-snug text-ink"
-                >
-                  {props.session.title}
-                </Text>
-                <Text class="mt-1 font-mono text-[11px] leading-5 text-muted">
-                  {sessionIdLine(props.session)}
-                </Text>
-              </View>
-            </View>
-            <View class="shrink-0 flex-row items-center gap-2">
-              <StatusStamp state={statusState()} />
-              <Button
-                variant="primary"
-                accessibilityLabel="Open session in Studio"
-                onPress={() => navigate({ name: "studio", source: props.session.id })}
-              >
-                <Icon name="Clapperboard" size={14} tone="accent-ink" />
-                <Text class="text-xs font-medium">Open Studio</Text>
-              </Button>
-            </View>
-          </View>
-
-          <FactsStrip facts={facts()} />
-
-          <If when={images().length > 0}>
-            <ImagesSection images={images()} />
-          </If>
-
-          <View class="p-4">
-            <View class="mb-2.5 flex-row items-center gap-2">
-              <Icon name="MessageSquare" size={14} tone="muted" />
-              <Text class="text-[13px] font-semibold text-ink">Conversation</Text>
-            </View>
+  function renderConversationTab() {
+    return (
+      <View class="min-h-0 flex-1">
+        <ScrollArea class="min-h-0 flex-1" contentClass="px-5 py-4">
+          <View class="w-full max-w-[860px] gap-4">
+            <If when={images().length > 0}>
+              <ImagesSection images={images()} />
+            </If>
 
             <If when={initialRecordsLoading()}>
               <View class="gap-2">
                 <Skeleton class="h-16 w-full" />
-                <Skeleton class="h-16 w-full" />
+                <Skeleton class="h-24 w-full" />
               </View>
             </If>
 
             <If when={initialRecordsError()}>
-              <View class="flex-row items-center justify-between gap-3 rounded-sm bg-surface px-3 py-2">
-                <Text class="min-w-0 shrink text-xs text-muted">
+              <View class="flex-row items-center justify-between gap-3 rounded-md bg-surface px-3 py-2">
+                <Text class="min-w-0 shrink text-[13px] text-muted">
                   {recordsError() ?? "Could not load records"}
                 </Text>
                 <Button size="sm" variant="outline" onPress={retryRecords}>
-                  <Text class="text-xs font-medium">Retry</Text>
+                  <Text class="text-[13px] font-medium">Retry</Text>
                 </Button>
               </View>
             </If>
 
             <If when={showConversation()}>
-              <View>
+              <View class="gap-3">
                 <If when={recordsError() !== null && records().length > 0}>
-                  <View class="mb-2 flex-row items-center justify-between gap-3 rounded-sm bg-surface px-3 py-2">
-                    <Text class="min-w-0 shrink text-xs text-muted">
+                  <View class="flex-row items-center justify-between gap-3 rounded-md bg-surface px-3 py-2">
+                    <Text class="min-w-0 shrink text-[13px] text-muted">
                       {recordsError() ?? ""}
                     </Text>
                     <Button size="sm" variant="outline" onPress={retryRecords}>
-                      <Text class="text-xs font-medium">Retry</Text>
+                      <Text class="text-[13px] font-medium">Retry</Text>
                     </Button>
                   </View>
                 </If>
                 <ConversationView records={records()} />
-                <View class="mt-3 flex-row items-center justify-between gap-3 border-t border-rule pt-3">
-                  <Text class="font-mono text-[11px] tabular-nums text-muted">
+                <View class="flex-row items-center justify-between gap-3 border-t border-rule pt-3">
+                  <Text class="text-[11px] tabular-nums text-muted">
                     {recordLoadFooter(records().length, totalRecords())}
                   </Text>
                   <If when={records().length < totalRecords()}>
@@ -685,7 +686,7 @@ function SessionDetail(props: {
                       disabled={recordsLoading()}
                       onPress={loadMoreRecords}
                     >
-                      <Text class="text-xs font-medium">
+                      <Text class="text-[13px] font-medium">
                         {recordsLoading() ? "Loading…" : "Load more"}
                       </Text>
                     </Button>
@@ -694,120 +695,202 @@ function SessionDetail(props: {
               </View>
             </If>
           </View>
-        </Panel>
+        </ScrollArea>
+      </View>
+    );
+  }
 
-        <View class="min-w-0">
-          <Panel>
-            <PanelHeader icon="Info" title="Details" />
-            <View>
-              <View class="border-b border-rule px-4 py-4">
-                <Text class="text-[13px] font-semibold text-ink">Provenance</Text>
-                <View class="mt-1.5 flex-row items-start gap-1.5">
-                  <Icon name="ShieldCheck" size={14} tone="verified" class="mt-0.5" />
-                  <Text class="font-mono text-[11px] leading-5 text-muted">
-                    managed / server-decrypted
-                  </Text>
-                </View>
-                <View class="mt-3 gap-2.5">
-                  <ProvenanceRow
-                    label="session"
-                    value={decodeSessionId(props.requestedId)}
-                  />
-                  <ProvenanceRow label="source path" value={props.session.sourcePath} />
-                  <ProvenanceRow
-                    label="revision"
-                    value={
-                      props.session.revision === null ? "—" : String(props.session.revision)
-                    }
-                  />
-                  <If when={props.session.parentSessionId}>
-                    {(parent) => (
-                      <ProvenanceRow
-                        label="lineage"
-                        value={`${props.session.relation ?? "child"} · ${parent()}`}
-                      />
-                    )}
-                  </If>
-                </View>
-              </View>
+  function renderDetailsTab() {
+    return (
+      <View class="min-h-0 flex-1">
+        <ScrollArea class="min-h-0 flex-1" contentClass="px-5 py-4">
+          <View class="w-full max-w-[680px] gap-5">
+            <View class="gap-1">
+              <Text class="text-[13px] font-semibold text-ink">Facts</Text>
+              <FactsList facts={facts()} />
+            </View>
 
-              <View class="border-b border-rule px-4 py-4">
-                <Text class="text-[13px] font-semibold text-ink">Sharing</Text>
-                <Text class="mt-0.5 text-[11px] leading-4 text-muted">
-                  Scoped read-only links and device transfers for this session.
+            <View class="gap-2 border-t border-rule pt-4">
+              <Text class="text-[13px] font-semibold text-ink">Provenance</Text>
+              <View class="flex-row items-center gap-1.5">
+                <Icon name="ShieldCheck" size={14} tone="verified" />
+                <Text class="font-mono text-[11px] leading-5 text-muted">
+                  managed / server-decrypted
                 </Text>
-                <View class="mt-3">
-                  <View class="flex-row flex-wrap items-center justify-between gap-2">
-                    <Text class="text-[11px] text-muted">{shareSummary()}</Text>
-                    <Button size="sm" variant="outline" onPress={openCreateShare}>
-                      <Icon name="Plus" size={14} tone="ink" />
-                      <Text class="text-xs font-medium">Create share</Text>
-                    </Button>
-                  </View>
-                  <If when={visibleShares().length > 0}>
-                    <View class="mt-2 border-t border-rule">
-                      <Each of={visibleShares()} key={(capability) => capability.id}>
-                        {(capability) => (
-                          <View class="flex-row items-center justify-between gap-2 border-b border-rule py-2.5 last:border-b-0">
-                            <View class="min-w-0 flex-1">
-                              <Text
-                                class="truncate font-mono text-[11px] text-ink"
-                                tooltip={tooltipBubble(capability().id)}
-                              >
-                                {capability().id}
-                              </Text>
-                              <Text
-                                class="mt-0.5 truncate text-[11px] text-muted"
-                                tooltip={tooltipBubble(shareSubtitle(capability()))}
-                              >
-                                {shareSubtitle(capability())}
-                              </Text>
-                            </View>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              disabled={
-                                capability().transport === "peer" ||
-                                revokePending() !== null
-                              }
-                              onPress={() => {
-                                void revokeShare(capability());
-                              }}
-                            >
-                              <Text class="text-xs font-medium">
-                                {sessionShareActionLabel(capability())}
-                              </Text>
-                            </Button>
-                          </View>
-                        )}
-                      </Each>
-                    </View>
-                  </If>
-                </View>
               </View>
-
-              <View class="px-4 py-4">
-                <Text class="text-[13px] font-semibold text-ink">Local storage</Text>
-                <View class="mt-2">
-                  <Text class="text-xs leading-5 text-muted">
-                    Remove this session from the local archive to free space. The native agent file and the encrypted cloud copy stay.
-                  </Text>
-                  <View class="mt-3 flex-row">
-                    <Button
-                      size="sm"
-                      variant="danger-outline"
-                      disabled={offloadPending()}
-                      onPress={() => offloadOpen.set(true)}
-                    >
-                      <Icon name="HardDriveDownload" size={14} tone="danger" />
-                      <Text class="text-xs font-medium">Remove local copy</Text>
-                    </Button>
-                  </View>
+              <View class="mt-1 gap-2">
+                <ProvenanceRow label="Session" value={decodeSessionId(props.requestedId)} />
+                <ProvenanceRow label="Source path" value={props.session.sourcePath} />
+                <ProvenanceRow
+                  label="Revision"
+                  value={
+                    props.session.revision === null ? "—" : String(props.session.revision)
+                  }
+                />
+                <If when={props.session.parentSessionId}>
+                  {(parent) => (
+                    <ProvenanceRow
+                      label="Lineage"
+                      value={`${props.session.relation ?? "child"} · ${parent()}`}
+                    />
+                  )}
+                </If>
+              </View>
+              <If when={props.session.libraryState !== "active"}>
+                <View class="mt-2 flex-row">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={restorePending()}
+                    testID="session-restore"
+                    onPress={() => {
+                      void confirmRestore();
+                    }}
+                  >
+                    <Icon name="Undo2" size={13} tone="ink" />
+                    <Text class="text-[13px] font-medium">
+                      {restorePending() ? "Restoring…" : "Restore session"}
+                    </Text>
+                  </Button>
                 </View>
+              </If>
+            </View>
+
+            <View class="gap-2 border-t border-rule pt-4">
+              <View class="flex-row items-center justify-between gap-2">
+                <View class="min-w-0 gap-0.5">
+                  <Text class="text-[13px] font-semibold text-ink">Sharing</Text>
+                  <Text class="text-[12px] leading-4 text-muted">
+                    Scoped read-only links and device transfers for this session.
+                  </Text>
+                </View>
+                <Button size="sm" variant="outline" onPress={openCreateShare}>
+                  <Icon name="Plus" size={13} tone="ink" />
+                  <Text class="text-[13px] font-medium">Create share</Text>
+                </Button>
+              </View>
+              <Text class="text-[12px] text-muted">{shareSummary()}</Text>
+              <If when={visibleShares().length > 0}>
+                <View class="mt-1 border-t border-rule">
+                  <Each of={visibleShares()} key={(capability) => capability.id}>
+                    {(capability) => (
+                      <View class="flex-row items-center justify-between gap-2 border-b border-rule py-2.5 last:border-b-0">
+                        <View class="min-w-0 flex-1 gap-0.5">
+                          <Text
+                            class="truncate font-mono text-[11px] text-ink"
+                            tooltip={tooltipBubble(capability().id)}
+                          >
+                            {capability().id}
+                          </Text>
+                          <Text
+                            class="truncate text-[12px] text-muted"
+                            tooltip={tooltipBubble(shareSubtitle(capability()))}
+                          >
+                            {shareSubtitle(capability())}
+                          </Text>
+                        </View>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={
+                            capability().transport === "peer" || revokePending() !== null
+                          }
+                          onPress={() => {
+                            void revokeShare(capability());
+                          }}
+                        >
+                          <Text class="text-[13px] font-medium">
+                            {sessionShareActionLabel(capability())}
+                          </Text>
+                        </Button>
+                      </View>
+                    )}
+                  </Each>
+                </View>
+              </If>
+            </View>
+
+            <View class="gap-2 border-t border-rule pt-4">
+              <Text class="text-[13px] font-semibold text-ink">Local storage</Text>
+              <Text class="text-[12px] leading-5 text-muted">
+                Remove this session from the local archive to free space. The native agent file and the encrypted cloud copy stay.
+              </Text>
+              <View class="flex-row">
+                <Button
+                  size="sm"
+                  variant="danger-outline"
+                  disabled={offloadPending()}
+                  onPress={() => {
+                    libraryFocusedRowId.set(null);
+                    offloadOpen.set(true);
+                  }}
+                >
+                  <Icon name="HardDriveDownload" size={13} tone="danger" />
+                  <Text class="text-[13px] font-medium">Remove local copy</Text>
+                </Button>
               </View>
             </View>
-          </Panel>
+          </View>
+        </ScrollArea>
+      </View>
+    );
+  }
+
+  const tabItems = [
+    { value: "conversation", label: "Conversation" },
+    { value: "details", label: "Details" },
+  ];
+
+  return (
+    <>
+      <View class="flex-1 min-h-0 min-w-0 flex-col bg-background">
+        <View class="shrink-0 bg-background">
+          <View
+            class={cn(
+              "flex-row items-start gap-3",
+              props.variant === "pane" ? "px-4 pb-3 pt-4" : "px-5 pb-3 pt-4",
+            )}
+          >
+            <View class="min-w-0 flex-1 gap-1">
+              <Text
+                role="header"
+                accessibilityLevel={1}
+                class="text-[17px] font-semibold leading-snug text-ink"
+              >
+                {props.session.title}
+              </Text>
+              <Text class="text-[12px] leading-5 text-muted">
+                {sessionIdLine(props.session)}
+              </Text>
+            </View>
+            <View class="shrink-0 flex-row items-center gap-2">
+              <StatusStamp state={statusState()} />
+              <Button
+                variant="primary"
+                size="sm"
+                accessibilityLabel="Open session in Studio"
+                onPress={() => navigate({ name: "studio", source: props.session.id })}
+              >
+                <Icon name="Clapperboard" size={13} tone="accent-ink" />
+                <Text class="text-[13px] font-medium">Open Studio</Text>
+              </Button>
+            </View>
+          </View>
+          <Tabs
+            items={tabItems}
+            value={tab()}
+            onChange={(value) => {
+              libraryFocusedRowId.set(null);
+              tab.set(value === "details" ? "details" : "conversation");
+            }}
+            accessibilityLabel="Session sections"
+            class={props.variant === "pane" ? "px-2" : "px-3"}
+          />
         </View>
+
+        <If when={tab() === "conversation"} else={renderDetailsTab()}>
+          {renderConversationTab()}
+        </If>
       </View>
 
       <Modal
@@ -822,7 +905,7 @@ function SessionDetail(props: {
               disabled={createPending()}
               onPress={() => handleCreateOpenChange(false)}
             >
-              <Text class="text-xs font-medium">Cancel</Text>
+              <Text class="text-[13px] font-medium">Cancel</Text>
             </Button>
             <Button
               variant="primary"
@@ -832,7 +915,7 @@ function SessionDetail(props: {
                 void submitCreateShare();
               }}
             >
-              <Text class="text-xs font-medium">
+              <Text class="text-[13px] font-medium">
                 {createPending() ? "Creating…" : "Create"}
               </Text>
             </Button>
@@ -841,20 +924,18 @@ function SessionDetail(props: {
       >
         <View class="gap-3">
           <View class="gap-1.5">
-            <Text class="text-xs font-medium text-ink">Access</Text>
+            <Text class="text-[13px] font-medium text-ink">Access</Text>
             <Select
               value={shareMode()}
               options={modeOptions}
-              onChange={(value) =>
-                shareMode.set(value === "device" ? "device" : "hosted")
-              }
+              onChange={(value) => shareMode.set(value === "device" ? "device" : "hosted")}
               accessibilityLabel="Access"
               class="w-full"
             />
           </View>
           <If when={shareMode() === "device"}>
             <View class="gap-1.5">
-              <Text class="text-xs font-medium text-ink">Recipient</Text>
+              <Text class="text-[13px] font-medium text-ink">Recipient</Text>
               <TextInput
                 value={recipient()}
                 onChange={recipient.set}
@@ -865,7 +946,7 @@ function SessionDetail(props: {
             </View>
           </If>
           <View class="gap-1.5">
-            <Text class="text-xs font-medium text-ink">Link lifetime</Text>
+            <Text class="text-[13px] font-medium text-ink">Link lifetime</Text>
             <Select
               value={expiresIn()}
               options={expiryOptions}
@@ -875,7 +956,7 @@ function SessionDetail(props: {
             />
           </View>
           <View class="gap-1.5">
-            <Text class="text-xs font-medium text-ink">Attachments</Text>
+            <Text class="text-[13px] font-medium text-ink">Attachments</Text>
             <CheckRow
               checked={includeAttachments()}
               onChange={includeAttachments.set}
@@ -883,15 +964,13 @@ function SessionDetail(props: {
               testID="share-include-attachments"
             />
           </View>
-          <Text class="text-[11px] leading-4 text-muted">
+          <Text class="text-[12px] leading-4 text-muted">
             {shareMode() === "hosted"
               ? "The link is served by sivtr and revocable from this page."
               : "The recipient device must already be registered on the cloud remote."}
           </Text>
           <If when={createError()}>
-            {(message) => (
-              <Text class="text-[11px] text-danger">{message()}</Text>
-            )}
+            {(message) => <Text class="text-[12px] text-danger">{message()}</Text>}
           </If>
         </View>
       </Modal>
@@ -916,9 +995,10 @@ function SessionDetail(props: {
   );
 }
 
-export function SessionScreen(props: { id: string }) {
+/** Reusable reading pane used by the Library master-detail and the Session route. */
+export function SessionReader(props: { id: string; variant: "pane" | "route" }) {
   const meta = resource(
-    () => ({ id: props.id, version: refreshVersion() }),
+    () => ({ id: props.id, variant: props.variant, version: refreshVersion() }),
     async (source) => {
       const session = await getSession(source.id);
       if (!session) {
@@ -955,59 +1035,81 @@ export function SessionScreen(props: { id: string }) {
   const notFound = computed(() => current() !== undefined && current()?.session === null);
 
   return (
-    <PageScroll testID="session-screen">
-      <View class="mx-auto w-full max-w-[1500px] gap-4">
-        <If when={metaLoading()}>
-          <Panel>
-            <View class="gap-3 p-4">
-              <Skeleton width={240} height={20} />
-              <Skeleton class="h-16 w-full" />
-              <Skeleton class="h-40 w-full" />
-            </View>
-          </Panel>
-        </If>
+    <View
+      class="flex-1 min-h-0 min-w-0 flex-col bg-background"
+      testID={props.variant === "pane" ? "session-reader" : undefined}
+    >
+      <If when={metaLoading()}>
+        <View class="gap-3 p-5">
+          <Skeleton width={240} height={20} />
+          <Skeleton class="h-16 w-full" />
+          <Skeleton class="h-40 w-full" />
+        </View>
+      </If>
 
-        <If when={metaError()}>
-          {(error) => (
-            <Panel>
-              <ErrorState
-                title="Could not load this session"
-                message={errorText(error())}
-                onRetry={meta.refetch}
-              />
-            </Panel>
-          )}
-        </If>
+      <If when={metaError()}>
+        {(error) => (
+          <ErrorState
+            title="Could not load this session"
+            message={errorText(error())}
+            onRetry={meta.refetch}
+          />
+        )}
+      </If>
 
-        <If when={notFound()}>
-          <Panel>
-            <EmptyState
-              icon="MessageSquare"
-              title="Session not found"
-              description={`No session matches ${props.id}.`}
-              action={
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onPress={() => goBack({ name: "library" })}
-                >
-                  <Text class="text-xs font-medium">Back to library</Text>
-                </Button>
-              }
-            />
-          </Panel>
-        </If>
+      <If when={notFound()}>
+        <EmptyState
+          icon="MessageSquare"
+          title="Session not found"
+          description={`No session matches ${props.id}.`}
+          action={
+            <Button
+              size="sm"
+              variant="outline"
+              onPress={() => goBack({ name: "library" })}
+            >
+              <Text class="text-[13px] font-medium">Back to library</Text>
+            </Button>
+          }
+        />
+      </If>
 
-        <If when={currentData()}>
-          {(data) => (
-            <SessionDetail
-              session={data().session}
-              attachments={data().attachments}
-              requestedId={data().id}
-            />
-          )}
+      <If when={currentData()}>
+        {(data) => (
+          <SessionDetailView
+            session={data().session}
+            attachments={data().attachments}
+            requestedId={data().id}
+            variant={props.variant}
+          />
+        )}
+      </If>
+    </View>
+  );
+}
+
+export function SessionScreen(props: { id: string }) {
+  const wide = () => windowSize().width >= 900;
+  return (
+    <View class="flex-1 min-h-0 min-w-0 flex-col bg-background" testID="session-screen">
+      <View class="h-12 shrink-0 flex-row items-center gap-2 border-b border-rule bg-background px-3">
+        <Button
+          variant="ghost"
+          size="sm"
+          accessibilityLabel="Back to library"
+          testID="session-back"
+          onPress={() => goBack({ name: "library" })}
+        >
+          <Icon name="ArrowLeft" size={14} tone="ink" />
+          <Text class="text-[13px] font-medium">Back</Text>
+        </Button>
+        <If when={wide()}>
+          <SidebarToggle />
         </If>
+        <View class="flex-1" />
+        <SyncStatus />
       </View>
-    </PageScroll>
+      <SessionReader id={props.id} variant="route" />
+    </View>
   );
 }

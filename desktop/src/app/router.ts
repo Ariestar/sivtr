@@ -1,7 +1,6 @@
 import { signal } from "nsh";
 
 export type AppRoute =
-  | { name: "overview" }
   | { name: "library"; workspace?: string; provider?: string }
   | { name: "session"; id: string }
   | { name: "studio"; source?: string }
@@ -9,9 +8,9 @@ export type AppRoute =
   | { name: "cloud" }
   | { name: "settings" };
 
-export type NavKey = "overview" | "library" | "studio" | "shares" | "cloud" | "settings";
+export type NavKey = "library" | "shares" | "cloud" | "settings";
 
-export const route = signal<AppRoute>({ name: "overview" });
+export const route = signal<AppRoute>({ name: "library" });
 
 const history: AppRoute[] = [];
 
@@ -51,8 +50,6 @@ export function canGoBack(): boolean {
 
 export function routeTitle(current: AppRoute): string {
   switch (current.name) {
-    case "overview":
-      return "Overview";
     case "library":
       return "Library";
     case "session":
@@ -69,7 +66,7 @@ export function routeTitle(current: AppRoute): string {
 }
 
 export function activeNav(current: AppRoute): NavKey {
-  if (current.name === "session") return "library";
+  if (current.name === "session" || current.name === "studio") return "library";
   return current.name;
 }
 
@@ -79,12 +76,8 @@ export function isNavActive(current: AppRoute, key: NavKey): boolean {
 
 export function navTarget(key: NavKey): AppRoute {
   switch (key) {
-    case "overview":
-      return { name: "overview" };
     case "library":
       return { name: "library" };
-    case "studio":
-      return { name: "studio" };
     case "shares":
       return { name: "shares" };
     case "cloud":
