@@ -10,7 +10,7 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
+import { Popover, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import {
   cloudStatus,
   effectiveBackendLabel,
@@ -28,6 +28,7 @@ import {
   syncSummary,
   threadRefreshVersion,
   threadSearchFocusRequest,
+  threadStream,
 } from "../app/thread-state";
 import { navigate, route, type SpaceView } from "../app/router";
 import { errorTextOr } from "../console/common";
@@ -37,11 +38,12 @@ import {
   threadCall,
   type Space,
   type ThreadSummary,
+  type WorkspaceFacet,
 } from "../lib/thread";
 import { cn } from "../lib/utils";
 import { Badge } from "../ui/badge";
 import { Button, IconButton } from "../ui/button";
-import { DetailRow, SectionTitle } from "../console/controls";
+import { CheckRow, DetailRow, SectionTitle } from "../console/controls";
 import { ConfirmDialog, Modal } from "../ui/dialog";
 import { EmptyState, ErrorState, Skeleton } from "../ui/empty-state";
 import { Icon } from "../ui/icon";
@@ -60,6 +62,7 @@ function ThreadRow(props: {
   thread: ThreadSummary;
   spacePolicy: Space["policy"];
   selected: boolean;
+  showWorkspace?: boolean;
   onPress: () => void;
 }) {
   const thread = () => props.thread;
@@ -103,7 +106,7 @@ function ThreadRow(props: {
         <Text class="text-[10px] text-muted">
           {effectiveThreadSyncLabel(thread().sync_state, thread().policy, props.spacePolicy)}
         </Text>
-        <If when={Boolean(thread().project)}>
+        <If when={props.showWorkspace !== false && Boolean(thread().project)}>
           <Text class="min-w-0 shrink truncate text-[10px] text-muted">{thread().project}</Text>
         </If>
         <If when={thread().labels.length > 0}>
@@ -121,7 +124,14 @@ function ThreadsWorkspace(props: { spaceId: string }) {
   let handledFocus = 0;
   const draftQuery = signal("");
   const query = signal("");
-  const listMode = signal<"authored" | "imported">("authored");
+  const workspaceSelection = linkedSignal<string[] | null>(() => {
+    void props.spaceId;
+    return null;
+  });
+  const workspaceMenuOpen = linkedSignal<boolean>(() => {
+    void props.spaceId;
+    return false;
+  });
   const listWidth = signal(330);
   const newModal = signal(false);
   const newTitle = signal("");
@@ -129,8 +139,27 @@ function ThreadsWorkspace(props: { spaceId: string }) {
   const newBusy = signal(false);
   let handledNewRequest = 0;
 
+  const liveResource = resource(
+    () => `${props.spaceId}:${threadRefreshVersion()}`,
+    async () =>
+      listThreads({ space: props.spaceId, bound: true, offset: 0, limit: 100 }),
+  );
+  const liveThreads = computed(() => {
+    const list = liveResource()?.threads ?? [];
+    const activeId = threadStream()?.threadId;
+    if (!activeId) return list;
+    return [...list].sort(
+      (left, right) => Number(right.id === activeId) - Number(left.id === activeId),
+    );
+  });
+
+  const workspaceKey = computed(() =>
+    workspaceSelection() === null
+      ? "*"
+      : [...(workspaceSelection() ?? [])].sort().join("\u001f"),
+  );
   const filterKey = computed(
-    () => `${props.spaceId}:${listMode()}:${query()}:${threadRefreshVersion()}`,
+    () => `${props.spaceId}:${workspaceKey()}:${query()}:${threadRefreshVersion()}`,
   );
   const pageIndex = linkedSignal<number>(() => {
     void filterKey();
@@ -141,7 +170,9 @@ function ThreadsWorkspace(props: { spaceId: string }) {
     listThreads({
       space: props.spaceId,
       query: query().trim() || undefined,
-      origin: listMode(),
+      workspaces:
+        workspaceSelection() === null ? undefined : (workspaceSelection() ?? []),
+      bound: false,
       offset: (pageIndex() - 1) * THREAD_PAGE_SIZE,
       limit: THREAD_PAGE_SIZE,
     }),
@@ -156,10 +187,67 @@ function ThreadsWorkspace(props: { spaceId: string }) {
   const spacePolicy = computed<Space["policy"]>(
     () => spaces().find((space) => space.id === props.spaceId)?.policy ?? "local-only",
   );
+  const workspaceFacets = computed<WorkspaceFacet[]>(
+    () => pageResource()?.workspaces ?? [],
+  );
+  const allWorkspaceKeys = computed(() => workspaceFacets().map((facet) => facet.key));
+  const selectedWorkspaceKeys = computed<string[]>(() =>
+    workspaceSelection() === null ? allWorkspaceKeys() : (workspaceSelection() ?? []),
+  );
+  const workspaceFilterLabel = computed(() => {
+    const facets = workspaceFacets();
+    const selection = workspaceSelection();
+    if (selection === null) return facets.length > 0 ? "All workspaces" : "Workspaces";
+    if (selection.length === 0) return "No workspaces";
+    if (selection.length === 1) {
+      const key = selection[0] ?? "";
+      const facet = facets.find((item) => item.key === key);
+      return facet?.label ?? (key || "No workspace");
+    }
+    return `${selection.length} workspaces`;
+  });
+  const workspaceGroups = computed(() => {
+    const facets = new Map(workspaceFacets().map((facet) => [facet.key, facet]));
+    const groups = new Map<
+      string,
+      { key: string; label: string; total: number; threads: ThreadSummary[] }
+    >();
+    for (const thread of threads()) {
+      const key = thread.workspace_key ?? "";
+      const facet = facets.get(key);
+      const label =
+        facet?.label ?? (thread.project?.trim() || key.trim() || "No workspace");
+      let group = groups.get(key);
+      if (!group) {
+        group = { key, label, total: facet?.count ?? 0, threads: [] };
+        groups.set(key, group);
+      }
+      group.threads.push(thread);
+    }
+    for (const group of groups.values()) {
+      if (group.total === 0) group.total = group.threads.length;
+    }
+    return [...groups.values()].sort((left, right) => left.label.localeCompare(right.label));
+  });
+
+  function toggleWorkspace(key: string) {
+    const all = allWorkspaceKeys();
+    const current =
+      workspaceSelection() === null ? [...all] : [...(workspaceSelection() ?? [])];
+    const index = current.indexOf(key);
+    if (index >= 0) current.splice(index, 1);
+    else current.push(key);
+    const allSelected = all.length > 0 && all.every((item) => current.includes(item));
+    workspaceSelection.set(allSelected ? null : current);
+  }
+
+  function setAllWorkspaces(checked: boolean) {
+    workspaceSelection.set(checked ? null : []);
+  }
   const selectedId = computed(() => {
     const current = route();
     if (current.name === "space" && current.threadId) return current.threadId;
-    return threads()[0]?.id;
+    return liveThreads()[0]?.id ?? threads()[0]?.id;
   });
   const routeThreadId = computed(() => {
     const current = route();
@@ -235,6 +323,26 @@ function ThreadsWorkspace(props: { spaceId: string }) {
     }
   }
 
+  function renderThreadRow(thread: ThreadSummary, showWorkspace: boolean) {
+    return (
+      <ThreadRow
+        thread={thread}
+        spacePolicy={spacePolicy()}
+        selected={selectedId() === thread.id}
+        showWorkspace={showWorkspace}
+        onPress={() =>
+          navigate({
+            name: "space",
+            spaceId: props.spaceId,
+            view: "threads",
+            threadId: thread.id,
+            tab: "workline",
+          })
+        }
+      />
+    );
+  }
+
   function renderListPane() {
     const loading = pageResource() === undefined && pageResource.error() === undefined;
     return (
@@ -293,24 +401,57 @@ function ThreadsWorkspace(props: { spaceId: string }) {
               </View>
             </If>
           </View>
-          <View class="flex-row items-center justify-between gap-2">
-            <Segmented
-              accessibilityLabel="Thread origin"
-              items={[
-                { value: "authored", label: "Worklines" },
-                { value: "imported", label: "Imported" },
-              ]}
-              value={listMode()}
-              onChange={(value) =>
-                listMode.set(value === "imported" ? "imported" : "authored")
-              }
-            />
-            <Text class="min-w-0 shrink truncate text-[10px] text-muted">
-              {listMode() === "imported"
-                ? "Captured sessions imported into Threads"
-                : "Authored and live worklines"}
-            </Text>
-          </View>
+          <Popover
+            open={workspaceMenuOpen()}
+            onOpenChange={(event) => workspaceMenuOpen.set(event.open)}
+            placement="bottom"
+            align="start"
+            offset={4}
+            popupClass="w-72 rounded-md border border-rule bg-popover p-2 shadow-overlay"
+            trigger={
+              <View
+                testID="workspace-filter"
+                role="button"
+                accessibilityLabel="Workspace filter"
+                class="h-8 min-w-0 flex-row items-center justify-between gap-2 rounded-md border border-rule bg-card px-2.5 hover:bg-surface active:opacity-90"
+              >
+                <View class="min-w-0 flex-row items-center gap-1.5">
+                  <Icon name="FolderGit2" size={12} tone="muted" />
+                  <Text class="min-w-0 shrink truncate text-[12px] font-medium text-ink">
+                    {workspaceFilterLabel()}
+                  </Text>
+                </View>
+                <Icon name="ChevronDown" size={12} tone="muted" />
+              </View>
+            }
+          >
+            <View class="gap-1">
+              <View class="rounded-sm px-1 py-1 hover:bg-surface">
+                <CheckRow
+                  checked={workspaceSelection() === null}
+                  onChange={setAllWorkspaces}
+                  label="All workspaces"
+                  text={`All workspaces (${workspaceFacets().length})`}
+                  testID="workspace-all"
+                />
+              </View>
+              <ScrollArea class="max-h-64" contentClass="gap-0.5">
+                <Each of={workspaceFacets()} key={(facet) => facet.key || "__none__"}>
+                  {(facet) => (
+                    <View class="rounded-sm px-1 py-1 hover:bg-surface">
+                      <CheckRow
+                        checked={selectedWorkspaceKeys().includes(facet().key)}
+                        onChange={() => toggleWorkspace(facet().key)}
+                        label={facet().label}
+                        text={`${facet().label} · ${facet().count}`}
+                        testID={`workspace-option-${facet().key || "none"}`}
+                      />
+                    </View>
+                  )}
+                </Each>
+              </ScrollArea>
+            </View>
+          </Popover>
         </View>
 
         <If when={loading}>
@@ -329,41 +470,70 @@ function ThreadsWorkspace(props: { spaceId: string }) {
         <If when={pageResource() !== undefined}>
           <ScrollArea class="min-h-0 flex-1" contentClass="gap-0" testID="thread-list-scroll">
             <View role="listbox" accessibilityLabel="Threads" testID="thread-list">
-              <Each of={threads()} key={(thread) => thread.id}>
-                {(thread) => (
-                  <ThreadRow
-                    thread={thread()}
-                    spacePolicy={spacePolicy()}
-                    selected={selectedId() === thread().id}
-                    onPress={() =>
-                      navigate({
-                        name: "space",
-                        spaceId: props.spaceId,
-                        view: "threads",
-                        threadId: thread().id,
-                        tab: "workline",
-                      })
-                    }
-                  />
+              <View class="border-b border-rule/70 bg-surface/60 px-3 py-1.5">
+                <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
+                  Live on this device
+                </Text>
+              </View>
+              <If
+                when={liveThreads().length > 0}
+                else={
+                  <View class="border-b border-rule px-3 py-2.5" testID="no-live-thread">
+                    <Text class="text-[11px] text-muted">
+                      No bound Thread on this device
+                    </Text>
+                  </View>
+                }
+              >
+                <Each of={liveThreads()} key={(thread) => thread.id}>
+                  {(thread) => renderThreadRow(thread(), true)}
+                </Each>
+              </If>
+              <View class="flex-row items-center justify-between border-b border-rule/70 bg-surface/60 px-3 py-1.5">
+                <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
+                  Threads
+                </Text>
+                <Text class="text-[10px] tabular-nums text-muted">{total()}</Text>
+              </View>
+              <Each of={workspaceGroups()} key={(group) => group.key || "__none__"}>
+                {(group) => (
+                  <View testID={`workspace-group-${group().key || "none"}`}>
+                    <View class="flex-row items-center gap-2 border-b border-rule/50 bg-surface/30 px-3 py-1.5">
+                      <Icon name="FolderGit2" size={11} tone="muted" />
+                      <Text class="min-w-0 flex-1 shrink truncate text-[11px] font-medium text-muted">
+                        {group().label}
+                      </Text>
+                      <Text class="text-[10px] tabular-nums text-muted">
+                        {group().total}
+                      </Text>
+                    </View>
+                    <Each of={group().threads} key={(thread) => thread.id}>
+                      {(thread) => renderThreadRow(thread(), false)}
+                    </Each>
+                  </View>
                 )}
               </Each>
             </View>
-            <If when={threads().length === 0}>
+            <If when={workspaceGroups().length === 0}>
               <EmptyState
                 icon="FileStack"
                 title={
                   query().trim()
                     ? "No Threads match"
-                    : listMode() === "imported"
-                      ? "No imported sources"
-                      : "No worklines yet"
+                    : workspaceSelection() !== null && workspaceSelection()?.length === 0
+                      ? "No workspaces selected"
+                      : workspaceSelection() !== null
+                        ? "No Threads in selected workspaces"
+                        : "No Threads yet"
                 }
                 description={
                   query().trim()
                     ? "Try a different search or clear the filter."
-                    : listMode() === "imported"
-                      ? "Legacy captured sessions appear here after migration."
-                      : "Create a Thread from a prompt or compose selected Turns across Threads."
+                    : workspaceSelection() !== null && workspaceSelection()?.length === 0
+                      ? "Pick at least one workspace from the filter."
+                      : workspaceSelection() !== null
+                        ? "Choose another workspace subset or reset to All workspaces."
+                        : "Create a Thread from a prompt or compose selected Turns across Threads."
                 }
               />
             </If>

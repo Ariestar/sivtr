@@ -61,7 +61,17 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
   space_list: [],
   space_set_policy: ["space", "policy"],
   space_create_team: ["group", "name"],
-  thread_list: ["space", "query", "origin", "offset", "limit", "include_archived", "include_deleted"],
+  thread_list: [
+    "space",
+    "query",
+    "origin",
+    "workspaces",
+    "bound",
+    "offset",
+    "limit",
+    "include_archived",
+    "include_deleted",
+  ],
   thread_show: [
     "ref",
     "thread",
@@ -406,6 +416,18 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       if (body.origin !== undefined) {
         out.origin = enumField(body.origin, "origin", ["authored", "imported", "all"]);
       }
+      if (body.workspaces !== undefined) {
+        if (!Array.isArray(body.workspaces) || body.workspaces.length > 256) {
+          fail("workspaces must be an array of at most 256 workspace keys");
+        }
+        out.workspaces = body.workspaces.map((item, index) => {
+          if (typeof item !== "string" || item.length > 1_024 || CONTROL.test(item)) {
+            fail(`workspaces[${index}] is invalid`);
+          }
+          return item.trim();
+        });
+      }
+      putBool("bound");
       putInt("offset", 0, 1_000_000);
       putInt("limit", 1, 200);
       putBool("include_archived");

@@ -137,8 +137,11 @@ migrate without thousands of per-session commits.
 ## Surfaces and removed legacy layer
 
 - The NSH desktop console is Spaces → Threads → Thread detail with `Workline`
-  and `History` tabs, focused editor/share modals, Replica and Space settings
-  views. The Thread list separates `Worklines` from `Imported` migrated sources.
+  and top-tab `Versions` (git-style lane graph), focused editor/share modals,
+  Replica and Space settings views. The Thread list is one list with a
+  `Live on this device` section for all locally bound Threads, then Threads
+  grouped by workspace with multi-select workspace filtering; migrated sources
+  are regular Threads with an `imported` badge rather than a separate list.
   The old top-level Library/Studio/Cloud/Shares product silos and the duplicate
   sidebar brand are gone. Turn numbering starts at 1 and both the Thread list
   and Turn timeline use offset-based Prev/Next pages with page counters.

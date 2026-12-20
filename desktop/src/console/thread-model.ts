@@ -1,5 +1,5 @@
 /** Pure presentation helpers for the Thread model desktop workspace. */
-import type { Turn, TurnItem, TurnProvenance } from "../lib/thread";
+import type { ThreadVersion, Turn, TurnItem, TurnProvenance } from "../lib/thread";
 
 export const THREAD_PAGE_SIZE = 25;
 export const TURN_PAGE_SIZE = 20;
@@ -404,6 +404,115 @@ export function versionRelationLabel(relation: string): string {
     default:
       return relation || "Version";
   }
+}
+
+export type VersionGraphEdge = { from: number; to: number };
+
+export type VersionGraphRow = {
+  version: ThreadVersion;
+  lane: number;
+  laneCount: number;
+  /** Full-height vertical lanes passing through this row. */
+  through: number[];
+  /** Half-height lanes above the node center. */
+  top: number[];
+  /** Half-height lanes below the node center. */
+  bottom: number[];
+  /** Horizontal merge edges at the node center. */
+  edges: VersionGraphEdge[];
+};
+
+/**
+ * Lay out a newest-first Version list as a git-style lane graph. Parent edges
+ * point downward; merges open a second lane and reconnect at the parent row.
+ */
+export function buildVersionGraph(versions: ThreadVersion[]): {
+  rows: VersionGraphRow[];
+  laneCount: number;
+} {
+  const active: Array<string | null> = [];
+  const rows: Omit<VersionGraphRow, "laneCount">[] = [];
+
+  for (const version of versions) {
+    const before = [...active];
+    let lane = before.indexOf(version.id);
+    if (lane === -1) {
+      const free = before.findIndex((id) => id === null);
+      if (free >= 0) {
+        lane = free;
+      } else {
+        lane = before.length;
+        active.push(null);
+      }
+    }
+    while (active.length <= lane) active.push(null);
+    active[lane] = null;
+
+    const outgoing: number[] = [];
+    const edges: VersionGraphEdge[] = [];
+    for (const parent of version.parents ?? []) {
+      if (!parent || parent === version.id) continue;
+      let parentLane = active.findIndex((id) => id === parent);
+      if (parentLane === -1) {
+        if (outgoing.length === 0 && active[lane] === null) {
+          parentLane = lane;
+        } else {
+          const free = active.findIndex((id) => id === null);
+          if (free >= 0) {
+            parentLane = free;
+          } else {
+            parentLane = active.length;
+            active.push(null);
+          }
+        }
+        active[parentLane] = parent;
+      }
+      outgoing.push(parentLane);
+      if (parentLane !== lane) edges.push({ from: lane, to: parentLane });
+    }
+
+    const after = [...active];
+    const top = new Set<number>();
+    const bottom = new Set<number>();
+    const through = new Set<number>();
+    if (before[lane] === version.id) top.add(lane);
+    for (const parentLane of outgoing) bottom.add(parentLane);
+    const maxLanes = Math.max(before.length, after.length);
+    for (let index = 0; index < maxLanes; index += 1) {
+      if (index === lane) continue;
+      const had = before[index] ?? null;
+      const has = after[index] ?? null;
+      if (had !== null && has !== null) through.add(index);
+      else if (had !== null) top.add(index);
+      else if (has !== null && !bottom.has(index)) bottom.add(index);
+    }
+    rows.push({
+      version,
+      lane,
+      through: [...through].sort((left, right) => left - right),
+      top: [...top].sort((left, right) => left - right),
+      bottom: [...bottom].sort((left, right) => left - right),
+      edges,
+    });
+  }
+
+  const laneCount = Math.max(
+    1,
+    ...rows.map((row) => {
+      const used = [
+        row.lane,
+        ...row.through,
+        ...row.top,
+        ...row.bottom,
+        ...row.edges.flatMap((edge) => [edge.from, edge.to]),
+      ];
+      return Math.max(...used) + 1;
+    }),
+  );
+  return {
+    rows: rows.map((row) => ({ ...row, laneCount })),
+    laneCount,
+  };
 }
 
 export function branchStatusLabel(state: string): string {

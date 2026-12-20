@@ -123,12 +123,19 @@ export type ThreadShowResult = {
 
 export type ThreadSummary = Thread & { turn_count?: number; version_count?: number };
 
+export type WorkspaceFacet = {
+  key: string;
+  label: string;
+  count: number;
+};
+
 export type ThreadListPage = {
   op?: string;
   total: number;
   offset: number;
   limit: number;
   threads: ThreadSummary[];
+  workspaces?: WorkspaceFacet[];
 };
 
 export type ThreadVersionsResult = {
@@ -234,6 +241,8 @@ export function listThreads(input: {
   space?: string;
   query?: string;
   origin?: "authored" | "imported" | "all";
+  workspaces?: string[];
+  bound?: boolean;
   offset?: number;
   limit?: number;
   include_archived?: boolean;
@@ -244,6 +253,8 @@ export function listThreads(input: {
     space: input.space,
     query: input.query,
     origin: input.origin,
+    workspaces: input.workspaces,
+    bound: input.bound,
     offset: input.offset ?? 0,
     limit: input.limit ?? 25,
     include_archived: input.include_archived ?? false,

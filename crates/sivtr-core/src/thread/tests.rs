@@ -951,6 +951,83 @@ fn thread_list_filters_authored_and_imported_origin() {
 }
 
 #[test]
+fn thread_list_filters_workspaces_and_bound_threads() {
+    let conn = open();
+    let mut ids = Vec::new();
+    for (title, cwd) in [
+        ("Repo A one", "C:/repo-a"),
+        ("Repo B one", "C:/repo-b"),
+        ("Repo A two", "C:/repo-a"),
+    ] {
+        let created = execute(
+            &conn,
+            json!({"op": "thread_create", "title": title, "text": title, "cwd": cwd}),
+        )
+        .expect("create");
+        ids.push(created["thread"]["id"].as_str().expect("id").to_string());
+    }
+    execute(
+        &conn,
+        json!({
+            "op": "thread_bind",
+            "thread": ids[0],
+            "provider": "codex",
+            "session_id": "sess-bound",
+            "cwd": "C:/repo-a",
+        }),
+    )
+    .expect("bind");
+
+    let all = execute(&conn, json!({"op": "thread_list"})).expect("all");
+    assert_eq!(all["total"], json!(3));
+    let facets = all["workspaces"].as_array().expect("workspaces");
+    assert_eq!(facets.len(), 2);
+    let repo_a = facets
+        .iter()
+        .find(|facet| facet["label"] == json!("repo-a"))
+        .expect("repo-a facet");
+    assert_eq!(repo_a["key"], json!("C:/repo-a"));
+    assert_eq!(repo_a["count"], json!(2));
+
+    let unbound = execute(&conn, json!({"op": "thread_list", "bound": false})).expect("unbound");
+    assert_eq!(unbound["total"], json!(2));
+    assert!(unbound["threads"]
+        .as_array()
+        .expect("threads")
+        .iter()
+        .all(|thread| thread["binding"].is_null()));
+
+    let bound = execute(&conn, json!({"op": "thread_list", "bound": true})).expect("bound");
+    assert_eq!(bound["total"], json!(1));
+    assert_eq!(bound["threads"][0]["id"], json!(ids[0]));
+
+    let repo_b = execute(
+        &conn,
+        json!({"op": "thread_list", "bound": false, "workspaces": ["C:/repo-b"]}),
+    )
+    .expect("workspace subset");
+    assert_eq!(repo_b["total"], json!(1));
+    assert_eq!(repo_b["threads"][0]["title"], json!("Repo B one"));
+
+    let none = execute(
+        &conn,
+        json!({"op": "thread_list", "bound": false, "workspaces": []}),
+    )
+    .expect("empty subset");
+    assert_eq!(none["total"], json!(0));
+
+    let invalid = execute(
+        &conn,
+        json!({"op": "thread_list", "workspaces": "C:/repo-a"}),
+    )
+    .expect_err("invalid workspaces");
+    assert!(format!("{invalid:#}").contains("workspaces"));
+    let invalid_bound =
+        execute(&conn, json!({"op": "thread_list", "bound": "yes"})).expect_err("invalid bound");
+    assert!(format!("{invalid_bound:#}").contains("bound"));
+}
+
+#[test]
 fn studio_migration_maps_views_checkpoints_marks_and_preserves_content() {
     let conn = open();
     let records = vec![terminal_record("studio", 1, "cmd", "output")];
