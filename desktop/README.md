@@ -75,6 +75,11 @@ src/
   Requests send node target, absolute cwd, provider, prompt and consent.
   Fork, merge/cherry-pick, continue, restore, labels, archive/delete and
   Version snapshot share call the Thread core through `POST /api/thread`.
+  - **Workline** rendering: message text renders Markdown (headings, lists, code
+    blocks, blockquotes, tables, emphasis, inline code, links) and inline/block
+    math; a built-in TeX-to-Unicode converter covers common LaTeX notation
+    (Greek/operators/relations, fractions, roots, scripts, matrices, common
+    functions) without external dependencies.
 - **Space Replica/Settings:** cloud sync status/direction controls, Space policy
   and team/space settings; sync calls `{"op":"thread_sync",...}`. The screen
   reads actual cloud status from `/api/cloud`: unconfigured Spaces and Threads

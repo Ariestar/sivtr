@@ -316,8 +316,19 @@ function fixture(options: {
   manyTurns?: boolean;
   cloudConfigured?: boolean;
   importedThreads?: number;
+  richText?: boolean;
 } = {}) {
   const state = baseFixture(options);
+  if (options.richText) {
+    const turn = state.threads[0]?.turns[1];
+    const value = turn?.items[0]?.value as
+      | { parts?: { role: string; content: { Text: { content: string } } }[] }
+      | undefined;
+    if (value?.parts && value.parts[1]) {
+      value.parts[1].content.Text.content =
+        "## Summary\n\n- **bold** item with `code`\n\n$$E = mc^2$$";
+    }
+  }
   const calls: JsonObject[] = [];
   let forkSequence = 1;
 
@@ -1024,6 +1035,18 @@ test("binding actions and continue planning include node, cwd, provider and prom
   expect(planCall?.node).toBe("local");
   expect(planCall?.cwd).toBe("/home/dev/demo/app");
   await app.waitFor("id:continue-plan-result");
+});
+
+test("Thread messages render Markdown and math", async () => {
+  const { modules } = fixture({ richText: true });
+  const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await app.waitFor("id:thread-detail");
+  await app.waitFor("id:message-markdown");
+  const rendered = app.texts().join("\n");
+  expect(rendered).toContain("Summary");
+  expect(rendered).toContain("bold");
+  expect(rendered).toContain("code");
+  expect(rendered).toContain("E = mc²");
 });
 
 test("live ACP continuation streams updates into the Workline", async () => {

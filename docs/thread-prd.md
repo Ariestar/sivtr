@@ -257,8 +257,9 @@ deploy/cloudflare-share/            frozen snapshot renderer
 
 - Primary navigation: `Spaces` → `Threads` list → Thread detail.
 - Thread detail:
-  - Workline of Turns with provenance, tools, attachments, status and
-    cross-Thread Turn selection (Compose / Merge / snapshot Share).
+  - Workline of Turns with provenance, tools, attachments, status, Markdown +
+    math rendering and cross-Thread Turn selection (Compose / Merge / snapshot
+    Share).
   - History of Versions with parents, fork origin, merge provenance, labels and
     restore; editor and Share open as focused modals.
   - Primary actions: continue (Resume session when binding is valid, otherwise
