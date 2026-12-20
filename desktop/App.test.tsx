@@ -1039,16 +1039,20 @@ function fixture(options: {
   return { calls, cloudCalls, state, modules: { "sivtr-native": { "Backend.request": backend } } };
 }
 
-test("opens on Spaces with Threads list/detail, no duplicate brand or legacy silos, and numbers from #1", async () => {
+test("opens on unified Threads with workspace navigation, no Space layer, and numbers from #1", async () => {
   const { modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
-  await app.waitFor("id:space-screen");
+  await app.waitFor("id:threads-screen");
   await app.waitFor("id:thread-detail");
   await app.waitFor("text:Fix the overview");
+  await app.waitFor("id:workspace-nav-demo");
 
   expect(app.shows("id:app-sidebar")).toBe(true);
-  expect(app.shows("id:space-personal")).toBe(true);
-  expect(app.shows("id:space-team:core")).toBe(true);
+  expect(app.shows("id:nav-threads")).toBe(true);
+  expect(app.shows("id:workspace-nav-all")).toBe(true);
+  expect(app.shows("id:workspace-nav-demo")).toBe(true);
+  expect(app.shows("id:nav-replica")).toBe(true);
+  expect(app.shows("id:nav-policy")).toBe(true);
   expect(app.shows("id:nav-library")).toBe(false);
   expect(app.shows("id:nav-shares")).toBe(false);
   expect(app.shows("id:nav-cloud")).toBe(false);
@@ -1061,13 +1065,16 @@ test("opens on Spaces with Threads list/detail, no duplicate brand or legacy sil
 
   expect(app.texts()).not.toContain("sivtr");
   const texts = app.texts();
-  expect(texts).toContain("Spaces");
-  expect(texts).toContain("Personal");
-  expect(texts).toContain("Core Team");
+  expect(texts).toContain("All Threads");
+  expect(texts).toContain("Workspaces");
+  expect(texts).toContain("All workspaces");
+  expect(texts).toContain("demo");
   expect(texts).toContain("Threads");
   expect(texts).toContain("Replica");
-  expect(texts).toContain("Space settings");
+  expect(texts).toContain("Policy & keys");
   expect(texts).toContain("Settings");
+  expect(texts).not.toContain("Spaces");
+  expect(texts).not.toContain("Space settings");
   expect(texts).not.toContain("Library");
   expect(texts).not.toContain("Open Studio");
 
@@ -1222,15 +1229,13 @@ test("narrow desktop width keeps Thread detail reachable with a back button", as
 test("unconfigured cloud shows local state without cloud-backed or pending labels", async () => {
   const { modules } = fixture({ cloudConfigured: false });
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
-  await app.waitFor("id:space-screen");
+  await app.waitFor("id:threads-screen");
   await app.waitFor("id:thread-detail");
   await app.waitFor("id:run-banner");
   const texts = app.texts().join("\n");
-  expect(texts).toContain("Personal Space · local");
-  expect(texts).not.toContain("Personal Space · cloud-backed");
   expect(texts).not.toContain("cloud-backed");
   expect(texts).not.toContain("pending");
-  await app.press("text:Replica");
+  await app.press("id:nav-replica");
   await app.waitFor("id:replica-no-cloud");
   const replicaTexts = app.texts().join("\n");
   expect(replicaTexts).toContain("Cloud sync not configured");
@@ -1363,7 +1368,7 @@ test("Thread list groups Main and collapsible workspace Threads with multi-selec
 test("sidebar toggle is available on Threads and Settings and Settings nav stays fixed", async () => {
   const { modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
-  await app.waitFor("id:space-screen");
+  await app.waitFor("id:threads-screen");
   await app.waitFor("id:thread-detail");
   expect(app.shows("id:sidebar-toggle")).toBe(true);
   await app.press("id:sidebar-toggle");
@@ -1502,12 +1507,12 @@ test("Version snapshot share previews redacted disclosure and confirms the exact
   expect(app.texts().join("\n")).toContain("https://share.example/new");
 });
 
-test("Space replica sync, Space settings sections and new Thread creation use Thread APIs", async () => {
+test("Replica, policy sections and new Thread creation use Thread APIs", async () => {
   const { calls, modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
-  await app.waitFor("id:space-screen");
+  await app.waitFor("id:threads-screen");
 
-  await app.press("text:Replica");
+  await app.press("id:nav-replica");
   await app.waitFor("id:space-replica");
   const replicaCopy = app.texts().join("\n");
   expect(replicaCopy).toContain("Space replica state");
@@ -1519,7 +1524,7 @@ test("Space replica sync, Space settings sections and new Thread creation use Th
   expect(resultTexts).toContain("generation 9");
   expect(resultTexts).toContain("forked 1");
 
-  await app.press("text:Space settings");
+  await app.press("id:nav-policy");
   await app.waitFor("id:space-settings");
   const settingsTexts = app.texts().join("\n");
   expect(settingsTexts).toContain("Members & roles");
@@ -1531,7 +1536,7 @@ test("Space replica sync, Space settings sections and new Thread creation use Th
   await app.waitUntil(() => calls.some((call) => call.op === "space_set_policy"));
   expect(calls.some((call) => call.op === "space_set_policy" && call.policy === "local-only")).toBe(true);
 
-  await app.press("text:Threads");
+  await app.press("id:nav-threads");
   await app.waitFor("id:thread-list");
   await app.press("id:new-thread");
   await app.waitFor("text:New Thread");

@@ -58,8 +58,10 @@ src/
 
 ## Native shell behavior
 
-- **Spaces → Threads:** sidebar lists Spaces (personal/team, cloud/local policy);
-  the workspace shows one Thread list with Prev/Next offset pagination and two
+- **Unified Thread pool:** sidebar has `All Threads`, a derived `Workspaces`
+  list (clicking one filters the list), and footer navigation for `Replica`,
+  `Policy & keys` and `Settings`; there is no top-level Space layer or Space
+  tabs. The workspace shows one Thread list with Prev/Next offset pagination and two
   sticky, same-level, full-width section headers: `Main` (pinned Threads and
   Threads with a running agent Run, streaming first; non-collapsible) and
   `Threads` (collapsible) containing collapsible workspace groups including

@@ -5,19 +5,18 @@ import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { APP_SHORTCUTS, applicationMenuItems, shortcutLabel } from "./commands";
 import { CommandPalette } from "./command-palette";
 import { ThreadSelectionBar } from "./selection-bar";
-import { activeNav, navigate, navTarget, route, routeTitle, DEFAULT_ROUTE, type NavKey } from "./router";
+import { activeNav, navigate, navTarget, route, routeTitle, type NavKey } from "./router";
 import { paletteOpen, sidebarOpen, sidebarWidth } from "./shell-state";
 import { RouteToolbar } from "./toolbar";
 import {
-  cloudLoaded,
-  cloudReady,
   refreshCloudStatus,
   refreshSpaces,
-  spaces,
-  spacesError,
-  spacesLoaded,
+  refreshWorkspaceFacets,
   syncSummary,
+  threadPoolTotal,
   threadRefreshVersion,
+  workspaceFacets,
+  workspaceSelection,
 } from "./thread-state";
 import { tooltipBubble } from "../console/controls";
 import { cn } from "../lib/utils";
@@ -27,11 +26,14 @@ import { SpaceScreen } from "../screens/space";
 import { SettingsScreen } from "../screens/settings";
 
 const FOOTER_ITEMS: { key: NavKey; label: string; icon: IconName }[] = [
+  { key: "replica", label: "Replica", icon: "Cloud" },
+  { key: "policy", label: "Policy & keys", icon: "KeyRound" },
   { key: "settings", label: "Settings", icon: "Settings" },
 ];
 
 const MOBILE_ITEMS: { key: NavKey; label: string; icon: IconName }[] = [
-  { key: "spaces", label: "Spaces", icon: "Layers" },
+  { key: "threads", label: "Threads", icon: "Layers" },
+  { key: "replica", label: "Replica", icon: "Cloud" },
   { key: "settings", label: "Settings", icon: "Settings" },
 ];
 
@@ -80,11 +82,9 @@ function SidebarItem(props: {
 }
 
 function Sidebar() {
-  void threadRefreshVersion();
-  const spaceList = () => spaces();
-  const selectedSpaceId = () => {
-    const current = route();
-    return current.name === "space" ? current.spaceId : undefined;
+  const selectedWorkspace = (key: string) => {
+    const selection = workspaceSelection();
+    return selection !== null && selection.includes(key);
   };
   return (
     <View
@@ -110,48 +110,48 @@ function Sidebar() {
 
       <Scroll class="min-h-0 flex-1" contentClass="px-2 pb-3 gap-0.5">
         <View class="flex-row items-center justify-between px-2 pb-1 pt-2">
-          <Text class="text-[11px] font-medium text-muted">Spaces</Text>
-          <Text class="text-[11px] tabular-nums text-muted">{spaceList().length}</Text>
+          <Text class="text-[11px] font-medium text-muted">Threads</Text>
         </View>
-        <Each of={spaceList()} key={(space) => space.id}>
-          {(space) => (
+        <SidebarItem
+          testID="nav-threads"
+          label="All Threads"
+          icon="Layers"
+          count={threadPoolTotal()}
+          selected={activeNav(route()) === "threads"}
+          onPress={() => navigate(navTarget("threads"))}
+        />
+
+        <View class="flex-row items-center justify-between px-2 pb-1 pt-3">
+          <Text class="text-[11px] font-medium text-muted">Workspaces</Text>
+          <Text class="text-[11px] tabular-nums text-muted">{workspaceFacets().length}</Text>
+        </View>
+        <SidebarItem
+          testID="workspace-nav-all"
+          label="All workspaces"
+          icon="ListTree"
+          selected={workspaceSelection() === null}
+          onPress={() => {
+            workspaceSelection.set(null);
+            navigate(navTarget("threads"));
+          }}
+        />
+        <Each of={workspaceFacets()} key={(facet) => facet.key || "__none__"}>
+          {(facet) => (
             <SidebarItem
-              testID={`space-${space().id}`}
-              label={space().name}
-              icon={space().kind === "team" ? "Bot" : "FolderGit2"}
-              count={space().thread_count}
-              meta={
-                space().policy === "local-only"
-                  ? "local"
-                  : !cloudLoaded()
-                    ? "…"
-                    : cloudReady()
-                      ? "cloud"
-                      : "local"
-              }
-              tooltip={`${space().name} · policy ${space().policy}${
-                space().policy === "cloud-backed" && cloudLoaded() && !cloudReady()
-                  ? " · no cloud remote configured"
-                  : ""
-              }`}
-              selected={
-                selectedSpaceId() === space().id &&
-                (route().name === "space")
-              }
-              onPress={() =>
-                navigate({ name: "space", spaceId: space().id, view: "threads" })
-              }
+              testID={`workspace-nav-${facet().key || "none"}`}
+              label={facet().label}
+              icon="FolderGit2"
+              count={facet().count}
+              selected={selectedWorkspace(facet().key)}
+              onPress={() => {
+                const current = workspaceSelection();
+                const onlyThis = current?.length === 1 && current[0] === facet().key;
+                workspaceSelection.set(onlyThis ? null : [facet().key]);
+                navigate(navTarget("threads"));
+              }}
             />
           )}
         </Each>
-        <If when={spacesLoaded() && spaceList().length === 0 && !spacesError()}>
-          <Text class="px-2 py-1.5 text-[11px] text-muted">No Spaces yet</Text>
-        </If>
-        <If when={spacesError()}>
-          {(error) => (
-            <Text class="px-2 py-1.5 text-[11px] text-danger">{error()}</Text>
-          )}
-        </If>
       </Scroll>
 
       <View class="shrink-0 gap-0.5 border-t border-sidebar-border p-2">
@@ -236,9 +236,16 @@ function ScreenRouter() {
 
 export function AppShell() {
   resource(async () => {
-    await Promise.all([refreshSpaces(), refreshCloudStatus()]);
+    await Promise.all([refreshSpaces(), refreshCloudStatus(), refreshWorkspaceFacets()]);
     return true;
   });
+  resource(
+    () => threadRefreshVersion(),
+    async () => {
+      await refreshWorkspaceFacets();
+      return true;
+    },
+  );
 
   effect(() => {
     Menu.setApplicationMenu(applicationMenuItems());

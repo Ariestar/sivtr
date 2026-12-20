@@ -26,9 +26,12 @@ import {
   syncNow,
   syncResult,
   syncSummary,
+  threadPoolTotal,
   threadRefreshVersion,
   threadSearchFocusRequest,
   threadStreams,
+  workspaceFacets,
+  workspaceSelection,
 } from "../app/thread-state";
 import { navigate, route, type SpaceView } from "../app/router";
 import { SidebarToggle } from "../app/toolbar";
@@ -51,7 +54,7 @@ import { Icon } from "../ui/icon";
 import { TextInput } from "../ui/input";
 import { ScrollArea } from "../ui/scroll";
 import { Select } from "../ui/select";
-import { Segmented, Tabs } from "../ui/tabs";
+import { Segmented } from "../ui/tabs";
 import { toast } from "../ui/toast";
 import { ThreadDetailScreen } from "./thread-detail";
 
@@ -191,10 +194,6 @@ function ThreadsWorkspace(props: { spaceId: string }) {
   function workspaceExpanded(key: string): boolean {
     return searchActive() || !collapsedWorkspaceSet().has(key);
   }
-  const workspaceSelection = linkedSignal<string[] | null>(() => {
-    void props.spaceId;
-    return null;
-  });
   const workspaceMenuOpen = linkedSignal<boolean>(() => {
     void props.spaceId;
     return false;
@@ -209,7 +208,7 @@ function ThreadsWorkspace(props: { spaceId: string }) {
   const liveResource = resource(
     () => `${props.spaceId}:${threadRefreshVersion()}`,
     async () =>
-      listThreads({ space: props.spaceId, active: true, offset: 0, limit: 100 }),
+      listThreads({ active: true, offset: 0, limit: 100 }),
   );
   const liveThreads = computed(() => {
     const list = liveResource()?.threads ?? [];
@@ -236,7 +235,6 @@ function ThreadsWorkspace(props: { spaceId: string }) {
   const listKey = computed(() => `${filterKey()}:${pageIndex()}`);
   const pageResource = resource(listKey, async () =>
     listThreads({
-      space: props.spaceId,
       query: query().trim() || undefined,
       workspaces:
         workspaceSelection() === null ? undefined : (workspaceSelection() ?? []),
@@ -374,7 +372,6 @@ function ThreadsWorkspace(props: { spaceId: string }) {
     try {
       const result = await threadCall<{ thread: ThreadSummary }>({
         op: "thread_create",
-        space: props.spaceId,
         title: title || undefined,
         text: text || undefined,
       });
@@ -1148,6 +1145,42 @@ function SpaceSettingsPanel(props: { space: Space }) {
   );
 }
 
+function SpaceToolbar(props: { title: string; subtitle?: string; sync?: boolean }) {
+  const wide = () => windowSize().width >= 900;
+  return (
+    <View class="h-12 shrink-0 flex-row items-center gap-2 border-b border-rule bg-background px-3">
+      <If when={wide()}>
+        <SidebarToggle />
+      </If>
+      <View class="min-w-0 flex-1 shrink flex-row items-baseline gap-2">
+        <Text class="min-w-0 shrink truncate text-[13px] font-semibold text-ink" testID="route-title">
+          {props.title}
+        </Text>
+        <If when={props.subtitle}>
+          {(subtitle) => (
+            <Text class="min-w-0 shrink truncate text-[11px] text-muted">{subtitle()}</Text>
+          )}
+        </If>
+      </View>
+      <If when={props.sync}>
+        <View class="shrink-0 flex-row items-center gap-1.5">
+          <IconButton
+            icon="RefreshCw"
+            label="Sync Thread replica"
+            testID="space-sync-chip"
+            class="h-8 w-8"
+            iconSize={14}
+            disabled={syncBusy() || cloudStatus() === null}
+            onPress={() => {
+              void syncNow("both");
+            }}
+          />
+        </View>
+      </If>
+    </View>
+  );
+}
+
 export function SpaceScreen() {
   const current = () => {
     const value = route();
@@ -1168,70 +1201,40 @@ export function SpaceScreen() {
     };
   });
 
-  return (
-    <View class="flex-1 min-h-0 min-w-0 flex-col bg-background" testID="space-screen">
-      <View class="h-12 shrink-0 flex-row items-center gap-2 border-b border-rule bg-background px-3">
-        <If when={windowSize().width >= 900}>
-          <SidebarToggle />
-        </If>
-        <View class="min-w-0 flex-1 shrink flex-row items-baseline gap-2">
-          <Text class="min-w-0 shrink truncate text-[13px] font-semibold text-ink" testID="route-title">
-            {displaySpace().name}
-          </Text>
-          <Text class="min-w-0 shrink truncate text-[11px] text-muted">
-            {displaySpace().kind === "team" ? "Team Space" : "Personal Space"} ·{" "}
-            {effectiveBackendLabel(displaySpace().policy)}
-          </Text>
-        </View>
-        <Text class="font-mono text-[10px] text-muted" testID="space-policy-badge">
-          {displaySpace().id}
-        </Text>
-        <View class="flex-row items-center gap-1.5">
-          <IconButton
-            icon="RefreshCw"
-            label="Sync Space replica"
-            testID="space-sync-chip"
-            class="h-8 w-8"
-            iconSize={14}
-            disabled={
-              syncBusy() ||
-              cloudStatus() === null ||
-              displaySpace().policy === "local-only"
-            }
-            onPress={() => {
-              void syncNow("both");
-            }}
-          />
-        </View>
-      </View>
-
-      <Tabs
-        class="shrink-0 px-3"
-        items={[
-          { value: "threads", label: "Threads" },
-          { value: "replica", label: "Replica" },
-          { value: "workspace-settings", label: "Space settings" },
-        ]}
-        value={view()}
-        onChange={(value) =>
-          navigate({
-            name: "space",
-            spaceId: spaceId(),
-            view: value as SpaceView,
-          })
-        }
-        accessibilityLabel="Space views"
-      />
-
-      <If when={view() === "threads"}>
-        <ThreadsWorkspace spaceId={spaceId()} />
-      </If>
-      <If when={view() === "replica"}>
+  if (view() === "replica") {
+    return (
+      <View class="flex-1 min-h-0 min-w-0 flex-col bg-background" testID="replica-screen">
+        <SpaceToolbar title="Replica" subtitle={displaySpace().name} />
         <ReplicaPanel spaceId={spaceId()} />
-      </If>
-      <If when={view() === "workspace-settings"}>
+      </View>
+    );
+  }
+  if (view() === "workspace-settings") {
+    return (
+      <View class="flex-1 min-h-0 min-w-0 flex-col bg-background" testID="policy-screen">
+        <SpaceToolbar title="Policy & keys" subtitle={displaySpace().name} />
         <SpaceSettingsPanel space={displaySpace()} />
-      </If>
+      </View>
+    );
+  }
+  const threadsTitle = computed(() => {
+    const selection = workspaceSelection();
+    if (selection === null) return "All Threads";
+    if (selection.length === 1) {
+      const key = selection[0] ?? "";
+      const facet = workspaceFacets().find((item) => item.key === key);
+      return facet?.label ?? (key || "No workspace");
+    }
+    return `${selection.length} workspaces`;
+  });
+  return (
+    <View class="flex-1 min-h-0 min-w-0 flex-col bg-background" testID="threads-screen">
+      <SpaceToolbar
+        title={threadsTitle()}
+        subtitle={`${threadPoolTotal()} Threads`}
+        sync
+      />
+      <ThreadsWorkspace spaceId={spaceId()} />
     </View>
   );
 }
