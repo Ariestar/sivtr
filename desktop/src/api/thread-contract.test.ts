@@ -54,6 +54,7 @@ describe("Thread desktop API contract", () => {
       op: "thread_list",
       space: " personal ",
       query: "  fix  ",
+      active: true,
       offset: 0,
       limit: 25,
     });
@@ -63,6 +64,7 @@ describe("Thread desktop API contract", () => {
         op: "thread_list",
         space: "personal",
         query: "fix",
+        active: true,
         offset: 0,
         limit: 25,
       },
@@ -150,78 +152,59 @@ describe("Thread desktop API contract", () => {
       consent: true,
     });
     expect(relative.status).toBe(400);
-    const okPlan = await call({
+    const noCommand = await call({
       op: "thread_continue_plan",
       thread: "t",
       node: "local",
       cwd: "/repo",
       consent: true,
+    });
+    expect(noCommand.status).toBe(400);
+    const okPlan = await call({
+      op: "thread_continue_plan",
+      thread: "t",
+      version: "1".repeat(64),
+      node: "local",
+      cwd: "/repo",
+      consent: true,
+      provider: "codex",
+      command: ["codex-acp", "--stdio"],
+      prompt: "continue",
     });
     expect(okPlan.status).toBe(200);
     expect(requests.at(-1)).toEqual({
       op: "thread_continue_plan",
       thread: "t",
+      version: "1".repeat(64),
       node: "local",
       cwd: "/repo",
       consent: true,
+      provider: "codex",
+      command: ["codex-acp", "--stdio"],
+      prompt: "continue",
     });
   });
 
-  test("forwards node-local binding metadata and validates its fields", async () => {
-    const bind = await call({
-      op: "thread_bind",
-      thread: "t",
-      provider: "codex",
-      session_id: "sess-1",
-      cwd: "/repo",
-      transport: "acp",
-      capabilities: ["resume", "replay"],
-      lease_holder: "node-a",
-      until: "2027-01-01T00:00:00Z",
-      expected: "a".repeat(64),
-      replace: true,
-    });
-    expect(bind.status).toBe(200);
-    expect(requests.at(-1)).toEqual({
-      op: "thread_bind",
-      thread: "t",
-      provider: "codex",
-      session_id: "sess-1",
-      cwd: "/repo",
-      transport: "acp",
-      capabilities: ["resume", "replay"],
-      lease_holder: "node-a",
-      until: "2027-01-01T00:00:00Z",
-      expected: "a".repeat(64),
-      replace: true,
-    });
+  test("forwards pinned Thread updates and rejects removed binding operations", async () => {
+    const pinned = await call({ op: "thread_update", thread: "t", pinned: true });
+    expect(pinned.status).toBe(200);
+    expect(requests.at(-1)).toEqual({ op: "thread_update", thread: "t", pinned: true });
 
-    const relative = await call({
-      op: "thread_bind",
-      thread: "t",
-      provider: "codex",
-      session_id: "sess-1",
-      cwd: "repo",
-    });
-    expect(relative.status).toBe(400);
-    const unknown = await call({
-      op: "thread_bind",
-      thread: "t",
-      provider: "codex",
-      session_id: "sess-1",
-      cwd: "/repo",
-      command: ["ls"],
-    });
-    expect(unknown.status).toBe(400);
-    const unbind = await call({ op: "thread_unbind", thread: "t" });
-    expect(unbind.status).toBe(200);
-    expect(requests.at(-1)).toEqual({ op: "thread_unbind", thread: "t" });
+    for (const body of [
+      { op: "thread_bind", thread: "t", provider: "codex", session_id: "s", cwd: "/repo" },
+      { op: "thread_unbind", thread: "t" },
+    ]) {
+      const response = await call(body);
+      expect(response.status).toBe(400);
+    }
+    expect(requests).toHaveLength(1);
   });
 
   test("validates streaming ACP continuation start and poll fields", async () => {
     const start = await call({
       op: "thread_continue_stream_start",
       thread: "t",
+      version: "2".repeat(64),
       node: "local",
       cwd: "/repo",
       consent: true,
@@ -233,6 +216,7 @@ describe("Thread desktop API contract", () => {
     expect(requests.at(-1)).toEqual({
       op: "thread_continue_stream_start",
       thread: "t",
+      version: "2".repeat(64),
       node: "local",
       cwd: "/repo",
       consent: true,

@@ -719,13 +719,13 @@ pub fn thread_list(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
             ))
         }
     };
-    let bound = match fields.get("bound") {
+    let active = match fields.get("active") {
         None | Some(Value::Null) => None,
         Some(Value::Bool(value)) => Some(*value),
         Some(_) => {
             return Err(error(
                 ThreadErrorCode::InvalidRequest,
-                "`bound` must be a boolean",
+                "`active` must be a boolean",
             ))
         }
     };
@@ -740,9 +740,9 @@ pub fn thread_list(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
         offset,
         limit,
         workspaces.as_deref(),
-        bound,
+        active,
     )?;
-    let workspace_facets = if bound == Some(true) {
+    let workspace_facets = if active == Some(true) {
         Vec::new()
     } else {
         store::list_workspace_facets(
@@ -753,11 +753,24 @@ pub fn thread_list(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
             query.as_deref(),
         )?
     };
+    let ids: Vec<String> = threads.iter().map(|thread| thread.id.clone()).collect();
+    let head_ids: Vec<String> = threads
+        .iter()
+        .map(|thread| thread.head_version.clone())
+        .collect();
+    let active_runs = store::active_runs_for_threads(conn, &ids)?;
+    let turn_counts = store::version_turn_counts(conn, &head_ids)?;
+    let version_counts = store::version_history_counts(conn, &ids)?;
     let mut rows = Vec::with_capacity(threads.len());
     for thread in threads {
         let mut value = serde_json::to_value(&thread)?;
-        value["turn_count"] = json!(store::version_turn_count(conn, &thread.head_version)?);
-        value["version_count"] = json!(store::version_history_count(conn, &thread.id)?);
+        value["turn_count"] = json!(turn_counts.get(&thread.head_version).copied().unwrap_or(0));
+        value["version_count"] = json!(version_counts.get(&thread.id).copied().unwrap_or(0));
+        value["active_run"] = active_runs
+            .get(&thread.id)
+            .map(serde_json::to_value)
+            .transpose()?
+            .unwrap_or(Value::Null);
         rows.push(value);
     }
     Ok(json!({
@@ -847,6 +860,12 @@ pub fn thread_show(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
         turns.push(value);
     }
     let is_head = version.id == thread.head_version;
+    let runs = store::list_runs_for_thread(conn, &thread_id)?;
+    let active_run = runs
+        .iter()
+        .find(|run| run.status == RunStatus::Running)
+        .or_else(|| runs.first())
+        .cloned();
     Ok(json!({
         "thread": thread,
         "version": version,
@@ -856,7 +875,8 @@ pub fn thread_show(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
         "turn_limit": if turn_limit == 0 { total_turns } else { turn_limit },
         "turns": turns,
         "fork_origin": thread.forked_from,
-        "binding": thread.binding,
+        "active_run": active_run,
+        "runs": runs,
     }))
 }
 
@@ -903,7 +923,7 @@ fn create_thread_row(
         project,
         workspace_key,
         forked_from,
-        binding: None,
+        pinned: false,
         archived: false,
         deleted: false,
         policy,
@@ -923,7 +943,7 @@ fn create_thread_row(
 
 pub fn thread_create(conn: &Connection, fields: &Map<String, Value>) -> Result<Value> {
     // Importing an existing capture source materializes the legacy session
-    // Thread once; explicit titles/bindings are applied to that Thread.
+    // Thread once; explicit metadata is applied to that Thread.
     if let Some(source) = optional_str(fields, "source")? {
         let (thread, created) = super::migrate::import_source(conn, &source)?;
         let title = optional_str(fields, "title")?;
@@ -940,6 +960,7 @@ pub fn thread_create(conn: &Connection, fields: &Map<String, Value>) -> Result<V
                 labels.as_deref(),
                 tags.as_deref(),
                 policy,
+                None,
             )?
         } else {
             thread
@@ -989,7 +1010,7 @@ pub(crate) fn append_turns_in_tx(
     new_turns: &[Turn],
     relation: VersionRelation,
     message: &str,
-    keep_binding: bool,
+    run_id: Option<&str>,
 ) -> Result<(Thread, Version)> {
     let current = store::get_thread(tx, &thread.id)?;
     let base_version = store::read_version(tx, &current.head_version)?;
@@ -1004,37 +1025,59 @@ pub(crate) fn append_turns_in_tx(
         message: message.to_string(),
         relation,
     };
-    let version = store::insert_version(tx, &manifest, &[], &[])?;
+    let version = store::insert_version_with_run(tx, &manifest, &[], &[], run_id)?;
     let updated = store::swap_head(
         tx,
         &thread.id,
         expected.or(Some(&current.head_version)),
         &version.id,
-        !keep_binding,
         SyncState::Pending,
     )?;
-    if keep_binding {
-        if let Some(mut binding) = store::get_binding(tx, &thread.id)? {
-            binding.bound_version = version.id.clone();
-            store::put_binding(tx, &thread.id, &binding)?;
-        }
-    }
     Ok((updated, version))
+}
+
+/// Commit a Run output as a child of the Version the Run planned from.
+/// The head advances only if it still equals `parent_version_id`; otherwise the
+/// Version is preserved as a branch and the head is untouched.
+pub(crate) fn commit_run_output_in_tx(
+    tx: &Connection,
+    thread_id: &str,
+    parent_version_id: &str,
+    new_turns: &[Turn],
+    message: &str,
+    run_id: &str,
+) -> Result<(Thread, Version, bool)> {
+    let parent = store::read_version(tx, parent_version_id)?;
+    let mut turn_ids = parent.turns.clone();
+    turn_ids.extend(new_turns.iter().map(|turn| turn.turn_id.clone()));
+    let manifest = VersionManifest {
+        schema_version: THREAD_SCHEMA_VERSION,
+        parents: vec![parent.id.clone()],
+        turns: turn_ids,
+        created_by: "agent".to_string(),
+        created_at: store::now(),
+        message: message.to_string(),
+        relation: VersionRelation::Append,
+    };
+    let version = store::insert_version_with_run(tx, &manifest, &[], &[], Some(run_id))?;
+    let current = store::get_thread(tx, thread_id)?;
+    if current.head_version == parent.id {
+        let updated = store::swap_head(
+            tx,
+            thread_id,
+            Some(&parent.id),
+            &version.id,
+            SyncState::Pending,
+        )?;
+        Ok((updated, version, false))
+    } else {
+        store::add_history(tx, thread_id, &version.id)?;
+        Ok((current, version, true))
+    }
 }
 
 fn parse_producer(fields: &Map<String, Value>) -> Result<Option<Producer>> {
     let Some(value) = fields.get("producer") else {
-        // Top-level producer shorthand.
-        if let (Some(provider), Some(session_id)) = (
-            optional_str(fields, "binding_provider")?,
-            optional_str(fields, "binding_session_id")?,
-        ) {
-            return Ok(Some(Producer {
-                provider,
-                session_id,
-                lease_holder: optional_str(fields, "lease_holder")?,
-            }));
-        }
         return Ok(None);
     };
     let object = value.as_object().ok_or_else(|| {
@@ -1056,50 +1099,70 @@ struct Producer {
     lease_holder: Option<String>,
 }
 
-fn lease_active(binding: &Binding) -> Result<bool> {
-    let Some(until) = &binding.until else {
+fn lease_active(run: &Run) -> Result<bool> {
+    let Some(until) = &run.lease_until else {
         return Ok(true);
     };
     let parsed = chrono::DateTime::parse_from_rfc3339(until)
-        .with_context(|| format!("invalid binding lease expiry `{until}`"))?;
+        .with_context(|| format!("invalid run lease expiry `{until}`"))?;
     Ok(parsed > chrono::Utc::now())
 }
 
-fn check_producer(binding: &Binding, producer: &Producer) -> Result<()> {
-    if binding.provider != producer.provider || binding.session_id != producer.session_id {
+fn check_producer(run: &Run, producer: &Producer) -> Result<()> {
+    if run.provider != producer.provider
+        || run.session_id.as_deref() != Some(producer.session_id.as_str())
+    {
         return Err(error(
-            ThreadErrorCode::BindingConflict,
+            ThreadErrorCode::RunConflict,
             format!(
-                "producer {}/{} does not match bound session {}/{}",
-                producer.provider, producer.session_id, binding.provider, binding.session_id
+                "producer {}/{} does not match run `{}` ({})",
+                producer.provider, producer.session_id, run.id, run.provider
             ),
         ));
     }
-    if let Some(holder) = &binding.lease_holder {
-        if producer.lease_holder.as_deref() != Some(holder.as_str()) {
+    if run.status == RunStatus::Failed || run.status == RunStatus::Cancelled {
+        return Err(error(
+            ThreadErrorCode::RunConflict,
+            format!("run `{}` is not active", run.id),
+        ));
+    }
+    if let Some(holder) = &producer.lease_holder {
+        if holder != &run.node_id {
             return Err(error(
                 ThreadErrorCode::LeaseConflict,
-                "lease holder mismatch for thread binding",
+                "lease holder mismatch for thread run",
             ));
         }
     }
-    if !lease_active(binding)? {
+    if !lease_active(run)? {
         return Err(error(
             ThreadErrorCode::LeaseConflict,
-            "binding lease has expired",
+            "run lease has expired",
         ));
     }
     Ok(())
 }
 
+fn find_run_by_producer(
+    conn: &Connection,
+    thread_id: &str,
+    producer: &Producer,
+) -> Result<Option<Run>> {
+    let runs = store::list_runs_for_thread(conn, thread_id)?;
+    Ok(runs.into_iter().find(|run| {
+        run.provider == producer.provider
+            && run.session_id.as_deref() == Some(producer.session_id.as_str())
+    }))
+}
+
 fn divergence_candidate(
     tx: &Connection,
     thread: &Thread,
-    binding: &Binding,
+    base_version_id: &str,
     new_turns: &[Turn],
     message: &str,
 ) -> Result<(Thread, Version)> {
-    let base_version = store::read_version(tx, &binding.bound_version)?;
+    let base_version = store::read_version(tx, base_version_id)?;
     let mut turn_ids = base_version.turns.clone();
     turn_ids.extend(new_turns.iter().map(|turn| turn.turn_id.clone()));
     let manifest = VersionManifest {
@@ -1119,13 +1182,13 @@ fn divergence_candidate(
         title: format!("{} (diverged candidate)", thread.title),
         labels: vec!["merge-candidate".to_string()],
         tags: thread.tags.clone(),
+        pinned: false,
         project: thread.project.clone(),
         workspace_key: thread.workspace_key.clone(),
         forked_from: Some(ForkOrigin {
             thread_id: thread.id.clone(),
             version_id: thread.head_version.clone(),
         }),
-        binding: None,
         archived: false,
         deleted: false,
         policy: thread.policy,
@@ -1141,13 +1204,13 @@ fn divergence_candidate(
 pub fn thread_append(
     conn: &Connection,
     fields: &Map<String, Value>,
-    require_binding: bool,
+    require_run: bool,
 ) -> Result<Value> {
     let (thread_id, _, _) = resolve_thread_selector(fields, "ref")?;
     let producer = parse_producer(fields)?;
-    if require_binding && producer.is_none() {
+    if require_run && producer.is_none() {
         return Err(error(
-            ThreadErrorCode::BindingMissing,
+            ThreadErrorCode::RunMissing,
             "external append requires a matching `producer` (provider, session_id, lease_holder)",
         ));
     }
@@ -1170,24 +1233,42 @@ pub fn thread_append(
             ));
         }
     }
-    let binding = store::get_binding(&tx, &thread_id)?;
-    if require_binding {
-        let binding = binding.as_ref().ok_or_else(|| {
-            error(
-                ThreadErrorCode::BindingMissing,
-                format!("thread `{thread_id}` has no binding for external append"),
-            )
-        })?;
-        let producer = producer.as_ref().ok_or_else(|| {
-            error(
-                ThreadErrorCode::BindingMissing,
-                "external append requires a matching producer",
-            )
-        })?;
-        check_producer(binding, producer)?;
-        if thread.head_version != binding.bound_version {
+    if let Some(producer) = &producer {
+        let run = find_run_by_producer(&tx, &thread_id, producer)?;
+        let run = match (run, require_run) {
+            (Some(run), _) => run,
+            (None, true) => {
+                return Err(error(
+                    ThreadErrorCode::RunMissing,
+                    format!(
+                        "thread `{thread_id}` has no run for producer {}/{}",
+                        producer.provider, producer.session_id
+                    ),
+                ))
+            }
+            (None, false) => {
+                let (updated, version) = append_turns_in_tx(
+                    &tx,
+                    &thread,
+                    Some(&thread.head_version),
+                    &turns,
+                    VersionRelation::Append,
+                    &message,
+                    None,
+                )?;
+                tx.commit().context("commit append")?;
+                return Ok(json!({
+                    "status": "appended",
+                    "thread": updated,
+                    "version": version,
+                    "turn_ids": version.turns,
+                }));
+            }
+        };
+        check_producer(&run, producer)?;
+        if thread.head_version != run.last_version {
             let (candidate, candidate_version) =
-                divergence_candidate(&tx, &thread, binding, &turns, &message)?;
+                divergence_candidate(&tx, &thread, &run.last_version, &turns, &message)?;
             tx.commit().context("commit divergence candidate")?;
             return Ok(json!({
                 "status": "diverged",
@@ -1205,50 +1286,30 @@ pub fn thread_append(
             &turns,
             VersionRelation::Append,
             &message,
-            true,
+            Some(&run.id),
         )?;
-        tx.commit().context("commit bound append")?;
+        let mut run = run;
+        run.last_version = version.id.clone();
+        run.updated_at = store::now();
+        store::update_run(&tx, &run)?;
+        tx.commit().context("commit run append")?;
         return Ok(json!({
             "status": "appended",
             "thread": updated,
             "version": version,
             "turn_ids": version.turns,
+            "run": run,
         }));
     }
-    let (updated, version) = if let (Some(binding), Some(producer)) = (&binding, &producer) {
-        check_producer(binding, producer)?;
-        if thread.head_version != binding.bound_version {
-            let (candidate, candidate_version) =
-                divergence_candidate(&tx, &thread, binding, &turns, &message)?;
-            tx.commit().context("commit divergence candidate")?;
-            return Ok(json!({
-                "status": "diverged",
-                "conflict": true,
-                "current_head": thread.head_version,
-                "candidate_thread": candidate,
-                "candidate_version": candidate_version,
-            }));
-        }
-        append_turns_in_tx(
-            &tx,
-            &thread,
-            Some(&thread.head_version),
-            &turns,
-            VersionRelation::Append,
-            &message,
-            true,
-        )?
-    } else {
-        append_turns_in_tx(
-            &tx,
-            &thread,
-            Some(&thread.head_version),
-            &turns,
-            VersionRelation::Append,
-            &message,
-            false,
-        )?
-    };
+    let (updated, version) = append_turns_in_tx(
+        &tx,
+        &thread,
+        Some(&thread.head_version),
+        &turns,
+        VersionRelation::Append,
+        &message,
+        None,
+    )?;
     tx.commit().context("commit append")?;
     Ok(json!({
         "status": "appended",
@@ -1280,7 +1341,7 @@ pub fn thread_fork(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
             thread_id: source.id.clone(),
             version_id: version.id.clone(),
         }),
-        binding: None,
+        pinned: false,
         archived: false,
         deleted: false,
         policy: optional_str(fields, "policy")?
@@ -1384,7 +1445,6 @@ pub fn thread_merge(conn: &Connection, fields: &Map<String, Value>) -> Result<Va
         &thread_id,
         Some(&thread.head_version),
         &version.id,
-        true,
         SyncState::Pending,
     )?;
     tx.commit().context("commit merge")?;
@@ -1392,7 +1452,6 @@ pub fn thread_merge(conn: &Connection, fields: &Map<String, Value>) -> Result<Va
         "thread": updated,
         "version": version,
         "sources": source_reports,
-        "binding_cleared": true,
     }))
 }
 
@@ -1452,7 +1511,7 @@ pub fn thread_compose(conn: &Connection, fields: &Map<String, Value>) -> Result<
         project: String::new(),
         workspace_key: String::new(),
         forked_from: None,
-        binding: None,
+        pinned: false,
         archived: false,
         deleted: false,
         policy,
@@ -1467,7 +1526,6 @@ pub fn thread_compose(conn: &Connection, fields: &Map<String, Value>) -> Result<
     Ok(json!({
         "thread": thread,
         "version": version,
-        "binding_cleared": true,
     }))
 }
 
@@ -1511,7 +1569,7 @@ pub fn thread_split(conn: &Connection, fields: &Map<String, Value>) -> Result<Va
             thread_id: source_thread.id.clone(),
             version_id: source_version.id.clone(),
         }),
-        binding: None,
+        pinned: false,
         archived: false,
         deleted: false,
         policy: ReplicationPolicy::Inherit,
@@ -1528,7 +1586,6 @@ pub fn thread_split(conn: &Connection, fields: &Map<String, Value>) -> Result<Va
         "version": version,
         "source_thread": source_thread.id,
         "source_version": source_version.id,
-        "binding_cleared": true,
     }))
 }
 
@@ -1674,7 +1731,6 @@ pub fn thread_edit(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
         &thread_id,
         Some(&thread.head_version),
         &new_version.id,
-        true,
         SyncState::Pending,
     )?;
     tx.commit().context("commit edit")?;
@@ -1684,7 +1740,6 @@ pub fn thread_edit(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
         "original_turn_id": turn.turn_id,
         "derived_turn_id": derived.turn_id,
         "turn_id": derived.turn_id,
-        "binding_cleared": true,
     }))
 }
 
@@ -1761,14 +1816,12 @@ pub fn thread_exclude(conn: &Connection, fields: &Map<String, Value>) -> Result<
         &thread_id,
         Some(&thread.head_version),
         &new_version.id,
-        true,
         SyncState::Pending,
     )?;
     tx.commit().context("commit exclude")?;
     Ok(json!({
         "thread": updated,
         "version": new_version,
-        "binding_cleared": true,
     }))
 }
 
@@ -1844,14 +1897,12 @@ pub fn thread_reorder(conn: &Connection, fields: &Map<String, Value>) -> Result<
         &thread_id,
         Some(&thread.head_version),
         &new_version.id,
-        true,
         SyncState::Pending,
     )?;
     tx.commit().context("commit reorder")?;
     Ok(json!({
         "thread": updated,
         "version": new_version,
-        "binding_cleared": true,
     }))
 }
 
@@ -1892,7 +1943,6 @@ pub fn thread_undo(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
         &thread_id,
         Some(&thread.head_version),
         &new_version.id,
-        true,
         SyncState::Pending,
     )?;
     tx.commit().context("commit undo")?;
@@ -1900,7 +1950,6 @@ pub fn thread_undo(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
         "thread": updated,
         "version": new_version,
         "restored_from": parent.id,
-        "binding_cleared": true,
     }))
 }
 
@@ -1945,7 +1994,6 @@ pub fn thread_restore(conn: &Connection, fields: &Map<String, Value>) -> Result<
         &thread_id,
         Some(&thread.head_version),
         &new_version.id,
-        true,
         SyncState::Pending,
     )?;
     tx.commit().context("commit restore")?;
@@ -1953,11 +2001,10 @@ pub fn thread_restore(conn: &Connection, fields: &Map<String, Value>) -> Result<
         "thread": updated,
         "version": new_version,
         "restored_from": target.id,
-        "binding_cleared": true,
     }))
 }
 
-fn resolve_version_selector(conn: &Connection, selector: &str) -> Result<String> {
+pub(crate) fn resolve_version_selector(conn: &Connection, selector: &str) -> Result<String> {
     if store::version_exists(conn, selector)? {
         return Ok(selector.to_string());
     }
@@ -2037,7 +2084,8 @@ pub fn thread_label(conn: &Connection, fields: &Map<String, Value>) -> Result<Va
     } else if !labels.contains(&label) {
         labels.push(label);
     }
-    let updated = store::update_thread_metadata(conn, &thread_id, None, Some(&labels), None, None)?;
+    let updated =
+        store::update_thread_metadata(conn, &thread_id, None, Some(&labels), None, None, None)?;
     Ok(json!({"thread": updated}))
 }
 
@@ -2049,6 +2097,16 @@ pub fn thread_update(conn: &Connection, fields: &Map<String, Value>) -> Result<V
     let policy = optional_str(fields, "policy")?
         .map(|value| ReplicationPolicy::parse(&value))
         .transpose()?;
+    let pinned = match fields.get("pinned") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => {
+            return Err(error(
+                ThreadErrorCode::InvalidRequest,
+                "`pinned` must be a boolean",
+            ))
+        }
+    };
     let updated = store::update_thread_metadata(
         conn,
         &thread_id,
@@ -2056,6 +2114,7 @@ pub fn thread_update(conn: &Connection, fields: &Map<String, Value>) -> Result<V
         labels.as_deref(),
         tags.as_deref(),
         policy,
+        pinned,
     )?;
     Ok(json!({"thread": updated}))
 }

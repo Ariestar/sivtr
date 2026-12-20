@@ -1,6 +1,6 @@
 //! Encrypted Thread graph replication over the existing cloud backend.
 //!
-//! Sync replicates Thread metadata (without bindings/leases/local paths),
+//! Sync replicates Thread metadata (without runs/leases/local paths),
 //! Version DAG manifests, Turn envelopes, content cells, attachment blobs,
 //! labels/annotations and tombstones. Head updates are fast-forward/CAS only:
 //! offline divergence forks the local work into a separate Thread so no side is
@@ -233,7 +233,7 @@ fn thread_from_remote(remote: &RemoteThread, sync_state: SyncState) -> Result<Th
         project: remote.project.clone(),
         workspace_key: String::new(),
         forked_from: remote.forked_from.clone(),
-        binding: None,
+        pinned: false,
         archived: remote.archived,
         deleted: remote.deleted,
         policy: ReplicationPolicy::parse(&remote.policy)?,
@@ -737,7 +737,7 @@ fn sync_push_with_lock(
                 thread_id: thread.id.clone(),
                 version_id: thread.head_version.clone(),
             }),
-            binding: None,
+            pinned: false,
             archived: false,
             deleted: false,
             policy: thread.policy,
@@ -755,7 +755,6 @@ fn sync_push_with_lock(
             &thread.id,
             Some(&thread.head_version),
             &remote_head,
-            true,
             SyncState::Synced,
         )?;
         if let Some(remote_space) = catalog.spaces.get(&remote.space_id) {
@@ -768,6 +767,7 @@ fn sync_push_with_lock(
             Some(&remote_metadata.title),
             Some(&remote_metadata.labels),
             Some(&remote_metadata.tags),
+            None,
             None,
         )?;
         store::update_thread_state(
@@ -953,7 +953,6 @@ pub fn pull(conn: &Connection, env: &ThreadSyncEnv<'_>) -> Result<Value> {
                 &local.id,
                 Some(&local.head_version),
                 &remote.head_version,
-                true,
                 SyncState::Synced,
             )?;
             let remote_metadata = thread_from_remote(remote, SyncState::Synced)?;
@@ -963,6 +962,7 @@ pub fn pull(conn: &Connection, env: &ThreadSyncEnv<'_>) -> Result<Value> {
                 Some(&remote_metadata.title),
                 Some(&remote_metadata.labels),
                 Some(&remote_metadata.tags),
+                None,
                 None,
             )?;
             store::update_thread_state(
@@ -999,7 +999,7 @@ pub fn pull(conn: &Connection, env: &ThreadSyncEnv<'_>) -> Result<Value> {
         // local work is preserved in a new fork Thread. Nothing is overwritten.
         let fork_id = store::new_id();
         let tx = conn.unchecked_transaction()?;
-        let mut fork = Thread {
+        let fork = Thread {
             id: fork_id.clone(),
             space_id: local.space_id.clone(),
             head_version: local.head_version.clone(),
@@ -1012,7 +1012,7 @@ pub fn pull(conn: &Connection, env: &ThreadSyncEnv<'_>) -> Result<Value> {
                 thread_id: local.id.clone(),
                 version_id: local.head_version.clone(),
             }),
-            binding: None,
+            pinned: false,
             archived: false,
             deleted: false,
             policy: local.policy,
@@ -1031,7 +1031,6 @@ pub fn pull(conn: &Connection, env: &ThreadSyncEnv<'_>) -> Result<Value> {
             &local.id,
             Some(&local.head_version),
             &remote.head_version,
-            true,
             SyncState::Synced,
         )?;
         let remote_metadata = thread_from_remote(remote, SyncState::Synced)?;
@@ -1041,6 +1040,7 @@ pub fn pull(conn: &Connection, env: &ThreadSyncEnv<'_>) -> Result<Value> {
             Some(&remote_metadata.title),
             Some(&remote_metadata.labels),
             Some(&remote_metadata.tags),
+            None,
             None,
         )?;
         store::update_thread_state(
@@ -1052,7 +1052,6 @@ pub fn pull(conn: &Connection, env: &ThreadSyncEnv<'_>) -> Result<Value> {
         )?;
         store::set_remote_head(&tx, &updated.id, &remote.head_version)?;
         tx.commit().context("commit divergence fork pull")?;
-        fork.binding = None;
         forked += 1;
         report.push(json!({
             "thread": local.id,

@@ -381,7 +381,7 @@ fn materialize_session_in_tx(
         project: seed.project.clone(),
         workspace_key: seed.workspace_key.clone(),
         forked_from: None,
-        binding: None,
+        pinned: false,
         archived: seed.library_state.as_deref() == Some("archived"),
         deleted: seed.library_state.as_deref() == Some("trashed"),
         policy: ReplicationPolicy::Inherit,
@@ -893,7 +893,7 @@ fn migrate_views(conn: &Connection, report: &mut MigrationReport) -> Result<()> 
                     thread_id: source_thread.clone(),
                     version_id: version.id.clone(),
                 }),
-                binding: None,
+                pinned: false,
                 archived: false,
                 deleted: false,
                 policy: ReplicationPolicy::Inherit,
@@ -992,7 +992,7 @@ fn migrate_branches(conn: &Connection, report: &mut MigrationReport) -> Result<(
                     thread_id: source_thread.clone(),
                     version_id: version.id.clone(),
                 }),
-                binding: None,
+                pinned: false,
                 archived: false,
                 deleted: false,
                 policy: ReplicationPolicy::Inherit,
@@ -1132,7 +1132,7 @@ fn migrate_drive_policy(conn: &Connection, report: &mut MigrationReport) -> Resu
             Some("encrypted-cloud") | Some("team") => ReplicationPolicy::CloudBacked,
             _ => ReplicationPolicy::Inherit,
         };
-        store::update_thread_metadata(conn, &thread_id, None, None, None, Some(policy))?;
+        store::update_thread_metadata(conn, &thread_id, None, None, None, Some(policy), None)?;
         store::record_migration(
             conn,
             "drive_policy",

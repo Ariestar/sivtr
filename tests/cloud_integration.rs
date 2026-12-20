@@ -69,5 +69,7 @@ fn s3_two_device_thread_sync() {
         local.head_version,
         created["thread"]["head_version"].as_str().expect("head")
     );
-    assert!(local.binding.is_none());
+    assert!(thread::store::list_runs_for_thread(&device_b, &thread_id)
+        .expect("runs")
+        .is_empty());
 }

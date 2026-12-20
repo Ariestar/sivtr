@@ -18,15 +18,23 @@ export type Space = {
 
 export type ForkOrigin = { thread_id: string; version_id: string };
 
-export type Binding = {
+export type RunStatus = "running" | "idle" | "failed" | "cancelled";
+
+export type Run = {
+  id: string;
+  thread_id: string;
+  base_version: string;
+  last_version: string;
   provider: string;
-  session_id: string;
+  profile_fingerprint: string;
+  node_id: string;
   cwd: string;
-  transport: "acp" | "native";
-  capabilities: string[];
-  lease_holder?: string | null;
-  until?: string | null;
-  bound_version: string;
+  session_id?: string | null;
+  status: RunStatus;
+  lease_until?: string | null;
+  error?: string | null;
+  created_at: string;
+  updated_at: string;
 };
 
 export type Thread = {
@@ -36,10 +44,10 @@ export type Thread = {
   title: string;
   labels: string[];
   tags: string[];
+  pinned?: boolean;
   project?: string;
   workspace_key?: string;
   forked_from?: ForkOrigin | null;
-  binding?: Binding | null;
   archived: boolean;
   deleted: boolean;
   policy: ReplicationPolicy;
@@ -49,6 +57,7 @@ export type Thread = {
   updated_at: string;
   turn_count?: number;
   version_count?: number;
+  active_run?: Run | null;
 };
 
 export type VersionAnnotation = {
@@ -69,6 +78,7 @@ export type ThreadVersion = {
   annotations: VersionAnnotation[];
   is_head?: boolean;
   turn_count?: number;
+  run_id?: string | null;
 };
 
 export type TurnProvenance = {
@@ -118,7 +128,8 @@ export type ThreadShowResult = {
   turn_limit: number;
   turns: Turn[];
   fork_origin?: ForkOrigin | null;
-  binding?: Binding | null;
+  active_run?: Run | null;
+  runs?: Run[];
 };
 
 export type ThreadSummary = Thread & { turn_count?: number; version_count?: number };
@@ -189,20 +200,25 @@ export type ThreadSyncResult = {
   error?: string;
 };
 
+export type ContinueMode = "resume" | "resume_with_delta" | "replay";
+
 export type ThreadContinuePlan = {
   plan?: {
-    mode: "resume" | "replay";
+    mode: ContinueMode;
     reason?: string;
     thread_id: string;
-    head_version: string;
+    target_version: string;
     provider: string;
+    run_id?: string | null;
+    profile_fingerprint: string;
     session_id?: string | null;
     cwd: string;
-    transport: string;
-    capabilities: string[];
     seed_turn_ids: string[];
+    seed_text: string;
+    delta_turn_ids: string[];
+    delta_text: string;
   };
-  mode?: "resume" | "replay";
+  mode?: ContinueMode;
   reason?: string;
   execution?: string;
   note?: string;
@@ -241,7 +257,7 @@ export function listThreads(input: {
   space?: string;
   query?: string;
   workspaces?: string[];
-  bound?: boolean;
+  active?: boolean;
   offset?: number;
   limit?: number;
   include_archived?: boolean;
@@ -252,7 +268,7 @@ export function listThreads(input: {
     space: input.space,
     query: input.query,
     workspaces: input.workspaces,
-    bound: input.bound,
+    active: input.active,
     offset: input.offset ?? 0,
     limit: input.limit ?? 25,
     include_archived: input.include_archived ?? false,

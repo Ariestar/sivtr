@@ -153,7 +153,7 @@ const MCP_THREAD_OPS: &[&str] = &[
     "thread_delete",
 ];
 
-/// MCP exposes only local read/selection/version operations. Runtime bindings,
+/// MCP exposes only local read/selection/version operations. Agent Runs,
 /// process execution, publishing, cloud network mutation and field-key access
 /// stay unavailable on this surface.
 fn validate_mcp_thread_request(request: &serde_json::Value) -> anyhow::Result<()> {
@@ -174,8 +174,6 @@ fn validate_mcp_thread_request(request: &serde_json::Value) -> anyhow::Result<()
         "consent",
         "live",
         "producer",
-        "binding_provider",
-        "binding_session_id",
         "lease_holder",
         "execute",
     ] {
@@ -227,7 +225,6 @@ mod tests {
         for request in [
             serde_json::json!({"op": "thread_continue", "thread": "t"}),
             serde_json::json!({"op": "thread_continue_plan", "thread": "t"}),
-            serde_json::json!({"op": "thread_bind", "thread": "t"}),
             serde_json::json!({"op": "thread_share", "thread": "t"}),
             serde_json::json!({"op": "thread_sync"}),
             serde_json::json!({"op": "thread_live_create"}),

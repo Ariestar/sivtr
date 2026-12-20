@@ -3,7 +3,7 @@
 use std::io::{BufReader, Cursor};
 
 use rusqlite::Connection;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::acp::runtime::AcpClient;
 use crate::cloud::LocalDirBackend;
@@ -11,11 +11,11 @@ use crate::record::{MessageRole, WorkRef};
 use crate::session::{Session, SessionEvent, SessionId};
 use crate::test_fixtures::terminal_record;
 
-use super::binding::{
-    continue_with_driver, continue_with_driver_streaming, create_live_with_driver, AcpClientDriver,
-};
 use super::execute::execute;
 use super::model::*;
+use super::run::{
+    continue_with_driver, continue_with_driver_streaming, create_live_with_driver, AcpClientDriver,
+};
 use super::store;
 
 fn open() -> Connection {
@@ -29,6 +29,40 @@ fn turn_ids(conn: &Connection, thread_id: &str) -> Vec<String> {
     store::read_version(conn, &thread.head_version)
         .expect("version")
         .turns
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_test_run(
+    conn: &Connection,
+    thread_id: &str,
+    base_version: &str,
+    provider: &str,
+    session_id: &str,
+    node_id: &str,
+    cwd: &str,
+    status: RunStatus,
+    lease_until: Option<&str>,
+) -> Run {
+    let now = store::now();
+    let run = Run {
+        id: store::new_id(),
+        thread_id: thread_id.to_string(),
+        base_version: base_version.to_string(),
+        last_version: base_version.to_string(),
+        provider: provider.to_string(),
+        profile_fingerprint: "test-profile".to_string(),
+        command: vec!["codex-acp".to_string()],
+        node_id: node_id.to_string(),
+        cwd: cwd.to_string(),
+        session_id: Some(session_id.to_string()),
+        status,
+        lease_until: lease_until.map(str::to_string),
+        error: None,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    store::insert_run(conn, &run).expect("insert run");
+    run
 }
 
 fn append(conn: &Connection, thread_id: &str, text: &str) -> Value {
@@ -100,7 +134,7 @@ fn create_show_append_and_head_cas() {
 }
 
 #[test]
-fn fork_is_zero_copy_and_has_no_binding() {
+fn fork_is_zero_copy_and_has_no_runs() {
     let conn = open();
     let created = execute(
         &conn,
@@ -114,16 +148,21 @@ fn fork_is_zero_copy_and_has_no_binding() {
     )
     .expect("create");
     let thread_id = created["thread"]["id"].as_str().expect("id").to_string();
-    let binding = json!({
-        "op": "thread_bind",
-        "thread": thread_id,
-        "provider": "codex",
-        "session_id": "sess-1",
-        "cwd": "C:/repo",
-        "capabilities": ["resume", "replay"],
-        "lease_holder": "node-a",
-    });
-    execute(&conn, binding).expect("bind");
+    let head = created["thread"]["head_version"]
+        .as_str()
+        .expect("head")
+        .to_string();
+    insert_test_run(
+        &conn,
+        &thread_id,
+        &head,
+        "codex",
+        "sess-1",
+        "node-a",
+        "C:/repo",
+        RunStatus::Idle,
+        None,
+    );
 
     let forked = execute(&conn, json!({"op": "thread_fork", "thread": thread_id})).expect("fork");
     assert_eq!(forked["zero_copy"], json!(true));
@@ -133,15 +172,14 @@ fn fork_is_zero_copy_and_has_no_binding() {
         forked["thread"]["head_version"],
         created["thread"]["head_version"]
     );
-    assert!(forked["thread"]["binding"].is_null());
+    assert!(forked["thread"].get("binding").is_none());
     assert_eq!(
         forked["thread"]["forked_from"]["thread_id"],
         json!(thread_id)
     );
-    assert!(store::get_binding(&conn, fork_id)
-        .expect("binding")
-        .is_none());
-    // Same Version carries the same Turn references with no body copy.
+    assert!(store::list_runs_for_thread(&conn, fork_id)
+        .expect("runs")
+        .is_empty());
     assert_eq!(turn_ids(&conn, &thread_id), turn_ids(&conn, fork_id));
 }
 
@@ -220,7 +258,7 @@ fn merge_compose_and_split_produce_ordered_multi_parent_versions() {
 }
 
 #[test]
-fn edit_creates_derived_turn_and_invalidates_binding() {
+fn edit_creates_derived_turn_and_new_version() {
     let conn = open();
     let record = terminal_record("capture", 1, "build", "secret output");
     let created = execute(
@@ -241,18 +279,6 @@ fn edit_creates_derived_turn_and_invalidates_binding() {
     let turn_before = store::read_turn(&conn, &original_turn).expect("turn");
     let cell_before =
         crate::studio::store::cell_payload(&conn, &turn_before.body[0].cell).expect("cell");
-    execute(
-        &conn,
-        json!({
-            "op": "thread_bind",
-            "thread": thread_id,
-            "provider": "codex",
-            "session_id": "sess-edit",
-            "cwd": "C:/repo",
-            "lease_holder": "node-a",
-        }),
-    )
-    .expect("bind");
     // Find the serialized text path: terminal record parts[0] is a shell action.
     let edited = execute(
         &conn,
@@ -266,7 +292,7 @@ fn edit_creates_derived_turn_and_invalidates_binding() {
     .expect("edit");
     let head = edited["thread"]["head_version"].as_str().expect("head");
     assert_ne!(head, version_id);
-    assert_eq!(edited["thread"]["binding"], Value::Null);
+    assert_eq!(edited["version"]["relation"], json!("edit"));
     let derived_id = edited["derived_turn_id"]
         .as_str()
         .expect("derived")
@@ -365,20 +391,22 @@ fn external_append_divergence_forks_candidate_and_never_overwrites() {
     )
     .expect("create");
     let thread_id = created["thread"]["id"].as_str().expect("id").to_string();
-    execute(
+    let head_before = created["thread"]["head_version"]
+        .as_str()
+        .expect("head")
+        .to_string();
+    let run = insert_test_run(
         &conn,
-        json!({
-            "op": "thread_bind",
-            "thread": thread_id,
-            "provider": "codex",
-            "session_id": "native-1",
-            "cwd": "C:/repo",
-            "capabilities": ["resume"],
-        }),
-    )
-    .expect("bind");
-    let head_before = created["thread"]["head_version"].clone();
-    let producer = json!({"provider": "codex", "session_id": "native-1"});
+        &thread_id,
+        &head_before,
+        "codex",
+        "native-1",
+        "node-a",
+        "C:/repo",
+        RunStatus::Idle,
+        None,
+    );
+    let producer = json!({"provider": "codex", "session_id": "native-1", "lease_holder": "node-a"});
     let first = execute(
         &conn,
         json!({
@@ -390,22 +418,18 @@ fn external_append_divergence_forks_candidate_and_never_overwrites() {
     )
     .expect("external append");
     assert_eq!(first["status"], json!("appended"));
-    let head_after_external = first["thread"]["head_version"].clone();
+    let head_after_external = first["thread"]["head_version"]
+        .as_str()
+        .expect("head")
+        .to_string();
     assert_ne!(head_after_external, head_before);
-    // Bound producer keeps binding and advances bound_version.
-    let binding = store::get_binding(&conn, &thread_id)
-        .expect("binding")
-        .expect("bound");
-    assert_eq!(
-        Some(binding.bound_version.as_str()),
-        head_after_external.as_str()
-    );
+    let updated_run = store::get_run(&conn, &run.id).expect("run");
+    assert_eq!(updated_run.last_version, head_after_external);
 
-    // Any local operation that derives a new head clears the binding.
-    // Simulate a divergent Thread head while a stale binding claims old head.
-    let mut stale = binding.clone();
-    stale.bound_version = head_before.as_str().expect("head str").to_string();
-    store::put_binding(&conn, &thread_id, &stale).expect("stale binding");
+    // A stale Run output diverges into a fork candidate instead of overwriting head.
+    let mut stale = updated_run.clone();
+    stale.last_version = head_before.clone();
+    store::update_run(&conn, &stale).expect("stale run");
     let current = store::get_thread(&conn, &thread_id).expect("thread");
     let diverged = execute(
         &conn,
@@ -430,7 +454,9 @@ fn external_append_divergence_forks_candidate_and_never_overwrites() {
         current.head_version,
         "target head must not be overwritten"
     );
-    assert!(store::get_binding(&conn, candidate).expect("b").is_none());
+    assert!(store::list_runs_for_thread(&conn, candidate)
+        .expect("runs")
+        .is_empty());
 }
 
 fn acp_client(lines: Vec<Value>) -> AcpClient<BufReader<Cursor<Vec<u8>>>, Cursor<Vec<u8>>> {
@@ -467,7 +493,8 @@ fn live_create_resume_and_derived_replay_with_synthetic_acp() {
             "consent": true,
             "provider": "codex",
             "prompt": "first request",
-            "lease_holder": "node-a",
+            "command": ["codex-acp"],
+            "until": "2099-01-01T00:00:00Z",
         })
         .as_object()
         .expect("fields")
@@ -476,11 +503,11 @@ fn live_create_resume_and_derived_replay_with_synthetic_acp() {
     )
     .expect("live create");
     let thread_id = created["thread"]["id"].as_str().expect("id").to_string();
+    let run_id = created["run"]["id"].as_str().expect("run id").to_string();
     assert_eq!(created["session_id"], json!("acp-session-1"));
-    let binding = store::get_binding(&conn, &thread_id)
-        .expect("b")
-        .expect("bound");
-    assert_eq!(binding.session_id, "acp-session-1");
+    let run = store::get_run(&conn, &run_id).expect("run");
+    assert_eq!(run.session_id.as_deref(), Some("acp-session-1"));
+    assert_eq!(run.status, RunStatus::Idle);
 
     // Head matches binding -> resume through session/load on the same session.
     let mut resume = acp_client(vec![
@@ -500,6 +527,8 @@ fn live_create_resume_and_derived_replay_with_synthetic_acp() {
             "node": "local",
             "cwd": cwd,
             "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
             "prompt": "follow up",
         })
         .as_object()
@@ -510,11 +539,73 @@ fn live_create_resume_and_derived_replay_with_synthetic_acp() {
     .expect("resume");
     assert_eq!(resumed["mode"], json!("resume"));
     assert_eq!(resumed["session_id"], json!("acp-session-1"));
+    assert_eq!(resumed["run"]["id"], json!(run_id));
     let requests = String::from_utf8(resume.writer().get_ref().clone()).expect("utf8");
     assert!(requests.contains("session/load"), "{requests}");
 
-    // A derived Version clears the binding; continue must create a new ACP
-    // session (replay), never pretend it is the same native session.
+    // Append-only change keeps the prefix: same session + delta, no replay.
+    append(&conn, &thread_id, "human appended note");
+    let mut delta = acp_client(vec![
+        json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}),
+        json!({"jsonrpc": "2.0", "id": 2, "result": {}}),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "acp-session-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "delta answer"}}}
+        }),
+        json!({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}}),
+    ]);
+    let planned = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": thread_id,
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect("delta plan");
+    assert_eq!(planned["plan"]["mode"], json!("resume_with_delta"));
+    assert_eq!(planned["plan"]["run_id"], json!(run_id));
+    assert_eq!(
+        planned["plan"]["delta_turn_ids"]
+            .as_array()
+            .expect("delta")
+            .len(),
+        1
+    );
+    let delta_resumed = continue_with_driver(
+        &conn,
+        &json!({
+            "thread": thread_id,
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+            "prompt": "continue after delta",
+        })
+        .as_object()
+        .expect("fields")
+        .clone(),
+        &mut AcpClientDriver::new(&mut delta),
+    )
+    .expect("delta resume");
+    assert_eq!(delta_resumed["mode"], json!("resume_with_delta"));
+    assert_eq!(delta_resumed["session_id"], json!("acp-session-1"));
+    assert_eq!(delta_resumed["run"]["id"], json!(run_id));
+    let requests = String::from_utf8(delta.writer().get_ref().clone()).expect("utf8");
+    assert!(requests.contains("session/load"), "{requests}");
+    assert!(requests.contains("Additional Thread Turns"), "{requests}");
+    assert!(
+        !requests.contains("Replay context from selected turns"),
+        "{requests}"
+    );
+
+    // A prefix-breaking edit creates a new session; the old Run stays intact.
     let turn = turn_ids(&conn, &thread_id)[0].clone();
     let edited = execute(
         &conn,
@@ -538,7 +629,6 @@ fn live_create_resume_and_derived_replay_with_synthetic_acp() {
         )
         .expect("exclude"),
     };
-    assert!(store::get_binding(&conn, &thread_id).expect("b").is_none());
     let mut replay = acp_client(vec![
         json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}),
         json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "acp-session-2"}}),
@@ -557,6 +647,7 @@ fn live_create_resume_and_derived_replay_with_synthetic_acp() {
             "cwd": cwd,
             "consent": true,
             "provider": "codex",
+            "command": ["codex-acp"],
             "prompt": "after edit",
         })
         .as_object()
@@ -568,6 +659,18 @@ fn live_create_resume_and_derived_replay_with_synthetic_acp() {
     assert_eq!(replayed["mode"], json!("replay"));
     assert_eq!(replayed["session_id"], json!("acp-session-2"));
     assert_eq!(replayed["previous_session_id"], Value::Null);
+    assert_ne!(replayed["run"]["id"], json!(run_id));
+    let runs = store::list_runs_for_thread(&conn, &thread_id).expect("runs");
+    assert_eq!(runs.len(), 2, "old Run history is retained");
+    let old_run = store::get_run(&conn, &run_id).expect("old run");
+    assert_eq!(old_run.session_id.as_deref(), Some("acp-session-1"));
+    let head_for_run = store::get_thread(&conn, &thread_id)
+        .expect("thread")
+        .head_version;
+    assert!(store::read_version(&conn, &head_for_run)
+        .expect("version")
+        .run_id
+        .is_some());
     let requests = String::from_utf8(replay.writer().get_ref().clone()).expect("utf8");
     assert!(requests.contains("session/new"), "{requests}");
     assert!(!requests.contains("session/load"), "{requests}");
@@ -589,65 +692,6 @@ fn live_create_resume_and_derived_replay_with_synthetic_acp() {
             .all(|text| !text.contains("Replay context from selected turns")),
         "replay seed must not be recorded as a Turn: {recorded:?}"
     );
-}
-
-#[test]
-fn unbind_requires_matching_lease_unless_forced() {
-    let conn = open();
-    let created = execute(
-        &conn,
-        json!({"op": "thread_create", "title": "Unbind lease", "text": "one", "provider": "codex"}),
-    )
-    .expect("create");
-    let thread_id = created["thread"]["id"].as_str().expect("id").to_string();
-    execute(
-        &conn,
-        json!({
-            "op": "thread_bind",
-            "thread": thread_id,
-            "provider": "codex",
-            "session_id": "sess-unbind",
-            "cwd": "C:/repo",
-            "lease_holder": "node-a",
-            "until": "2099-01-01T00:00:00Z",
-        }),
-    )
-    .expect("bind");
-    let denied = execute(&conn, json!({"op": "thread_unbind", "thread": thread_id}))
-        .expect_err("unbind without lease holder");
-    assert_eq!(code_of(&denied), Some(ThreadErrorCode::LeaseConflict));
-    let wrong = execute(
-        &conn,
-        json!({"op": "thread_unbind", "thread": thread_id, "lease_holder": "node-b"}),
-    )
-    .expect_err("unbind with wrong lease holder");
-    assert_eq!(code_of(&wrong), Some(ThreadErrorCode::LeaseConflict));
-    let allowed = execute(
-        &conn,
-        json!({"op": "thread_unbind", "thread": thread_id, "lease_holder": "node-a"}),
-    )
-    .expect("unbind with matching lease holder");
-    assert_eq!(allowed["binding"], Value::Null);
-
-    execute(
-        &conn,
-        json!({
-            "op": "thread_bind",
-            "thread": thread_id,
-            "provider": "codex",
-            "session_id": "sess-unbind",
-            "cwd": "C:/repo",
-            "lease_holder": "node-a",
-            "until": "2099-01-01T00:00:00Z",
-        }),
-    )
-    .expect("rebind");
-    let forced = execute(
-        &conn,
-        json!({"op": "thread_unbind", "thread": thread_id, "force": true}),
-    )
-    .expect("forced unbind");
-    assert_eq!(forced["binding"], Value::Null);
 }
 
 #[test]
@@ -851,7 +895,7 @@ fn migration_gate_skips_repeated_scans_until_new_legacy_session() {
 }
 
 #[test]
-fn thread_list_filters_pages_and_loads_bindings_without_per_row_queries() {
+fn thread_list_filters_pages_and_loads_active_runs_without_per_row_queries() {
     let conn = open();
     let mut ids = Vec::new();
     for (index, title) in ["Alpha task", "Beta task", "100% complete", "Gamma task"]
@@ -870,18 +914,25 @@ fn thread_list_filters_pages_and_loads_bindings_without_per_row_queries() {
         .expect("create");
         ids.push(created["thread"]["id"].as_str().expect("id").to_string());
     }
+    let head = store::get_thread(&conn, &ids[0])
+        .expect("thread")
+        .head_version;
+    insert_test_run(
+        &conn,
+        &ids[0],
+        &head,
+        "codex",
+        "page-session",
+        "local",
+        "C:/repo",
+        RunStatus::Running,
+        None,
+    );
     execute(
         &conn,
-        json!({
-            "op": "thread_bind",
-            "thread": ids[0],
-            "provider": "codex",
-            "session_id": "page-session",
-            "cwd": "C:/repo",
-            "capabilities": ["resume"],
-        }),
+        json!({"op": "thread_update", "thread": ids[0], "pinned": true}),
     )
-    .expect("bind");
+    .expect("pin");
 
     let page_one =
         execute(&conn, json!({"op": "thread_list", "offset": 0, "limit": 2})).expect("page one");
@@ -892,13 +943,25 @@ fn thread_list_filters_pages_and_loads_bindings_without_per_row_queries() {
     assert_eq!(page_two["total"], json!(4));
     assert_eq!(page_two["threads"].as_array().expect("threads").len(), 2);
     let all = execute(&conn, json!({"op": "thread_list", "limit": 0})).expect("all");
-    let bound = all["threads"]
+    let active_thread = all["threads"]
         .as_array()
         .expect("threads")
         .iter()
         .find(|thread| thread["id"] == json!(ids[0]))
-        .expect("bound thread");
-    assert_eq!(bound["binding"]["session_id"], json!("page-session"));
+        .expect("active thread");
+    assert_eq!(active_thread["pinned"], json!(true));
+    assert_eq!(
+        active_thread["active_run"]["session_id"],
+        json!("page-session")
+    );
+    assert_eq!(active_thread["turn_count"], json!(1));
+    assert_eq!(active_thread["version_count"], json!(1));
+
+    let active = execute(&conn, json!({"op": "thread_list", "active": true})).expect("active");
+    assert_eq!(active["total"], json!(1));
+    assert_eq!(active["threads"][0]["id"], json!(ids[0]));
+    let inactive = execute(&conn, json!({"op": "thread_list", "active": false})).expect("inactive");
+    assert_eq!(inactive["total"], json!(3));
 
     let by_tag =
         execute(&conn, json!({"op": "thread_list", "query": "TEAM-ALPHA"})).expect("tag filter");
@@ -910,7 +973,7 @@ fn thread_list_filters_pages_and_loads_bindings_without_per_row_queries() {
 }
 
 #[test]
-fn thread_list_filters_workspaces_and_bound_threads() {
+fn thread_list_filters_workspaces_and_active_threads() {
     let conn = open();
     let mut ids = Vec::new();
     for (title, cwd) in [
@@ -925,17 +988,20 @@ fn thread_list_filters_workspaces_and_bound_threads() {
         .expect("create");
         ids.push(created["thread"]["id"].as_str().expect("id").to_string());
     }
-    execute(
+    let head = store::get_thread(&conn, &ids[0])
+        .expect("thread")
+        .head_version;
+    insert_test_run(
         &conn,
-        json!({
-            "op": "thread_bind",
-            "thread": ids[0],
-            "provider": "codex",
-            "session_id": "sess-bound",
-            "cwd": "C:/repo-a",
-        }),
-    )
-    .expect("bind");
+        &ids[0],
+        &head,
+        "codex",
+        "sess-active",
+        "local",
+        "C:/repo-a",
+        RunStatus::Running,
+        None,
+    );
 
     let all = execute(&conn, json!({"op": "thread_list"})).expect("all");
     assert_eq!(all["total"], json!(3));
@@ -948,21 +1014,25 @@ fn thread_list_filters_workspaces_and_bound_threads() {
     assert_eq!(repo_a["key"], json!("C:/repo-a"));
     assert_eq!(repo_a["count"], json!(2));
 
-    let unbound = execute(&conn, json!({"op": "thread_list", "bound": false})).expect("unbound");
-    assert_eq!(unbound["total"], json!(2));
-    assert!(unbound["threads"]
+    let inactive = execute(&conn, json!({"op": "thread_list", "active": false})).expect("inactive");
+    assert_eq!(inactive["total"], json!(2));
+    assert!(inactive["threads"]
         .as_array()
         .expect("threads")
         .iter()
-        .all(|thread| thread["binding"].is_null()));
+        .all(|thread| thread["active_run"].is_null()));
 
-    let bound = execute(&conn, json!({"op": "thread_list", "bound": true})).expect("bound");
-    assert_eq!(bound["total"], json!(1));
-    assert_eq!(bound["threads"][0]["id"], json!(ids[0]));
+    let active = execute(&conn, json!({"op": "thread_list", "active": true})).expect("active");
+    assert_eq!(active["total"], json!(1));
+    assert_eq!(active["threads"][0]["id"], json!(ids[0]));
+    assert_eq!(
+        active["threads"][0]["active_run"]["session_id"],
+        json!("sess-active")
+    );
 
     let repo_b = execute(
         &conn,
-        json!({"op": "thread_list", "bound": false, "workspaces": ["C:/repo-b"]}),
+        json!({"op": "thread_list", "active": false, "workspaces": ["C:/repo-b"]}),
     )
     .expect("workspace subset");
     assert_eq!(repo_b["total"], json!(1));
@@ -970,7 +1040,7 @@ fn thread_list_filters_workspaces_and_bound_threads() {
 
     let none = execute(
         &conn,
-        json!({"op": "thread_list", "bound": false, "workspaces": []}),
+        json!({"op": "thread_list", "active": false, "workspaces": []}),
     )
     .expect("empty subset");
     assert_eq!(none["total"], json!(0));
@@ -981,9 +1051,9 @@ fn thread_list_filters_workspaces_and_bound_threads() {
     )
     .expect_err("invalid workspaces");
     assert!(format!("{invalid:#}").contains("workspaces"));
-    let invalid_bound =
-        execute(&conn, json!({"op": "thread_list", "bound": "yes"})).expect_err("invalid bound");
-    assert!(format!("{invalid_bound:#}").contains("bound"));
+    let invalid_active =
+        execute(&conn, json!({"op": "thread_list", "active": "yes"})).expect_err("invalid active");
+    assert!(format!("{invalid_active:#}").contains("active"));
 }
 
 #[test]
@@ -1112,7 +1182,9 @@ fn cloud_sync_fast_forwards_and_forks_divergence_without_lww() {
         local_b.head_version,
         created["thread"]["head_version"].as_str().expect("head")
     );
-    assert!(local_b.binding.is_none());
+    assert!(store::list_runs_for_thread(&backend_b, &thread_id)
+        .expect("runs")
+        .is_empty());
 
     // A fast-forward: A appends and pushes, B pulls and fast-forwards.
     let appended = execute(
@@ -1184,22 +1256,26 @@ fn cloud_sync_fast_forwards_and_forks_divergence_without_lww() {
         Some(a_local_head.as_str()),
         "diverged fork records the local base version it forked from"
     );
-    // Sync never replicates bindings.
-    execute(
+    // Sync never replicates node-local Runs.
+    let fork_head = store::get_thread(&backend_a, &fork_id)
+        .expect("fork a")
+        .head_version;
+    insert_test_run(
         &backend_a,
-        json!({
-            "op": "thread_bind",
-            "thread": fork_id,
-            "provider": "codex",
-            "session_id": "secret-local-session",
-            "cwd": "C:/repo",
-        }),
-    )
-    .expect("bind fork");
+        &fork_id,
+        &fork_head,
+        "codex",
+        "secret-local-session",
+        "node-a",
+        "C:/repo",
+        RunStatus::Idle,
+        None,
+    );
     super::sync::push(&backend_a, &env).expect("push fork");
     super::sync::pull(&backend_b, &env).expect("pull fork");
-    let fork_b = store::get_thread(&backend_b, &fork_id).expect("fork b");
-    assert!(fork_b.binding.is_none());
+    assert!(store::list_runs_for_thread(&backend_b, &fork_id)
+        .expect("runs")
+        .is_empty());
 }
 
 #[test]
@@ -1457,7 +1533,7 @@ fn native_event_migration_groups_rounds_and_rejects_legacy_refs() {
 }
 
 #[test]
-fn binding_lease_exclusivity_and_derived_operations_clear_binding() {
+fn run_lease_exclusivity_and_derived_operations_keep_run_history() {
     let conn = open();
     let created = execute(
         &conn,
@@ -1465,48 +1541,21 @@ fn binding_lease_exclusivity_and_derived_operations_clear_binding() {
     )
     .expect("create");
     let thread_id = created["thread"]["id"].as_str().expect("id").to_string();
-    execute(
+    let head = created["thread"]["head_version"]
+        .as_str()
+        .expect("head")
+        .to_string();
+    let run = insert_test_run(
         &conn,
-        json!({
-            "op": "thread_bind",
-            "thread": thread_id,
-            "provider": "codex",
-            "session_id": "sess-lease",
-            "cwd": "C:/repo",
-            "capabilities": ["resume"],
-            "lease_holder": "node-a",
-            "until": "2099-01-01T00:00:00Z",
-        }),
-    )
-    .expect("bind");
-    // Replacing with another session/holder requires replace + matching lease.
-    let conflict = execute(
-        &conn,
-        json!({
-            "op": "thread_bind",
-            "thread": thread_id,
-            "provider": "codex",
-            "session_id": "sess-other",
-            "cwd": "C:/repo",
-            "lease_holder": "node-b",
-        }),
-    )
-    .expect_err("binding conflict");
-    assert_eq!(code_of(&conflict), Some(ThreadErrorCode::BindingConflict));
-    let lease = execute(
-        &conn,
-        json!({
-            "op": "thread_bind",
-            "thread": thread_id,
-            "provider": "codex",
-            "session_id": "sess-lease",
-            "cwd": "C:/repo",
-            "lease_holder": "node-b",
-            "replace": true,
-        }),
-    )
-    .expect_err("lease conflict");
-    assert_eq!(code_of(&lease), Some(ThreadErrorCode::LeaseConflict));
+        &thread_id,
+        &head,
+        "codex",
+        "sess-lease",
+        "node-a",
+        "C:/repo",
+        RunStatus::Idle,
+        Some("2099-01-01T00:00:00Z"),
+    );
 
     let external_wrong = execute(
         &conn,
@@ -1517,32 +1566,40 @@ fn binding_lease_exclusivity_and_derived_operations_clear_binding() {
             "text": "wrong holder",
         }),
     )
-    .expect_err("wire mismatch");
+    .expect_err("lease mismatch");
     assert_eq!(
         code_of(&external_wrong),
         Some(ThreadErrorCode::LeaseConflict)
     );
 
-    // A merge clears the binding and creates a new Version.
+    let appended = execute(
+        &conn,
+        json!({
+            "op": "thread_external_append",
+            "thread": thread_id,
+            "producer": {"provider": "codex", "session_id": "sess-lease", "lease_holder": "node-a"},
+            "text": "run output",
+        }),
+    )
+    .expect("run append");
+    assert_eq!(appended["status"], json!("appended"));
+    let updated_run = store::get_run(&conn, &run.id).expect("run");
+    assert_eq!(
+        Some(updated_run.last_version.as_str()),
+        appended["thread"]["head_version"].as_str()
+    );
+
+    // A merge creates a new Version but keeps Run history intact.
     let merged = execute(
         &conn,
         json!({"op": "thread_merge", "thread": thread_id, "sources": [{"thread": thread_id}]}),
     )
     .expect("merge");
-    assert_eq!(merged["binding_cleared"], json!(true));
-    assert!(store::get_binding(&conn, &thread_id)
-        .expect("binding")
-        .is_none());
-    let version = store::get_thread(&conn, &thread_id)
-        .expect("thread")
-        .head_version;
-    let version_obj = store::read_version(&conn, &version).expect("version");
-    assert_eq!(version_obj.relation, VersionRelation::Merge);
-    assert_eq!(
-        version_obj.parents.len(),
-        1,
-        "same-head source dedupes to one parent"
-    );
+    assert_eq!(merged["version"]["relation"], json!("merge"));
+    assert!(merged.get("binding_cleared").is_none());
+    let runs = store::list_runs_for_thread(&conn, &thread_id).expect("runs");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].id, run.id);
 }
 
 #[test]
@@ -1800,6 +1857,65 @@ fn studio_branch_and_view_migration_maps_forks_and_labels() {
 }
 
 #[test]
+fn run_output_after_head_moved_is_preserved_as_branch_version() {
+    let conn = open();
+    let created = execute(
+        &conn,
+        json!({"op": "thread_create", "title": "Branch", "text": "seed", "provider": "codex"}),
+    )
+    .expect("create");
+    let thread_id = created["thread"]["id"].as_str().expect("id").to_string();
+    let base_version = created["thread"]["head_version"]
+        .as_str()
+        .expect("head")
+        .to_string();
+    let run = insert_test_run(
+        &conn,
+        &thread_id,
+        &base_version,
+        "codex",
+        "sess-branch",
+        "local",
+        "C:/repo",
+        RunStatus::Running,
+        None,
+    );
+    let appended = append(&conn, &thread_id, "human edit while run active");
+    let moved_head = appended["thread"]["head_version"]
+        .as_str()
+        .expect("head")
+        .to_string();
+    assert_ne!(moved_head, base_version);
+
+    let mut fields = Map::new();
+    fields.insert("text".to_string(), json!("agent output"));
+    fields.insert("provider".to_string(), json!("codex"));
+    let turns = super::ops::turns_from_fields(&conn, &fields).expect("turns");
+    let tx = conn.unchecked_transaction().expect("tx");
+    let (thread, branch_version, branch) = super::ops::commit_run_output_in_tx(
+        &tx,
+        &thread_id,
+        &base_version,
+        &turns,
+        "agent output after head move",
+        &run.id,
+    )
+    .expect("commit run output");
+    tx.commit().expect("commit");
+    assert!(branch, "head moved, output must be a branch Version");
+    assert_eq!(thread.head_version, moved_head, "head is not overwritten");
+    assert_eq!(branch_version.parents, vec![base_version.clone()]);
+    assert_eq!(branch_version.run_id.as_deref(), Some(run.id.as_str()));
+    assert!(branch_version.turns.len() == 2);
+    let history = store::version_history(&conn, &thread_id).expect("history");
+    assert!(history
+        .iter()
+        .any(|version| version.id == branch_version.id));
+    let moved = store::read_version(&conn, &moved_head).expect("moved head");
+    assert!(!moved.turns.contains(&turns[0].turn_id));
+}
+
+#[test]
 fn streaming_continue_forwards_acp_updates_before_committing() {
     let conn = open();
     let cwd = std::env::current_dir().expect("cwd").display().to_string();
@@ -1838,6 +1954,7 @@ fn streaming_continue_forwards_acp_updates_before_committing() {
             "cwd": cwd,
             "consent": true,
             "provider": "codex",
+            "command": ["codex-acp"],
             "prompt": "stream this",
         })
         .as_object()
@@ -1853,10 +1970,7 @@ fn streaming_continue_forwards_acp_updates_before_committing() {
     assert_eq!(streamed, vec![json!("part one"), json!(" part two")]);
     assert_eq!(result["mode"], json!("replay"));
     assert_eq!(result["session_id"], json!("acp-stream-1"));
-    assert_eq!(
-        result["thread"]["binding"]["session_id"],
-        json!("acp-stream-1")
-    );
+    assert_eq!(result["run"]["session_id"], json!("acp-stream-1"));
     assert_eq!(
         result["version"]["turns"].as_array().expect("turns").len(),
         2

@@ -432,7 +432,7 @@ pub enum Commands {
     /// Manage peer workspace shares and capability shares
     Share(ShareCommand),
 
-    /// Manage Threads, Versions, Turns, bindings, shares and cloud sync
+    /// Manage Threads, Versions, Turns, Runs, shares and cloud sync
     #[command(
         after_help = "Examples:\n  sivtr thread list --json\n  sivtr thread show thread/<id> --limit 20 --json\n  sivtr thread fork thread/<id> --title fork --json\n  sivtr thread versions thread/<id> --json\n  sivtr thread share thread/<id>@<version> --json"
     )]

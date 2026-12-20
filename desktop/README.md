@@ -60,12 +60,12 @@ src/
 
 - **Spaces → Threads:** sidebar lists Spaces (personal/team, cloud/local policy);
   the workspace shows one Thread list with Prev/Next offset pagination and two
-  sticky, same-level, full-width section headers: `Main` (local bound Threads,
-  streaming first, multiple allowed; non-collapsible) and `Threads`
-  (collapsible) containing collapsible workspace groups including
-  `No workspace`. Bindings are node-local, so `Main` is per device while Thread
-  data syncs across devices. Live rows use a muted symbol (spinner while
-  streaming); there are no `bound`/`imported` badges. Collapse state is
+  sticky, same-level, full-width section headers: `Main` (pinned Threads and
+  Threads with a running agent Run, streaming first; non-collapsible) and
+  `Threads` (collapsible) containing collapsible workspace groups including
+  `No workspace`. Runs are node-local while Thread data syncs across devices.
+  Active rows use a muted symbol (spinner while a Run is running, Pin for
+  pinned Threads); there are no `bound`/`imported` badges. Collapse state is
   remembered per device and the selected Thread stays visible in a collapsed
   group. Workspace filtering is multi-select: All workspaces selects every
   workspace; clearing individual entries narrows the list to the selected
@@ -78,15 +78,18 @@ src/
   starts at 1; the Turn timeline also
   uses Prev/Next pages. Each Turn has a selection checkbox (plus page select);
   the global Selection bar composes, merges or snapshot-shares selected Turns
-  across Threads. The binding banner supports node-local Bind/Unbind metadata
-  and Continue shows `Resume session` versus `Start new session from Thread`
-  based on binding validity; `Plan only` checks that decision without launching
-  a process, while an explicit ACP argv command + `Start live` runs
+  across Threads. The Run banner shows the latest node-local agent Run
+  (provider, session, base/last Version, node, cwd, status); there is no manual
+  Bind/Unbind UI. Continue plans `resume`, `resume_with_delta` (append-only
+  Version: same native session, only delta Turns) or `replay` (new native
+  session seeded from selected Turns); `Plan only` checks that decision,
+  while an explicit ACP argv command + `Start live` runs
   `thread_continue_stream_start` and polls `thread_stream_poll`, streaming
   `session/update` chunks into the Workline until the new Turn/Version commits.
-  Requests send node target, absolute cwd, provider, prompt and consent.
-  Fork, merge/cherry-pick, continue, restore, labels, archive/delete and
-  Version snapshot share call the Thread core through `POST /api/thread`.
+  Requests send target Version, node target, absolute cwd, provider, ACP
+  command, prompt and consent. Pin/Unpin updates Thread metadata; fork,
+  merge/cherry-pick, continue, restore, labels, archive/delete and Version
+  snapshot share call the Thread core through `POST /api/thread`.
   - **Workline** rendering: message text renders Markdown (headings, lists, code
     blocks, blockquotes, tables, emphasis, inline code, links) and inline/block
     math; a built-in TeX-to-Unicode converter covers common LaTeX notation

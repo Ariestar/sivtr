@@ -8,12 +8,12 @@ use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
 
 use crate::cli::{
-    ThreadAction, ThreadAppendArgs, ThreadArchiveArgs, ThreadBindArgs, ThreadCommand,
-    ThreadComposeArgs, ThreadContinueArgs, ThreadDeleteArgs, ThreadEditArgs, ThreadExcludeArgs,
-    ThreadForkArgs, ThreadImportArgs, ThreadJsonArgs, ThreadLabelArgs, ThreadListArgs,
-    ThreadMergeArgs, ThreadNewArgs, ThreadReorderArgs, ThreadRestoreArgs, ThreadSearchArgs,
-    ThreadShareArgs, ThreadShowArgs, ThreadSpacesArgs, ThreadSplitArgs, ThreadSyncArgs,
-    ThreadUnbindArgs, ThreadUndoArgs, ThreadVersionsArgs,
+    ThreadAction, ThreadAppendArgs, ThreadArchiveArgs, ThreadCommand, ThreadComposeArgs,
+    ThreadContinueArgs, ThreadDeleteArgs, ThreadEditArgs, ThreadExcludeArgs, ThreadForkArgs,
+    ThreadImportArgs, ThreadJsonArgs, ThreadLabelArgs, ThreadListArgs, ThreadMergeArgs,
+    ThreadNewArgs, ThreadReorderArgs, ThreadRestoreArgs, ThreadSearchArgs, ThreadShareArgs,
+    ThreadShowArgs, ThreadSpacesArgs, ThreadSplitArgs, ThreadSyncArgs, ThreadUndoArgs,
+    ThreadVersionsArgs,
 };
 
 fn read_json_file(path: &Path) -> Result<Value> {
@@ -76,8 +76,14 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
                 limit,
                 include_archived,
                 include_deleted,
+                active,
+                inactive,
                 json,
             } = args;
+            anyhow::ensure!(
+                !(active && inactive),
+                "list accepts either --active or --inactive, not both"
+            );
             let mut map = Map::new();
             map.insert("op".into(), json!("thread_list"));
             insert_opt(&mut map, "space", space);
@@ -86,6 +92,11 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             map.insert("limit".into(), json!(limit));
             map.insert("include_archived".into(), json!(include_archived));
             map.insert("include_deleted".into(), json!(include_deleted));
+            if active {
+                map.insert("active".into(), json!(true));
+            } else if inactive {
+                map.insert("active".into(), json!(false));
+            }
             (map, json)
         }
         ThreadAction::Show(args) => {
@@ -143,7 +154,7 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
                 consent,
                 prompt,
                 command,
-                lease_holder,
+                until,
                 json,
             } = args;
             let mut map = Map::new();
@@ -201,7 +212,7 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             if !command.is_empty() {
                 map.insert("command".into(), json!(command));
             }
-            insert_opt(&mut map, "lease_holder", lease_holder);
+            insert_opt(&mut map, "until", until);
             (map, json)
         }
         ThreadAction::Import(ThreadImportArgs {
@@ -654,75 +665,16 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             );
             (map, json)
         }
-        ThreadAction::Bind(args) => {
-            let ThreadBindArgs {
-                target,
-                thread,
-                provider,
-                session_id,
-                cwd,
-                transport,
-                capabilities,
-                lease_holder,
-                until,
-                expected,
-                replace,
-                json,
-            } = args;
-            let mut map = Map::new();
-            map.insert("op".into(), json!("thread_bind"));
-            map.insert(
-                "thread".into(),
-                json!(target_or_thread(target, thread, "bind")?),
-            );
-            map.insert("provider".into(), json!(provider));
-            map.insert("session_id".into(), json!(session_id));
-            map.insert("cwd".into(), json!(cwd));
-            insert_opt(&mut map, "transport", transport);
-            if !capabilities.is_empty() {
-                map.insert("capabilities".into(), json!(capabilities));
-            }
-            insert_opt(&mut map, "lease_holder", lease_holder);
-            insert_opt(&mut map, "until", until);
-            insert_opt(&mut map, "expected", expected);
-            if replace {
-                map.insert("replace".into(), json!(true));
-            }
-            (map, json)
-        }
-        ThreadAction::Unbind(ThreadUnbindArgs {
-            target,
-            thread,
-            expected,
-            lease_holder,
-            force,
-            json,
-        }) => {
-            let mut map = Map::new();
-            map.insert("op".into(), json!("thread_unbind"));
-            map.insert(
-                "thread".into(),
-                json!(target_or_thread(target, thread, "unbind")?),
-            );
-            insert_opt(&mut map, "expected", expected);
-            insert_opt(&mut map, "lease_holder", lease_holder);
-            if force {
-                map.insert("force".into(), json!(true));
-            }
-            (map, json)
-        }
         ThreadAction::Continue(args) => {
             let ThreadContinueArgs {
                 target,
                 thread,
+                version,
                 node,
                 cwd,
                 consent,
                 prompt,
                 provider,
-                transport,
-                capabilities,
-                lease_holder,
                 until,
                 turns,
                 command,
@@ -743,6 +695,7 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
                 "thread".into(),
                 json!(target_or_thread(target, thread, "continue")?),
             );
+            insert_opt(&mut map, "version", version);
             insert_opt(&mut map, "node", node);
             insert_opt(&mut map, "cwd", cwd);
             if consent {
@@ -750,11 +703,6 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             }
             insert_opt(&mut map, "prompt", prompt);
             insert_opt(&mut map, "provider", provider);
-            insert_opt(&mut map, "transport", transport);
-            if !capabilities.is_empty() {
-                map.insert("capabilities".into(), json!(capabilities));
-            }
-            insert_opt(&mut map, "lease_holder", lease_holder);
             insert_opt(&mut map, "until", until);
             if !turns.is_empty() {
                 map.insert("turns".into(), json!(turns));

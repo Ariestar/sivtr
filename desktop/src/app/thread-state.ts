@@ -38,28 +38,40 @@ export type ThreadStreamState = {
   error: string;
 };
 
-/** Active streaming continuation; survives Thread navigation and remounts. */
-export const threadStream = signal<ThreadStreamState | null>(null);
-let threadStreamGeneration = 0;
+/** Active streaming continuations keyed by Thread id; survive navigation/remounts. */
+export const threadStreams = signal<Record<string, ThreadStreamState>>({});
+const threadStreamGenerations = new Map<string, number>();
+let threadStreamSeq = 0;
 
-export function startThreadStream(threadId: string, jobId: string, mode: string): void {
-  const previous = threadStream();
-  if (previous?.status === "running" && previous.jobId !== jobId) {
-    void threadCall({
-      op: "thread_continue_stream_cancel",
-      job_id: previous.jobId,
-    }).catch(() => undefined);
-  }
-  threadStreamGeneration += 1;
-  const generation = threadStreamGeneration;
-  threadStream.set({ threadId, jobId, mode, status: "running", text: "", error: "" });
-  void pollThreadStream(jobId, 0, generation);
+function nextStreamGeneration(threadId: string): number {
+  threadStreamSeq += 1;
+  threadStreamGenerations.set(threadId, threadStreamSeq);
+  return threadStreamSeq;
 }
 
-export function dismissThreadStream(): void {
-  const current = threadStream();
-  threadStreamGeneration += 1;
-  threadStream.set(null);
+function currentStreamGeneration(threadId: string): number {
+  return threadStreamGenerations.get(threadId) ?? 0;
+}
+
+function setThreadStream(threadId: string, state: ThreadStreamState | null): void {
+  threadStreams.update((current) => {
+    const next = { ...current };
+    if (state === null) delete next[threadId];
+    else next[threadId] = state;
+    return next;
+  });
+}
+
+export function startThreadStream(threadId: string, jobId: string, mode: string): void {
+  const generation = nextStreamGeneration(threadId);
+  setThreadStream(threadId, { threadId, jobId, mode, status: "running", text: "", error: "" });
+  void pollThreadStream(threadId, jobId, 0, generation);
+}
+
+export function dismissThreadStream(threadId: string): void {
+  const current = threadStreams()[threadId];
+  nextStreamGeneration(threadId);
+  setThreadStream(threadId, null);
   if (current?.status === "running") {
     void threadCall({
       op: "thread_continue_stream_cancel",
@@ -68,16 +80,21 @@ export function dismissThreadStream(): void {
   }
 }
 
-async function pollThreadStream(jobId: string, cursor: number, generation: number): Promise<void> {
-  if (generation !== threadStreamGeneration) return;
+async function pollThreadStream(
+  threadId: string,
+  jobId: string,
+  cursor: number,
+  generation: number,
+): Promise<void> {
+  if (generation !== currentStreamGeneration(threadId)) return;
   try {
     const page = await threadCall<ThreadStreamPoll>({
       op: "thread_stream_poll",
       job_id: jobId,
       cursor,
     });
-    if (generation !== threadStreamGeneration) return;
-    const current = threadStream();
+    if (generation !== currentStreamGeneration(threadId)) return;
+    const current = threadStreams()[threadId];
     if (!current || current.jobId !== jobId) return;
     const updates = Array.isArray(page.updates) ? page.updates : [];
     let text = current.text;
@@ -87,33 +104,33 @@ async function pollThreadStream(jobId: string, cursor: number, generation: numbe
     }
     const next = typeof page.next_cursor === "number" ? page.next_cursor : cursor + updates.length;
     if (page.status === "done") {
-      threadStream.set({ ...current, status: "done", text, error: "" });
+      setThreadStream(threadId, { ...current, status: "done", text, error: "" });
       requestThreadRefresh();
       void refreshSpaces();
       toast.success(
-        current.mode === "resume"
+        current.mode === "resume" || current.mode === "resume_with_delta"
           ? "Resumed ACP session and committed Turn"
           : "Started ACP session and committed Turn",
       );
     } else if (page.status === "error") {
       const message = page.error ?? "ACP streaming failed";
-      threadStream.set({ ...current, status: "error", text, error: message });
+      setThreadStream(threadId, { ...current, status: "error", text, error: message });
       toast.error(message);
     } else {
-      threadStream.set({ ...current, text });
+      setThreadStream(threadId, { ...current, text });
       setTimeout(() => {
-        void pollThreadStream(jobId, next, generation);
+        void pollThreadStream(threadId, jobId, next, generation);
       }, 150);
     }
   } catch (error) {
-    if (generation !== threadStreamGeneration) return;
-    const current = threadStream();
+    if (generation !== currentStreamGeneration(threadId)) return;
+    const current = threadStreams()[threadId];
     if (!current || current.jobId !== jobId) return;
     const message = errorTextOr(error, "ACP streaming failed").replace(
       /^Request failed \(\d+\):?\s*/,
       "",
     );
-    threadStream.set({ ...current, status: "error", error: message });
+    setThreadStream(threadId, { ...current, status: "error", error: message });
     toast.error(message);
   }
 }

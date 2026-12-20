@@ -20,7 +20,7 @@ import {
   startThreadStream,
   threadRefreshVersion,
   threadShareRequested,
-  threadStream,
+  threadStreams,
 } from "../app/thread-state";
 import { navigate, route, type ThreadTab } from "../app/router";
 import {
@@ -57,7 +57,7 @@ import {
   showThread,
   threadCall,
   getThreadVersions,
-  type Binding,
+  type Run,
   type Thread,
   type ThreadContinuePlan,
   type ThreadSharePreview,
@@ -291,95 +291,73 @@ function TurnCard(props: {
   );
 }
 
-function BindingBanner(props: {
-  binding: Binding | null | undefined;
+function RunBanner(props: {
+  run: Run | null | undefined;
   derived: boolean;
   isHead: boolean;
-  busy: boolean;
-  onBind: () => void;
-  onUnbind: () => void;
 }) {
-  const binding = () => props.binding;
+  const run = () => props.run;
   const derived = () => props.derived;
+  const running = () => run()?.status === "running";
   return (
     <View
-      testID="binding-banner"
+      testID="run-banner"
       class={cn(
         "mx-4 mt-3 gap-1.5 rounded-md border px-3 py-2",
-        binding()
+        running()
           ? "border-verified/30 bg-verified/10"
           : derived() || !props.isHead
             ? "border-warn/30 bg-warn/10"
             : "border-rule bg-surface",
       )}
     >
-      <If when={binding() !== null && binding() !== undefined}>
+      <If when={run() !== null && run() !== undefined}>
         <View class="flex-row flex-wrap items-center gap-2">
-          <Icon name="Play" size={12} tone="verified" />
-          <Text class="text-[12px] font-semibold text-verified">Live binding</Text>
+          <Icon
+            name={running() ? "LoaderCircle" : "Bot"}
+            size={12}
+            tone={running() ? "verified" : "muted"}
+            class={running() ? "animate-spin" : undefined}
+          />
+          <Text class="text-[12px] font-semibold text-ink">Agent Run</Text>
+          <Badge
+            variant={
+              run()?.status === "failed"
+                ? "danger"
+                : run()?.status === "cancelled"
+                  ? "warning"
+                  : running()
+                    ? "verified"
+                    : "default"
+            }
+            label={run()?.status ?? "idle"}
+          />
           <Text class="font-mono text-[11px] text-ink">
-            {binding()?.provider} · session {binding()?.session_id}
+            {run()?.provider} · session {run()?.session_id ?? "starting"}
           </Text>
-          <Badge variant="verified" label={binding()?.transport ?? "acp"} />
         </View>
         <Text class="font-mono text-[11px] text-muted">
-          cwd {binding()?.cwd} · lease {binding()?.lease_holder ?? "none"}
-          {binding()?.until ? ` until ${binding()?.until}` : ""} · head {shortHash(binding()?.bound_version, 10)}
+          node {run()?.node_id} · cwd {run()?.cwd} · base {shortHash(run()?.base_version, 10)} · last {shortHash(run()?.last_version, 10)}
         </Text>
-        <Text class="text-[11px] text-muted">
-          Continuing resumes this ACP/native session while the head matches the bound Version.
+        <Text class="text-[11px] leading-4 text-muted">
+          {running()
+            ? "ACP updates stream here; the Turn and Version commit when the agent finishes."
+            : "Continue resumes this native session and sends only new Turns when the target Version extends it; prefix-breaking edits start a new session."}
         </Text>
-        <View class="flex-row flex-wrap items-center gap-1.5">
-          <Button
-            variant="outline"
-            size="sm"
-            testID="thread-rebind"
-            disabled={props.busy || !props.isHead}
-            onPress={props.onBind}
-          >
-            <Text class="text-[11px] font-medium">Replace binding</Text>
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            testID="thread-unbind"
-            disabled={props.busy}
-            onPress={props.onUnbind}
-          >
-            <Text class="text-[11px] font-medium">Unbind</Text>
-          </Button>
-        </View>
       </If>
-      <If when={!(binding() !== null && binding() !== undefined)}>
+      <If when={!(run() !== null && run() !== undefined)}>
         <View class="flex-row flex-wrap items-center gap-2">
-          <Icon name="Unlink" size={12} tone="muted" />
-          <Text class="text-[12px] font-semibold text-ink">No live binding</Text>
+          <Icon name="Bot" size={12} tone="muted" />
+          <Text class="text-[12px] font-semibold text-ink">No agent Run yet</Text>
           <If when={derived() || !props.isHead}>
-            <Badge
-              variant="warning"
-              label="Derived / historical version"
-            />
+            <Badge variant="warning" label="Derived / historical version" />
           </If>
         </View>
         <Text class="text-[11px] leading-4 text-muted">
           {derived() || !props.isHead
-            ? "Continuing this derived Version starts a new agent session seeded from the selected Turns — it never pretends to be the old native session."
-            : "Continuing an unbound Thread opens a new agent session on an explicit node target with absolute cwd and consent."}
+            ? "Continuing this Version starts a new agent session seeded from its Turns — it never pretends to be an old native session."
+            : "Continue starts a new agent session on an explicit node target with absolute cwd and consent."}
         </Text>
-        <View class="flex-row flex-wrap items-center gap-1.5">
-          <Button
-            variant="outline"
-            size="sm"
-            testID="thread-bind"
-            disabled={props.busy || !props.isHead}
-            onPress={props.onBind}
-          >
-            <Text class="text-[11px] font-medium">Bind session</Text>
-          </Button>
-          <Text class="text-[11px] text-muted">
-            Attach an existing ACP/native session to this head on this node.
-          </Text>
-        </View>
       </If>
     </View>
   );
@@ -531,16 +509,23 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
     if (current.thread.forked_from) return true;
     return current.version.relation !== "initial" && current.version.relation !== "append";
   });
-  const binding = computed(() => show()?.thread.binding ?? show()?.binding ?? null);
+  const activeRun = computed(() => show()?.active_run ?? null);
   const headVersion = computed(
     () =>
       show()?.thread.head_version ??
       versions().find((version) => version.is_head)?.id ??
       "",
   );
+  const targetVersion = computed(() => viewingVersion() ?? headVersion());
   const canResume = computed(() => {
-    const current = binding();
-    return Boolean(current && isHead() && current.bound_version === headVersion());
+    const current = activeRun();
+    return Boolean(
+      current &&
+        current.session_id &&
+        current.status !== "failed" &&
+        current.status !== "cancelled" &&
+        current.last_version === targetVersion(),
+    );
   });
   const spacePolicy = computed(
     () => spaces().find((space) => space.id === props.spaceId)?.policy ?? "local-only",
@@ -612,10 +597,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
   const continueConsent = signal(false);
   const continuePrompt = signal("");
   const continueResult = signal<ThreadContinuePlan | null>(null);
-  const activeStream = computed(() => {
-    const current = threadStream();
-    return current && current.threadId === props.threadId ? current : null;
-  });
+  const activeStream = computed(() => threadStreams()[props.threadId] ?? null);
   const streamThreadId = computed(() => activeStream()?.threadId ?? "");
   const streamJobId = computed(() => activeStream()?.jobId ?? "");
   const streamStatus = computed<"idle" | "running" | "done" | "error">(
@@ -624,16 +606,6 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
   const streamMode = computed(() => activeStream()?.mode ?? "");
   const streamText = computed(() => activeStream()?.text ?? "");
   const streamError = computed(() => activeStream()?.error ?? "");
-  const bindModal = signal(false);
-  const bindProvider = signal("");
-  const bindSessionId = signal("");
-  const bindCwd = signal("");
-  const bindTransport = signal<"acp" | "native">("acp");
-  const bindCapabilities = signal("");
-  const bindLeaseHolder = signal("");
-  const bindUntil = signal("");
-  const bindReplace = signal(false);
-  const unbindConfirm = signal(false);
   const archiveModal = signal(false);
   const deleteModal = signal(false);
   const shareModal = signal(false);
@@ -652,28 +624,15 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
   });
 
   function openContinue() {
-    const bound = untracked(() => binding());
-    continueNode.set("local");
-    continueCwd.set(bound?.cwd ?? "");
-    continueProvider.set(bound?.provider ?? "");
+    const current = untracked(() => activeRun());
+    continueNode.set(current?.node_id ?? "local");
+    continueCwd.set(current?.cwd ?? "");
+    continueProvider.set(current?.provider ?? "");
     continueCommand.set("");
     continueConsent.set(false);
     continuePrompt.set("");
     continueResult.set(null);
     continueModal.set(true);
-  }
-
-  function openBind() {
-    const bound = untracked(() => binding());
-    bindProvider.set(bound?.provider ?? "");
-    bindSessionId.set(bound?.session_id ?? "");
-    bindCwd.set(bound?.cwd ?? "");
-    bindTransport.set(bound?.transport ?? "acp");
-    bindCapabilities.set((bound?.capabilities ?? []).join(", "));
-    bindLeaseHolder.set(bound?.lease_holder ?? "");
-    bindUntil.set(bound?.until ?? "");
-    bindReplace.set(Boolean(bound));
-    bindModal.set(true);
   }
 
   async function runAction(key: string, request: Record<string, unknown>, success: string): Promise<Record<string, unknown> | null> {
@@ -701,7 +660,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
         thread: props.threadId,
         title: forkTitle().trim() || undefined,
       },
-      "Forked Thread at this Version (zero body copy, no binding)",
+      "Forked Thread at this Version (zero body copy, no inherited Runs)",
     );
     if (result) {
       forkModal.set(false);
@@ -763,7 +722,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
         sources: [sourceObject],
         message: `merge from ${source}`,
       },
-      "Merged selected Turns into a new Version (binding cleared)",
+      "Merged selected Turns into a new Version",
     );
     if (result) {
       mergeModal.set(false);
@@ -857,24 +816,34 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
       toast.info("Execution requires explicit consent");
       return;
     }
-    const bound = untracked(() => binding());
+    const command = splitCommandLine(continueCommand());
+    if (command.length === 0) {
+      toast.info("Enter the ACP agent command to plan a continuation");
+      return;
+    }
+    const run = untracked(() => activeRun());
     actionBusy.set("continue");
     try {
       const result = await threadCall<ThreadContinuePlan>({
         op: "thread_continue_plan",
         thread: props.threadId,
+        version: viewingVersion() ?? undefined,
         node: continueNode().trim(),
         cwd: continueCwd().trim(),
         consent: true,
-        provider: continueProvider().trim() || bound?.provider || undefined,
+        provider: continueProvider().trim() || run?.provider || undefined,
+        command,
         prompt: continuePrompt().trim() || undefined,
       });
       continueResult.set(result);
       const mode = result.plan?.mode ?? result.mode;
+      const delta = result.plan?.delta_turn_ids.length ?? 0;
       toast.success(
         mode === "resume"
           ? `Resume plan ready for session ${result.plan?.session_id ?? ""}`
-          : "Replay plan ready — continuing starts a new agent session",
+          : mode === "resume_with_delta"
+            ? `Resume plan ready (${delta} delta Turn(s) sent to session ${result.plan?.session_id ?? ""})`
+            : "Replay plan ready — continuing starts a new agent session",
       );
     } catch (error) {
       toast.error(shortError(error, "Continue planning failed"));
@@ -894,7 +863,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
       return;
     }
     if (actionBusy()) return;
-    const bound = untracked(() => binding());
+    const run = untracked(() => activeRun());
     const threadId = props.threadId;
     actionBusy.set("continue");
     try {
@@ -905,10 +874,11 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
       }>({
         op: "thread_continue_stream_start",
         thread: threadId,
+        version: viewingVersion() ?? undefined,
         node: continueNode().trim(),
         cwd: continueCwd().trim(),
         consent: true,
-        provider: continueProvider().trim() || bound?.provider || undefined,
+        provider: continueProvider().trim() || run?.provider || undefined,
         prompt: continuePrompt().trim() || undefined,
         command,
       });
@@ -916,68 +886,9 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
       if (!jobId) throw new Error("stream start returned no job id");
       continueModal.set(false);
       startThreadStream(threadId, jobId, result.mode ?? result.plan?.mode ?? "");
+      requestThreadRefresh();
     } catch (error) {
       toast.error(shortError(error, "Could not start live ACP session"));
-    } finally {
-      actionBusy.set(null);
-    }
-  }
-
-  async function submitBind() {
-    const provider = bindProvider().trim();
-    const sessionId = bindSessionId().trim();
-    const cwd = bindCwd().trim();
-    if (!provider || !sessionId || !cwd) {
-      toast.info("Provider, session id and absolute cwd are required");
-      return;
-    }
-    if (actionBusy()) return;
-    actionBusy.set("bind");
-    try {
-      const capabilities = bindCapabilities()
-        .split(/[,\s]+/)
-        .map((value) => value.trim())
-        .filter(Boolean);
-      await threadCall({
-        op: "thread_bind",
-        thread: props.threadId,
-        provider,
-        session_id: sessionId,
-        cwd,
-        transport: bindTransport(),
-        capabilities: capabilities.length > 0 ? capabilities : undefined,
-        lease_holder: bindLeaseHolder().trim() || undefined,
-        until: bindUntil().trim() || undefined,
-        expected: headVersion() || undefined,
-        replace: bindReplace(),
-      });
-      bindModal.set(false);
-      toast.success(`Bound live session ${provider}/${sessionId}`);
-      requestThreadRefresh();
-      void refreshSpaces();
-    } catch (error) {
-      toast.error(shortError(error, "Could not bind live session"));
-    } finally {
-      actionBusy.set(null);
-    }
-  }
-
-  async function unbindThread() {
-    if (actionBusy()) return;
-    actionBusy.set("unbind");
-    try {
-      await threadCall({
-        op: "thread_unbind",
-        thread: props.threadId,
-        expected: headVersion() || undefined,
-        force: true,
-      });
-      unbindConfirm.set(false);
-      toast.success("Live binding cleared");
-      requestThreadRefresh();
-      void refreshSpaces();
-    } catch (error) {
-      toast.error(shortError(error, "Could not clear binding"));
     } finally {
       actionBusy.set(null);
     }
@@ -1038,7 +949,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
         edits: [edit],
         message: `${editAction()} via Thread Studio`,
       },
-      "Derived Turn created · new immutable Version · binding cleared",
+      "Derived Turn created · new immutable Version",
     );
   }
 
@@ -1059,7 +970,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
         expected: headVersion(),
         turns: list,
       },
-      "Excluded Turns in a new Version (binding cleared)",
+      "Excluded Turns in a new Version",
     );
   }
 
@@ -1080,7 +991,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
         expected: headVersion(),
         turns: list,
       },
-      "Reordered Turns in a new Version (binding cleared)",
+      "Reordered Turns in a new Version",
     );
   }
 
@@ -1239,7 +1150,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
                 label="Dismiss stream"
                 testID="stream-dismiss"
                 class="h-7 w-7"
-                onPress={dismissThreadStream}
+                onPress={() => dismissThreadStream(props.threadId)}
               />
             </View>
             <If when={streamText().length > 0}>
@@ -1257,13 +1168,10 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
             </Text>
           </View>
         </If>
-        <BindingBanner
-          binding={binding()}
+        <RunBanner
+          run={activeRun()}
           derived={derivedHead()}
           isHead={isHead()}
-          busy={actionBusy() !== null}
-          onBind={openBind}
-          onUnbind={() => unbindConfirm.set(true)}
         />
         <If when={!isHead()}>
           <View class="mx-4 mt-2 flex-row flex-wrap items-center gap-2 rounded-md border border-warn/30 bg-warn/10 px-3 py-2">
@@ -1547,7 +1455,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
             <Text class="text-[13px] font-semibold text-ink">Thread Studio · editor mode</Text>
           </View>
           <Text class="text-[12px] leading-5 text-muted">
-            Edits derive new immutable Turns (derived_from) and a new Version. Original Turn bytes stay untouched. Derived heads clear any live binding, so continuing starts a new agent session seeded from selected Turns.
+            Edits derive new immutable Turns (derived_from) and a new Version. Original Turn bytes stay untouched. Prefix-breaking edits start a new agent session seeded from selected Turns.
           </Text>
         </View>
 
@@ -1903,6 +1811,25 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
           <Button
             variant="outline"
             size="sm"
+            testID="thread-pin"
+            disabled={actionBusy() !== null || currentThread() === undefined}
+            onPress={() => {
+              const next = !currentThread()?.pinned;
+              void runAction(
+                "pin",
+                { op: "thread_update", thread: props.threadId, pinned: next },
+                next ? "Thread pinned" : "Thread unpinned",
+              );
+            }}
+          >
+            <Icon name="Pin" size={12} tone="ink" />
+            <Text class="text-[12px] font-medium">
+              {currentThread()?.pinned ? "Unpin" : "Pin"}
+            </Text>
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
             testID="thread-merge"
             disabled={actionBusy() !== null || currentThread() === undefined}
             onPress={() => {
@@ -2009,7 +1936,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
       <Modal
         open={studioModal()}
         title="Thread editor"
-        description="Edits derive immutable Turns and a new Version. Derived heads clear any live binding."
+        description="Edits derive immutable Turns and a new Version. Prefix-breaking edits start a new agent session."
         onOpenChange={(open) => {
           if (!open && actionBusy() === null) studioModal.set(false);
         }}
@@ -2050,7 +1977,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
       <Modal
         open={forkModal()}
         title="Fork Thread"
-        description="A branch is a new Thread at the current Version. No body bytes are copied and the fork has no live binding."
+        description="A branch is a new Thread at the current Version. No body bytes are copied and the fork inherits no Runs."
         onOpenChange={forkModal.set}
         footer={
           <View class="flex-row gap-2">
@@ -2086,7 +2013,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
       <Modal
         open={mergeModal()}
         title="Merge / cherry-pick Turns"
-        description="Create a new Version with parents = current head + source Version(s). The binding is cleared."
+        description="Create a new Version with parents = current head + source Version(s)."
         onOpenChange={mergeModal.set}
         footer={
           <View class="flex-row gap-2">
@@ -2134,7 +2061,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
       <Modal
         open={composeModal()}
         title="Compose new Thread"
-        description="Create a new Thread with a multi-parent initial Version from selected Turns or Versions. Composed heads have no live binding."
+        description="Create a new Thread with a multi-parent initial Version from selected Turns or Versions. Composed Threads have no inherited Runs."
         onOpenChange={composeModal.set}
         footer={
           <View class="flex-row gap-2">
@@ -2230,11 +2157,11 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
 
       <Modal
         open={continueModal()}
-        title={canResume() ? "Resume session" : "Start new session from Thread"}
+        title={canResume() ? "Resume agent session" : "Start new session from Version"}
         description={
           canResume()
-            ? "Reattach the bound agent session with ACP session/load on an explicit node target. The session context matches this head, so no replay is needed."
-            : "No resumable session for this head. Continuing starts a new agent session (session/new) seeded from this Version's Turns — context edits, forks, composes and stale bindings require replay."
+            ? "Reuse the existing native session with ACP session/load on an explicit node target. The target Version matches its last Version, so the prompt prefix cache stays warm."
+            : "Start a new native session (session/new) seeded from this Version's Turns. A prefix-compatible Version continues the existing session and sends only new Turns instead."
         }
         onOpenChange={continueModal.set}
         footer={
@@ -2245,7 +2172,11 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
             <Button
               variant="outline"
               testID="continue-plan"
-              disabled={actionBusy() !== null || !continueConsent()}
+              disabled={
+                actionBusy() !== null ||
+                !continueConsent() ||
+                continueCommand().trim().length === 0
+              }
               busy={actionBusy() === "continue"}
               onPress={() => {
                 void submitContinue();
@@ -2274,13 +2205,14 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
         <View class="gap-2.5">
           <View class="rounded-md border border-rule bg-surface px-3 py-2">
             <Text class="text-[12px] leading-5 text-muted">
-              {binding()
-                ? `Bound session: ${binding()?.provider} / ${binding()?.session_id} · ${binding()?.cwd} · ${binding()?.transport}`
-                : "Unbound or derived head: replay starts a new agent session seeded from selected Turns."}
+              {activeRun()
+                ? `Latest Run: ${activeRun()?.provider} / ${activeRun()?.session_id ?? "no session"} · ${activeRun()?.cwd} · base ${shortHash(activeRun()?.base_version, 10)}`
+                : "No agent Run yet: continuing starts a new native session seeded from this Version's Turns."}
             </Text>
             <Text class="text-[11px] leading-4 text-muted">
-              Plan only checks resume/replay without launching a process. Fill an ACP command to
-              start a live session and stream updates into the Workline.
+              Plan only checks resume, resume-with-delta or replay without launching a process.
+              Append-only Versions reuse the session and send only new Turns; prefix-breaking edits
+              start a new session. ACP command is required for planning and execution.
             </Text>
           </View>
           <View class="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -2336,7 +2268,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
               onChange={continueCommand.set}
             />
             <Text class="text-[11px] leading-4 text-muted">
-              Required for Start live; argv is split on whitespace and supports quotes.
+              Required for Plan only and Start live; argv is split on whitespace and supports quotes.
             </Text>
           </View>
           <CheckRow
@@ -2354,135 +2286,14 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
                 provider {continueResult()?.plan?.provider}
                 {(continueResult()?.plan?.mode ?? continueResult()?.mode) === "resume"
                   ? ` · resume session ${continueResult()?.plan?.session_id ?? ""}`
-                  : " · new agent session (replay seed from selected Turns)"}
+                  : (continueResult()?.plan?.mode ?? continueResult()?.mode) === "resume_with_delta"
+                    ? ` · resume session ${continueResult()?.plan?.session_id ?? ""} with ${continueResult()?.plan?.delta_turn_ids.length ?? 0} delta Turn(s)`
+                    : " · new agent session (replay seed from selected Turns)"}
               </Text>
             </View>
           </If>
         </View>
       </Modal>
-
-      <Modal
-        open={bindModal()}
-        title={binding() ? "Replace live binding" : "Bind live session"}
-        description="Bind this Thread head to an existing ACP or native session on this node. Binding metadata stays local and never syncs."
-        onOpenChange={bindModal.set}
-        footer={
-          <View class="flex-row gap-2">
-            <Button variant="outline" onPress={() => bindModal.set(false)}>
-              <Text class="text-[13px] font-medium">Cancel</Text>
-            </Button>
-            <Button
-              variant="primary"
-              testID="bind-confirm"
-              disabled={actionBusy() !== null}
-              busy={actionBusy() === "bind"}
-              onPress={() => {
-                void submitBind();
-              }}
-            >
-              <Text class="text-[13px] font-medium">Bind session</Text>
-            </Button>
-          </View>
-        }
-      >
-        <View class="gap-2.5">
-          <View class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <View class="gap-1">
-              <Text class="text-[12px] font-medium text-ink">Provider</Text>
-              <TextInput
-                testID="bind-provider"
-                accessibilityLabel="Binding provider"
-                placeholder="codex"
-                value={bindProvider()}
-                onChange={bindProvider.set}
-              />
-            </View>
-            <View class="gap-1">
-              <Text class="text-[12px] font-medium text-ink">Session id</Text>
-              <TextInput
-                testID="bind-session-id"
-                accessibilityLabel="Binding session id"
-                placeholder="provider session id"
-                value={bindSessionId()}
-                onChange={bindSessionId.set}
-              />
-            </View>
-            <View class="gap-1">
-              <Text class="text-[12px] font-medium text-ink">Absolute cwd</Text>
-              <TextInput
-                testID="bind-cwd"
-                accessibilityLabel="Binding cwd"
-                placeholder="/absolute/path"
-                value={bindCwd()}
-                onChange={bindCwd.set}
-              />
-            </View>
-            <View class="gap-1">
-              <Text class="text-[12px] font-medium text-ink">Transport</Text>
-              <Segmented
-                accessibilityLabel="Binding transport"
-                items={[
-                  { value: "acp", label: "ACP" },
-                  { value: "native", label: "Native" },
-                ]}
-                value={bindTransport()}
-                onChange={(value) =>
-                  bindTransport.set(value === "native" ? "native" : "acp")
-                }
-              />
-            </View>
-            <View class="gap-1">
-              <Text class="text-[12px] font-medium text-ink">Capabilities</Text>
-              <TextInput
-                testID="bind-capabilities"
-                accessibilityLabel="Binding capabilities"
-                placeholder="resume, replay"
-                value={bindCapabilities()}
-                onChange={bindCapabilities.set}
-              />
-            </View>
-            <View class="gap-1">
-              <Text class="text-[12px] font-medium text-ink">Lease holder (optional)</Text>
-              <TextInput
-                testID="bind-lease-holder"
-                accessibilityLabel="Binding lease holder"
-                placeholder="this node"
-                value={bindLeaseHolder()}
-                onChange={bindLeaseHolder.set}
-              />
-            </View>
-            <View class="gap-1">
-              <Text class="text-[12px] font-medium text-ink">Lease until (optional)</Text>
-              <TextInput
-                testID="bind-until"
-                accessibilityLabel="Binding lease expiry"
-                placeholder="2027-01-01T00:00:00Z"
-                value={bindUntil()}
-                onChange={bindUntil.set}
-              />
-            </View>
-          </View>
-          <CheckRow
-            testID="bind-replace"
-            checked={bindReplace()}
-            onChange={bindReplace.set}
-            label="Replace an existing binding on this Thread"
-          />
-        </View>
-      </Modal>
-
-      <ConfirmDialog
-        open={unbindConfirm()}
-        onOpenChange={unbindConfirm.set}
-        title="Clear live binding?"
-        description="The Thread and its Versions stay unchanged. Only the local runtime binding and lease are removed."
-        confirmLabel="Unbind"
-        confirmTestID="unbind-confirm"
-        pending={actionBusy() === "unbind"}
-        onConfirm={() => {
-          void unbindThread();
-        }}
-      />
 
       <ConfirmDialog
         open={archiveModal()}
@@ -2537,7 +2348,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
           if (!open) restoreTarget.set(null);
         }}
         title="Restore earlier Version?"
-        description="Restore creates a new Version with the restored ordered Turns and clears the binding. History is never rewritten."
+        description="Restore creates a new Version with the restored ordered Turns. History is never rewritten."
         confirmLabel="Restore Version"
         pending={actionBusy() === "restore"}
         onConfirm={() => {

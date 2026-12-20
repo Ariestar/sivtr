@@ -2,7 +2,7 @@
 //!
 //! Immutable Turn and Version manifests live in `studio.db` next to the
 //! reusable Studio `cells` / `blobs` / `revisions` tables. Every read verifies
-//! content hashes before returning bytes to callers. Runtime bindings live in a
+//! content hashes before returning bytes to callers. Agent Runs live in a
 //! node-local table and are never part of Version manifests or sync payloads.
 
 use anyhow::{bail, ensure, Context, Result};
@@ -52,6 +52,7 @@ pub fn init(conn: &Connection) -> Result<()> {
             forked_from_version  TEXT,
             archived             INTEGER NOT NULL DEFAULT 0,
             deleted              INTEGER NOT NULL DEFAULT 0,
+            pinned               INTEGER NOT NULL DEFAULT 0,
             policy               TEXT NOT NULL DEFAULT 'inherit',
             sync_state           TEXT NOT NULL DEFAULT 'pending',
             created_by           TEXT NOT NULL DEFAULT '',
@@ -62,7 +63,8 @@ pub fn init(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS studio.thread_versions(
             id         TEXT PRIMARY KEY,
             manifest   BLOB NOT NULL,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            run_id     TEXT
         );
         CREATE TABLE IF NOT EXISTS studio.thread_version_labels(
             version_id TEXT NOT NULL REFERENCES thread_versions(id) ON DELETE CASCADE,
@@ -96,19 +98,28 @@ pub fn init(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS studio.thread_turns_source
             ON thread_turns(capture_source, source_id);
-        CREATE TABLE IF NOT EXISTS studio.thread_bindings(
-            thread_id     TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
-            provider      TEXT NOT NULL,
-            session_id    TEXT NOT NULL,
-            cwd           TEXT NOT NULL,
-            transport     TEXT NOT NULL CHECK(transport IN ('acp','native')),
-            capabilities  TEXT NOT NULL DEFAULT '[]',
-            lease_holder  TEXT,
-            lease_until   TEXT,
-            bound_version TEXT NOT NULL,
-            created_at    TEXT NOT NULL,
-            updated_at    TEXT NOT NULL
+        CREATE TABLE IF NOT EXISTS studio.thread_runs(
+            id                  TEXT PRIMARY KEY,
+            thread_id           TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+            base_version        TEXT NOT NULL,
+            last_version        TEXT NOT NULL,
+            provider            TEXT NOT NULL,
+            profile_fingerprint TEXT NOT NULL,
+            command             TEXT NOT NULL,
+            node_id             TEXT NOT NULL,
+            cwd                 TEXT NOT NULL,
+            session_id          TEXT,
+            status              TEXT NOT NULL CHECK(status IN ('running','idle','failed','cancelled')),
+            lease_until         TEXT,
+            error               TEXT,
+            created_at          TEXT NOT NULL,
+            updated_at          TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS studio.thread_runs_thread
+            ON thread_runs(thread_id, updated_at DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS studio.thread_runs_one_running
+            ON thread_runs(thread_id) WHERE status='running';
+        DROP TABLE IF EXISTS studio.thread_bindings;
         CREATE TABLE IF NOT EXISTS studio.thread_legacy_refs(
             session_id   TEXT NOT NULL,
             record_index INTEGER NOT NULL,
@@ -138,7 +149,32 @@ pub fn init(conn: &Connection) -> Result<()> {
         ",
     )
     .context("initialize thread schema")?;
+    ensure_studio_column(conn, "threads", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_studio_column(conn, "thread_versions", "run_id", "TEXT")?;
     ensure_default_space(conn)?;
+    Ok(())
+}
+
+fn ensure_studio_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<()> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1, 'studio') WHERE name=?2)",
+            params![table, column],
+            |row| row.get(0),
+        )
+        .with_context(|| format!("inspect studio.{table} columns"))?;
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE studio.{table} ADD COLUMN {column} {definition}"),
+            [],
+        )
+        .with_context(|| format!("add studio.{table}.{column}"))?;
+    }
     Ok(())
 }
 
@@ -282,9 +318,9 @@ fn thread_from_row(row: &rusqlite::Row<'_>) -> Result<Thread> {
             row.get("forked_from_thread")?,
             row.get("forked_from_version")?,
         ),
-        binding: None,
         archived: row.get::<_, i64>("archived")? != 0,
         deleted: row.get::<_, i64>("deleted")? != 0,
+        pinned: row.get::<_, i64>("pinned")? != 0,
         policy: ReplicationPolicy::parse(&policy_text)?,
         sync_state: SyncState::parse(&sync_text)?,
         created_by: row.get("created_by")?,
@@ -293,7 +329,7 @@ fn thread_from_row(row: &rusqlite::Row<'_>) -> Result<Thread> {
     })
 }
 
-const THREAD_COLUMNS: &str = "id,space_id,head_version,title,labels,tags,workspace_key,workspace_path,project,forked_from_thread,forked_from_version,archived,deleted,policy,sync_state,created_by,created_at,updated_at";
+const THREAD_COLUMNS: &str = "id,space_id,head_version,title,labels,tags,workspace_key,workspace_path,project,forked_from_thread,forked_from_version,archived,deleted,pinned,policy,sync_state,created_by,created_at,updated_at";
 
 fn query_thread(
     conn: &Connection,
@@ -314,9 +350,9 @@ pub fn insert_thread(conn: &Connection, thread: &Thread) -> Result<()> {
     conn.execute(
         "INSERT INTO studio.threads(
             id,space_id,head_version,title,labels,tags,workspace_key,workspace_path,project,
-            forked_from_thread,forked_from_version,archived,deleted,policy,sync_state,
+            forked_from_thread,forked_from_version,archived,deleted,pinned,policy,sync_state,
             created_by,created_at,updated_at
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,'',?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,'',?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
         params![
             thread.id,
             thread.space_id,
@@ -336,6 +372,7 @@ pub fn insert_thread(conn: &Connection, thread: &Thread) -> Result<()> {
                 .map(|origin| origin.version_id.as_str()),
             i64::from(thread.archived),
             i64::from(thread.deleted),
+            i64::from(thread.pinned),
             thread.policy.as_str(),
             thread.sync_state.as_str(),
             thread.created_by,
@@ -365,11 +402,7 @@ pub fn set_thread_workspace(
 
 pub fn get_thread_optional(conn: &Connection, id: &str) -> Result<Option<Thread>> {
     let sql = format!("SELECT {THREAD_COLUMNS} FROM studio.threads WHERE id=?1");
-    let mut thread = query_thread(conn, &sql, &[&id])?;
-    if let Some(thread) = &mut thread {
-        thread.binding = get_binding(conn, id)?;
-    }
-    Ok(thread)
+    query_thread(conn, &sql, &[&id])
 }
 
 pub fn get_thread(conn: &Connection, id: &str) -> Result<Thread> {
@@ -418,7 +451,7 @@ pub fn list_threads_query(
     offset: u32,
     limit: u32,
     workspaces: Option<&str>,
-    bound: Option<bool>,
+    active: Option<bool>,
 ) -> Result<(usize, Vec<Thread>)> {
     let needle = query
         .map(|value| value.trim().to_ascii_lowercase())
@@ -433,10 +466,12 @@ pub fn list_threads_query(
             OR instr(lower(workspace_key), ?4) > 0)
        AND (?7 IS NULL OR workspace_key IN (SELECT value FROM json_each(?7)))
        AND (?8 IS NULL
-            OR (?8 = 1 AND EXISTS (
-                SELECT 1 FROM studio.thread_bindings b WHERE b.thread_id = studio.threads.id))
-            OR (?8 = 0 AND NOT EXISTS (
-                SELECT 1 FROM studio.thread_bindings b WHERE b.thread_id = studio.threads.id)))";
+            OR (?8 = 1 AND (pinned = 1 OR EXISTS (
+                SELECT 1 FROM studio.thread_runs r
+                WHERE r.thread_id = studio.threads.id AND r.status = 'running')))
+            OR (?8 = 0 AND NOT (pinned = 1 OR EXISTS (
+                SELECT 1 FROM studio.thread_runs r
+                WHERE r.thread_id = studio.threads.id AND r.status = 'running'))))";
     let total: i64 = conn
         .query_row(
             &format!("SELECT COUNT(*) FROM studio.threads {filter}"),
@@ -448,7 +483,7 @@ pub fn list_threads_query(
                 0i64,
                 0i64,
                 workspaces,
-                bound
+                active
             ],
             |row| row.get(0),
         )
@@ -469,20 +504,12 @@ pub fn list_threads_query(
             limit,
             i64::from(offset),
             workspaces,
-            bound
+            active
         ])
         .context("query threads")?;
     let mut threads = Vec::new();
     while let Some(row) = rows.next().context("read thread row")? {
         threads.push(thread_from_row(row)?);
-    }
-    let ids = threads
-        .iter()
-        .map(|thread| thread.id.clone())
-        .collect::<Vec<_>>();
-    let bindings = bindings_for_threads(conn, &ids)?;
-    for thread in &mut threads {
-        thread.binding = bindings.get(&thread.id).cloned();
     }
     Ok((total, threads))
 }
@@ -548,32 +575,6 @@ pub fn list_workspace_facets(
     Ok(facets)
 }
 
-fn bindings_for_threads(
-    conn: &Connection,
-    thread_ids: &[String],
-) -> Result<std::collections::HashMap<String, Binding>> {
-    if thread_ids.is_empty() {
-        return Ok(std::collections::HashMap::new());
-    }
-    let placeholders = std::iter::repeat_n("?", thread_ids.len())
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!(
-        "SELECT thread_id,provider,session_id,cwd,transport,capabilities,lease_holder,lease_until,bound_version
-         FROM studio.thread_bindings WHERE thread_id IN ({placeholders})"
-    );
-    let mut stmt = conn.prepare(&sql).context("prepare thread bindings page")?;
-    let rows = stmt
-        .query_map(rusqlite::params_from_iter(thread_ids.iter()), |row| {
-            let thread_id: String = row.get(0)?;
-            let binding = binding_from_row_offset(row, 1)?;
-            Ok((thread_id, binding))
-        })
-        .context("query thread bindings page")?;
-    rows.collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()
-        .context("read thread bindings page")
-}
-
 /// Compare-and-swap the Thread head. A stale expected head returns the current
 /// head in the structured error; nothing is written.
 pub fn swap_head(
@@ -581,7 +582,6 @@ pub fn swap_head(
     thread_id: &str,
     expected: Option<&str>,
     next_version: &str,
-    clear_binding_on_move: bool,
     sync_state: SyncState,
 ) -> Result<Thread> {
     let current = get_thread_optional(conn, thread_id)?.ok_or_else(|| {
@@ -626,9 +626,6 @@ pub fn swap_head(
             Some(current),
         ));
     }
-    if clear_binding_on_move {
-        clear_binding(conn, thread_id)?;
-    }
     add_history(conn, thread_id, next_version)?;
     get_thread(conn, thread_id)
 }
@@ -655,6 +652,7 @@ pub fn update_thread_state(
     get_thread(conn, thread_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn update_thread_metadata(
     conn: &Connection,
     thread_id: &str,
@@ -662,19 +660,21 @@ pub fn update_thread_metadata(
     labels: Option<&[String]>,
     tags: Option<&[String]>,
     policy: Option<ReplicationPolicy>,
+    pinned: Option<bool>,
 ) -> Result<Thread> {
     let current = get_thread(conn, thread_id)?;
     let labels = labels.map_or_else(|| current.labels.clone(), |items| items.to_vec());
     let tags = tags.map_or_else(|| current.tags.clone(), |items| items.to_vec());
     let title = title.unwrap_or(&current.title);
     conn.execute(
-        "UPDATE studio.threads SET title=?2, labels=?3, tags=?4, policy=?5, updated_at=?6 WHERE id=?1",
+        "UPDATE studio.threads SET title=?2, labels=?3, tags=?4, policy=?5, pinned=?6, updated_at=?7 WHERE id=?1",
         params![
             thread_id,
             title,
             serde_json::to_string(&labels)?,
             serde_json::to_string(&tags)?,
             policy.unwrap_or(current.policy).as_str(),
+            i64::from(pinned.unwrap_or(current.pinned)),
             now()
         ],
     )
@@ -682,122 +682,155 @@ pub fn update_thread_metadata(
     get_thread(conn, thread_id)
 }
 
-fn binding_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Binding> {
-    binding_from_row_offset(row, 0)
-}
-
-fn binding_from_row_offset(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Binding> {
-    let transport_text: String = row.get(offset + 3)?;
-    let transport = BindingTransport::parse(&transport_text).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(
-            offset + 3,
-            rusqlite::types::Type::Text,
-            error.into(),
-        )
+fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
+    let status_text: String = row.get(10)?;
+    let status = RunStatus::parse(&status_text).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Text, error.into())
     })?;
-    let capability_text: String = row.get(offset + 4)?;
-    let capabilities =
-        parse_json_array(&capability_text, "binding capabilities").map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(
-                offset + 4,
-                rusqlite::types::Type::Text,
-                error.into(),
-            )
-        })?;
-    Ok(Binding {
-        provider: row.get(offset)?,
-        session_id: row.get(offset + 1)?,
-        cwd: row.get(offset + 2)?,
-        transport,
-        capabilities,
-        lease_holder: row.get(offset + 5)?,
-        until: row.get(offset + 6)?,
-        bound_version: row.get(offset + 7)?,
+    let command_text: String = row.get(4)?;
+    let command: Vec<String> = serde_json::from_str(&command_text).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, error.into())
+    })?;
+    Ok(Run {
+        id: row.get(0)?,
+        thread_id: row.get(1)?,
+        base_version: row.get(2)?,
+        last_version: row.get(3)?,
+        command,
+        provider: row.get(5)?,
+        profile_fingerprint: row.get(6)?,
+        node_id: row.get(7)?,
+        cwd: row.get(8)?,
+        session_id: row.get(9)?,
+        status,
+        lease_until: row.get(11)?,
+        error: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
     })
 }
 
-pub fn get_binding(conn: &Connection, thread_id: &str) -> Result<Option<Binding>> {
+const RUN_COLUMNS: &str = "id,thread_id,base_version,last_version,command,provider,profile_fingerprint,node_id,cwd,session_id,status,lease_until,error,created_at,updated_at";
+
+pub fn get_run(conn: &Connection, id: &str) -> Result<Run> {
     conn.query_row(
-        "SELECT provider,session_id,cwd,transport,capabilities,lease_holder,lease_until,bound_version
-         FROM studio.thread_bindings WHERE thread_id=?1",
-        [thread_id],
-        binding_from_row,
+        &format!("SELECT {RUN_COLUMNS} FROM studio.thread_runs WHERE id=?1"),
+        [id],
+        run_from_row,
     )
     .optional()
-    .context("read thread binding")
+    .context("read thread run")?
+    .ok_or_else(|| error(ThreadErrorCode::NotFound, format!("unknown run `{id}`")))
 }
 
-pub fn put_binding(conn: &Connection, thread_id: &str, binding: &Binding) -> Result<()> {
-    let stamp = now();
+pub fn list_runs_for_thread(conn: &Connection, thread_id: &str) -> Result<Vec<Run>> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {RUN_COLUMNS} FROM studio.thread_runs WHERE thread_id=?1 ORDER BY updated_at DESC, id DESC"
+        ))
+        .context("prepare thread runs")?;
+    let rows = stmt
+        .query_map([thread_id], run_from_row)
+        .context("query thread runs")?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("read thread runs")
+}
+
+pub fn active_runs_for_threads(
+    conn: &Connection,
+    thread_ids: &[String],
+) -> Result<std::collections::HashMap<String, Run>> {
+    if thread_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let placeholders = std::iter::repeat_n("?", thread_ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT {RUN_COLUMNS} FROM studio.thread_runs
+         WHERE status='running' AND thread_id IN ({placeholders})
+         ORDER BY updated_at DESC, id DESC"
+    );
+    let mut stmt = conn.prepare(&sql).context("prepare active runs")?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(thread_ids.iter()), run_from_row)
+        .context("query active runs")?;
+    let mut map = std::collections::HashMap::new();
+    for row in rows {
+        let run = row.context("read active run")?;
+        map.entry(run.thread_id.clone()).or_insert(run);
+    }
+    Ok(map)
+}
+
+/// Mark Runs left in `running` by a previous process as failed so a restart
+/// cannot leave a Thread permanently blocked by an orphaned Run.
+pub fn recover_interrupted_runs(conn: &Connection) -> Result<usize> {
+    init(conn)?;
+    let changed = conn
+        .execute(
+            "UPDATE studio.thread_runs
+             SET status='failed', error=COALESCE(error, 'interrupted by daemon restart'),
+                 lease_until=NULL, updated_at=?1
+             WHERE status='running'",
+            params![now()],
+        )
+        .context("recover interrupted thread runs")?;
+    Ok(changed)
+}
+
+pub fn insert_run(conn: &Connection, run: &Run) -> Result<()> {
     conn.execute(
-        "INSERT INTO studio.thread_bindings(
-            thread_id,provider,session_id,cwd,transport,capabilities,lease_holder,lease_until,
-            bound_version,created_at,updated_at
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)
-         ON CONFLICT(thread_id) DO UPDATE SET
-            provider=excluded.provider, session_id=excluded.session_id, cwd=excluded.cwd,
-            transport=excluded.transport, capabilities=excluded.capabilities,
-            lease_holder=excluded.lease_holder, lease_until=excluded.lease_until,
-            bound_version=excluded.bound_version, updated_at=excluded.updated_at",
+        "INSERT INTO studio.thread_runs(
+            id,thread_id,base_version,last_version,provider,profile_fingerprint,command,
+            node_id,cwd,session_id,status,lease_until,error,created_at,updated_at
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
         params![
-            thread_id,
-            binding.provider,
-            binding.session_id,
-            binding.cwd,
-            binding.transport.as_str(),
-            serde_json::to_string(&binding.capabilities)?,
-            binding.lease_holder,
-            binding.until,
-            binding.bound_version,
-            stamp,
+            run.id,
+            run.thread_id,
+            run.base_version,
+            run.last_version,
+            run.provider,
+            run.profile_fingerprint,
+            serde_json::to_string(&run.command)?,
+            run.node_id,
+            run.cwd,
+            run.session_id,
+            run.status.as_str(),
+            run.lease_until,
+            run.error,
+            run.created_at,
+            run.updated_at,
         ],
     )
-    .context("write thread binding")?;
+    .context("insert thread run")?;
     Ok(())
 }
 
-pub fn clear_binding(conn: &Connection, thread_id: &str) -> Result<()> {
+pub fn update_run(conn: &Connection, run: &Run) -> Result<()> {
     conn.execute(
-        "DELETE FROM studio.thread_bindings WHERE thread_id=?1",
-        [thread_id],
+        "UPDATE studio.thread_runs SET
+            base_version=?2, last_version=?3, provider=?4, profile_fingerprint=?5, command=?6,
+            node_id=?7, cwd=?8, session_id=?9, status=?10, lease_until=?11, error=?12, updated_at=?13
+         WHERE id=?1",
+        params![
+            run.id,
+            run.base_version,
+            run.last_version,
+            run.provider,
+            run.profile_fingerprint,
+            serde_json::to_string(&run.command)?,
+            run.node_id,
+            run.cwd,
+            run.session_id,
+            run.status.as_str(),
+            run.lease_until,
+            run.error,
+            run.updated_at,
+        ],
     )
-    .context("clear thread binding")?;
+    .context("update thread run")?;
     Ok(())
-}
-
-pub fn find_binding_by_session(
-    conn: &Connection,
-    provider: &str,
-    session_id: &str,
-) -> Result<Option<(String, Binding)>> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT thread_id,provider,session_id,cwd,transport,capabilities,lease_holder,lease_until,bound_version
-             FROM studio.thread_bindings WHERE provider=?1 AND session_id=?2 ORDER BY updated_at DESC",
-        )
-        .context("prepare binding lookup")?;
-    let mut rows = stmt
-        .query(params![provider, session_id])
-        .context("query binding lookup")?;
-    let Some(row) = rows.next().context("read binding lookup")? else {
-        return Ok(None);
-    };
-    let thread_id: String = row.get(0)?;
-    let transport: String = row.get(4)?;
-    let transport = BindingTransport::parse(&transport)?;
-    let capabilities: String = row.get(5)?;
-    let capabilities = parse_json_array(&capabilities, "binding capabilities")?;
-    let binding = Binding {
-        provider: row.get(1)?,
-        session_id: row.get(2)?,
-        cwd: row.get(3)?,
-        transport,
-        capabilities,
-        lease_holder: row.get(6)?,
-        until: row.get(7)?,
-        bound_version: row.get(8)?,
-    };
-    Ok(Some((thread_id, binding)))
 }
 
 /// Store one immutable Turn manifest and return its metadata. Existing turn ids
@@ -927,6 +960,7 @@ fn version_from_manifest(
     manifest: VersionManifest,
     labels: Vec<String>,
     annotations: Vec<VersionAnnotation>,
+    run_id: Option<String>,
 ) -> Version {
     Version {
         id,
@@ -938,6 +972,7 @@ fn version_from_manifest(
         relation: manifest.relation,
         labels,
         annotations,
+        run_id,
     }
 }
 
@@ -966,15 +1001,15 @@ pub fn version_turn_count(conn: &Connection, version_id: &str) -> Result<usize> 
 }
 
 pub fn read_version_optional(conn: &Connection, version_id: &str) -> Result<Option<Version>> {
-    let row: Option<Vec<u8>> = conn
+    let row: Option<(Vec<u8>, Option<String>)> = conn
         .query_row(
-            "SELECT manifest FROM studio.thread_versions WHERE id=?1",
+            "SELECT manifest, run_id FROM studio.thread_versions WHERE id=?1",
             [version_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .context("read thread version")?;
-    let Some(bytes) = row else {
+    let Some((bytes, run_id)) = row else {
         return Ok(None);
     };
     ensure!(
@@ -1012,6 +1047,7 @@ pub fn read_version_optional(conn: &Connection, version_id: &str) -> Result<Opti
         manifest,
         labels,
         annotations,
+        run_id,
     )))
 }
 
@@ -1041,12 +1077,22 @@ pub fn insert_version(
     labels: &[String],
     annotations: &[VersionAnnotation],
 ) -> Result<Version> {
+    insert_version_with_run(conn, manifest, labels, annotations, None)
+}
+
+pub fn insert_version_with_run(
+    conn: &Connection,
+    manifest: &VersionManifest,
+    labels: &[String],
+    annotations: &[VersionAnnotation],
+    run_id: Option<&str>,
+) -> Result<Version> {
     let bytes = serde_json::to_vec(manifest).context("encode version manifest")?;
     let id = hash_bytes(&bytes);
     if !version_exists(conn, &id)? {
         conn.execute(
-            "INSERT INTO studio.thread_versions(id,manifest,created_at) VALUES (?1,?2,?3)",
-            params![id, bytes, manifest.created_at],
+            "INSERT INTO studio.thread_versions(id,manifest,created_at,run_id) VALUES (?1,?2,?3,?4)",
+            params![id, bytes, manifest.created_at, run_id],
         )
         .context("insert thread version")?;
         for label in labels {
@@ -1118,6 +1164,71 @@ pub fn add_history(conn: &Connection, thread_id: &str, version_id: &str) -> Resu
     )
     .context("record version history")?;
     Ok(())
+}
+
+pub fn version_history_counts(
+    conn: &Connection,
+    thread_ids: &[String],
+) -> Result<std::collections::HashMap<String, usize>> {
+    if thread_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let placeholders = std::iter::repeat_n("?", thread_ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT thread_id, COUNT(*) FROM studio.thread_version_history
+         WHERE thread_id IN ({placeholders}) GROUP BY thread_id"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .context("prepare version history counts")?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(thread_ids.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .context("query version history counts")?;
+    let mut counts = std::collections::HashMap::new();
+    for row in rows {
+        let (thread_id, count) = row.context("read version history count")?;
+        counts.insert(
+            thread_id,
+            usize::try_from(count).context("version history count out of range")?,
+        );
+    }
+    Ok(counts)
+}
+
+pub fn version_turn_counts(
+    conn: &Connection,
+    version_ids: &[String],
+) -> Result<std::collections::HashMap<String, usize>> {
+    if version_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let placeholders = std::iter::repeat_n("?", version_ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql =
+        format!("SELECT id, manifest FROM studio.thread_versions WHERE id IN ({placeholders})");
+    let mut stmt = conn.prepare(&sql).context("prepare version turn counts")?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(version_ids.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .context("query version turn counts")?;
+    let mut counts = std::collections::HashMap::new();
+    for row in rows {
+        let (version_id, bytes) = row.context("read version turn count")?;
+        ensure!(
+            hash_bytes(&bytes) == version_id,
+            "corrupt version manifest for `{version_id}`"
+        );
+        let manifest: VersionManifest =
+            serde_json::from_slice(&bytes).context("decode version manifest")?;
+        counts.insert(version_id, manifest.turns.len());
+    }
+    Ok(counts)
 }
 
 pub fn version_history_count(conn: &Connection, thread_id: &str) -> Result<usize> {
