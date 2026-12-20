@@ -1250,12 +1250,20 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
               <If when={Boolean(version().message)}>
                 <Text class="text-[12px] text-ink">{version().message}</Text>
               </If>
-              <If when={version().labels.length > 0 || version().annotations.length > 0}>
+              <If
+                when={
+                  (version().labels ?? []).length > 0 ||
+                  (version().annotations ?? []).length > 0
+                }
+              >
                 <View class="flex-row flex-wrap items-center gap-1.5">
-                  <Each of={version().labels} key={(label) => label}>
+                  <Each of={version().labels ?? []} key={(label) => label}>
                     {(label) => <Badge variant="default" label={label()} />}
                   </Each>
-                  <Each of={version().annotations} key={(annotation) => `${annotation.kind}-${annotation.position}`}>
+                  <Each
+                    of={version().annotations ?? []}
+                    key={(annotation) => `${annotation.kind}-${annotation.position}`}
+                  >
                     {(annotation) => (
                       <Badge
                         variant="default"
