@@ -266,6 +266,9 @@ deploy/cloudflare-share/            frozen snapshot renderer
     More: merge/cherry-pick, compose, split, archive/delete.
   - Binding state, node-local Bind/Unbind metadata, target node/cwd; unbound
     derived versions explain that continuing starts a new agent session.
+  - Continuation can plan only or start an explicit-node ACP stream with an
+    argv command; ACP `session/update` notifications stream into the Workline
+    and the completed Turn/Version commits once at the end.
   - Authored Worklines and Imported captured sources are separated in the
     Thread list.
 - Space settings: members/roles, cloud sync/replica state, retention, keys.

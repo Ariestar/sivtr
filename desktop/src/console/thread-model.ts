@@ -38,6 +38,69 @@ export function turnPreview(turn: Turn, limit = 140): string {
   return shortHash(turn.turn_id, 8);
 }
 
+export function splitCommandLine(input: string): string[] {
+  const result: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (const char of input.trim()) {
+    if (escaped) {
+      current += char;
+      escaped = false;
+      continue;
+    }
+    if (char === "\\" && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (char === quote) quote = null;
+      else current += char;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (/\s/.test(char)) {
+      if (current) {
+        result.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += char;
+  }
+  if (escaped) current += "\\";
+  if (current) result.push(current);
+  return result;
+}
+
+export function acpUpdateText(update: unknown): string {
+  if (!update || typeof update !== "object") return "";
+  const record = update as Record<string, unknown>;
+  const params =
+    record.params && typeof record.params === "object"
+      ? (record.params as Record<string, unknown>)
+      : record;
+  const candidate =
+    params.update && typeof params.update === "object"
+      ? (params.update as Record<string, unknown>)
+      : params;
+  const kind = typeof candidate.sessionUpdate === "string" ? candidate.sessionUpdate : "";
+  if (kind && !kind.includes("chunk") && !kind.includes("message") && !kind.includes("thought")) {
+    return "";
+  }
+  const content = candidate.content ?? candidate;
+  if (typeof content === "string") return content;
+  if (content && typeof content === "object") {
+    const object = content as Record<string, unknown>;
+    if (typeof object.text === "string") return object.text;
+    if (typeof object.content === "string") return object.content;
+  }
+  return "";
+}
+
 export function provenanceLine(provenance: TurnProvenance | undefined): string {
   if (!provenance) return "Unknown provenance";
   const pieces: string[] = [];

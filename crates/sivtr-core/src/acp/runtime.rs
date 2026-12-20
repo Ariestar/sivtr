@@ -36,13 +36,37 @@ impl<R: BufRead, W: Write> AcpClient<R, W> {
         &self.writer
     }
 
-    /// Send a request and wait for its response.
+    /// Send a request and wait for its response, collecting every notification.
     ///
     /// # Errors
     ///
     /// Returns an error on transport failure, a malformed line, or a JSON-RPC
     /// error response.
     pub fn request(&mut self, method: &str, params: Value) -> Result<AcpResponse> {
+        let mut notifications = Vec::new();
+        let result = self.request_streaming(method, params, &mut |value| {
+            notifications.push(value.clone());
+            Ok(())
+        })?;
+        Ok(AcpResponse {
+            result,
+            notifications,
+        })
+    }
+
+    /// Send a request; invoke `on_notification` for each notification as it
+    /// arrives, before the final response is read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on transport failure, a malformed line, a JSON-RPC
+    /// error response, or when the notification callback fails.
+    pub fn request_streaming(
+        &mut self,
+        method: &str,
+        params: Value,
+        on_notification: &mut dyn FnMut(&Value) -> Result<()>,
+    ) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
@@ -53,7 +77,6 @@ impl<R: BufRead, W: Write> AcpClient<R, W> {
             .context("failed to write ACP request")?;
         self.writer.flush().context("failed to flush ACP request")?;
 
-        let mut notifications = Vec::new();
         loop {
             let mut line = String::new();
             let read = self
@@ -72,12 +95,9 @@ impl<R: BufRead, W: Write> AcpClient<R, W> {
                 if let Some(error) = value.get("error") {
                     bail!("ACP error for {method}: {error}");
                 }
-                return Ok(AcpResponse {
-                    result: value.get("result").cloned().unwrap_or(Value::Null),
-                    notifications,
-                });
+                return Ok(value.get("result").cloned().unwrap_or(Value::Null));
             }
-            notifications.push(value);
+            on_notification(&value).context("ACP notification callback failed")?;
         }
     }
 
@@ -106,14 +126,28 @@ impl<R: BufRead, W: Write> AcpClient<R, W> {
     }
 
     pub fn prompt(&mut self, session_id: &str, text: &str) -> Result<Vec<Value>> {
-        let response = self.request(
+        self.prompt_streaming(session_id, text, &mut |_| Ok(()))
+    }
+
+    pub fn prompt_streaming(
+        &mut self,
+        session_id: &str,
+        text: &str,
+        on_update: &mut dyn FnMut(&Value) -> Result<()>,
+    ) -> Result<Vec<Value>> {
+        let mut notifications = Vec::new();
+        self.request_streaming(
             "session/prompt",
             json!({
                 "sessionId": session_id,
                 "prompt": [{ "type": "text", "text": text }],
             }),
+            &mut |value| {
+                notifications.push(value.clone());
+                on_update(value)
+            },
         )?;
-        Ok(response.notifications)
+        Ok(notifications)
     }
 }
 
@@ -156,6 +190,34 @@ mod tests {
         ]);
         let updates = client.prompt("s1", "hi").unwrap();
         assert_eq!(updates.len(), 1);
+    }
+
+    #[test]
+    fn prompt_streaming_invokes_callback_before_response() {
+        let mut client = client(vec![
+            json!({ "jsonrpc": "2.0", "method": "session/update",
+                    "params": { "sessionId": "s1", "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "one" } } } }),
+            json!({ "jsonrpc": "2.0", "method": "session/update",
+                    "params": { "sessionId": "s1", "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "two" } } } }),
+            json!({ "jsonrpc": "2.0", "id": 1, "result": { "stopReason": "end_turn" } }),
+        ]);
+        let mut streamed = Vec::new();
+        let updates = client
+            .prompt_streaming("s1", "hi", &mut |value| {
+                streamed.push(value.clone());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(streamed.len(), 2);
+        assert_eq!(updates, streamed);
+        assert_eq!(
+            streamed[0]["params"]["update"]["content"]["text"],
+            json!("one")
+        );
+        assert_eq!(
+            streamed[1]["params"]["update"]["content"]["text"],
+            json!("two")
+        );
     }
 
     #[test]

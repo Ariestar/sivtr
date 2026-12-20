@@ -66,6 +66,15 @@ impl AcpProcess {
     pub fn prompt(&mut self, session_id: &str, text: &str) -> Result<Vec<Value>> {
         self.client.prompt(session_id, text)
     }
+
+    pub fn prompt_streaming(
+        &mut self,
+        session_id: &str,
+        text: &str,
+        on_update: &mut dyn FnMut(&Value) -> Result<()>,
+    ) -> Result<Vec<Value>> {
+        self.client.prompt_streaming(session_id, text, on_update)
+    }
 }
 
 impl Drop for AcpProcess {

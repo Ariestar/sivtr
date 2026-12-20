@@ -29,9 +29,11 @@ import {
 import { errorTextOr } from "../console/common";
 import {
   TURN_PAGE_SIZE,
+  acpUpdateText,
   provenanceLine,
   shortHash,
   segmentFields,
+  splitCommandLine,
   turnNumber,
   turnPreview,
   turnNumberLabel,
@@ -49,6 +51,7 @@ import {
   type ThreadContinuePlan,
   type ThreadSharePreview,
   type ThreadShowResult,
+  type ThreadStreamPoll,
   type ThreadVersion,
   type Turn,
 } from "../lib/thread";
@@ -421,9 +424,17 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
   const continueNode = signal("local");
   const continueCwd = signal("");
   const continueProvider = signal("");
+  const continueCommand = signal("");
   const continueConsent = signal(false);
   const continuePrompt = signal("");
   const continueResult = signal<ThreadContinuePlan | null>(null);
+  const streamThreadId = signal("");
+  const streamJobId = signal("");
+  const streamStatus = signal<"idle" | "running" | "done" | "error">("idle");
+  const streamMode = signal("");
+  const streamText = signal("");
+  const streamError = signal("");
+  let streamGeneration = 0;
   const bindModal = signal(false);
   const bindProvider = signal("");
   const bindSessionId = signal("");
@@ -452,11 +463,19 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
     }
   });
 
+  effect(() => {
+    void props.threadId;
+    return () => {
+      streamGeneration += 1;
+    };
+  });
+
   function openContinue() {
     const bound = untracked(() => binding());
     continueNode.set("local");
     continueCwd.set(bound?.cwd ?? "");
     continueProvider.set(bound?.provider ?? "");
+    continueCommand.set("");
     continueConsent.set(false);
     continuePrompt.set("");
     continueResult.set(null);
@@ -682,6 +701,108 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
     } finally {
       actionBusy.set(null);
     }
+  }
+
+  async function startContinueStream() {
+    if (!continueConsent()) {
+      toast.info("Execution requires explicit consent");
+      return;
+    }
+    const command = splitCommandLine(continueCommand());
+    if (command.length === 0) {
+      toast.info("Enter the ACP agent command to start a live session");
+      return;
+    }
+    if (actionBusy()) return;
+    const bound = untracked(() => binding());
+    const threadId = props.threadId;
+    actionBusy.set("continue");
+    try {
+      const result = await threadCall<{
+        job_id?: string;
+        mode?: string;
+        plan?: { mode?: string };
+      }>({
+        op: "thread_continue_stream_start",
+        thread: threadId,
+        node: continueNode().trim(),
+        cwd: continueCwd().trim(),
+        consent: true,
+        provider: continueProvider().trim() || bound?.provider || undefined,
+        prompt: continuePrompt().trim() || undefined,
+        command,
+      });
+      const jobId = result.job_id;
+      if (!jobId) throw new Error("stream start returned no job id");
+      continueModal.set(false);
+      streamGeneration += 1;
+      const generation = streamGeneration;
+      streamThreadId.set(threadId);
+      streamJobId.set(jobId);
+      streamMode.set(result.mode ?? result.plan?.mode ?? "");
+      streamStatus.set("running");
+      streamText.set("");
+      streamError.set("");
+      void pollStream(jobId, 0, generation);
+    } catch (error) {
+      toast.error(shortError(error, "Could not start live ACP session"));
+    } finally {
+      actionBusy.set(null);
+    }
+  }
+
+  async function pollStream(jobId: string, cursor: number, generation: number) {
+    if (generation !== streamGeneration) return;
+    try {
+      const page = await threadCall<ThreadStreamPoll>({
+        op: "thread_stream_poll",
+        job_id: jobId,
+        cursor,
+      });
+      if (generation !== streamGeneration) return;
+      const updates = Array.isArray(page.updates) ? page.updates : [];
+      for (const update of updates) {
+        const chunk = acpUpdateText(update);
+        if (chunk) streamText.update((text) => text + chunk);
+      }
+      const next =
+        typeof page.next_cursor === "number" ? page.next_cursor : cursor + updates.length;
+      if (page.status === "done") {
+        streamStatus.set("done");
+        requestThreadRefresh();
+        void refreshSpaces();
+        toast.success(
+          streamMode() === "resume"
+            ? "Resumed ACP session and committed Turn"
+            : "Started ACP session and committed Turn",
+        );
+      } else if (page.status === "error") {
+        const message = page.error ?? "ACP streaming failed";
+        streamStatus.set("error");
+        streamError.set(message);
+        toast.error(message);
+      } else {
+        setTimeout(() => {
+          void pollStream(jobId, next, generation);
+        }, 150);
+      }
+    } catch (error) {
+      if (generation !== streamGeneration) return;
+      const message = shortError(error, "ACP streaming failed");
+      streamStatus.set("error");
+      streamError.set(message);
+      toast.error(message);
+    }
+  }
+
+  function dismissStream() {
+    streamGeneration += 1;
+    streamStatus.set("idle");
+    streamJobId.set("");
+    streamThreadId.set("");
+    streamMode.set("");
+    streamText.set("");
+    streamError.set("");
   }
 
   async function submitBind() {
@@ -942,6 +1063,79 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
     }
     return (
       <ScrollArea class="min-h-0 flex-1" contentClass="pb-6" testID="thread-timeline">
+        <If when={streamStatus() !== "idle" && streamThreadId() === props.threadId}>
+          <View
+            class={cn(
+              "mx-4 mt-3 gap-1.5 rounded-md border px-3 py-2",
+              streamStatus() === "error"
+                ? "border-danger/30 bg-danger/10"
+                : streamStatus() === "done"
+                  ? "border-verified/30 bg-verified/10"
+                  : "border-rule bg-card",
+            )}
+            testID="stream-panel"
+          >
+            <View class="flex-row items-center gap-2">
+              <Icon
+                name={
+                  streamStatus() === "running"
+                    ? "LoaderCircle"
+                    : streamStatus() === "error"
+                      ? "TriangleAlert"
+                      : "CheckCircle2"
+                }
+                size={13}
+                tone={
+                  streamStatus() === "error"
+                    ? "danger"
+                    : streamStatus() === "done"
+                      ? "verified"
+                      : "muted"
+                }
+                class={streamStatus() === "running" ? "animate-spin" : undefined}
+              />
+              <Text class="text-[12px] font-semibold text-ink">Live session stream</Text>
+              <Badge
+                variant={
+                  streamStatus() === "error"
+                    ? "danger"
+                    : streamStatus() === "done"
+                      ? "verified"
+                      : "default"
+                }
+                label={streamStatus()}
+              />
+              <If when={streamMode().length > 0}>
+                <Badge variant="default" label={streamMode()} />
+              </If>
+              <Text class="min-w-0 flex-1 shrink truncate font-mono text-[10px] text-muted">
+                {streamJobId()}
+              </Text>
+              <IconButton
+                icon="X"
+                label="Dismiss stream"
+                testID="stream-dismiss"
+                class="h-7 w-7"
+                onPress={dismissStream}
+              />
+            </View>
+            <If when={streamText().length > 0}>
+              <Text class="text-[13px] leading-5 text-ink">
+                {streamText()}
+              </Text>
+            </If>
+            <If when={streamError().length > 0}>
+              <Text class="text-[12px] leading-5 text-danger">{streamError()}</Text>
+            </If>
+            <Text class="text-[11px] leading-4 text-muted">
+              {streamStatus() === "running"
+                ? "ACP session/update notifications stream here; the Turn and Version commit on completion."
+                : streamStatus() === "done"
+                  ? "Turn committed to this Thread; History has the new Version."
+                  : ""}
+            </Text>
+          </View>
+        </If>
         <BindingBanner
           binding={binding()}
           derived={derivedHead()}
@@ -1879,12 +2073,12 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
         }
         onOpenChange={continueModal.set}
         footer={
-          <View class="flex-row gap-2">
+          <View class="flex-row flex-wrap justify-end gap-2">
             <Button variant="outline" onPress={() => continueModal.set(false)}>
               <Text class="text-[13px] font-medium">Close</Text>
             </Button>
             <Button
-              variant="primary"
+              variant="outline"
               testID="continue-plan"
               disabled={actionBusy() !== null || !continueConsent()}
               busy={actionBusy() === "continue"}
@@ -1892,9 +2086,22 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
                 void submitContinue();
               }}
             >
-              <Text class="text-[13px] font-medium">
-                {canResume() ? "Resume session" : "Start new session"}
-              </Text>
+              <Text class="text-[13px] font-medium">Plan only</Text>
+            </Button>
+            <Button
+              variant="primary"
+              testID="continue-stream-start"
+              disabled={
+                actionBusy() !== null ||
+                !continueConsent() ||
+                continueCommand().trim().length === 0
+              }
+              busy={actionBusy() === "continue"}
+              onPress={() => {
+                void startContinueStream();
+              }}
+            >
+              <Text class="text-[13px] font-medium">Start live</Text>
             </Button>
           </View>
         }
@@ -1907,7 +2114,8 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
                 : "Unbound or derived head: replay starts a new agent session seeded from selected Turns."}
             </Text>
             <Text class="text-[11px] leading-4 text-muted">
-              Planning only — no agent process is launched from this dialog.
+              Plan only checks resume/replay without launching a process. Fill an ACP command to
+              start a live session and stream updates into the Workline.
             </Text>
           </View>
           <View class="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -1952,6 +2160,19 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
               value={continuePrompt()}
               onChange={continuePrompt.set}
             />
+          </View>
+          <View class="gap-1">
+            <Text class="text-[12px] font-medium text-ink">ACP agent command (live)</Text>
+            <TextInput
+              testID="continue-command"
+              accessibilityLabel="ACP agent command"
+              placeholder="codex-acp"
+              value={continueCommand()}
+              onChange={continueCommand.set}
+            />
+            <Text class="text-[11px] leading-4 text-muted">
+              Required for Start live; argv is split on whitespace and supports quotes.
+            </Text>
           </View>
           <CheckRow
             testID="continue-consent"

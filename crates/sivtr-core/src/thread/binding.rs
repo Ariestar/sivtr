@@ -24,6 +24,20 @@ pub trait AcpDriver {
     fn new_session(&mut self, cwd: &str) -> Result<String>;
     fn load_session(&mut self, session_id: &str, cwd: &str) -> Result<()>;
     fn prompt(&mut self, session_id: &str, text: &str) -> Result<Vec<Value>>;
+    /// Stream each notification to `on_update` as it arrives, then return all
+    /// updates. Drivers without native streaming may fall back to `prompt`.
+    fn prompt_streaming(
+        &mut self,
+        session_id: &str,
+        text: &str,
+        on_update: &mut dyn FnMut(&Value) -> Result<()>,
+    ) -> Result<Vec<Value>> {
+        let updates = self.prompt(session_id, text)?;
+        for update in &updates {
+            on_update(update)?;
+        }
+        Ok(updates)
+    }
 }
 
 impl AcpDriver for AcpProcess {
@@ -41,6 +55,15 @@ impl AcpDriver for AcpProcess {
 
     fn prompt(&mut self, session_id: &str, text: &str) -> Result<Vec<Value>> {
         AcpProcess::prompt(self, session_id, text)
+    }
+
+    fn prompt_streaming(
+        &mut self,
+        session_id: &str,
+        text: &str,
+        on_update: &mut dyn FnMut(&Value) -> Result<()>,
+    ) -> Result<Vec<Value>> {
+        AcpProcess::prompt_streaming(self, session_id, text, on_update)
     }
 }
 
@@ -70,6 +93,15 @@ impl<R: BufRead, W: Write> AcpDriver for AcpClientDriver<'_, R, W> {
 
     fn prompt(&mut self, session_id: &str, text: &str) -> Result<Vec<Value>> {
         self.client.prompt(session_id, text)
+    }
+
+    fn prompt_streaming(
+        &mut self,
+        session_id: &str,
+        text: &str,
+        on_update: &mut dyn FnMut(&Value) -> Result<()>,
+    ) -> Result<Vec<Value>> {
+        self.client.prompt_streaming(session_id, text, on_update)
     }
 }
 
@@ -568,6 +600,26 @@ pub fn create_live_with_driver(
     fields: &Map<String, Value>,
     driver: &mut dyn AcpDriver,
 ) -> Result<Value> {
+    create_live_with_driver_and_updates(conn, fields, driver, &mut |_| Ok(()))
+}
+
+/// Like [`create_live_with_driver`], forwarding each ACP notification to
+/// `on_update` while the prompt is still running.
+pub fn create_live_with_driver_streaming(
+    conn: &Connection,
+    fields: &Map<String, Value>,
+    driver: &mut dyn AcpDriver,
+    on_update: &mut dyn FnMut(&Value) -> Result<()>,
+) -> Result<Value> {
+    create_live_with_driver_and_updates(conn, fields, driver, on_update)
+}
+
+fn create_live_with_driver_and_updates(
+    conn: &Connection,
+    fields: &Map<String, Value>,
+    driver: &mut dyn AcpDriver,
+    on_update: &mut dyn FnMut(&Value) -> Result<()>,
+) -> Result<Value> {
     store::init(conn)?;
     let (_, cwd) = validate_execution_target(fields)?;
     let provider = required_str(fields, "provider")?;
@@ -588,7 +640,7 @@ pub fn create_live_with_driver(
         Vec::new()
     } else {
         driver
-            .prompt(&session_id, &prompt)
+            .prompt_streaming(&session_id, &prompt, on_update)
             .context("ACP session/prompt failed")?
     };
     let events = events_from_acp(&prompt, &updates);
@@ -636,6 +688,26 @@ pub fn continue_with_driver(
     fields: &Map<String, Value>,
     driver: &mut dyn AcpDriver,
 ) -> Result<Value> {
+    continue_with_driver_and_updates(conn, fields, driver, &mut |_| Ok(()))
+}
+
+/// Like [`continue_with_driver`], forwarding each ACP notification to
+/// `on_update` while the resumed or replayed prompt is still running.
+pub fn continue_with_driver_streaming(
+    conn: &Connection,
+    fields: &Map<String, Value>,
+    driver: &mut dyn AcpDriver,
+    on_update: &mut dyn FnMut(&Value) -> Result<()>,
+) -> Result<Value> {
+    continue_with_driver_and_updates(conn, fields, driver, on_update)
+}
+
+fn continue_with_driver_and_updates(
+    conn: &Connection,
+    fields: &Map<String, Value>,
+    driver: &mut dyn AcpDriver,
+    on_update: &mut dyn FnMut(&Value) -> Result<()>,
+) -> Result<Value> {
     store::init(conn)?;
     let plan = plan_continue(conn, fields)?;
     let prompt = optional_str(fields, "prompt")?.unwrap_or_default();
@@ -654,7 +726,7 @@ pub fn continue_with_driver(
                 .load_session(&session_id, &plan.cwd)
                 .context("ACP session/load failed")?;
             let updates = driver
-                .prompt(&session_id, &prompt)
+                .prompt_streaming(&session_id, &prompt, on_update)
                 .context("ACP session/prompt failed")?;
             (session_id, prompt.clone(), updates)
         }
@@ -676,7 +748,7 @@ pub fn continue_with_driver(
                 )
             };
             let updates = driver
-                .prompt(&new_session, &effective_prompt)
+                .prompt_streaming(&new_session, &effective_prompt, on_update)
                 .context("ACP session/prompt failed")?;
             (new_session, effective_prompt, updates)
         }

@@ -213,6 +213,23 @@ pub fn execute(conn: &Connection, request: Value) -> Result<Value> {
     }
 }
 
+/// Execute continue/resume/replay through an explicit-node ACP process and
+/// forward each notification to `on_update` as it arrives.
+pub fn continue_streaming(
+    conn: &Connection,
+    fields: &Map<String, Value>,
+    on_update: &mut dyn FnMut(&Value) -> Result<()>,
+) -> Result<Value> {
+    let (cmd_value, cwd) = validate_command_target(fields)?;
+    let argv = parse_command_argv(&cmd_value)?;
+    let mut process = AcpProcess::spawn(&argv, Some(std::path::Path::new(&cwd)))
+        .context("failed to start ACP agent")?;
+    let mut value = binding::continue_with_driver_streaming(conn, fields, &mut process, on_update)?;
+    value["op"] = json!("thread_continue_stream");
+    value["execution"] = json!("executed");
+    Ok(value)
+}
+
 fn parse_command_argv(value: &Value) -> Result<Vec<String>> {
     let argv: Vec<String> = match value {
         Value::Array(items) => items

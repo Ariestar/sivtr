@@ -11,7 +11,9 @@ use crate::record::{MessageRole, WorkRef};
 use crate::session::{Session, SessionEvent, SessionId};
 use crate::test_fixtures::terminal_record;
 
-use super::binding::{continue_with_driver, create_live_with_driver, AcpClientDriver};
+use super::binding::{
+    continue_with_driver, continue_with_driver_streaming, create_live_with_driver, AcpClientDriver,
+};
 use super::execute::execute;
 use super::model::*;
 use super::store;
@@ -1667,4 +1669,68 @@ fn studio_branch_and_view_migration_maps_forks_and_labels() {
             })
         });
     assert!(labeled, "view migration labels the shared Version");
+}
+
+#[test]
+fn streaming_continue_forwards_acp_updates_before_committing() {
+    let conn = open();
+    let cwd = std::env::current_dir().expect("cwd").display().to_string();
+    let created = execute(
+        &conn,
+        json!({
+            "op": "thread_create",
+            "title": "Stream target",
+            "text": "seed context",
+            "provider": "codex",
+        }),
+    )
+    .expect("create");
+    let thread_id = created["thread"]["id"].as_str().expect("id").to_string();
+    let mut client = acp_client(vec![
+        json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}),
+        json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "acp-stream-1"}}),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "acp-stream-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "part one"}}}
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "acp-stream-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": " part two"}}}
+        }),
+        json!({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}}),
+    ]);
+    let mut streamed = Vec::new();
+    let result = continue_with_driver_streaming(
+        &conn,
+        &json!({
+            "thread": thread_id,
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "prompt": "stream this",
+        })
+        .as_object()
+        .expect("fields")
+        .clone(),
+        &mut AcpClientDriver::new(&mut client),
+        &mut |update| {
+            streamed.push(update["params"]["update"]["content"]["text"].clone());
+            Ok(())
+        },
+    )
+    .expect("streaming continue");
+    assert_eq!(streamed, vec![json!("part one"), json!(" part two")]);
+    assert_eq!(result["mode"], json!("replay"));
+    assert_eq!(result["session_id"], json!("acp-stream-1"));
+    assert_eq!(
+        result["thread"]["binding"]["session_id"],
+        json!("acp-stream-1")
+    );
+    assert_eq!(
+        result["version"]["turns"].as_array().expect("turns").len(),
+        2
+    );
 }

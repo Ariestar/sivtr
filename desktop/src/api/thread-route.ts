@@ -9,11 +9,12 @@ import { threadRequest } from "../lib/daemon";
 
 /**
  * Thread model endpoint for the native desktop console. Every request is
- * validated and rebuilt from allowlisted fields; local execution commands,
- * cloud URL/key overrides, arbitrary file paths and unknown fields are never
- * forwarded. Binding is node-local metadata only; ACP execution is represented
- * only by the explicit planning request (`thread_continue_plan`) with
- * node/cwd/consent.
+ * validated and rebuilt from allowlisted fields; cloud URL/key overrides,
+ * arbitrary file paths and unknown fields are never forwarded. Binding is
+ * node-local metadata only; ACP execution requires an explicit streaming
+ * continuation start with node target, absolute cwd, consent and an argv
+ * command (`thread_continue_stream_start`), and is polled via
+ * `thread_stream_poll`.
  */
 const THREAD_OPS = [
   "space_list",
@@ -49,6 +50,8 @@ const THREAD_OPS = [
   "thread_bind",
   "thread_unbind",
   "thread_continue_plan",
+  "thread_continue_stream_start",
+  "thread_stream_poll",
   "thread_migrate",
 ] as const;
 type ThreadOp = (typeof THREAD_OPS)[number];
@@ -169,6 +172,22 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
     "turns",
     "prompt",
   ],
+  thread_continue_stream_start: [
+    "thread",
+    "ref",
+    "node",
+    "cwd",
+    "consent",
+    "provider",
+    "transport",
+    "capabilities",
+    "turns",
+    "prompt",
+    "command",
+    "lease_holder",
+    "until",
+  ],
+  thread_stream_poll: ["job_id", "cursor"],
   thread_migrate: [],
 };
 
@@ -656,6 +675,35 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       putArray("capabilities", 32, 64);
       putArray("turns", 512, 256);
       putText("prompt");
+      break;
+    case "thread_continue_stream_start":
+      putString("thread", 256);
+      putString("ref", 512);
+      if (!out.thread && !out.ref) {
+        fail("thread_continue_stream_start requires thread or ref");
+      }
+      out.node = boundedString(body.node, "node", 128);
+      out.cwd = boundedString(body.cwd, "cwd", 1_024);
+      if (!ABSOLUTE_PATH.test(String(out.cwd))) fail("cwd must be an absolute path");
+      if (body.consent !== true) fail("consent: true is required for ACP execution");
+      out.consent = true;
+      putString("provider", 128);
+      if (body.transport !== undefined) {
+        out.transport = enumField(body.transport, "transport", ["acp", "native"]);
+      }
+      putArray("capabilities", 32, 64);
+      putArray("turns", 512, 256);
+      putText("prompt");
+      putArray("command", 128, 512);
+      if (!Array.isArray(out.command) || out.command.length === 0) {
+        fail("command must be a non-empty argv array");
+      }
+      putString("lease_holder", 128);
+      putString("until", 64);
+      break;
+    case "thread_stream_poll":
+      out.job_id = boundedString(body.job_id, "job_id", 128);
+      putInt("cursor", 0, 10_000_000);
       break;
   }
   return out;

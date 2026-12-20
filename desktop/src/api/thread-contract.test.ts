@@ -220,6 +220,68 @@ describe("Thread desktop API contract", () => {
     expect(requests.at(-1)).toEqual({ op: "thread_unbind", thread: "t" });
   });
 
+  test("validates streaming ACP continuation start and poll fields", async () => {
+    const start = await call({
+      op: "thread_continue_stream_start",
+      thread: "t",
+      node: "local",
+      cwd: "/repo",
+      consent: true,
+      prompt: "go",
+      provider: "codex",
+      command: ["codex-acp", "--stdio"],
+    });
+    expect(start.status).toBe(200);
+    expect(requests.at(-1)).toEqual({
+      op: "thread_continue_stream_start",
+      thread: "t",
+      node: "local",
+      cwd: "/repo",
+      consent: true,
+      prompt: "go",
+      provider: "codex",
+      command: ["codex-acp", "--stdio"],
+    });
+    const noCommand = await call({
+      op: "thread_continue_stream_start",
+      thread: "t",
+      node: "local",
+      cwd: "/repo",
+      consent: true,
+      command: [],
+    });
+    expect(noCommand.status).toBe(400);
+    const relative = await call({
+      op: "thread_continue_stream_start",
+      thread: "t",
+      node: "local",
+      cwd: "repo",
+      consent: true,
+      command: ["codex-acp"],
+    });
+    expect(relative.status).toBe(400);
+    const noConsent = await call({
+      op: "thread_continue_stream_start",
+      thread: "t",
+      node: "local",
+      cwd: "/repo",
+      consent: false,
+      command: ["codex-acp"],
+    });
+    expect(noConsent.status).toBe(400);
+    const poll = await call({
+      op: "thread_stream_poll",
+      job_id: "stream-1",
+      cursor: 4,
+    });
+    expect(poll.status).toBe(200);
+    expect(requests.at(-1)).toEqual({
+      op: "thread_stream_poll",
+      job_id: "stream-1",
+      cursor: 4,
+    });
+  });
+
   test("maps Thread error codes to HTTP statuses and rejects cross-origin mutations", async () => {
     responder = async () => {
       throw new Error("head_conflict: expected head differs (current head: abc)");

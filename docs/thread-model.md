@@ -56,7 +56,8 @@ All surfaces (`sivtr thread`, daemon `LocalRequest::Thread`, desktop
 - `thread_edit`, `thread_mask`, `thread_replace`, `thread_exclude`, `thread_reorder`
 - `thread_undo`, `thread_restore`, `thread_label`, `thread_update`
 - `thread_archive`, `thread_delete` (reversible tombstones)
-- `thread_bind`, `thread_unbind`, `thread_continue_plan`
+- `thread_bind`, `thread_unbind`, `thread_continue_plan`,
+  `thread_continue_stream_start`, `thread_stream_poll`
 - `thread_share`, `thread_sync`, `thread_migrate`
 
 Invariants enforced by core:
@@ -83,6 +84,13 @@ Invariants enforced by core:
   replay; unchanged live heads and parked matching bindings can resume.
   Execution requires an explicit local node target, absolute cwd and
   `consent: true`.
+- Streaming continuation (`thread_continue_stream_start` + `thread_stream_poll`
+  on the daemon; `sivtr thread continue --execute --stream` on the CLI) invokes
+  ACP with an argv command and forwards each `session/update` notification
+  while `session/prompt` is still running. The completed Turn and Version are
+  committed once, and the binding advances to the new head only after the
+  stream finishes; polling returns ordered update batches plus the final
+  result or error.
 - Unknown Thread/Version/Turn ids are errors with machine-readable
   `ThreadErrorCode` values (`head_conflict`, `binding_conflict`,
   `lease_conflict`, `corrupt_content`, etc.).

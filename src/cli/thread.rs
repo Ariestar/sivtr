@@ -509,6 +509,9 @@ pub struct ThreadContinueArgs {
     /// Execute ACP on the explicit node instead of returning only the plan
     #[arg(long)]
     pub execute: bool,
+    /// With --execute, stream ACP notifications to stderr as JSON lines
+    #[arg(long)]
+    pub stream: bool,
     #[arg(long)]
     pub json: bool,
 }

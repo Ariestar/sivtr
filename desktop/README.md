@@ -68,10 +68,13 @@ src/
   the global Selection bar composes, merges or snapshot-shares selected Turns
   across Threads. The binding banner supports node-local Bind/Unbind metadata
   and Continue shows `Resume session` versus `Start new session from Thread`
-  based on binding validity, sending node target, absolute cwd, provider,
-  prompt and consent (no agent process launches from the desktop route). Fork,
-  merge/cherry-pick, continue, restore, labels, archive/delete and Version
-  snapshot share call the Thread core through `POST /api/thread`.
+  based on binding validity; `Plan only` checks that decision without launching
+  a process, while an explicit ACP argv command + `Start live` runs
+  `thread_continue_stream_start` and polls `thread_stream_poll`, streaming
+  `session/update` chunks into the Workline until the new Turn/Version commits.
+  Requests send node target, absolute cwd, provider, prompt and consent.
+  Fork, merge/cherry-pick, continue, restore, labels, archive/delete and
+  Version snapshot share call the Thread core through `POST /api/thread`.
 - **Space Replica/Settings:** cloud sync status/direction controls, Space policy
   and team/space settings; sync calls `{"op":"thread_sync",...}`. The screen
   reads actual cloud status from `/api/cloud`: unconfigured Spaces and Threads
