@@ -120,8 +120,16 @@ pub fn search(conn: &Connection, fields: &Map<String, Value>) -> Result<Value> {
     if query_terms.is_empty() && query.trim().is_empty() {
         // Empty query browses recent Threads/Turns rather than returning nothing.
     }
-    let (_, threads) =
-        store::list_threads_query(conn, space.as_deref(), include_archived, false, None, 0, 0)?;
+    let (_, threads) = store::list_threads_query(
+        conn,
+        space.as_deref(),
+        include_archived,
+        false,
+        None,
+        0,
+        0,
+        None,
+    )?;
     let mut hits = Vec::new();
     let mut providers: BTreeMap<String, usize> = BTreeMap::new();
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();

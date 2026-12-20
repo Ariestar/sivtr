@@ -695,6 +695,14 @@ pub fn thread_list(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
     let include_archived = optional_bool(fields, "include_archived", false)?;
     let include_deleted = optional_bool(fields, "include_deleted", false)?;
     let query = optional_str(fields, "query")?;
+    let origin = optional_str(fields, "origin")?;
+    if let Some(value) = origin.as_deref() {
+        ensure!(
+            matches!(value, "authored" | "imported" | "all"),
+            "unknown thread origin `{value}`; expected authored, imported, or all"
+        );
+    }
+    let origin_filter = origin.as_deref().filter(|value| *value != "all");
     let offset = optional_u32(fields, "offset")?.unwrap_or(0);
     let limit = optional_u32(fields, "limit")?.unwrap_or(50);
     let (total, threads) = store::list_threads_query(
@@ -705,6 +713,7 @@ pub fn thread_list(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
         query.as_deref(),
         offset,
         limit,
+        origin_filter,
     )?;
     let mut rows = Vec::with_capacity(threads.len());
     for thread in threads {

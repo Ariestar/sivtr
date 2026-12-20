@@ -333,7 +333,7 @@ fn ensure_known_turn(version: &Version, turn_id: &str) -> Result<()> {
 
 /// All live Thread head records for the `thread` search selector.
 pub fn all_head_records(conn: &Connection) -> Result<(Vec<WorkRecord>, Vec<WorkRef>)> {
-    let (_, threads) = store::list_threads_query(conn, None, true, false, None, 0, 0)?;
+    let (_, threads) = store::list_threads_query(conn, None, true, false, None, 0, 0, None)?;
     let mut records = Vec::new();
     let mut anchors = Vec::new();
     for thread in threads {
