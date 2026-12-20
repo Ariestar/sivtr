@@ -12,6 +12,9 @@ import {
 } from "nsh";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import {
+  cloudStatus,
+  effectiveBackendLabel,
+  effectiveThreadSyncLabel,
   newThreadRequested,
   refreshSpaces,
   requestThreadRefresh,
@@ -55,6 +58,7 @@ function shortError(error: unknown, fallback: string): string {
 
 function ThreadRow(props: {
   thread: ThreadSummary;
+  spacePolicy: Space["policy"];
   selected: boolean;
   onPress: () => void;
 }) {
@@ -93,7 +97,9 @@ function ThreadRow(props: {
       <View class="flex-row flex-wrap items-center gap-2">
         <Text class="font-mono text-[10px] text-muted">{shortHash(thread().head_version, 8)}</Text>
         <Text class="text-[10px] text-muted">{thread().turn_count ?? 0} Turn(s)</Text>
-        <Text class="text-[10px] text-muted">{thread().sync_state}</Text>
+        <Text class="text-[10px] text-muted">
+          {effectiveThreadSyncLabel(thread().sync_state, thread().policy, props.spacePolicy)}
+        </Text>
         <If when={Boolean(thread().project)}>
           <Text class="min-w-0 shrink truncate text-[10px] text-muted">{thread().project}</Text>
         </If>
@@ -113,32 +119,38 @@ function ThreadsWorkspace(props: { spaceId: string }) {
   const draftQuery = signal("");
   const query = signal("");
   const listWidth = signal(330);
-  const moreState = signal<{ key: string; threads: ThreadSummary[] }>({ key: "", threads: [] });
-  const moreBusy = signal(false);
   const newModal = signal(false);
   const newTitle = signal("");
   const newText = signal("");
   const newBusy = signal(false);
   let handledNewRequest = 0;
 
-  const listKey = computed(
+  const filterKey = computed(
     () => `${props.spaceId}:${query()}:${threadRefreshVersion()}`,
   );
+  const pageIndex = linkedSignal<number>(() => {
+    void filterKey();
+    return 1;
+  });
+  const listKey = computed(() => `${filterKey()}:${pageIndex()}`);
   const pageResource = resource(listKey, async () =>
     listThreads({
       space: props.spaceId,
       query: query().trim() || undefined,
-      offset: 0,
+      offset: (pageIndex() - 1) * THREAD_PAGE_SIZE,
       limit: THREAD_PAGE_SIZE,
     }),
   );
-  const firstThreads = computed(() => pageResource()?.threads ?? []);
+  const threads = computed(() => pageResource()?.threads ?? []);
   const total = computed(() => pageResource()?.total ?? 0);
-  const threads = computed(() => {
-    const key = listKey();
-    const more = moreState();
-    return more.key === key ? [...firstThreads(), ...more.threads] : firstThreads();
-  });
+  const totalPages = computed(() => Math.max(1, Math.ceil(total() / THREAD_PAGE_SIZE)));
+  const pageStart = computed(() =>
+    threads().length === 0 ? 0 : (pageIndex() - 1) * THREAD_PAGE_SIZE + 1,
+  );
+  const pageEnd = computed(() => (pageIndex() - 1) * THREAD_PAGE_SIZE + threads().length);
+  const spacePolicy = computed<Space["policy"]>(
+    () => spaces().find((space) => space.id === props.spaceId)?.policy ?? "local-only",
+  );
   const selectedId = computed(() => {
     const current = route();
     if (current.name === "space" && current.threadId) return current.threadId;
@@ -169,31 +181,13 @@ function ThreadsWorkspace(props: { spaceId: string }) {
     query.set(draftQuery());
   }
 
-  async function loadMoreThreads() {
-    const loaded = threads().length;
-    if (moreBusy() || loaded >= total()) return;
-    moreBusy.set(true);
-    const key = listKey();
-    try {
-      const page = await listThreads({
-        space: props.spaceId,
-        query: query().trim() || undefined,
-        offset: loaded,
-        limit: THREAD_PAGE_SIZE,
-      });
-      if (listKey() !== key) return;
-      moreState.update((prior) => {
-        const base = prior.key === key ? prior.threads : [];
-        const existing = new Set([...firstThreads().map((thread) => thread.id), ...base.map((thread) => thread.id)]);
-        return {
-          key,
-          threads: [...base, ...(page.threads ?? []).filter((thread) => !existing.has(thread.id))],
-        };
-      });
-    } catch (error) {
-      toast.error(shortError(error, "Could not load more Threads"));
-    } finally {
-      moreBusy.set(false);
+  function goToPage(next: number) {
+    const target = Math.min(Math.max(1, next), totalPages());
+    if (target === pageIndex()) return;
+    pageIndex.set(target);
+    const current = route();
+    if (current.name === "space" && current.threadId) {
+      navigate({ name: "space", spaceId: props.spaceId, view: "threads" });
     }
   }
 
@@ -316,6 +310,7 @@ function ThreadsWorkspace(props: { spaceId: string }) {
                 {(thread) => (
                   <ThreadRow
                     thread={thread()}
+                    spacePolicy={spacePolicy()}
                     selected={selectedId() === thread().id}
                     onPress={() =>
                       navigate({
@@ -343,22 +338,32 @@ function ThreadsWorkspace(props: { spaceId: string }) {
             </If>
             <View class="flex-row items-center justify-between gap-3 border-t border-rule px-3 py-2.5">
               <Text class="text-[11px] tabular-nums text-muted" testID="thread-list-count">
-                Showing {threads().length} of {total()} Thread(s)
+                Showing {pageStart()}–{pageEnd()} of {total()} Thread(s)
               </Text>
-              <If when={threads().length < total()}>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  testID="load-more-threads"
-                  disabled={moreBusy()}
-                  busy={moreBusy()}
-                  onPress={() => {
-                    void loadMoreThreads();
-                  }}
+              <View class="flex-row items-center gap-1.5">
+                <IconButton
+                  icon="ChevronLeft"
+                  label="Previous Threads page"
+                  testID="thread-page-prev"
+                  class="h-7 w-7"
+                  disabled={pageIndex() <= 1}
+                  onPress={() => goToPage(pageIndex() - 1)}
+                />
+                <Text
+                  class="text-[11px] tabular-nums text-muted"
+                  testID="thread-page-info"
                 >
-                  <Text class="text-[12px] font-medium">Load more threads</Text>
-                </Button>
-              </If>
+                  Page {pageIndex()} of {totalPages()}
+                </Text>
+                <IconButton
+                  icon="ChevronRight"
+                  label="Next Threads page"
+                  testID="thread-page-next"
+                  class="h-7 w-7"
+                  disabled={pageIndex() >= totalPages()}
+                  onPress={() => goToPage(pageIndex() + 1)}
+                />
+              </View>
             </View>
           </ScrollArea>
         </If>
@@ -367,8 +372,7 @@ function ThreadsWorkspace(props: { spaceId: string }) {
   }
 
   const wide = () => windowSize().width >= 1100;
-  const narrow = () => windowSize().width < 900;
-  const showDetailOnly = () => narrow() && Boolean(routeThreadId());
+  const showDetailOnly = () => !wide() && Boolean(routeThreadId());
 
   return (
     <View class="flex-1 min-h-0 min-w-0 flex-col" testID="threads-workspace">
@@ -474,9 +478,21 @@ function ThreadsWorkspace(props: { spaceId: string }) {
   );
 }
 
+function replicaStateLabel(spacePolicy?: string): string {
+  if (spacePolicy === "local-only") return "Local only — policy disables sync";
+  if (cloudStatus() === undefined) return "checking cloud…";
+  if (cloudStatus() === null) return "Local only — no cloud remote configured";
+  return syncSummary();
+}
+
 function ReplicaPanel(props: { spaceId: string }) {
   const result = () => syncResult();
   const error = () => syncError();
+  const spacePolicy = computed<Space["policy"]>(
+    () => spaces().find((space) => space.id === props.spaceId)?.policy ?? "local-only",
+  );
+  const syncDisabled = () =>
+    syncBusy() || cloudStatus() === null || spacePolicy() === "local-only";
   const threads = () => {
     const current = syncResult();
     return current?.threads ?? current?.pull?.threads ?? current?.push?.threads ?? [];
@@ -485,22 +501,47 @@ function ReplicaPanel(props: { spaceId: string }) {
     <ScrollArea class="min-h-0 flex-1" contentClass="gap-4 p-4" testID="space-replica">
       <View class="gap-1.5 rounded-md border border-rule bg-surface px-3 py-2.5">
         <View class="flex-row items-center gap-2">
-          <Icon name="Cloud" size={14} tone="muted" />
+          <Icon
+            name={cloudStatus() === null ? "CloudOff" : "Cloud"}
+            size={14}
+            tone="muted"
+          />
           <Text class="text-[13px] font-semibold text-ink">Space replica state</Text>
         </View>
         <Text class="text-[12px] leading-5 text-muted">
-          Cloud-backed Spaces replicate Thread metadata, Version DAG manifests, Turn bodies, cells, blobs, labels and tombstones. Runtime bindings, leases and local paths never sync. Offline divergence forks a Thread — it never uses last-writer-wins.
+          {spacePolicy() === "local-only"
+            ? "This Space is local-only. Replication is disabled by policy and bytes stay on this device."
+            : cloudStatus() === null
+              ? "Cloud sync is not configured. All Thread data stays local on this device; no Thread bytes are uploaded."
+              : "Cloud-backed Spaces replicate Thread metadata, Version DAG manifests, Turn bodies, cells, blobs, labels and tombstones. Runtime bindings, leases and local paths never sync. Offline divergence forks a Thread — it never uses last-writer-wins."}
         </Text>
         <Text class="text-[11px] text-muted">
-          Space {props.spaceId} · {syncSummary()}
+          Space {props.spaceId} · {replicaStateLabel(spacePolicy())}
         </Text>
       </View>
+      <If when={cloudStatus() === null}>
+        <View
+          class="gap-1.5 rounded-md border border-rule bg-card px-3 py-2.5"
+          testID="replica-no-cloud"
+        >
+          <Text class="text-[12px] font-semibold text-ink">Cloud sync not configured</Text>
+          <Text class="text-[12px] leading-5 text-muted">
+            Add a cloud remote and library key in Settings to enable replication. Until then
+            this Space is local only.
+          </Text>
+          <View class="flex-row">
+            <Button variant="outline" size="sm" onPress={() => navigate({ name: "settings" })}>
+              <Text class="text-[12px] font-medium">Open cloud settings</Text>
+            </Button>
+          </View>
+        </View>
+      </If>
       <View class="flex-row flex-wrap items-center gap-2">
         <Button
           variant="primary"
           size="sm"
           testID="replica-sync"
-          disabled={syncBusy()}
+          disabled={syncDisabled()}
           busy={syncBusy()}
           onPress={() => {
             void syncNow("both");
@@ -513,7 +554,7 @@ function ReplicaPanel(props: { spaceId: string }) {
           variant="outline"
           size="sm"
           testID="replica-push"
-          disabled={syncBusy()}
+          disabled={syncDisabled()}
           onPress={() => {
             void syncNow("push");
           }}
@@ -525,7 +566,7 @@ function ReplicaPanel(props: { spaceId: string }) {
           variant="outline"
           size="sm"
           testID="replica-pull"
-          disabled={syncBusy()}
+          disabled={syncDisabled()}
           onPress={() => {
             void syncNow("pull");
           }}
@@ -616,7 +657,9 @@ function SpaceSettingsPanel(props: { space: Space }) {
       <View class="gap-2 rounded-lg border border-rule bg-card p-3">
         <SectionTitle>Space policy</SectionTitle>
         <Text class="text-[12px] leading-5 text-muted">
-          {name()} is a {isTeam() ? "team" : "personal"} Space. Cloud-backed Spaces sync by default; local-only is the explicit privacy exception that prevents upload.
+          {name()} is a {isTeam() ? "team" : "personal"} Space. Cloud-backed is the
+          replication policy; local-only is the explicit privacy exception. With no cloud
+          remote configured, all data remains local on this device.
         </Text>
         <View class="flex-row flex-wrap items-center gap-2">
           <Segmented
@@ -667,9 +710,25 @@ function SpaceSettingsPanel(props: { space: Space }) {
 
       <View class="gap-2 rounded-lg border border-rule bg-card p-3">
         <SectionTitle>Cloud sync &amp; replica</SectionTitle>
-        <DetailRow label="Replica state" value={syncSummary()} />
+        <DetailRow label="Replica state" value={replicaStateLabel(props.space.policy)} />
         <DetailRow label="Policy" value={props.space.policy} />
-        <DetailRow label="Remote" value={syncResult()?.remote ?? syncResult()?.pull?.remote ?? syncResult()?.push?.remote ?? "configure with sivtr sync init"} />
+        <DetailRow
+          label="Remote"
+          value={
+            syncResult()?.remote ??
+            syncResult()?.pull?.remote ??
+            syncResult()?.push?.remote ??
+            cloudStatus()?.remote ??
+            (cloudStatus() === undefined ? "checking cloud…" : "not configured")
+          }
+        />
+        <If when={cloudStatus() === null || props.space.policy === "local-only"}>
+          <Text class="text-[11px] leading-5 text-muted" testID="space-sync-unavailable">
+            {props.space.policy === "local-only"
+              ? "Local-only policy: sync is disabled and Thread data stays on this device."
+              : "No cloud remote configured: Thread data stays local until cloud sync is set up."}
+          </Text>
+        </If>
         <View class="flex-row flex-wrap items-center gap-2">
           <Button
             variant="outline"
@@ -684,7 +743,9 @@ function SpaceSettingsPanel(props: { space: Space }) {
             variant="outline"
             size="sm"
             testID="space-settings-sync"
-            disabled={syncBusy()}
+            disabled={
+              syncBusy() || cloudStatus() === null || props.space.policy === "local-only"
+            }
             busy={syncBusy()}
             onPress={() => {
               void syncNow("both");
@@ -751,7 +812,8 @@ export function SpaceScreen() {
             {displaySpace().name}
           </Text>
           <Text class="min-w-0 shrink truncate text-[11px] text-muted">
-            {displaySpace().kind === "team" ? "Team Space" : "Personal Space"} · {displaySpace().policy}
+            {displaySpace().kind === "team" ? "Team Space" : "Personal Space"} ·{" "}
+            {effectiveBackendLabel(displaySpace().policy)}
           </Text>
         </View>
         <Text class="font-mono text-[10px] text-muted" testID="space-policy-badge">
@@ -764,6 +826,11 @@ export function SpaceScreen() {
             testID="space-sync-chip"
             class="h-8 w-8"
             iconSize={14}
+            disabled={
+              syncBusy() ||
+              cloudStatus() === null ||
+              displaySpace().policy === "local-only"
+            }
             onPress={() => {
               void syncNow("both");
             }}

@@ -8,6 +8,9 @@ import { activeNav, navigate, navTarget, route, routeTitle, DEFAULT_ROUTE, type 
 import { paletteOpen, sidebarOpen, sidebarWidth } from "./shell-state";
 import { RouteToolbar } from "./toolbar";
 import {
+  cloudLoaded,
+  cloudReady,
+  refreshCloudStatus,
   refreshSpaces,
   spaces,
   spacesError,
@@ -116,8 +119,20 @@ function Sidebar() {
               label={space().name}
               icon={space().kind === "team" ? "Bot" : "FolderGit2"}
               count={space().thread_count}
-              meta={space().policy === "local-only" ? "local" : "cloud"}
-              tooltip={`${space().name} · ${space().policy}`}
+              meta={
+                space().policy === "local-only"
+                  ? "local"
+                  : !cloudLoaded()
+                    ? "…"
+                    : cloudReady()
+                      ? "cloud"
+                      : "local"
+              }
+              tooltip={`${space().name} · policy ${space().policy}${
+                space().policy === "cloud-backed" && cloudLoaded() && !cloudReady()
+                  ? " · no cloud remote configured"
+                  : ""
+              }`}
               selected={
                 selectedSpaceId() === space().id &&
                 (route().name === "space")
@@ -220,7 +235,7 @@ function ScreenRouter() {
 
 export function AppShell() {
   resource(async () => {
-    await refreshSpaces();
+    await Promise.all([refreshSpaces(), refreshCloudStatus()]);
     return true;
   });
 

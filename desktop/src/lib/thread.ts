@@ -264,10 +264,6 @@ export function getThreadVersions(thread: string): Promise<ThreadVersionsResult>
   return threadApiRequest({ op: "thread_versions", thread });
 }
 
-export function spacesPolicyLabel(policy: SpacePolicy): string {
-  return policy === "cloud-backed" ? "Cloud-backed" : "Local-only";
-}
-
 export function syncStateLabel(state: SyncState): string {
   switch (state) {
     case "synced":
@@ -281,9 +277,4 @@ export function syncStateLabel(state: SyncState): string {
     default:
       return "Pending";
   }
-}
-
-export function shortId(value: string | null | undefined, length = 8): string {
-  if (!value) return "—";
-  return value.length > length ? value.slice(0, length) : value;
 }

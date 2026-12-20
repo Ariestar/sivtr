@@ -262,8 +262,8 @@ deploy/cloudflare-share/            frozen snapshot renderer
     restore.
   - Actions: continue, fork, cherry-pick, merge, compose, split, edit/mask,
     share, archive.
-  - Binding state and target node/cwd; unbound derived versions explain that
-    continuing starts a new agent session.
+  - Binding state, node-local Bind/Unbind metadata, target node/cwd; unbound
+    derived versions explain that continuing starts a new agent session.
 - Space settings: members/roles, cloud sync/replica state, retention, keys.
 - Remove top-level parallel `Library` / `Studio` / `Cloud` / `Shares` silos;
   Studio is a Thread editor mode, Cloud is Space replica state, Shares is
@@ -271,7 +271,8 @@ deploy/cloudflare-share/            frozen snapshot renderer
 - Fix known visible defects while replacing the session UI:
   - remove duplicate top-left brand/icon inside the app shell;
   - Turn/record numbering must start at 1 (no `#2` first item);
-  - consistent pagination/load-more on Thread list and Turn timeline.
+  - Prev/Next page switching with page counters on Thread list and Turn
+    timeline (no append-only load-more).
 - All screens keep native NSH style, keyboard/menu/command palette paths,
   existing safety confirmations and share/privacy copy.
 
