@@ -150,7 +150,7 @@ Trust is stated plainly and carried through native menus and settings: the sessi
 - **Screens:** `desktop/src/screens/library.tsx` (three-pane workspace), `session.tsx` (route and pane reader), `studio.tsx` (Studio entry), `shares.tsx`, `cloud.tsx`, `settings.tsx`. Overview was removed; there is no `overview.tsx`.
 - **Console models and controls:** `desktop/src/console/*` holds pure presentation models and tests for Library, Session, Shares, Cloud, and Settings (`shares-model.ts`, `cloud-model.ts`, `settings-model.ts`, `library-model.ts`, `session-model.ts`), plus shared control wrappers (`controls.tsx`: `tooltipBubble`, `MaskedInput`, `CheckRow`, `FieldRow`, `DetailRow`, `SectionTitle`) and clipboard helpers.
 - **Studio:** `desktop/src/studio/*` holds the workbench, reader, inspector, diff view, attachments, branch board, share panel, and cloud panels over the ported domain modules in `desktop/src/lib/*`.
-- **Backend bridge:** `desktop/ext/sivtr-native` is the Rust `nshm` extension that talks to the local daemon (protocol 9); the Thread endpoint in `desktop/src/api/*` preserves validation and allowlists in-process.
+- **Backend bridge:** `desktop/ext/sivtr-native` is the Rust `nshm` extension that talks to the local daemon (protocol 10); the Thread endpoint in `desktop/src/api/*` preserves validation and allowlists in-process.
 - **Public share pages:** `deploy/cloudflare-share` is the separate Cloudflare Worker hosting read-only public links; it carries its own HTML conversation renderer and share token stylesheet.
 
 ## Colors

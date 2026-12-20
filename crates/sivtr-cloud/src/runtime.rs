@@ -41,8 +41,4 @@ impl CloudRuntime {
     pub fn library_key(&self) -> Result<[u8; 32]> {
         cloud::load_library_key(&self.settings.key_file)
     }
-
-    pub fn init(&self) -> Result<()> {
-        cloud::init(&self.settings, self.backend(), &cloud::device_id()?)
-    }
 }

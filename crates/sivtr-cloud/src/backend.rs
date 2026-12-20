@@ -7,7 +7,7 @@ use anyhow::{bail, ensure, Context, Result};
 use object_store::{
     aws::{AmazonS3Builder, AmazonS3ConfigKey},
     path::Path as ObjectPath,
-    ObjectStore, ObjectStoreExt, PutMode, PutOptions,
+    ObjectStore, ObjectStoreExt, PutMode, PutOptions, UpdateVersion,
 };
 use sivtr_core::cloud::{CloudBackend, CloudObject, CloudSettings, LocalDirBackend};
 
@@ -170,6 +170,53 @@ impl CloudBackend for S3Backend {
 
     fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<bool> {
         self.put_with_retry(key, bytes, PutMode::Create)
+    }
+
+    fn put_if_unchanged(&self, key: &str, expected: Option<&[u8]>, bytes: &[u8]) -> Result<bool> {
+        let Some(expected) = expected else {
+            return self.put_with_retry(key, bytes, PutMode::Create);
+        };
+        self.runtime.block_on(async {
+            let path = self.path(key);
+            let current = match self.store.get(&path).await {
+                Ok(result) => Some(result.bytes().await?.to_vec()),
+                Err(object_store::Error::NotFound { .. }) => None,
+                Err(error) => return Err(error.into()),
+            };
+            if current.as_deref() != Some(expected) {
+                return Ok(false);
+            }
+            let meta = match self.store.head(&path).await {
+                Ok(meta) => meta,
+                Err(object_store::Error::NotFound { .. }) => return Ok(false),
+                Err(error) => return Err(error.into()),
+            };
+            let mode = PutMode::Update(UpdateVersion {
+                e_tag: meta.e_tag,
+                version: meta.version,
+            });
+            const ATTEMPTS: usize = 3;
+            for attempt in 0..ATTEMPTS {
+                let options = PutOptions {
+                    mode: mode.clone(),
+                    ..Default::default()
+                };
+                match self
+                    .store
+                    .put_opts(&path, bytes.to_vec().into(), options)
+                    .await
+                {
+                    Ok(_) => return Ok(true),
+                    Err(object_store::Error::Precondition { .. })
+                    | Err(object_store::Error::NotFound { .. }) => return Ok(false),
+                    Err(error) if attempt + 1 == ATTEMPTS => return Err(error.into()),
+                    Err(_) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
+                }
+            }
+            unreachable!("retry loop returns on every path")
+        })
     }
 
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {

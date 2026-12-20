@@ -78,6 +78,10 @@ struct SyncCatalog {
     version_annotations: BTreeMap<String, Vec<VersionAnnotation>>,
     #[serde(default)]
     tombstones: BTreeMap<String, String>,
+    /// Raw catalog bytes observed when this snapshot was read; used for CAS
+    /// on the next write and never serialized.
+    #[serde(skip)]
+    raw: Option<Vec<u8>>,
 }
 
 impl Default for SyncCatalog {
@@ -92,6 +96,7 @@ impl Default for SyncCatalog {
             version_labels: BTreeMap::new(),
             version_annotations: BTreeMap::new(),
             tombstones: BTreeMap::new(),
+            raw: None,
         }
     }
 }
@@ -114,13 +119,14 @@ fn read_catalog(env: &ThreadSyncEnv<'_>) -> Result<SyncCatalog> {
         plaintext.len() <= MAX_CATALOG_BYTES,
         "thread sync catalog exceeds size limit"
     );
-    let catalog: SyncCatalog =
+    let mut catalog: SyncCatalog =
         serde_json::from_slice(&plaintext).context("decode thread sync catalog")?;
     ensure!(
         catalog.schema_version == THREAD_SYNC_SCHEMA,
         "unsupported thread sync catalog schema version {}",
         catalog.schema_version
     );
+    catalog.raw = Some(envelope);
     Ok(catalog)
 }
 
@@ -131,9 +137,15 @@ fn write_catalog(env: &ThreadSyncEnv<'_>, catalog: &SyncCatalog) -> Result<()> {
         "thread sync catalog exceeds size limit"
     );
     let envelope = cloud::encrypt(&plaintext, &env.key, CATALOG_KEY)?;
-    env.backend
-        .put(CATALOG_KEY, &envelope)
-        .context("write thread sync catalog")
+    let written = env
+        .backend
+        .put_if_unchanged(CATALOG_KEY, catalog.raw.as_deref(), &envelope)
+        .context("write thread sync catalog")?;
+    ensure!(
+        written,
+        "thread sync catalog changed concurrently; retry the sync"
+    );
+    Ok(())
 }
 
 fn validate_sha(value: &str, label: &str) -> Result<()> {
@@ -723,7 +735,7 @@ fn sync_push_with_lock(
             workspace_key: thread.workspace_key.clone(),
             forked_from: Some(ForkOrigin {
                 thread_id: thread.id.clone(),
-                version_id: remote_head.clone(),
+                version_id: thread.head_version.clone(),
             }),
             binding: None,
             archived: false,
@@ -998,7 +1010,7 @@ pub fn pull(conn: &Connection, env: &ThreadSyncEnv<'_>) -> Result<Value> {
             workspace_key: local.workspace_key.clone(),
             forked_from: Some(ForkOrigin {
                 thread_id: local.id.clone(),
-                version_id: remote.head_version.clone(),
+                version_id: local.head_version.clone(),
             }),
             binding: None,
             archived: false,

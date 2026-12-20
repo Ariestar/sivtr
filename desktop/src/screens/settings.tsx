@@ -33,13 +33,18 @@ import {
 } from "../console/settings-model";
 import { defaultAppConfig, readAppConfig, writeAppConfig, type AppConfig } from "../lib/app-config";
 import {
+  applyCloudSetup,
   credentialStatus as fetchCredentialStatus,
   deleteCloudCredentials,
+  generateCloudLibraryKey,
+  getCloudSetupStatus,
   getCloudStatus,
   getSystemInfo,
+  importCloudLibraryKey,
   saveCloudCredentials,
   storageAction,
   storageStatus,
+  testCloudConnection,
 } from "../lib/sivtr";
 import { threadCall } from "../lib/thread";
 import { cn, formatBytes } from "../lib/utils";
@@ -134,12 +139,48 @@ export function SettingsScreen() {
     },
   );
 
+  type CloudForm = {
+    remote: string;
+    credentialProfile: string;
+    s3Region: string;
+    s3Endpoint: string;
+    includeAttachments: boolean;
+  };
+  const cloudForm = signal<CloudForm>({
+    remote: "",
+    credentialProfile: "",
+    s3Region: "",
+    s3Endpoint: "",
+    includeAttachments: true,
+  });
+  const cloudFormTouched = signal(false);
+  const cloudImportPath = signal("");
+  const cloudAction = signal<"apply" | "test" | "generate" | "import" | null>(null);
+  const cloudSetup = resource(
+    () => `settings-cloud-setup:${threadRefreshVersion()}`,
+    async () => {
+      const data = await getCloudSetupStatus();
+      if (!untracked(() => cloudFormTouched())) {
+        cloudForm.set({
+          remote: data.remote ?? "",
+          credentialProfile: data.credential_profile ?? "",
+          s3Region: data.s3_region ?? "",
+          s3Endpoint: data.s3_endpoint ?? "",
+          includeAttachments: data.include_attachments,
+        });
+      }
+      return data;
+    },
+  );
+
   const credentialForm = signal<CredentialForm>({ ...DEFAULT_CREDENTIAL_FORM });
   const selectedProfile = computed(() => credentialProfileOrDefault(credentialForm().profile));
   const credentials = resource(selectedProfile, async (profile) =>
     fetchCredentialStatus(profile),
   );
-  const effectiveProfile = computed(() => system()?.cloudSettings.credentialProfile ?? null);
+  const effectiveProfile = computed(
+    () => cloudSetup()?.credential_profile ?? system()?.cloudSettings.credentialProfile ?? null,
+  );
   const effectiveCredentials = resource(
     () => effectiveProfile(),
     async (profile) => fetchCredentialStatus(profile ?? "default"),
@@ -147,7 +188,7 @@ export function SettingsScreen() {
 
   // --- Derived state --------------------------------------------------------
   const status = computed(() => cloud()?.cloudStatus ?? null);
-  const remote = computed(() => status()?.remote ?? "");
+  const remote = computed(() => cloudSetup()?.remote ?? status()?.remote ?? "");
   const s3 = computed(() => s3Target(remote()));
   const credentialSource = computed(() =>
     credentialSourceText({
@@ -268,6 +309,107 @@ export function SettingsScreen() {
     }
   }
 
+  function updateCloudForm(updater: (current: CloudForm) => CloudForm) {
+    cloudFormTouched.set(true);
+    cloudForm.update(updater);
+  }
+
+  async function applyCloudForm() {
+    if (cloudAction()) return;
+    const input = cloudForm();
+    if (!input.remote.trim()) {
+      toast.info("Enter a cloud remote (file://path or s3://bucket/prefix)");
+      return;
+    }
+    cloudAction.set("apply");
+    try {
+      const generatesKey = cloudSetup()?.key_configured !== true;
+      const result = await applyCloudSetup({
+        remote: input.remote,
+        credentialProfile: input.credentialProfile,
+        s3Region: input.s3Region,
+        s3Endpoint: input.s3Endpoint,
+        includeAttachments: input.includeAttachments,
+        generateKeyIfMissing: generatesKey,
+      });
+      cloudFormTouched.set(false);
+      toast.success(
+        generatesKey
+          ? `Cloud initialized · library key generated (${result.key_fingerprint ?? ""})`
+          : "Cloud connection saved",
+      );
+      requestThreadRefresh();
+      cloudSetup.refetch();
+      cloud.refetch();
+      system.refetch();
+    } catch (error) {
+      toast.error(errorTextOr(error, "Could not save cloud setup"));
+    } finally {
+      cloudAction.set(null);
+    }
+  }
+
+  async function testCloudForm() {
+    if (cloudAction()) return;
+    const input = cloudForm();
+    if (!input.remote.trim()) {
+      toast.info("Enter a cloud remote first");
+      return;
+    }
+    cloudAction.set("test");
+    try {
+      const probe = await testCloudConnection({
+        remote: input.remote,
+        credentialProfile: input.credentialProfile,
+        s3Region: input.s3Region,
+        s3Endpoint: input.s3Endpoint,
+      });
+      toast.success(
+        `Connection OK · ${probe.objects} object(s), ${formatBytes(probe.stored_bytes)}`,
+      );
+    } catch (error) {
+      toast.error(errorTextOr(error, "Cloud connection failed"));
+    } finally {
+      cloudAction.set(null);
+    }
+  }
+
+  async function generateLibraryKey() {
+    if (cloudAction()) return;
+    cloudAction.set("generate");
+    try {
+      const result = await generateCloudLibraryKey();
+      toast.success(`Library key generated · ${result.key_fingerprint ?? ""}`);
+      requestThreadRefresh();
+      cloudSetup.refetch();
+    } catch (error) {
+      toast.error(errorTextOr(error, "Could not generate library key"));
+    } finally {
+      cloudAction.set(null);
+    }
+  }
+
+  async function importLibraryKey() {
+    if (cloudAction()) return;
+    const path = cloudImportPath().trim();
+    if (!path) {
+      toast.info("Enter the path to a 32-byte library key file");
+      return;
+    }
+    cloudAction.set("import");
+    try {
+      const result = await importCloudLibraryKey(path);
+      cloudImportPath.set("");
+      toast.success(`Library key imported · ${result.key_fingerprint ?? ""}`);
+      requestThreadRefresh();
+      cloudSetup.refetch();
+    } catch (error) {
+      toast.error(errorTextOr(error, "Could not import library key"));
+    } finally {
+      cloudAction.set(null);
+    }
+  }
+
   async function saveCredentials() {
     const submitted = credentialForm();
     if (
@@ -355,34 +497,7 @@ export function SettingsScreen() {
         contentClass="grow"
       >
         <View class="mx-auto w-full max-w-[1120px]">
-          <View class="grid grid-cols-1 lg:grid-cols-[200px_minmax(0,1fr)]">
-            <View class="border-b border-rule bg-surface/50 lg:sticky lg:top-0 lg:self-start lg:border-b-0 lg:border-r">
-              <View
-                role="navigation"
-                accessibilityLabel="Settings sections"
-                class="flex-row flex-wrap gap-0.5 p-2 lg:flex-col"
-              >
-                <Each of={SETTINGS_SECTIONS} key={(item) => item.key}>
-                  {(item) => (
-                    <View
-                      role="button"
-                      accessibilityLabel={item().label}
-                      accessibilityState={{ selected: activeSection() === item().key }}
-                      onPress={() => jumpToSection(item().key)}
-                      class={cn(
-                        "h-8 shrink-0 flex-row items-center whitespace-nowrap rounded-md px-2.5 transition-colors active:opacity-80",
-                        activeSection() === item().key
-                          ? "bg-selection text-ink"
-                          : "text-muted hover:bg-surface hover:text-ink",
-                      )}
-                    >
-                      <Text class="text-[13px]">{item().label}</Text>
-                    </View>
-                  )}
-                </Each>
-              </View>
-            </View>
-
+          <View class="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_200px]">
             <View class="min-w-0">
               <View class="sticky top-0 z-20 flex-row flex-wrap items-center justify-between gap-2 border-b border-rule bg-background px-4 py-2.5 sm:px-5">
                 <Text role="status" class={cn("text-[12px]", configStatus().className)}>
@@ -412,26 +527,138 @@ export function SettingsScreen() {
               </View>
 
               <View>
-                {/* Cloud */}
+                {/* Cloud & sync */}
                 <View
                   class={SECTION_CLASS}
                   onLayout={({ bounds }) => recordSectionOffset("cloud", bounds.origin.y)}
                 >
-                  <View class="gap-3">
-                    <SectionHeading icon="Cloud" title="Cloud" />
+                  <View class="gap-4">
+                    <SectionHeading icon="Cloud" title="Cloud & sync" />
                     <View>
                       <DetailRow label="Remote" value={remoteValue()} />
+                      <DetailRow
+                        label="Backend"
+                        value={
+                          s3().isS3
+                            ? "S3-compatible"
+                            : remote()
+                              ? "Local folder"
+                              : "not configured"
+                        }
+                      />
                       <DetailRow
                         label="Generation"
                         value={status() ? `#${status()?.generation}` : "—"}
                       />
-                      <DetailRow label="Device" value={status()?.deviceId ?? "—"} />
+                      <DetailRow
+                        label="Device"
+                        value={cloudSetup()?.device_id ?? status()?.deviceId ?? "—"}
+                      />
                       <DetailRow
                         label="Config"
-                        value={system()?.cloudConfigPath ?? "—"}
+                        value={cloudSetup()?.config_path ?? system()?.cloudConfigPath ?? "—"}
                       />
+                      <DetailRow label="Credentials" value={credentialSource()} />
+                    </View>
+                    <View class="gap-1">
+                      <Text class="text-[12px] font-semibold text-ink">Connection</Text>
+                      <FieldRow label="Remote" help="file://path or s3://bucket/prefix">
+                        <TextInput
+                          value={cloudForm().remote}
+                          onChange={(value) =>
+                            updateCloudForm((current) => ({ ...current, remote: value }))
+                          }
+                          placeholder="s3://bucket/prefix or file:///path"
+                          accessibilityLabel="Cloud remote"
+                          testID="cloud-remote"
+                        />
+                      </FieldRow>
+                      <FieldRow
+                        label="Credential profile"
+                        help="OS keychain profile for S3 credentials; leave blank to use the environment."
+                      >
+                        <TextInput
+                          value={cloudForm().credentialProfile}
+                          onChange={(value) =>
+                            updateCloudForm((current) => ({
+                              ...current,
+                              credentialProfile: value,
+                            }))
+                          }
+                          placeholder="default"
+                          accessibilityLabel="Credential profile"
+                          testID="cloud-credential-profile"
+                          class="w-48"
+                        />
+                      </FieldRow>
+                      <FieldRow label="S3 region" help="S3-compatible remotes only.">
+                        <TextInput
+                          value={cloudForm().s3Region}
+                          onChange={(value) =>
+                            updateCloudForm((current) => ({ ...current, s3Region: value }))
+                          }
+                          placeholder="auto"
+                          accessibilityLabel="S3 region"
+                          testID="cloud-s3-region"
+                          class="w-48"
+                        />
+                      </FieldRow>
+                      <FieldRow label="S3 endpoint" help="S3-compatible remotes only.">
+                        <TextInput
+                          value={cloudForm().s3Endpoint}
+                          onChange={(value) =>
+                            updateCloudForm((current) => ({ ...current, s3Endpoint: value }))
+                          }
+                          placeholder="AWS default"
+                          accessibilityLabel="S3 endpoint"
+                          testID="cloud-s3-endpoint"
+                        />
+                      </FieldRow>
+                      <FieldRow
+                        label="Attachments"
+                        help="Include image and attachment payloads in the encrypted cloud copy and device snapshots."
+                      >
+                        <CheckRow
+                          checked={cloudForm().includeAttachments}
+                          onChange={(checked) =>
+                            updateCloudForm((current) => ({
+                              ...current,
+                              includeAttachments: checked,
+                            }))
+                          }
+                          label="Include attachments"
+                          text={cloudForm().includeAttachments ? "Enabled" : "Disabled"}
+                          testID="cloud-include-attachments"
+                        />
+                      </FieldRow>
                     </View>
                     <View class="flex-row flex-wrap gap-2">
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={cloudAction() !== null}
+                        busy={cloudAction() === "apply"}
+                        onPress={() => {
+                          void applyCloudForm();
+                        }}
+                        testID="cloud-apply"
+                      >
+                        <Text class="text-[13px] font-medium">
+                          {cloudAction() === "apply" ? "Saving…" : "Save & connect"}
+                        </Text>
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={cloudAction() !== null}
+                        busy={cloudAction() === "test"}
+                        onPress={() => {
+                          void testCloudForm();
+                        }}
+                        testID="cloud-test"
+                      >
+                        <Text class="text-[13px] font-medium">Test connection</Text>
+                      </Button>
                       <Button
                         size="sm"
                         variant="outline"
@@ -458,63 +685,74 @@ export function SettingsScreen() {
                         <Text class="text-[13px] font-medium">Open replica</Text>
                       </Button>
                     </View>
-                  </View>
-                </View>
 
-                {/* Object storage */}
-                <View
-                  class={SECTION_CLASS}
-                  onLayout={({ bounds }) => recordSectionOffset("storage", bounds.origin.y)}
-                >
-                  <View class="gap-3">
-                    <SectionHeading icon="Layers3" title="Object storage" />
-                    <View>
-                      <DetailRow
-                        label="Backend"
-                        value={
-                          s3().isS3
-                            ? "S3-compatible"
-                            : remote()
-                              ? "Local folder"
+                    <View class="gap-1">
+                      <Text class="text-[12px] font-semibold text-ink">Library key</Text>
+                      <View>
+                        <DetailRow
+                          label="Key"
+                          value={
+                            cloudSetup()?.key_configured
+                              ? `configured · ${cloudSetup()?.key_fingerprint ?? ""}`
                               : "not configured"
-                        }
-                      />
-                      <DetailRow label="Bucket" value={s3().isS3 ? s3().bucket : "—"} />
-                      <DetailRow
-                        label="Prefix"
-                        value={s3().isS3 ? s3().prefix || "—" : "—"}
-                      />
-                      <DetailRow
-                        label="Region"
-                        value={
-                          s3().isS3 ? (system()?.s3.region ?? "auto") : "not required"
-                        }
-                      />
-                      <DetailRow
-                        label="Endpoint"
-                        value={
-                          s3().isS3
-                            ? (system()?.s3.endpoint ?? "AWS default")
-                            : "not required"
-                        }
-                      />
-                      <DetailRow label="Credentials" value={credentialSource()} />
-                    </View>
-                    <If when={s3().isS3}>
+                          }
+                        />
+                        <DetailRow
+                          label="Key file"
+                          value={cloudSetup()?.key_file ?? "—"}
+                        />
+                      </View>
                       <Text class="text-[12px] leading-5 text-muted">
-                        Credentials are read from the OS keychain or the server environment. Secrets are never returned to this page.
+                        Generate a key on this device, or import an existing 32-byte key file to
+                        share the same encrypted library across devices. Key bytes never return to
+                        this page.
                       </Text>
-                    </If>
+                      <View class="flex-row flex-wrap items-center gap-2">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={cloudAction() !== null || cloudSetup()?.key_configured === true}
+                          busy={cloudAction() === "generate"}
+                          onPress={() => {
+                            void generateLibraryKey();
+                          }}
+                          testID="cloud-key-generate"
+                        >
+                          <Text class="text-[13px] font-medium">Generate key</Text>
+                        </Button>
+                        <TextInput
+                          value={cloudImportPath()}
+                          onChange={cloudImportPath.set}
+                          placeholder="path to existing key file"
+                          accessibilityLabel="Library key file path"
+                          testID="cloud-key-import-path"
+                          class="min-w-0 flex-1"
+                        />
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={
+                            cloudAction() !== null ||
+                            cloudSetup()?.key_configured === true ||
+                            !cloudImportPath().trim()
+                          }
+                          busy={cloudAction() === "import"}
+                          onPress={() => {
+                            void importLibraryKey();
+                          }}
+                          testID="cloud-key-import"
+                        >
+                          <Text class="text-[13px] font-medium">Import key</Text>
+                        </Button>
+                      </View>
+                    </View>
                   </View>
                 </View>
 
-                {/* Credentials */}
-                <View
-                  class={SECTION_CLASS}
-                  onLayout={({ bounds }) => recordSectionOffset("credentials", bounds.origin.y)}
-                >
+                {/* S3 credentials */}
+                <View class={SECTION_CLASS}>
                   <View class="gap-3">
-                    <SectionHeading icon="KeyRound" title="Credentials" />
+                    <SectionHeading icon="KeyRound" title="S3 credentials" />
                     <Text class="text-[12px] leading-5 text-muted">
                       S3 credentials are stored in the OS keychain. Secrets are never returned to this page.
                     </Text>
@@ -854,6 +1092,32 @@ export function SettingsScreen() {
                     </View>
                   </View>
                 </View>
+              </View>
+            </View>
+            <View class="border-t border-rule bg-surface/50 lg:border-l lg:border-t-0">
+              <View
+                role="navigation"
+                accessibilityLabel="Settings sections"
+                class="flex-row flex-wrap gap-0.5 p-2 lg:flex-col"
+              >
+                <Each of={SETTINGS_SECTIONS} key={(item) => item.key}>
+                  {(item) => (
+                    <View
+                      role="button"
+                      accessibilityLabel={item().label}
+                      accessibilityState={{ selected: activeSection() === item().key }}
+                      onPress={() => jumpToSection(item().key)}
+                      class={cn(
+                        "h-8 shrink-0 flex-row items-center whitespace-nowrap rounded-md px-2.5 transition-colors active:opacity-80",
+                        activeSection() === item().key
+                          ? "bg-selection text-ink"
+                          : "text-muted hover:bg-surface hover:text-ink",
+                      )}
+                    >
+                      <Text class="text-[13px]">{item().label}</Text>
+                    </View>
+                  )}
+                </Each>
               </View>
             </View>
           </View>

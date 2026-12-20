@@ -588,7 +588,33 @@ pub fn bind(conn: &Connection, fields: &Map<String, Value>) -> Result<Value> {
 
 pub fn unbind(conn: &Connection, fields: &Map<String, Value>) -> Result<Value> {
     let (thread_id, _, _) = ops::resolve_thread_selector_public(fields)?;
-    store::get_thread(conn, &thread_id)?;
+    let thread = store::get_thread(conn, &thread_id)?;
+    if let Some(expected) = optional_str(fields, "expected")? {
+        if thread.head_version != expected {
+            return Err(error_with_head(
+                ThreadErrorCode::HeadConflict,
+                format!(
+                    "thread `{thread_id}` expected head `{expected}` but current head is `{}`",
+                    thread.head_version
+                ),
+                Some(thread.head_version.clone()),
+            ));
+        }
+    }
+    if let Some(binding) = store::get_binding(conn, &thread_id)? {
+        if lease_active(&binding) {
+            if let Some(holder) = &binding.lease_holder {
+                let requested = optional_str(fields, "lease_holder")?;
+                let force = optional_bool(fields, "force", false)?;
+                if !force && requested.as_deref() != Some(holder.as_str()) {
+                    return Err(error(
+                        ThreadErrorCode::LeaseConflict,
+                        format!("thread `{thread_id}` binding lease is held by `{holder}`"),
+                    ));
+                }
+            }
+        }
+    }
     store::clear_binding(conn, &thread_id)?;
     Ok(json!({"thread": store::get_thread(conn, &thread_id)?, "binding": null}))
 }
@@ -716,7 +742,7 @@ fn continue_with_driver_and_updates(
         "continue requires a non-empty `prompt`"
     );
     driver.initialize().context("ACP initialize failed")?;
-    let (session_id, effective_prompt, updates) = match plan.mode {
+    let (session_id, recorded_prompt, updates) = match plan.mode {
         ContinueMode::Resume => {
             let session_id = plan
                 .session_id
@@ -750,10 +776,10 @@ fn continue_with_driver_and_updates(
             let updates = driver
                 .prompt_streaming(&new_session, &effective_prompt, on_update)
                 .context("ACP session/prompt failed")?;
-            (new_session, effective_prompt, updates)
+            (new_session, prompt.clone(), updates)
         }
     };
-    let events = events_from_acp(&effective_prompt, &updates);
+    let events = events_from_acp(&recorded_prompt, &updates);
     let turns = turns_from_events_for_binding(conn, &plan.provider, &session_id, events)?;
     let tx = conn.unchecked_transaction()?;
     let thread = store::get_thread(&tx, &plan.thread_id)?;

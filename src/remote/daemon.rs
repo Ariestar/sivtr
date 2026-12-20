@@ -443,6 +443,51 @@ async fn process_local(
         LocalRequest::CloudStatus { remote, key_file } => LocalResponse::Json(
             blocking(move || admin::cloud_status(remote.as_deref(), key_file.as_deref())).await?,
         ),
+        LocalRequest::CloudSetupStatus => {
+            LocalResponse::Json(blocking(admin::cloud_setup_status).await?)
+        }
+        LocalRequest::CloudSetupApply {
+            remote,
+            credential_profile,
+            s3_region,
+            s3_endpoint,
+            include_attachments,
+            generate_key_if_missing,
+        } => LocalResponse::Json(
+            blocking(move || {
+                admin::cloud_setup_apply(
+                    &remote,
+                    credential_profile.as_deref(),
+                    s3_region.as_deref(),
+                    s3_endpoint.as_deref(),
+                    include_attachments,
+                    generate_key_if_missing,
+                )
+            })
+            .await?,
+        ),
+        LocalRequest::CloudTest {
+            remote,
+            credential_profile,
+            s3_region,
+            s3_endpoint,
+        } => LocalResponse::Json(
+            blocking(move || {
+                admin::cloud_test(
+                    &remote,
+                    credential_profile.as_deref(),
+                    s3_region.as_deref(),
+                    s3_endpoint.as_deref(),
+                )
+            })
+            .await?,
+        ),
+        LocalRequest::CloudKeyGenerate => {
+            LocalResponse::Json(blocking(admin::cloud_key_generate).await?)
+        }
+        LocalRequest::CloudKeyImport { path } => {
+            LocalResponse::Json(blocking(move || admin::cloud_key_import(&path)).await?)
+        }
         LocalRequest::CredentialsStatus { profile } => {
             LocalResponse::Json(blocking(move || admin::credentials_status(&profile)).await?)
         }

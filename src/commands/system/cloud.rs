@@ -6,7 +6,7 @@ use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use sivtr_cloud::{
     credentials_delete as keychain_delete, credentials_set as keychain_set,
-    credentials_status as keychain_status, normalize_remote, settings_for_init, CloudRuntime,
+    credentials_status as keychain_status, normalize_remote, CloudRuntime, CloudSetupInput,
     StoredCredentials,
 };
 use sivtr_core::cloud;
@@ -535,23 +535,21 @@ pub(crate) fn thread_status(runtime: &CloudRuntime) -> Result<Value> {
 }
 
 fn sync_init(args: &SyncInitArgs) -> Result<()> {
-    let settings = settings_for_init(
-        &args.remote,
-        args.key_file.clone(),
-        args.credential_profile.clone(),
-        args.s3_region.clone(),
-        args.s3_endpoint.clone(),
-        !args.no_attachments,
-    )?;
-    let runtime = CloudRuntime::new(settings)?;
-    cloud::probe_backend(runtime.backend()).context("cloud target validation failed")?;
-    runtime.init()?;
+    let status = sivtr_cloud::setup::apply(&CloudSetupInput {
+        remote: args.remote.clone(),
+        key_file: args.key_file.clone(),
+        credential_profile: args.credential_profile.clone(),
+        s3_region: args.s3_region.clone(),
+        s3_endpoint: args.s3_endpoint.clone(),
+        include_attachments: !args.no_attachments,
+        generate_key_if_missing: true,
+    })?;
     if args.json {
-        print_json(&runtime.settings)
+        print_json(&status)
     } else {
         println!("cloud sync initialized");
-        println!("remote: {}", runtime.settings.remote);
-        println!("key file: {}", runtime.settings.key_file.display());
+        println!("remote: {}", status.remote.as_deref().unwrap_or("-"));
+        println!("key file: {}", status.key_file);
         Ok(())
     }
 }

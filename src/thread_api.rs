@@ -4,9 +4,10 @@
 //! node ACP execution is handled inside the core envelope with node/cwd/consent
 //! validation, so CLI, daemon and direct callers share one implementation.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use rusqlite::Connection;
@@ -14,18 +15,36 @@ use serde_json::{json, Map, Value};
 use sivtr_cloud::CloudRuntime;
 use sivtr_core::thread::{self, share, sync};
 
-#[derive(Default)]
+const MAX_STREAM_UPDATES: usize = 4096;
+const STREAM_JOB_TTL: Duration = Duration::from_secs(600);
+
 struct StreamJobState {
-    updates: Vec<Value>,
+    thread_id: String,
+    updates: VecDeque<Value>,
+    dropped: u64,
     result: Option<Value>,
     error: Option<String>,
     done: bool,
+    done_at: Option<Instant>,
+    cancel: Arc<AtomicBool>,
 }
 
 type StreamJob = Arc<Mutex<StreamJobState>>;
 static STREAM_JOBS: LazyLock<Mutex<HashMap<String, StreamJob>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static STREAM_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn prune_stream_jobs(jobs: &mut HashMap<String, StreamJob>, now: Instant) {
+    jobs.retain(|_, job| {
+        let Ok(state) = job.lock() else {
+            return false;
+        };
+        !state.done
+            || state
+                .done_at
+                .is_some_and(|done_at| now.duration_since(done_at) < STREAM_JOB_TTL)
+    });
+}
 
 fn string_field(fields: &Map<String, Value>, key: &str) -> Option<String> {
     fields.get(key).and_then(Value::as_str).map(str::to_string)
@@ -63,6 +82,7 @@ pub fn execute_request(conn: &Connection, request: Value) -> Result<Value> {
     match op.as_str() {
         "thread_continue_stream_start" => start_continue_stream(conn, &fields),
         "thread_stream_poll" => poll_stream(&fields),
+        "thread_continue_stream_cancel" => cancel_stream(&fields),
         "thread_sync" => {
             let direction = sync::request_direction(&request)?;
             let remote = string_field(&fields, "remote");
@@ -113,11 +133,33 @@ fn start_continue_stream(conn: &Connection, fields: &Map<String, Value>) -> Resu
     }
     let plan = thread::plan_continue(conn, fields)?;
     let job_id = format!("stream-{}", STREAM_SEQ.fetch_add(1, Ordering::Relaxed));
-    let state: StreamJob = Arc::new(Mutex::new(StreamJobState::default()));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let state: StreamJob = Arc::new(Mutex::new(StreamJobState {
+        thread_id: plan.thread_id.clone(),
+        updates: VecDeque::new(),
+        dropped: 0,
+        result: None,
+        error: None,
+        done: false,
+        done_at: None,
+        cancel: Arc::clone(&cancel),
+    }));
     {
         let mut jobs = STREAM_JOBS
             .lock()
             .map_err(|_| anyhow::anyhow!("stream job registry lock poisoned"))?;
+        prune_stream_jobs(&mut jobs, Instant::now());
+        for (existing_id, job) in jobs.iter() {
+            let existing = job
+                .lock()
+                .map_err(|_| anyhow::anyhow!("stream job state lock poisoned"))?;
+            if !existing.done && existing.thread_id == plan.thread_id {
+                bail!(
+                    "a streaming continuation is already running for thread `{}` (job {existing_id})",
+                    plan.thread_id
+                );
+            }
+        }
         jobs.insert(job_id.clone(), Arc::clone(&state));
     }
     let job_fields = fields.clone();
@@ -130,7 +172,14 @@ fn start_continue_stream(conn: &Connection, fields: &Map<String, Value>) -> Resu
                 let mut state = worker_state
                     .lock()
                     .map_err(|_| anyhow::anyhow!("stream job state lock poisoned"))?;
-                state.updates.push(update.clone());
+                if state.cancel.load(Ordering::SeqCst) {
+                    bail!("stream continuation cancelled");
+                }
+                if state.updates.len() >= MAX_STREAM_UPDATES {
+                    state.updates.pop_front();
+                    state.dropped += 1;
+                }
+                state.updates.push_back(update.clone());
                 Ok(())
             })
         })();
@@ -140,6 +189,7 @@ fn start_continue_stream(conn: &Connection, fields: &Map<String, Value>) -> Resu
                 Err(error) => state.error = Some(format!("{error:#}")),
             }
             state.done = true;
+            state.done_at = Some(Instant::now());
         }
     });
     let mode = plan.mode;
@@ -153,21 +203,49 @@ fn start_continue_stream(conn: &Connection, fields: &Map<String, Value>) -> Resu
     }))
 }
 
-fn poll_stream(fields: &Map<String, Value>) -> Result<Value> {
-    let job_id = string_field(fields, "job_id").context("thread_stream_poll requires `job_id`")?;
-    let cursor = fields.get("cursor").and_then(Value::as_u64).unwrap_or(0) as usize;
+fn cancel_stream(fields: &Map<String, Value>) -> Result<Value> {
+    let job_id = string_field(fields, "job_id")
+        .context("thread_continue_stream_cancel requires `job_id`")?;
     let job = {
-        let jobs = STREAM_JOBS
+        let mut jobs = STREAM_JOBS
             .lock()
             .map_err(|_| anyhow::anyhow!("stream job registry lock poisoned"))?;
+        prune_stream_jobs(&mut jobs, Instant::now());
         jobs.get(&job_id).cloned()
     }
     .ok_or_else(|| anyhow::anyhow!("not_found: unknown stream job `{job_id}`"))?;
     let state = job
         .lock()
         .map_err(|_| anyhow::anyhow!("stream job state lock poisoned"))?;
-    let start = cursor.min(state.updates.len());
-    let updates = state.updates[start..].to_vec();
+    let requested = !state.done;
+    if requested {
+        state.cancel.store(true, Ordering::SeqCst);
+    }
+    Ok(json!({
+        "op": "thread_continue_stream_cancel",
+        "job_id": job_id,
+        "cancel_requested": requested,
+    }))
+}
+
+fn poll_stream(fields: &Map<String, Value>) -> Result<Value> {
+    let job_id = string_field(fields, "job_id").context("thread_stream_poll requires `job_id`")?;
+    let cursor = fields.get("cursor").and_then(Value::as_u64).unwrap_or(0);
+    let job = {
+        let mut jobs = STREAM_JOBS
+            .lock()
+            .map_err(|_| anyhow::anyhow!("stream job registry lock poisoned"))?;
+        prune_stream_jobs(&mut jobs, Instant::now());
+        jobs.get(&job_id).cloned()
+    }
+    .ok_or_else(|| anyhow::anyhow!("not_found: unknown stream job `{job_id}`"))?;
+    let state = job
+        .lock()
+        .map_err(|_| anyhow::anyhow!("stream job state lock poisoned"))?;
+    let total = state.dropped + state.updates.len() as u64;
+    let start_total = cursor.min(total);
+    let start = start_total.saturating_sub(state.dropped) as usize;
+    let updates: Vec<Value> = state.updates.iter().skip(start).cloned().collect();
     let status = if state.done {
         if state.error.is_some() {
             "error"
@@ -182,7 +260,8 @@ fn poll_stream(fields: &Map<String, Value>) -> Result<Value> {
         "job_id": job_id,
         "status": status,
         "updates": updates,
-        "next_cursor": state.updates.len(),
+        "next_cursor": total,
+        "dropped": state.dropped,
     });
     if let Some(error) = &state.error {
         out["error"] = json!(error);

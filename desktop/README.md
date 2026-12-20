@@ -85,11 +85,14 @@ src/
   reads actual cloud status through the daemon `CloudStatus` request:
   unconfigured Spaces and Threads show `local` instead of `cloud-backed`/`pending`,
   and sync controls are disabled until a remote is configured.
-- **Settings:** native preferences with a category navigation column and flat
-  sections (Cloud, Object storage, Credentials, Capture & sync, Editor & hotkey,
-  MCP & embedding, Local archive), a sticky status/save bar, native inputs,
-  selects and checkbox rows, OS-keychain credential clearing, and confirmation
-  dialogs for vacuum/prune. Opens from the sidebar footer, `mod+,`, or palette.
+- **Settings:** native preferences with a right-side section navigation column
+  and flat sections (Cloud & sync, Capture, Editor & hotkey, MCP & embedding,
+  Storage & diagnostics). Cloud & sync configures the remote, S3 region/endpoint,
+  attachment policy, library key (generate/import/fingerprint), connection test
+  and S3 keychain credentials through daemon setup operations; the desktop never
+  writes `cloud.toml` or key files directly. Includes a sticky status/save bar,
+  native inputs, selects and checkbox rows, and confirmation dialogs for
+  vacuum/prune. Opens from the sidebar footer, `mod+,`, or palette.
 - **Menus, shortcuts and palette:** native application menus expose Command
   Palette (`mod+k`), Thread search, Sync Now, sidebar toggle, Settings and
   appearance mode. The same commands are searchable in the command palette.
@@ -103,7 +106,7 @@ src/
 - `Backend.request(requestJson: string): Promise<string>` — sends one
   externally-tagged local daemon request (`"SystemInfo"`, `{"Thread":{"request":{...}}}`,
   `{"CloudStatus":{...}}`, `{"StorageAction":{...}}`, ...) over named
-  pipe / Unix socket / TCP using protocol version 9 and the credentials in
+  pipe / Unix socket / TCP using protocol version 10 and the credentials in
   `<SIVTR_HOME>/daemon.json`. Starts the daemon with `sivtr serve start` when
   its state is missing/stale, and retries once with `sivtr serve restart` after
   a connection failure. Returns the unwrapped inner JSON response as a string;

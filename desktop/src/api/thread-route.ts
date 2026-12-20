@@ -51,6 +51,7 @@ const THREAD_OPS = [
   "thread_unbind",
   "thread_continue_plan",
   "thread_continue_stream_start",
+  "thread_continue_stream_cancel",
   "thread_stream_poll",
   "thread_migrate",
 ] as const;
@@ -159,7 +160,7 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
     "expected",
     "replace",
   ],
-  thread_unbind: ["thread", "ref"],
+  thread_unbind: ["thread", "ref", "expected", "lease_holder", "force"],
   thread_continue_plan: [
     "thread",
     "ref",
@@ -187,6 +188,7 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
     "lease_holder",
     "until",
   ],
+  thread_continue_stream_cancel: ["job_id"],
   thread_stream_poll: ["job_id", "cursor"],
   thread_migrate: [],
 };
@@ -658,6 +660,9 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       putString("thread", 256);
       putString("ref", 512);
       if (!out.thread && !out.ref) fail("thread_unbind requires thread or ref");
+      putString("expected", 128);
+      putString("lease_holder", 128);
+      putBool("force");
       break;
     case "thread_continue_plan":
       putString("thread", 256);
@@ -704,6 +709,9 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
     case "thread_stream_poll":
       out.job_id = boundedString(body.job_id, "job_id", 128);
       putInt("cursor", 0, 10_000_000);
+      break;
+    case "thread_continue_stream_cancel":
+      out.job_id = boundedString(body.job_id, "job_id", 128);
       break;
   }
   return out;

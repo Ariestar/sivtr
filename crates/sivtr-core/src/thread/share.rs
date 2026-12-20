@@ -31,8 +31,7 @@ fn build_snapshot_selection(
     let version = store::read_version(conn, version_id)?;
     let mut items = Vec::new();
     for (turn_position, turn_id) in version.turns.iter().enumerate() {
-        let turn = store::read_turn(conn, turn_id)?;
-        let turn_items = store::read_turn_items(conn, turn_id)?;
+        let (turn, turn_items) = store::read_turn_with_items(conn, turn_id)?;
         for (item_position, item) in turn_items.into_iter().enumerate() {
             let source = if item.reference.source.is_empty() {
                 turn.provenance

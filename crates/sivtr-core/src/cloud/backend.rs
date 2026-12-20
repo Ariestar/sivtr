@@ -13,6 +13,10 @@ pub struct CloudObject {
 pub trait CloudBackend {
     fn put(&self, key: &str, bytes: &[u8]) -> Result<()>;
     fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<bool>;
+    /// Atomically write `bytes` only when the current value equals `expected`
+    /// (`None` means the object must not exist yet). Returns `false` when the
+    /// precondition failed.
+    fn put_if_unchanged(&self, key: &str, expected: Option<&[u8]>, bytes: &[u8]) -> Result<bool>;
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>>;
     fn delete(&self, key: &str) -> Result<()>;
     fn list(&self, prefix: &str) -> Result<Vec<CloudObject>>;
@@ -75,6 +79,9 @@ pub(crate) fn collect_cloud_objects(
         if file_type.is_dir() {
             collect_cloud_objects(&entry.path(), key_prefix, &relative, output)?;
         } else if file_type.is_file() {
+            if name == ".sivtr-put.lock" {
+                continue;
+            }
             let metadata = entry.metadata().with_context(|| {
                 format!("Failed to read cloud entry {}", entry.path().display())
             })?;
@@ -136,6 +143,28 @@ impl CloudBackend for LocalDirBackend {
         }
     }
 
+    fn put_if_unchanged(&self, key: &str, expected: Option<&[u8]>, bytes: &[u8]) -> Result<bool> {
+        use fs2::FileExt;
+        fs::create_dir_all(&self.root)
+            .with_context(|| format!("Failed to create cloud directory {}", self.root.display()))?;
+        let lock_path = self.root.join(".sivtr-put.lock");
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("Failed to open cloud lock {}", lock_path.display()))?;
+        lock.lock_exclusive()
+            .with_context(|| format!("Failed to lock cloud directory {}", self.root.display()))?;
+        let current = self.get(key)?;
+        if current.as_deref() != expected {
+            return Ok(false);
+        }
+        self.put(key, bytes)?;
+        Ok(true)
+    }
+
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
         let path = self.resolve(key)?;
         if !path.exists() {
@@ -168,5 +197,29 @@ impl CloudBackend for LocalDirBackend {
         let mut objects = Vec::new();
         collect_cloud_objects(&root, prefix, Path::new(""), &mut objects)?;
         Ok(objects)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_backend_compare_and_swap_detects_changed_value() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let backend = LocalDirBackend::new(directory.path().to_path_buf());
+        assert!(backend
+            .put_if_unchanged("catalog", None, b"v1")
+            .expect("initial create"));
+        assert!(!backend
+            .put_if_unchanged("catalog", None, b"v2")
+            .expect("duplicate create rejected"));
+        assert!(backend
+            .put_if_unchanged("catalog", Some(b"v1"), b"v2")
+            .expect("matching update"));
+        assert!(!backend
+            .put_if_unchanged("catalog", Some(b"v1"), b"v3")
+            .expect("stale update rejected"));
+        assert_eq!(backend.get("catalog").expect("read"), Some(b"v2".to_vec()));
     }
 }

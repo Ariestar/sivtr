@@ -11,6 +11,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
+#[cfg(windows)]
+use tokio::sync::mpsc;
+
+#[cfg(windows)]
+const PIPE_POOL: usize = 8;
 
 pub enum LocalListener {
     Tcp(TcpListener),
@@ -18,8 +23,7 @@ pub enum LocalListener {
     Unix(UnixListener),
     #[cfg(windows)]
     Pipe {
-        server: tokio::sync::Mutex<NamedPipeServer>,
-        name: String,
+        pending: tokio::sync::Mutex<mpsc::Receiver<io::Result<NamedPipeServer>>>,
     },
 }
 
@@ -29,11 +33,12 @@ impl LocalListener {
         {
             let name = pipe_name(_home);
             match pipe_server(&name, true) {
-                Ok(server) => {
+                Ok(first) => {
+                    let (sender, receiver) = mpsc::channel(PIPE_POOL);
+                    tokio::spawn(pipe_accept_loop(name.clone(), first, sender));
                     return Ok((
                         Self::Pipe {
-                            server: tokio::sync::Mutex::new(server),
-                            name: name.clone(),
+                            pending: tokio::sync::Mutex::new(receiver),
                         },
                         0,
                         Some(PathBuf::from(name)),
@@ -83,15 +88,83 @@ impl LocalListener {
                 .await
                 .map(|(stream, _)| LocalStream::Unix(stream)),
             #[cfg(windows)]
-            Self::Pipe { server, name } => {
-                let mut server = server.lock().await;
-                server.connect().await?;
-                let next = pipe_server(name, false)?;
-                let connected = std::mem::replace(&mut *server, next);
-                Ok(LocalStream::Pipe(connected))
+            Self::Pipe { pending } => {
+                let mut pending = pending.lock().await;
+                match pending.recv().await {
+                    Some(Ok(server)) => Ok(LocalStream::Pipe(server)),
+                    Some(Err(error)) => Err(error),
+                    None => Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "named pipe listener stopped",
+                    )),
+                }
             }
         }
     }
+}
+
+#[cfg(windows)]
+async fn pipe_accept_loop(
+    name: String,
+    first: NamedPipeServer,
+    sender: mpsc::Sender<io::Result<NamedPipeServer>>,
+) {
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut initial = Vec::with_capacity(PIPE_POOL);
+    initial.push(first);
+    for _ in 1..PIPE_POOL {
+        match pipe_server(&name, false) {
+            Ok(server) => initial.push(server),
+            Err(error) => {
+                let _ = sender.send(Err(error)).await;
+                return;
+            }
+        }
+    }
+    for server in initial {
+        spawn_pipe_connect(&mut tasks, server);
+    }
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(Ok(server)) => {
+                if sender.send(Ok(server)).await.is_err() {
+                    return;
+                }
+                match pipe_server(&name, false) {
+                    Ok(next) => spawn_pipe_connect(&mut tasks, next),
+                    Err(error) => {
+                        let _ = sender.send(Err(error)).await;
+                        return;
+                    }
+                }
+            }
+            Ok(Err(error)) => {
+                crate::output::warning(format!("named pipe instance failed: {error}"));
+                match pipe_server(&name, false) {
+                    Ok(next) => spawn_pipe_connect(&mut tasks, next),
+                    Err(error) => {
+                        let _ = sender.send(Err(error)).await;
+                        return;
+                    }
+                }
+            }
+            Err(error) => {
+                crate::output::warning(format!("named pipe accept task failed: {error}"));
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn spawn_pipe_connect(
+    tasks: &mut tokio::task::JoinSet<io::Result<NamedPipeServer>>,
+    server: NamedPipeServer,
+) {
+    tasks.spawn(async move {
+        server.connect().await?;
+        Ok(server)
+    });
 }
 
 #[cfg(windows)]
