@@ -46,7 +46,7 @@ function InlineNode(props: { node: MarkdownInline }) {
       );
     case "link":
       return (
-        <Text class="text-ink underline" tooltip={node.href}>
+        <Text class="text-ink underline">
           <InlineNodes nodes={node.children} />
         </Text>
       );
