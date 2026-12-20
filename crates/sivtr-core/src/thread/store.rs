@@ -417,7 +417,6 @@ pub fn list_threads_query(
     query: Option<&str>,
     offset: u32,
     limit: u32,
-    origin: Option<&str>,
     workspaces: Option<&str>,
     bound: Option<bool>,
 ) -> Result<(usize, Vec<Thread>)> {
@@ -432,14 +431,11 @@ pub fn list_threads_query(
             OR instr(lower(tags), ?4) > 0
             OR instr(lower(project), ?4) > 0
             OR instr(lower(workspace_key), ?4) > 0)
-       AND (?7 IS NULL
-            OR (?7 = 'imported' AND created_by = 'migration')
-            OR (?7 = 'authored' AND created_by <> 'migration'))
-       AND (?8 IS NULL OR workspace_key IN (SELECT value FROM json_each(?8)))
-       AND (?9 IS NULL
-            OR (?9 = 1 AND EXISTS (
+       AND (?7 IS NULL OR workspace_key IN (SELECT value FROM json_each(?7)))
+       AND (?8 IS NULL
+            OR (?8 = 1 AND EXISTS (
                 SELECT 1 FROM studio.thread_bindings b WHERE b.thread_id = studio.threads.id))
-            OR (?9 = 0 AND NOT EXISTS (
+            OR (?8 = 0 AND NOT EXISTS (
                 SELECT 1 FROM studio.thread_bindings b WHERE b.thread_id = studio.threads.id)))";
     let total: i64 = conn
         .query_row(
@@ -451,7 +447,6 @@ pub fn list_threads_query(
                 needle,
                 0i64,
                 0i64,
-                origin,
                 workspaces,
                 bound
             ],
@@ -473,7 +468,6 @@ pub fn list_threads_query(
             needle,
             limit,
             i64::from(offset),
-            origin,
             workspaces,
             bound
         ])
@@ -501,7 +495,6 @@ pub fn list_workspace_facets(
     include_archived: bool,
     include_deleted: bool,
     query: Option<&str>,
-    origin: Option<&str>,
 ) -> Result<Vec<WorkspaceFacet>> {
     let needle = query
         .map(|value| value.trim().to_ascii_lowercase())
@@ -513,10 +506,7 @@ pub fn list_workspace_facets(
             OR instr(lower(title), ?4) > 0
             OR instr(lower(tags), ?4) > 0
             OR instr(lower(project), ?4) > 0
-            OR instr(lower(workspace_key), ?4) > 0)
-       AND (?7 IS NULL
-            OR (?7 = 'imported' AND created_by = 'migration')
-            OR (?7 = 'authored' AND created_by <> 'migration'))";
+            OR instr(lower(workspace_key), ?4) > 0)";
     let mut stmt = conn
         .prepare(&format!(
             "SELECT workspace_key, MAX(project), COUNT(*)
@@ -526,15 +516,7 @@ pub fn list_workspace_facets(
         .context("prepare workspace facets")?;
     let rows = stmt
         .query_map(
-            params![
-                space_id,
-                include_archived,
-                include_deleted,
-                needle,
-                0i64,
-                0i64,
-                origin
-            ],
+            params![space_id, include_archived, include_deleted, needle],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,

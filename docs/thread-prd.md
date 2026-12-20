@@ -260,18 +260,20 @@ deploy/cloudflare-share/            frozen snapshot renderer
   - Workline of Turns with provenance, tools, attachments, status, Markdown +
     math rendering and cross-Thread Turn selection (Compose / Merge / snapshot
     Share).
-  - History of Versions with parents, fork origin, merge provenance, labels and
-    restore; editor and Share open as focused modals.
+  - History of Versions with a continuous Canvas lane graph, parents, fork
+    origin, merge provenance, labels and restore; editor and Share open as
+    focused modals.
   - Primary actions: continue (Resume session when binding is valid, otherwise
-    Start new session from Thread), fork, edit, share; secondary actions under
-    More: merge/cherry-pick, compose, split, archive/delete.
+    Start new session from Thread), fork, edit, share, merge/cherry-pick,
+    compose, split, archive/delete — flat in the header, no More menu.
   - Binding state, node-local Bind/Unbind metadata, target node/cwd; unbound
     derived versions explain that continuing starts a new agent session.
   - Continuation can plan only or start an explicit-node ACP stream with an
     argv command; ACP `session/update` notifications stream into the Workline
     and the completed Turn/Version commits once at the end.
-  - Authored Worklines and Imported captured sources are separated in the
-    Thread list.
+  - The Thread list has sticky full-width `Main` (local bound Threads, per
+    device) and collapsible `Threads` sections; `Threads` contains collapsible
+    workspace groups with multi-select workspace filtering.
 - Space settings: members/roles, cloud sync/replica state, retention, keys.
 - Remove top-level parallel `Library` / `Studio` / `Cloud` / `Shares` silos;
   Studio is a Thread editor mode, Cloud is Space replica state, Shares is

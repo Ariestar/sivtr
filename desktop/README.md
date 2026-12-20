@@ -59,18 +59,23 @@ src/
 ## Native shell behavior
 
 - **Spaces → Threads:** sidebar lists Spaces (personal/team, cloud/local policy);
-  the workspace shows one Thread list with Prev/Next offset pagination:
-  `Live on this device` on top for every locally bound Thread (streaming first,
-  multiple allowed), then other Threads grouped by workspace. Workspace filtering
-  is multi-select: All workspaces selects every workspace; clearing individual
-  entries narrows the list to the selected subset. Migrated Sources are regular
-  Threads with an `imported` badge, not a separate list. Thread detail has
-  `Workline` and top-tab `Versions`; the Versions tab draws a git-style lane
-  graph with Head/relation badges and View/Restore/Fork actions. Thread data is
-  cached per Thread/page and stale-revalidated so switching Threads keeps the
-  previous view until fresh data arrives instead of flashing a skeleton.
-  Share and the Thread editor open as focused modals, and secondary
-  actions live under `More`. Turn numbering starts at 1; the Turn timeline also
+  the workspace shows one Thread list with Prev/Next offset pagination and two
+  sticky, same-level, full-width section headers: `Main` (local bound Threads,
+  streaming first, multiple allowed; non-collapsible) and `Threads`
+  (collapsible) containing collapsible workspace groups including
+  `No workspace`. Bindings are node-local, so `Main` is per device while Thread
+  data syncs across devices. Live rows use a muted symbol (spinner while
+  streaming); there are no `bound`/`imported` badges. Collapse state is
+  remembered per device and the selected Thread stays visible in a collapsed
+  group. Workspace filtering is multi-select: All workspaces selects every
+  workspace; clearing individual entries narrows the list to the selected
+  subset. Thread detail has `Workline` and top-tab `Versions`; the Versions tab
+  draws a continuous Canvas lane graph with Head/relation badges and
+  View/Restore/Fork actions. Thread data is cached per Thread/page and
+  stale-revalidated so switching Threads keeps the previous view until fresh
+  data arrives instead of flashing a skeleton. Share and the Thread editor open
+  as focused modals; all other actions are flat in the header. Turn numbering
+  starts at 1; the Turn timeline also
   uses Prev/Next pages. Each Turn has a selection checkbox (plus page select);
   the global Selection bar composes, merges or snapshot-shares selected Turns
   across Threads. The binding banner supports node-local Bind/Unbind metadata
@@ -92,8 +97,9 @@ src/
   reads actual cloud status through the daemon `CloudStatus` request:
   unconfigured Spaces and Threads show `local` instead of `cloud-backed`/`pending`,
   and sync controls are disabled until a remote is configured.
-- **Settings:** native preferences with a right-side section navigation column
-  and flat sections (Cloud & sync, Capture, Editor & hotkey, MCP & embedding,
+- **Settings:** native preferences with a fixed full-height right-side section
+  navigation rail on desktop (top rail on narrow windows) and flat sections
+  (Cloud & sync, Capture, Editor & hotkey, MCP & embedding,
   Storage & diagnostics). Cloud & sync configures the remote, S3 region/endpoint,
   attachment policy, library key (generate/import/fingerprint), connection test
   and S3 keychain credentials through daemon setup operations; the desktop never
@@ -103,6 +109,7 @@ src/
 - **Menus, shortcuts and palette:** native application menus expose Command
   Palette (`mod+k`), Thread search, Sync Now, sidebar toggle, Settings and
   appearance mode. The same commands are searchable in the command palette.
+  Every screen toolbar includes the sidebar toggle at wide widths.
 - **Window sizing:** `nsh.json` defaults to `1200x720` content (`360x600`
   minimum).
 

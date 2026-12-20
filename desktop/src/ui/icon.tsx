@@ -71,7 +71,6 @@ import icon_share_2 from "../../assets/icons/share-2.svg";
 import icon_shield from "../../assets/icons/shield.svg";
 import icon_shield_alert from "../../assets/icons/shield-alert.svg";
 import icon_shield_check from "../../assets/icons/shield-check.svg";
-import icon_sliders_horizontal from "../../assets/icons/sliders-horizontal.svg";
 import icon_star from "../../assets/icons/star.svg";
 import icon_sun from "../../assets/icons/sun.svg";
 import icon_terminal from "../../assets/icons/terminal.svg";
@@ -157,7 +156,6 @@ export const ICONS = {
   "Shield": icon_shield,
   "ShieldAlert": icon_shield_alert,
   "ShieldCheck": icon_shield_check,
-  "SlidersHorizontal": icon_sliders_horizontal,
   "Star": icon_star,
   "Sun": icon_sun,
   "Terminal": icon_terminal,

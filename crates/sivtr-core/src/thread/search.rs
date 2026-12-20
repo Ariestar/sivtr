@@ -130,7 +130,6 @@ pub fn search(conn: &Connection, fields: &Map<String, Value>) -> Result<Value> {
         0,
         None,
         None,
-        None,
     )?;
     let mut hits = Vec::new();
     let mut providers: BTreeMap<String, usize> = BTreeMap::new();

@@ -64,7 +64,6 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
   thread_list: [
     "space",
     "query",
-    "origin",
     "workspaces",
     "bound",
     "offset",
@@ -413,9 +412,6 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
     case "thread_list":
       putString("space", 128);
       putString("query", 512);
-      if (body.origin !== undefined) {
-        out.origin = enumField(body.origin, "origin", ["authored", "imported", "all"]);
-      }
       if (body.workspaces !== undefined) {
         if (!Array.isArray(body.workspaces) || body.workspaces.length > 256) {
           fail("workspaces must be an array of at most 256 workspace keys");

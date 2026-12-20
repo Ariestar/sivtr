@@ -910,47 +910,6 @@ fn thread_list_filters_pages_and_loads_bindings_without_per_row_queries() {
 }
 
 #[test]
-fn thread_list_filters_authored_and_imported_origin() {
-    let conn = open();
-    execute(
-        &conn,
-        json!({
-            "op": "thread_create",
-            "title": "Authored work",
-            "text": "current work",
-        }),
-    )
-    .expect("authored");
-    execute(
-        &conn,
-        json!({
-            "op": "thread_create",
-            "title": "Imported legacy",
-            "text": "old capture",
-            "created_by": "migration",
-        }),
-    )
-    .expect("imported");
-
-    let authored =
-        execute(&conn, json!({"op": "thread_list", "origin": "authored"})).expect("authored list");
-    assert_eq!(authored["total"], json!(1));
-    assert_eq!(authored["threads"][0]["title"], json!("Authored work"));
-
-    let imported =
-        execute(&conn, json!({"op": "thread_list", "origin": "imported"})).expect("imported list");
-    assert_eq!(imported["total"], json!(1));
-    assert_eq!(imported["threads"][0]["title"], json!("Imported legacy"));
-
-    let all = execute(&conn, json!({"op": "thread_list", "origin": "all"})).expect("all");
-    assert_eq!(all["total"], json!(2));
-
-    let invalid = execute(&conn, json!({"op": "thread_list", "origin": "bogus"}))
-        .expect_err("invalid origin");
-    assert!(format!("{invalid:#}").contains("unknown thread origin"));
-}
-
-#[test]
 fn thread_list_filters_workspaces_and_bound_threads() {
     let conn = open();
     let mut ids = Vec::new();
