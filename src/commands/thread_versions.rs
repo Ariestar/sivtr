@@ -67,10 +67,10 @@ pub(crate) struct RevisionDiff {
     pub(crate) changes: Vec<RevisionChange>,
 }
 
-/// List Thread Versions from the Thread graph. One-time legacy migration runs
-/// before listing so captured Threads are addressable.
+/// List Thread Versions from the Thread graph. The one-time legacy migration
+/// runs before listing so captured Threads are addressable.
 pub(crate) fn catalog(conn: &Connection) -> Result<Vec<VersionEntry>> {
-    thread::migrate_all(conn)?;
+    thread::migrate_once(conn)?;
     let (_, threads) = thread::store::list_threads_query(conn, None, true, false, None, 0, 0)?;
     let mut entries = Vec::new();
     for thread in threads {

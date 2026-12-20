@@ -131,6 +131,10 @@ pub fn init(conn: &Connection) -> Result<()> {
             remote_head TEXT NOT NULL,
             synced_at   TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS studio.thread_meta(
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
         ",
     )
     .context("initialize thread schema")?;
@@ -377,6 +381,26 @@ pub fn get_thread(conn: &Connection, id: &str) -> Result<Thread> {
     })
 }
 
+pub(crate) fn meta_get(conn: &Connection, key: &str) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT value FROM studio.thread_meta WHERE key=?1",
+        [key],
+        |row| row.get(0),
+    )
+    .optional()
+    .context("read thread meta")
+}
+
+pub(crate) fn meta_set(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO studio.thread_meta(key,value) VALUES (?1,?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, value],
+    )
+    .context("write thread meta")?;
+    Ok(())
+}
+
 pub fn list_threads_query(
     conn: &Connection,
     space_id: Option<&str>,
@@ -386,56 +410,80 @@ pub fn list_threads_query(
     offset: u32,
     limit: u32,
 ) -> Result<(usize, Vec<Thread>)> {
-    let mut stmt = conn
-        .prepare(&format!(
-            "SELECT {THREAD_COLUMNS} FROM studio.threads
-             WHERE (?1 IS NULL OR space_id = ?1)
-               AND (?2 OR archived = 0)
-               AND (?3 OR deleted = 0)
-             ORDER BY updated_at DESC, id DESC"
-        ))
-        .context("prepare thread list")?;
-    let needle = query.map(|value| value.trim().to_ascii_lowercase());
-    let rows = stmt
-        .query_map(
-            params![space_id, include_archived, include_deleted],
-            |row| {
-                Ok((
-                    row.get::<_, String>("id")?,
-                    row.get::<_, String>("title")?,
-                    row.get::<_, String>("tags")?,
-                    row.get::<_, String>("project")?,
-                    row.get::<_, String>("workspace_key")?,
-                ))
-            },
+    let needle = query
+        .map(|value| value.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let filter = "WHERE (?1 IS NULL OR space_id = ?1)
+       AND (?2 OR archived = 0)
+       AND (?3 OR deleted = 0)
+       AND (?4 = ''
+            OR instr(lower(title), ?4) > 0
+            OR instr(lower(tags), ?4) > 0
+            OR instr(lower(project), ?4) > 0
+            OR instr(lower(workspace_key), ?4) > 0)";
+    let total: i64 = conn
+        .query_row(
+            &format!("SELECT COUNT(*) FROM studio.threads {filter}"),
+            params![space_id, include_archived, include_deleted, needle],
+            |row| row.get(0),
         )
+        .context("count threads")?;
+    let total = usize::try_from(total).context("thread count out of range")?;
+    let limit = if limit == 0 { -1 } else { i64::from(limit) };
+    let sql = format!(
+        "SELECT {THREAD_COLUMNS} FROM studio.threads {filter}
+         ORDER BY updated_at DESC, id DESC LIMIT ?5 OFFSET ?6"
+    );
+    let mut stmt = conn.prepare(&sql).context("prepare thread list")?;
+    let mut rows = stmt
+        .query(params![
+            space_id,
+            include_archived,
+            include_deleted,
+            needle,
+            limit,
+            i64::from(offset)
+        ])
         .context("query threads")?;
-    let mut filtered = Vec::new();
-    for row in rows {
-        let (id, title, tags, project, workspace_key) = row.context("read thread row")?;
-        if let Some(needle) = &needle {
-            if !needle.is_empty() {
-                let haystack =
-                    format!("{title} {tags} {project} {workspace_key}").to_ascii_lowercase();
-                if !haystack.contains(needle) {
-                    continue;
-                }
-            }
-        }
-        filtered.push(id);
-    }
-    let total = filtered.len();
-    let start = usize::try_from(offset).unwrap_or(usize::MAX);
-    let take = if limit == 0 {
-        usize::MAX
-    } else {
-        usize::try_from(limit).unwrap_or(usize::MAX)
-    };
     let mut threads = Vec::new();
-    for id in filtered.into_iter().skip(start).take(take) {
-        threads.push(get_thread(conn, &id)?);
+    while let Some(row) = rows.next().context("read thread row")? {
+        threads.push(thread_from_row(row)?);
+    }
+    let ids = threads
+        .iter()
+        .map(|thread| thread.id.clone())
+        .collect::<Vec<_>>();
+    let bindings = bindings_for_threads(conn, &ids)?;
+    for thread in &mut threads {
+        thread.binding = bindings.get(&thread.id).cloned();
     }
     Ok((total, threads))
+}
+
+fn bindings_for_threads(
+    conn: &Connection,
+    thread_ids: &[String],
+) -> Result<std::collections::HashMap<String, Binding>> {
+    if thread_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let placeholders = std::iter::repeat_n("?", thread_ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT thread_id,provider,session_id,cwd,transport,capabilities,lease_holder,lease_until,bound_version
+         FROM studio.thread_bindings WHERE thread_id IN ({placeholders})"
+    );
+    let mut stmt = conn.prepare(&sql).context("prepare thread bindings page")?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(thread_ids.iter()), |row| {
+            let thread_id: String = row.get(0)?;
+            let binding = binding_from_row_offset(row, 1)?;
+            Ok((thread_id, binding))
+        })
+        .context("query thread bindings page")?;
+    rows.collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()
+        .context("read thread bindings page")
 }
 
 /// Compare-and-swap the Thread head. A stale expected head returns the current
@@ -547,24 +595,36 @@ pub fn update_thread_metadata(
 }
 
 fn binding_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Binding> {
-    let transport_text: String = row.get(3)?;
+    binding_from_row_offset(row, 0)
+}
+
+fn binding_from_row_offset(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Binding> {
+    let transport_text: String = row.get(offset + 3)?;
     let transport = BindingTransport::parse(&transport_text).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, error.into())
+        rusqlite::Error::FromSqlConversionFailure(
+            offset + 3,
+            rusqlite::types::Type::Text,
+            error.into(),
+        )
     })?;
-    let capability_text: String = row.get(4)?;
+    let capability_text: String = row.get(offset + 4)?;
     let capabilities =
         parse_json_array(&capability_text, "binding capabilities").map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, error.into())
+            rusqlite::Error::FromSqlConversionFailure(
+                offset + 4,
+                rusqlite::types::Type::Text,
+                error.into(),
+            )
         })?;
     Ok(Binding {
-        provider: row.get(0)?,
-        session_id: row.get(1)?,
-        cwd: row.get(2)?,
+        provider: row.get(offset)?,
+        session_id: row.get(offset + 1)?,
+        cwd: row.get(offset + 2)?,
         transport,
         capabilities,
-        lease_holder: row.get(5)?,
-        until: row.get(6)?,
-        bound_version: row.get(7)?,
+        lease_holder: row.get(offset + 5)?,
+        until: row.get(offset + 6)?,
+        bound_version: row.get(offset + 7)?,
     })
 }
 
@@ -783,6 +843,30 @@ fn version_from_manifest(
     }
 }
 
+pub fn version_turn_count(conn: &Connection, version_id: &str) -> Result<usize> {
+    let row: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT manifest FROM studio.thread_versions WHERE id=?1",
+            [version_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("read thread version turn count")?;
+    let bytes = row.ok_or_else(|| {
+        error(
+            ThreadErrorCode::InvalidVersion,
+            format!("unknown version `{version_id}`"),
+        )
+    })?;
+    ensure!(
+        hash_bytes(&bytes) == version_id,
+        "corrupt version manifest for `{version_id}`"
+    );
+    let manifest: VersionManifest =
+        serde_json::from_slice(&bytes).context("decode version manifest")?;
+    Ok(manifest.turns.len())
+}
+
 pub fn read_version_optional(conn: &Connection, version_id: &str) -> Result<Option<Version>> {
     let row: Option<Vec<u8>> = conn
         .query_row(
@@ -936,6 +1020,17 @@ pub fn add_history(conn: &Connection, thread_id: &str, version_id: &str) -> Resu
     )
     .context("record version history")?;
     Ok(())
+}
+
+pub fn version_history_count(conn: &Connection, thread_id: &str) -> Result<usize> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM studio.thread_version_history WHERE thread_id=?1",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .context("count version history")?;
+    usize::try_from(count).context("version count out of range")
 }
 
 pub fn version_history(conn: &Connection, thread_id: &str) -> Result<Vec<Version>> {

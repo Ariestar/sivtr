@@ -84,8 +84,13 @@ Invariants enforced by core:
 
 ## Migration
 
-`thread_migrate` (also run lazily by Thread entry points) is one-way and
-idempotent:
+`thread_migrate` is one-way and idempotent. Ordinary Thread reads call a
+watermark-gated `migrate_once`: it records the legacy session high-water mark
+in `studio.thread_meta`, skips archive scanning completely on repeated reads,
+and only runs the migration when a new legacy session appears. Calling
+`thread_migrate` explicitly forces a full idempotent pass. Session
+materialization runs in one transaction per migration pass so large archives
+migrate without thousands of per-session commits.
 
 - Every archived session is materialized as a Thread with an immutable initial
   Version. Captured terminal records become one Turn per record; captured agent
@@ -137,5 +142,6 @@ idempotent:
   admin. Version share and Thread graph sync are `sivtr thread share` and
   `sivtr thread sync`.
 - One-way data migration remains the only legacy boundary: archive sessions and
-  existing Studio tables are migrated into Threads/Versions/Turns on demand and
-  idempotently; no resident compatibility layer or dual-write remains.
+  existing Studio tables are migrated into Threads/Versions/Turns idempotently;
+  the watermark gate keeps ordinary reads off the legacy archive scan path. No
+  resident compatibility layer or dual-write remains.

@@ -802,8 +802,7 @@ fn add_counts(total: &mut PushCounts, add: &PushCounts) {
 
 /// Push local cloud-backed Threads to the remote backend with fast-forward/CAS.
 pub fn push(conn: &Connection, env: &ThreadSyncEnv<'_>) -> Result<Value> {
-    store::init(conn)?;
-    super::migrate::migrate_all(conn)?;
+    super::migrate::migrate_once(conn)?;
     let lock = cloud::acquire_cloud_lock(env.backend)?;
     lock.ensure_held()?;
     let mut catalog = read_catalog(env)?;
@@ -864,8 +863,7 @@ fn insert_remote_thread_local(
 
 /// Pull remote Thread changes: fast-forward when possible, fork local divergence.
 pub fn pull(conn: &Connection, env: &ThreadSyncEnv<'_>) -> Result<Value> {
-    store::init(conn)?;
-    super::migrate::migrate_all(conn)?;
+    super::migrate::migrate_once(conn)?;
     let catalog = read_catalog(env)?;
     merge_local_version_labels(conn, &catalog)?;
     let mut report = Vec::new();

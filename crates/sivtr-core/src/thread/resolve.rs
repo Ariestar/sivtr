@@ -367,8 +367,7 @@ pub fn resolve_ref(
 /// Native Thread query for the shared search/show/Workset surface. Only Thread
 /// refs and provenance selectors are accepted; legacy session refs are removed.
 pub fn query_records(conn: &Connection, source: &str) -> Result<(Vec<WorkRecord>, Vec<WorkRef>)> {
-    store::init(conn)?;
-    super::migrate::migrate_all(conn)?;
+    super::migrate::migrate_once(conn)?;
     let trimmed = source.trim();
     if trimmed.is_empty() {
         return Err(error(

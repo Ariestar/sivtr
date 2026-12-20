@@ -35,12 +35,11 @@ pub fn execute(conn: &Connection, request: Value) -> Result<Value> {
             ))
         }
     };
-    store::init(conn)?;
     if op == "thread_migrate" {
         let report = migrate::migrate_all(conn)?;
         return Ok(json!({"op": op, "migration": report}));
     }
-    migrate::migrate_all(conn)?;
+    migrate::migrate_once(conn)?;
     match op.as_str() {
         "space_list" | "spaces" => {
             let mut value = ops::space_list(conn)?;

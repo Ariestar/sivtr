@@ -57,7 +57,34 @@ pub fn turn_id_for_revision_item(revision: &str, position: usize) -> String {
     deterministic_id(&format!("sivtr:thread:turn:{revision}:{position}"))
 }
 
-/// Run all migrations. Idempotent; safe to call on every Thread entry point.
+const LEGACY_SESSION_WATERMARK_KEY: &str = "legacy_session_max_id_v1";
+
+fn legacy_session_watermark(conn: &Connection) -> Result<i64> {
+    if !table_exists(conn, "main", "sessions")? {
+        return Ok(0);
+    }
+    conn.query_row("SELECT COALESCE(MAX(id),0) FROM main.sessions", [], |row| {
+        row.get(0)
+    })
+    .context("read legacy session watermark")
+}
+
+/// Run the one-way legacy migration at most once per legacy session watermark.
+/// Repeated Thread reads skip archive scanning entirely; explicit
+/// `thread_migrate` still forces a full idempotent pass for new legacy rows.
+pub fn migrate_once(conn: &Connection) -> Result<()> {
+    store::init(conn)?;
+    let watermark = legacy_session_watermark(conn)?;
+    let stored = store::meta_get(conn, LEGACY_SESSION_WATERMARK_KEY)?
+        .and_then(|value| value.parse::<i64>().ok());
+    if stored.is_some_and(|stored| stored >= watermark) {
+        return Ok(());
+    }
+    migrate_all(conn)?;
+    Ok(())
+}
+
+/// Run all migrations. Idempotent; safe to call explicitly at any time.
 pub fn migrate_all(conn: &Connection) -> Result<MigrationReport> {
     store::init(conn)?;
     let mut report = MigrationReport::default();
@@ -66,6 +93,8 @@ pub fn migrate_all(conn: &Connection) -> Result<MigrationReport> {
     }
     migrate_studio(conn, &mut report)?;
     migrate_drive_policy(conn, &mut report)?;
+    let watermark = legacy_session_watermark(conn)?;
+    store::meta_set(conn, LEGACY_SESSION_WATERMARK_KEY, &watermark.to_string())?;
     Ok(report)
 }
 
@@ -87,6 +116,25 @@ struct SessionSeed {
 
 fn session_seeds(conn: &Connection) -> Result<Vec<SessionSeed>> {
     let has_tags = table_exists(conn, "main", "session_tags")?;
+    let has_library_state = table_exists(conn, "main", "studio_library_state")?;
+    let mut tag_stmt = if has_tags {
+        Some(
+            conn.prepare(
+                "SELECT tag FROM main.session_tags WHERE provider=?1 AND session_id=?2 ORDER BY tag",
+            )
+            .context("prepare session tag scan")?,
+        )
+    } else {
+        None
+    };
+    let mut library_stmt = if has_library_state {
+        Some(
+            conn.prepare("SELECT state FROM main.studio_library_state WHERE session_id=?1")
+                .context("prepare library state scan")?,
+        )
+    } else {
+        None
+    };
     let mut stmt = conn
         .prepare(
             "SELECT s.provider, s.session_id, s.global_id, s.title, s.cwd, s.workspace_key,
@@ -128,26 +176,23 @@ fn session_seeds(conn: &Connection) -> Result<Vec<SessionSeed>> {
             relation,
         ) = row.context("read session migration row")?;
         let mut tags = Vec::new();
-        if has_tags {
-            if let Some(native_id) = &session_id {
-                let mut tag_stmt = conn
-                    .prepare("SELECT tag FROM main.session_tags WHERE provider=?1 AND session_id=?2 ORDER BY tag")
-                    .context("prepare session tag scan")?;
-                tags = tag_stmt
-                    .query_map(params![provider, native_id], |row| row.get::<_, String>(0))
-                    .context("query session tags")?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .context("read session tags")?;
+        if let (Some(tag_stmt), Some(native_id)) = (tag_stmt.as_mut(), session_id.as_deref()) {
+            let mut tag_rows = tag_stmt
+                .query(params![provider, native_id])
+                .context("query session tags")?;
+            while let Some(tag_row) = tag_rows.next().context("read session tag row")? {
+                tags.push(
+                    tag_row
+                        .get::<_, String>(0)
+                        .context("read session migration tag")?,
+                );
             }
         }
-        let library_state = if table_exists(conn, "main", "studio_library_state")? {
-            conn.query_row(
-                "SELECT state FROM main.studio_library_state WHERE session_id=?1",
-                [&global_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .context("read library state")?
+        let library_state = if let Some(library_stmt) = library_stmt.as_mut() {
+            library_stmt
+                .query_row([&global_id], |row| row.get::<_, String>(0))
+                .optional()
+                .context("read library state")?
         } else {
             None
         };
@@ -171,33 +216,37 @@ fn session_seeds(conn: &Connection) -> Result<Vec<SessionSeed>> {
 }
 
 fn migrate_sessions(conn: &Connection, report: &mut MigrationReport) -> Result<()> {
-    for seed in session_seeds(conn)? {
-        if store::migration_record(conn, "session", &seed.global_id)?.is_some() {
+    let seeds = session_seeds(conn)?;
+    let tx = conn
+        .unchecked_transaction()
+        .context("begin legacy session migration")?;
+    for seed in &seeds {
+        if store::migration_record(&tx, "session", &seed.global_id)?.is_some() {
             report.skipped += 1;
             continue;
         }
-        materialize_session(conn, &seed)?;
+        materialize_session_in_tx(&tx, seed)?;
         report.sessions += 1;
     }
     // Second pass: wire archive fork/resume lineage now that every session has
     // an identity, without creating a duplicate lineage table.
-    for seed in session_seeds(conn)? {
+    for seed in &seeds {
         let (Some(parent), Some(relation)) = (&seed.parent_global_id, &seed.relation) else {
             continue;
         };
-        let Some((Some(thread_id), _)) = store::migration_record(conn, "session", &seed.global_id)?
+        let Some((Some(thread_id), _)) = store::migration_record(&tx, "session", &seed.global_id)?
         else {
             continue;
         };
         let Some((Some(parent_thread), Some(parent_version))) =
-            store::migration_record(conn, "session", parent)?
+            store::migration_record(&tx, "session", parent)?
         else {
             continue;
         };
         if parent_thread == thread_id {
             continue;
         }
-        let existing: Option<(Option<String>, Option<String>)> = conn
+        let existing: Option<(Option<String>, Option<String>)> = tx
             .query_row(
                 "SELECT forked_from_thread,forked_from_version FROM studio.threads WHERE id=?1",
                 [&thread_id],
@@ -208,20 +257,34 @@ fn migrate_sessions(conn: &Connection, report: &mut MigrationReport) -> Result<(
             continue;
         }
         if matches!(relation.as_str(), "fork" | "resume") {
-            conn.execute(
+            tx.execute(
                 "UPDATE studio.threads SET forked_from_thread=?2, forked_from_version=?3 WHERE id=?1",
                 params![thread_id, parent_thread, parent_version],
             )
             .context("wire migrated session lineage")?;
         }
     }
+    tx.commit().context("commit legacy session migration")?;
     Ok(())
 }
 
 fn materialize_session(conn: &Connection, seed: &SessionSeed) -> Result<(String, String)> {
-    let studio_revision = crate::studio::store::capture(conn, &seed.global_id)
+    let tx = conn
+        .unchecked_transaction()
+        .context("begin session thread materialization")?;
+    let out = materialize_session_in_tx(&tx, seed)?;
+    tx.commit()
+        .context("commit session thread materialization")?;
+    Ok(out)
+}
+
+fn materialize_session_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    seed: &SessionSeed,
+) -> Result<(String, String)> {
+    let studio_revision = crate::studio::store::capture_in_tx(tx, &seed.global_id)
         .with_context(|| format!("capture legacy session `{}`", seed.global_id))?;
-    let items = crate::studio::store::items(conn, &studio_revision)
+    let items = crate::studio::store::items(tx, &studio_revision)
         .with_context(|| format!("load captured revision `{studio_revision}`"))?;
     let thread_id = deterministic_id(&format!("sivtr:thread:session:{}", seed.global_id));
     let created_at = seed
@@ -231,10 +294,6 @@ fn materialize_session(conn: &Connection, seed: &SessionSeed) -> Result<(String,
         .unwrap_or_else(store::now);
     let provider_agent = crate::agents::AgentProvider::parse(&seed.provider);
     let agent_kind = seed.provider != "terminal";
-
-    let tx = conn
-        .unchecked_transaction()
-        .context("begin session thread materialization")?;
 
     let drafts = draft_turns(seed, &items, &studio_revision, provider_agent.as_ref())?;
     let mut turn_ids = Vec::with_capacity(drafts.len());
@@ -250,7 +309,7 @@ fn materialize_session(conn: &Connection, seed: &SessionSeed) -> Result<(String,
         };
         let mut body = Vec::with_capacity(draft.items.len());
         for (item_position, item) in draft.items.iter().enumerate() {
-            let cell = crate::studio::store::put_cell(&tx, &item.value)?;
+            let cell = crate::studio::store::put_cell(tx, &item.value)?;
             body.push(TurnItemRef {
                 cell,
                 kind: item.kind.clone(),
@@ -279,7 +338,7 @@ fn materialize_session(conn: &Connection, seed: &SessionSeed) -> Result<(String,
             derived_from: None,
             body,
         };
-        let turn = store::insert_turn(&tx, &turn_id, &manifest, &created_at)?;
+        let turn = store::insert_turn(tx, &turn_id, &manifest, &created_at)?;
         turn_ids.push(turn.turn_id.clone());
         if let Some(record_index) = draft.legacy_record_index {
             turn_index_by_record.push((record_index, turn.turn_id.clone()));
@@ -300,7 +359,7 @@ fn materialize_session(conn: &Connection, seed: &SessionSeed) -> Result<(String,
         message: "migrated capture source".to_string(),
         relation: VersionRelation::Import,
     };
-    let version = store::insert_version(&tx, &manifest, &[], &[])?;
+    let version = store::insert_version(tx, &manifest, &[], &[])?;
     let labels: Vec<String> = Vec::new();
     let thread = Thread {
         id: thread_id.clone(),
@@ -331,13 +390,13 @@ fn materialize_session(conn: &Connection, seed: &SessionSeed) -> Result<(String,
         created_at: created_at.clone(),
         updated_at: store::now(),
     };
-    store::insert_thread(&tx, &thread)?;
+    store::insert_thread(tx, &thread)?;
     if let Some(cwd) = &seed.cwd {
-        store::set_thread_workspace(&tx, &thread_id, &seed.workspace_key, cwd, &seed.project)?;
+        store::set_thread_workspace(tx, &thread_id, &seed.workspace_key, cwd, &seed.project)?;
     }
     for (record_index, turn_id) in turn_index_by_record {
         store::set_legacy_ref(
-            &tx,
+            tx,
             &seed.global_id,
             record_index,
             &thread_id,
@@ -346,16 +405,16 @@ fn materialize_session(conn: &Connection, seed: &SessionSeed) -> Result<(String,
         )?;
     }
     store::record_migration(
-        &tx,
+        tx,
         "session",
         &seed.global_id,
         Some(&thread_id),
         Some(&version.id),
         Some(&seed.provider),
     )?;
-    if store::migration_record(&tx, "studio_revision", &studio_revision)?.is_none() {
+    if store::migration_record(tx, "studio_revision", &studio_revision)?.is_none() {
         store::record_migration(
-            &tx,
+            tx,
             "studio_revision",
             &studio_revision,
             Some(&thread_id),
@@ -363,8 +422,6 @@ fn materialize_session(conn: &Connection, seed: &SessionSeed) -> Result<(String,
             Some("session_capture"),
         )?;
     }
-    tx.commit()
-        .context("commit session thread materialization")?;
     Ok((thread_id, version.id))
 }
 

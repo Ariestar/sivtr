@@ -330,18 +330,25 @@ pub(super) fn snapshot_revision(
     Ok(attachment_hash(&snapshot))
 }
 
+#[cfg(test)]
 pub(crate) fn capture(conn: &Connection, source: &str) -> Result<String> {
     let tx = conn
         .unchecked_transaction()
         .context("open archive snapshot")?;
+    let hash = capture_in_tx(&tx, source)?;
+    tx.commit().context("persist capture revision")?;
+    Ok(hash)
+}
+
+pub(crate) fn capture_in_tx(tx: &rusqlite::Transaction<'_>, source: &str) -> Result<String> {
     let row = SessionQuery::parse(source)?
-        .resolve_row(&tx)?
+        .resolve_row(tx)?
         .context("session not found")?;
     let id: String = tx.query_row("SELECT global_id FROM sessions WHERE id=?1", [row], |r| {
         r.get(0)
     })?;
-    let body = crate::archive::session_store::replay(&tx, row)?;
-    let rev = snapshot_revision(&tx, row, &body)?;
+    let body = crate::archive::session_store::replay(tx, row)?;
+    let rev = snapshot_revision(tx, row, &body)?;
     let mut entries = Vec::new();
     let mut add = |kind: &str, record_ref: Option<String>, value: Value| {
         entries.push(Item {
@@ -377,10 +384,7 @@ pub(crate) fn capture(conn: &Connection, source: &str) -> Result<String> {
         while let Some(r) = rows.next()? {
             let hash: String = r.get(0)?;
             let bytes: Vec<u8> = r.get(4)?;
-            ensure!(
-                put_blob(&tx, &bytes)? == hash,
-                "attachment content mismatch"
-            );
+            ensure!(put_blob(tx, &bytes)? == hash, "attachment content mismatch");
             if matches!(body, SessionBody::Captured { .. }) {
                 add(
                     "event",
@@ -396,6 +400,6 @@ pub(crate) fn capture(conn: &Connection, source: &str) -> Result<String> {
             }
         }
     }
-    tx.commit().context("freeze source attachments")?;
-    save(conn, &entries)
+    let (hash, _) = save_in_tx(tx, &entries)?;
+    Ok(hash)
 }
