@@ -1,4 +1,4 @@
-//! Share use cases shared by the CLI, daemon, and web adapter.
+//! Share use cases shared by the CLI and daemon.
 //!
 //! Transport details stay in [`super::hosted`] and `sivtr_core::cloud`; this
 //! module owns the local registry writes and the ordering between remote

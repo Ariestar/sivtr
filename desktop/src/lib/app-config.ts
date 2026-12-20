@@ -61,7 +61,7 @@ function boolValue(body: string, key: string, fallback: boolean) {
 }
 
 export async function readAppConfig(): Promise<AppConfig> {
-  const { text } = await daemonRequest<{ text: string }>("WebConfigRead");
+  const { text } = await daemonRequest<{ text: string }>("ConfigRead");
   if (!text) return cloneDefaultConfig();
   const editor = section(text, "editor");
   const sync = section(text, "sync");
@@ -112,8 +112,8 @@ function replaceSection(text: string, name: string, values: SectionValue[]) {
   return text.slice(0, range.start) + body + text.slice(range.end);
 }
 
-export async function writeAppConfig(config: AppConfig) {
-  const { text: current } = await daemonRequest<{ text: string }>("WebConfigRead");
+export async function writeAppConfig(config: AppConfig): Promise<AppConfig> {
+  const { text: current } = await daemonRequest<{ text: string }>("ConfigRead");
   let text = current;
   text = replaceSection(text, "editor", [["command", tomlString(config.editor.command)]]);
   text = replaceSection(text, "sync", [["max_age_secs", integerText(config.sync.maxAgeSecs, defaultAppConfig.sync.maxAgeSecs)]]);
@@ -127,5 +127,6 @@ export async function writeAppConfig(config: AppConfig) {
     ["batch_size", integerText(config.embedding.batchSize, defaultAppConfig.embedding.batchSize, 1)],
   ]);
   text = replaceSection(text, "pty_proxy", [["enabled", String(config.ptyProxy.enabled)]]);
-  await daemonRequest({ WebConfigWrite: { text } });
+  await daemonRequest({ ConfigWrite: { text } });
+  return readAppConfig();
 }

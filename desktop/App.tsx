@@ -6,7 +6,7 @@ import { Window } from "nsh/desktop";
 import "./assets/fonts/ibm-plex-mono-latin-400-normal.woff2";
 import "./assets/fonts/ibm-plex-mono-latin-600-normal.woff2";
 
-// Installs the in-process /api/* dispatcher used by the ported console modules.
+// Installs the in-process Thread API dispatcher used by the console modules.
 import "./src/api";
 import { AppShell } from "./src/app/shell";
 

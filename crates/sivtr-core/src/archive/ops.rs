@@ -1,4 +1,4 @@
-//! Local archive use cases shared by the CLI and the daemon web adapter:
+//! Local archive use cases shared by the CLI and the daemon:
 //! session labels, quality findings, and export/import.
 
 use std::collections::BTreeMap;

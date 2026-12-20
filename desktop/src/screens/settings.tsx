@@ -27,14 +27,22 @@ import {
   s3Target,
   type ConfirmAction,
   type CredentialForm,
-  type CredentialStatus,
   type SettingsSectionKey,
   type StorageInfo,
   type SystemInfo,
 } from "../console/settings-model";
-import { defaultAppConfig, type AppConfig } from "../lib/app-config";
-import type { CloudStatus } from "../lib/sivtr";
-import { cn, fetchJson, formatBytes } from "../lib/utils";
+import { defaultAppConfig, readAppConfig, writeAppConfig, type AppConfig } from "../lib/app-config";
+import {
+  credentialStatus as fetchCredentialStatus,
+  deleteCloudCredentials,
+  getCloudStatus,
+  getSystemInfo,
+  saveCloudCredentials,
+  storageAction,
+  storageStatus,
+} from "../lib/sivtr";
+import { threadCall } from "../lib/thread";
+import { cn, formatBytes } from "../lib/utils";
 import { Button } from "../ui/button";
 import { ConfirmDialog } from "../ui/dialog";
 import { Skeleton } from "../ui/empty-state";
@@ -98,7 +106,7 @@ export function SettingsScreen() {
   }
 
   const config = resource(async () => {
-    const data = await fetchJson<{ config: AppConfig }>("/api/config");
+    const data = { config: await readAppConfig() };
     const currentForm = untracked(() => form());
     const currentSaved = untracked(() => saved());
     const edited = currentSaved
@@ -111,36 +119,30 @@ export function SettingsScreen() {
 
   const system = resource(
     () => `settings-system:${threadRefreshVersion()}`,
-    async () => fetchJson<SystemInfo>("/api/system"),
+    async () => getSystemInfo<SystemInfo>(),
   );
   const storage = resource(
     () => `settings-storage:${threadRefreshVersion()}`,
-    async () => fetchJson<StorageInfo>("/api/storage"),
+    async () => (await storageStatus()) as unknown as StorageInfo,
   );
   const cloud = resource(
     () => `settings-cloud:${threadRefreshVersion()}`,
     async () => {
-      const data = await fetchJson<{ cloudStatus: CloudStatus | null }>("/api/cloud");
-      cloudStatus.set(data.cloudStatus);
-      return data;
+      const current = await getCloudStatus();
+      cloudStatus.set(current);
+      return { cloudStatus: current };
     },
   );
 
   const credentialForm = signal<CredentialForm>({ ...DEFAULT_CREDENTIAL_FORM });
   const selectedProfile = computed(() => credentialProfileOrDefault(credentialForm().profile));
-  const credentialsUrl = computed(
-    () => `/api/cloud/credentials?profile=${encodeURIComponent(selectedProfile())}`,
-  );
-  const credentials = resource(credentialsUrl, async (url) =>
-    fetchJson<CredentialStatus>(url),
+  const credentials = resource(selectedProfile, async (profile) =>
+    fetchCredentialStatus(profile),
   );
   const effectiveProfile = computed(() => system()?.cloudSettings.credentialProfile ?? null);
   const effectiveCredentials = resource(
     () => effectiveProfile(),
-    async (profile) =>
-      fetchJson<CredentialStatus>(
-        `/api/cloud/credentials?profile=${encodeURIComponent(profile ?? "default")}`,
-      ),
+    async (profile) => fetchCredentialStatus(profile ?? "default"),
   );
 
   // --- Derived state --------------------------------------------------------
@@ -240,14 +242,10 @@ export function SettingsScreen() {
     const submitted = form();
     savePending.set(true);
     try {
-      const data = await fetchJson<{ config: AppConfig }>("/api/config", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ config: submitted }),
-      });
-      saved.set(data.config);
-      if (configsEqual(form(), submitted)) applyConfigToForm(data.config);
-      config.mutate({ config: data.config });
+      const savedConfig = await writeAppConfig(submitted);
+      saved.set(savedConfig);
+      if (configsEqual(form(), submitted)) applyConfigToForm(savedConfig);
+      config.mutate({ config: savedConfig });
       toast.success("Settings saved");
     } catch (error) {
       toast.error(errorTextOr(error, "Save failed"));
@@ -260,11 +258,7 @@ export function SettingsScreen() {
     if (syncPending() || !status()) return;
     syncPending.set(true);
     try {
-      await fetchJson<Record<string, unknown>>("/api/thread", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ op: "thread_sync", direction: "both" }),
-      });
+      await threadCall({ op: "thread_sync", direction: "both" });
       toast.success("Sync complete");
       requestThreadRefresh();
     } catch (error) {
@@ -285,11 +279,12 @@ export function SettingsScreen() {
     }
     saveCredPending.set(true);
     try {
-      await fetchJson<CredentialStatus>("/api/cloud/credentials", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(submitted),
-      });
+      await saveCloudCredentials(
+        submitted.profile,
+        submitted.accessKeyId,
+        submitted.secretAccessKey,
+        submitted.sessionToken,
+      );
       toast.success("S3 credentials stored in the OS keychain");
       const current = credentialForm();
       if (
@@ -318,11 +313,7 @@ export function SettingsScreen() {
     if (deleteCredPending()) return;
     deleteCredPending.set(true);
     try {
-      await fetchJson<CredentialStatus>("/api/cloud/credentials", {
-        method: "DELETE",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ profile: credentialForm().profile }),
-      });
+      await deleteCloudCredentials(credentialForm().profile);
       toast.success("S3 credentials removed");
       credentials.refetch();
       if (effectiveProfile()) effectiveCredentials.refetch();
@@ -337,11 +328,7 @@ export function SettingsScreen() {
     if (storagePending()) return;
     storagePending.set(true);
     try {
-      await fetchJson<{ output: string }>("/api/storage", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ action }),
-      });
+      await storageAction(action);
       toast.success("Storage action complete");
       storage.refetch();
       system.refetch();

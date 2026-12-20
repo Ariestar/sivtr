@@ -24,14 +24,14 @@ use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-const PROTOCOL_VERSION: u32 = 8;
+const PROTOCOL_VERSION: u32 = 9;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const READ_TIMEOUT: Duration = Duration::from_secs(300);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const RESPONSE_KEYS: [&str; 22] = [
     "Ok",
     "Status",
-    "WebJson",
+    "Json",
     "Share",
     "Shares",
     "Invitation",
@@ -681,15 +681,15 @@ mod tests {
     #[test]
     fn parses_unit_and_struct_request_shapes() {
         assert_eq!(
-            parse_request("\"WebSystem\"").expect("unit request"),
-            Value::String("WebSystem".to_owned())
+            parse_request("\"SystemInfo\"").expect("unit request"),
+            Value::String("SystemInfo".to_owned())
         );
         let value = parse_request(r#"{"Thread":{"request":{"op":"thread_list"}}}"#)
             .expect("thread request");
         assert_eq!(value["Thread"]["request"]["op"], "thread_list");
-        let storage = parse_request(r#"{"WebStorageAction":{"action":"vacuum"}}"#)
+        let storage = parse_request(r#"{"StorageAction":{"action":"vacuum"}}"#)
             .expect("storage request");
-        assert_eq!(storage["WebStorageAction"]["action"], "vacuum");
+        assert_eq!(storage["StorageAction"]["action"], "vacuum");
     }
 
     #[test]
@@ -699,16 +699,16 @@ mod tests {
         assert!(parse_request("42").is_err());
         assert!(parse_request("[]").is_err());
         assert!(parse_request(r#""""#).is_err());
-        assert!(parse_request(r#"{"Thread":{},"WebStorage":{}}"#).is_err());
+        assert!(parse_request(r#"{"Thread":{},"StorageStatus":{}}"#).is_err());
     }
 
     #[test]
     fn envelope_uses_current_protocol_version() {
-        let request = Value::String("WebSystem".to_owned());
+        let request = Value::String("SystemInfo".to_owned());
         let envelope = envelope_value(&info(), &request);
         assert_eq!(envelope["protocol_version"], PROTOCOL_VERSION);
         assert_eq!(envelope["token"], "fixture-token");
-        assert_eq!(envelope["request"], "WebSystem");
+        assert_eq!(envelope["request"], "SystemInfo");
     }
 
     #[test]
@@ -718,7 +718,7 @@ mod tests {
             Value::Null
         );
         assert_eq!(
-            unwrap_response(json!({"WebJson": {"threads": 3}})).expect("json"),
+            unwrap_response(json!({"Json": {"threads": 3}})).expect("json"),
             json!({"threads": 3})
         );
         assert_eq!(
@@ -786,7 +786,7 @@ mod tests {
     #[test]
     fn parses_daemon_info_and_requires_a_token() {
         let parsed = parse_daemon_info(
-            r#"{"port":5000,"token":"t","protocol_version":8,"transport":"pipe","socket":"sivtr-test"}"#,
+            r#"{"port":5000,"token":"t","protocol_version":9,"transport":"pipe","socket":"sivtr-test"}"#,
         )
         .expect("valid daemon info");
         assert_eq!(parsed.port, 5000);

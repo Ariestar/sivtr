@@ -63,7 +63,7 @@ pub fn execute_request(conn: &Connection, request: Value) -> Result<Value> {
     match op.as_str() {
         "thread_continue_stream_start" => start_continue_stream(conn, &fields),
         "thread_stream_poll" => poll_stream(&fields),
-        "thread_sync" | "sync" => {
+        "thread_sync" => {
             let direction = sync::request_direction(&request)?;
             let remote = string_field(&fields, "remote");
             let key_file = string_field(&fields, "key_file");
@@ -73,7 +73,7 @@ pub fn execute_request(conn: &Connection, request: Value) -> Result<Value> {
             let (env, _) = cloud_env_from_fields(&fields, &runtime)?;
             sync::execute_with_env(conn, &env, &direction)
         }
-        "thread_share" | "share"
+        "thread_share"
             if bool_field(&fields, "confirm")
                 && (string_field(&fields, "mode").as_deref() == Some("device")
                     || string_field(&fields, "recipient").is_some()) =>

@@ -842,8 +842,8 @@ function fixture(options: {
   const backend = async (requestJson: string): Promise<string> => {
     const request = JSON.parse(requestJson) as unknown;
     if (typeof request === "string") {
-      if (request === "WebConfigRead") return JSON.stringify({ text: "" });
-      if (request === "WebSystem") {
+      if (request === "ConfigRead") return JSON.stringify({ text: "" });
+      if (request === "SystemInfo") {
         return JSON.stringify({
           home: "/home/dev/.sivtr",
           archiveDb: "/home/dev/.sivtr/cache/archive.db",
@@ -857,7 +857,7 @@ function fixture(options: {
           stats: { records: 18, workspaces: 1 },
         });
       }
-      if (request === "WebStorage") {
+      if (request === "StorageStatus") {
         return JSON.stringify({
           storage: {
             total_bytes: 8192,
@@ -868,7 +868,7 @@ function fixture(options: {
           },
         });
       }
-      if (request === "WebCloudStatus") {
+      if (request === "CloudStatus") {
         return cloudStatusJson();
       }
       throw new Error(`unexpected daemon request ${request}`);
@@ -879,13 +879,13 @@ function fixture(options: {
     }
     if (typeof request === "object" && request !== null) {
       const record = request as JsonObject;
-      if ("WebCloudStatus" in record) return cloudStatusJson();
-      if ("WebCredentialsStatus" in record) {
-        const status = record.WebCredentialsStatus as { profile: string };
+      if ("CloudStatus" in record) return cloudStatusJson();
+      if ("CredentialsStatus" in record) {
+        const status = record.CredentialsStatus as { profile: string };
         return JSON.stringify({ profile: status.profile, configured: false });
       }
-      if ("WebConfigWrite" in record) return JSON.stringify({ saved: true });
-      if ("WebStorageAction" in record) return JSON.stringify({ ok: true });
+      if ("ConfigWrite" in record) return JSON.stringify({ saved: true });
+      if ("StorageAction" in record) return JSON.stringify({ ok: true });
     }
     throw new Error(`unexpected daemon request ${requestJson}`);
   };

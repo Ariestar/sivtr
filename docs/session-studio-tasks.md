@@ -7,7 +7,7 @@
 > file is a historical design record only; `thread_migrate` handles one-way
 > migration of existing Studio data.
 
-2026-12-18 · 工作清单。2026-12-19 起：旧 Next.js `web/` 已移除，由 `desktop/` 的原生 Native Shell（NSH 0.10.1，TSX + Rust 扩展）桌面控制台取代；下文历史记录中的 “Web” 指旧网页端或本地 Web* 协议名，当前客户端路径、UI 与测试以 `desktop/` 为准，daemon 侧的 `LocalRequest::Web*` / `studio::web` 协议名保持不变。`[ ]` 未验收，`[~]` 部分交付，`[x]` 通过本地验证；不能把产品设计当成已上线功能。
+2026-12-18 · 工作清单。2026-12-19 起：旧 Next.js `web/` 已移除，由 `desktop/` 的原生 Native Shell（NSH 0.10.1，TSX + Rust 扩展）桌面控制台取代；下文历史记录中的 “Web” 指旧网页端，当前客户端路径、UI 与测试以 `desktop/` 为准；daemon 的旧 `LocalRequest::Web*` / `WebJson` 兼容名已改为 `Config*` / `SystemInfo` / `Storage*` / `CloudStatus` / `Credentials*` / `Json`，协议版本 9。`[ ]` 未验收，`[~]` 部分交付，`[x]` 通过本地验证；不能把产品设计当成已上线功能。
 参考 [生命周期草案](session-lifecycle.md)、[资源引用](uri.md)、[云端决策](adr/0002-cloud-teams-and-search.md)。本清单细化草案；不采用双写迁移，不做语义分析、自动摘要、模型路由或进程调度。
 
 ## 验收故事

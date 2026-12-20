@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use serde_json::{json, Value};
 use sivtr_cloud::{
-    web_credentials_delete, web_credentials_set, web_credentials_status, CloudRuntime,
+    credentials_delete as keychain_delete, credentials_set as keychain_set,
+    credentials_status as keychain_status, CloudRuntime,
 };
 use sivtr_core::archive::db_path;
 use sivtr_core::storage;
@@ -123,7 +124,7 @@ pub fn cloud_status(remote_override: Option<&str>, key_file: Option<&str>) -> Re
 pub fn credentials_status(profile: &str) -> Result<Value> {
     Ok(json!({
         "profile": profile,
-        "configured": web_credentials_status(profile)?,
+        "configured": keychain_status(profile)?,
     }))
 }
 
@@ -133,11 +134,11 @@ pub fn credentials_set(
     secret_access_key: &str,
     session_token: Option<&str>,
 ) -> Result<Value> {
-    web_credentials_set(profile, access_key_id, secret_access_key, session_token)?;
+    keychain_set(profile, access_key_id, secret_access_key, session_token)?;
     Ok(json!({ "profile": profile, "configured": true }))
 }
 
 pub fn credentials_delete(profile: &str) -> Result<Value> {
-    web_credentials_delete(profile)?;
+    keychain_delete(profile)?;
     Ok(json!({ "profile": profile, "configured": false }))
 }

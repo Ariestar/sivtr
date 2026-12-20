@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use sivtr_cloud::{
-    normalize_remote, settings_for_init, web_credentials_delete, web_credentials_set,
-    web_credentials_status, CloudRuntime, StoredCredentials,
+    credentials_delete as keychain_delete, credentials_set as keychain_set,
+    credentials_status as keychain_status, normalize_remote, settings_for_init, CloudRuntime,
+    StoredCredentials,
 };
 use sivtr_core::cloud;
 use sivtr_core::share;
@@ -48,7 +49,7 @@ fn credentials_set(args: &SyncCredentialsSetArgs) -> Result<()> {
     })?;
     let credentials: StoredCredentials =
         serde_json::from_slice(&bytes).context("Credential file must contain JSON")?;
-    web_credentials_set(
+    keychain_set(
         &args.profile,
         &credentials.access_key_id,
         &credentials.secret_access_key,
@@ -63,7 +64,7 @@ fn credentials_set(args: &SyncCredentialsSetArgs) -> Result<()> {
 }
 
 fn credentials_status(args: &SyncCredentialsStatusArgs) -> Result<()> {
-    let configured = web_credentials_status(&args.profile)?;
+    let configured = keychain_status(&args.profile)?;
     if args.json {
         print_json(&serde_json::json!({ "profile": args.profile, "configured": configured }))?;
     } else {
@@ -81,7 +82,7 @@ fn credentials_status(args: &SyncCredentialsStatusArgs) -> Result<()> {
 }
 
 fn credentials_delete(args: &SyncCredentialsDeleteArgs) -> Result<()> {
-    web_credentials_delete(&args.profile)?;
+    keychain_delete(&args.profile)?;
     if args.json {
         print_json(&serde_json::json!({ "profile": args.profile, "configured": false }))?;
     } else {

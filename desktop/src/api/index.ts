@@ -1,22 +1,9 @@
 /**
- * In-process replacement for the console `/api/*` routes. The Thread workspace
- * uses `/api/thread`; `/api/config`, `/api/cloud`, `/api/storage` and
- * `/api/system` remain for Settings cloud/key configuration.
+ * In-process dispatcher for the validated desktop Thread endpoint.
  */
 import { jsonResponse } from "./http";
 import { setApiTransport } from "../lib/utils";
 import { handleThreadPost } from "./thread-route";
-import {
-  handleCloudGet,
-  handleConfigGet,
-  handleConfigPost,
-  handleCredentialsDelete,
-  handleCredentialsGet,
-  handleCredentialsPost,
-  handleStorageGet,
-  handleStoragePost,
-  handleSystemGet,
-} from "./routes";
 
 function isRequestLike(value: unknown): value is Request {
   return typeof value === "object"
@@ -64,21 +51,6 @@ export async function apiFetch(input: string | URL | Request, init?: RequestInit
   const method = request.method.toUpperCase();
   const path = url.pathname;
   if (path === "/api/thread" && method === "POST") return handleThreadPost(request);
-  if (path === "/api/cloud" && method === "GET") return handleCloudGet();
-  if (path === "/api/cloud/credentials") {
-    if (method === "GET") return handleCredentialsGet(request);
-    if (method === "POST") return handleCredentialsPost(request);
-    if (method === "DELETE") return handleCredentialsDelete(request);
-  }
-  if (path === "/api/config") {
-    if (method === "GET") return handleConfigGet();
-    if (method === "POST") return handleConfigPost(request);
-  }
-  if (path === "/api/storage") {
-    if (method === "GET") return handleStorageGet();
-    if (method === "POST") return handleStoragePost(request);
-  }
-  if (path === "/api/system" && method === "GET") return handleSystemGet();
   return jsonResponse({ error: "Not found" }, 404);
 }
 

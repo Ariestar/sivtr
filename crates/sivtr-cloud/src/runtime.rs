@@ -1,5 +1,5 @@
-//! One place to resolve cloud settings and build the backend for CLI, daemon
-//! and web adapters. Thread replication and snapshot sharing live in
+//! One place to resolve cloud settings and build the backend for CLI and
+//! daemon adapters. Thread replication and snapshot sharing live in
 //! `sivtr-core`.
 
 use anyhow::Result;
