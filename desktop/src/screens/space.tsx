@@ -93,6 +93,9 @@ function ThreadRow(props: {
         <If when={thread().deleted}>
           <Badge variant="danger" label="deleted" />
         </If>
+        <If when={thread().created_by === "migration"}>
+          <Badge variant="default" label="imported" />
+        </If>
       </View>
       <View class="flex-row flex-wrap items-center gap-2">
         <Text class="font-mono text-[10px] text-muted">{shortHash(thread().head_version, 8)}</Text>
@@ -118,6 +121,7 @@ function ThreadsWorkspace(props: { spaceId: string }) {
   let handledFocus = 0;
   const draftQuery = signal("");
   const query = signal("");
+  const listMode = signal<"authored" | "imported">("authored");
   const listWidth = signal(330);
   const newModal = signal(false);
   const newTitle = signal("");
@@ -126,7 +130,7 @@ function ThreadsWorkspace(props: { spaceId: string }) {
   let handledNewRequest = 0;
 
   const filterKey = computed(
-    () => `${props.spaceId}:${query()}:${threadRefreshVersion()}`,
+    () => `${props.spaceId}:${listMode()}:${query()}:${threadRefreshVersion()}`,
   );
   const pageIndex = linkedSignal<number>(() => {
     void filterKey();
@@ -137,6 +141,7 @@ function ThreadsWorkspace(props: { spaceId: string }) {
     listThreads({
       space: props.spaceId,
       query: query().trim() || undefined,
+      origin: listMode(),
       offset: (pageIndex() - 1) * THREAD_PAGE_SIZE,
       limit: THREAD_PAGE_SIZE,
     }),
@@ -220,7 +225,7 @@ function ThreadsWorkspace(props: { spaceId: string }) {
           spaceId: props.spaceId,
           view: "threads",
           threadId: created.id,
-          tab: "timeline",
+          tab: "workline",
         });
       }
     } catch (error) {
@@ -288,6 +293,24 @@ function ThreadsWorkspace(props: { spaceId: string }) {
               </View>
             </If>
           </View>
+          <View class="flex-row items-center justify-between gap-2">
+            <Segmented
+              accessibilityLabel="Thread origin"
+              items={[
+                { value: "authored", label: "Worklines" },
+                { value: "imported", label: "Imported" },
+              ]}
+              value={listMode()}
+              onChange={(value) =>
+                listMode.set(value === "imported" ? "imported" : "authored")
+              }
+            />
+            <Text class="min-w-0 shrink truncate text-[10px] text-muted">
+              {listMode() === "imported"
+                ? "Captured sessions imported into Threads"
+                : "Authored and live worklines"}
+            </Text>
+          </View>
         </View>
 
         <If when={loading}>
@@ -318,7 +341,7 @@ function ThreadsWorkspace(props: { spaceId: string }) {
                         spaceId: props.spaceId,
                         view: "threads",
                         threadId: thread().id,
-                        tab: "timeline",
+                        tab: "workline",
                       })
                     }
                   />
@@ -328,11 +351,19 @@ function ThreadsWorkspace(props: { spaceId: string }) {
             <If when={threads().length === 0}>
               <EmptyState
                 icon="FileStack"
-                title={query().trim() ? "No Threads match" : "No Threads yet"}
+                title={
+                  query().trim()
+                    ? "No Threads match"
+                    : listMode() === "imported"
+                      ? "No imported sources"
+                      : "No worklines yet"
+                }
                 description={
                   query().trim()
                     ? "Try a different search or clear the filter."
-                    : "Create a Thread from a prompt, capture source, or composed Versions."
+                    : listMode() === "imported"
+                      ? "Legacy captured sessions appear here after migration."
+                      : "Create a Thread from a prompt or compose selected Turns across Threads."
                 }
               />
             </If>

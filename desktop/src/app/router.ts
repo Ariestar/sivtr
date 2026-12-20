@@ -1,7 +1,7 @@
 import { signal } from "nsh";
 
 export type SpaceView = "threads" | "replica" | "workspace-settings";
-export type ThreadTab = "timeline" | "versions" | "studio" | "share";
+export type ThreadTab = "workline" | "history";
 
 export type AppRoute =
   | {
@@ -25,7 +25,7 @@ const history: AppRoute[] = [];
 function routeKey(value: AppRoute): string {
   switch (value.name) {
     case "space":
-      return `space:${value.spaceId}:${value.view ?? "threads"}:${value.threadId ?? ""}:${value.tab ?? "timeline"}`;
+      return `space:${value.spaceId}:${value.view ?? "threads"}:${value.threadId ?? ""}:${value.tab ?? "workline"}`;
     default:
       return value.name;
   }

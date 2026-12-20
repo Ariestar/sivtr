@@ -23,6 +23,21 @@ export function turnNumberLabel(turn: Turn, pageIndex: number, pageOffset = 0): 
   return `#${turnNumber(turn, pageIndex, pageOffset)}`;
 }
 
+export function turnPreview(turn: Turn, limit = 140): string {
+  for (const segment of turnSegments(turn)) {
+    const text =
+      segment.kind === "message"
+        ? segment.text
+        : segment.kind === "action"
+          ? segment.input || segment.output || segment.target
+          : segment.name;
+    const compact = text.replace(/\s+/g, " ").trim();
+    if (!compact) continue;
+    return compact.length > limit ? `${compact.slice(0, limit - 1)}…` : compact;
+  }
+  return shortHash(turn.turn_id, 8);
+}
+
 export function provenanceLine(provenance: TurnProvenance | undefined): string {
   if (!provenance) return "Unknown provenance";
   const pieces: string[] = [];

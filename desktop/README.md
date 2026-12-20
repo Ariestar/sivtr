@@ -60,11 +60,16 @@ src/
 
 - **Spaces → Threads:** sidebar lists Spaces (personal/team, cloud/local policy);
   the workspace shows the Thread list with Prev/Next offset pagination and a
-  Thread detail workspace with Timeline, Versions/history, Studio edit mode and
-  Share tabs. Turn numbering starts at 1; the Turn timeline also uses Prev/Next
-  pages. The binding banner supports node-local Bind/Unbind metadata and
-  Continue planning with node target, absolute cwd, provider, prompt and
-  consent (no agent process launches from the desktop route). Fork,
+  `Worklines` / `Imported` origin filter (legacy migrated sessions stay out of
+  the authored list by default). Thread detail has `Workline` and `History`
+  tabs; Share and the Thread editor open as focused modals, and secondary
+  actions live under `More`. Turn numbering starts at 1; the Turn timeline also
+  uses Prev/Next pages. Each Turn has a selection checkbox (plus page select);
+  the global Selection bar composes, merges or snapshot-shares selected Turns
+  across Threads. The binding banner supports node-local Bind/Unbind metadata
+  and Continue shows `Resume session` versus `Start new session from Thread`
+  based on binding validity, sending node target, absolute cwd, provider,
+  prompt and consent (no agent process launches from the desktop route). Fork,
   merge/cherry-pick, continue, restore, labels, archive/delete and Version
   snapshot share call the Thread core through `POST /api/thread`.
 - **Space Replica/Settings:** cloud sync status/direction controls, Space policy

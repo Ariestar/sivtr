@@ -257,13 +257,17 @@ deploy/cloudflare-share/            frozen snapshot renderer
 
 - Primary navigation: `Spaces` → `Threads` list → Thread detail.
 - Thread detail:
-  - Timeline of Turns with provenance, tools, attachments and status.
-  - Versions/history with parents, fork origin, merge provenance, labels and
-    restore.
-  - Actions: continue, fork, cherry-pick, merge, compose, split, edit/mask,
-    share, archive.
+  - Workline of Turns with provenance, tools, attachments, status and
+    cross-Thread Turn selection (Compose / Merge / snapshot Share).
+  - History of Versions with parents, fork origin, merge provenance, labels and
+    restore; editor and Share open as focused modals.
+  - Primary actions: continue (Resume session when binding is valid, otherwise
+    Start new session from Thread), fork, edit, share; secondary actions under
+    More: merge/cherry-pick, compose, split, archive/delete.
   - Binding state, node-local Bind/Unbind metadata, target node/cwd; unbound
     derived versions explain that continuing starts a new agent session.
+  - Authored Worklines and Imported captured sources are separated in the
+    Thread list.
 - Space settings: members/roles, cloud sync/replica state, retention, keys.
 - Remove top-level parallel `Library` / `Studio` / `Cloud` / `Shares` silos;
   Studio is a Thread editor mode, Cloud is Space replica state, Shares is

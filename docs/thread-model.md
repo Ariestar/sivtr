@@ -128,14 +128,19 @@ migrate without thousands of per-session commits.
 
 ## Surfaces and removed legacy layer
 
-- The NSH desktop console is Spaces → Threads → Thread detail with Timeline,
-  Versions/history, Studio edit mode, Share, Replica and Space settings views.
+- The NSH desktop console is Spaces → Threads → Thread detail with `Workline`
+  and `History` tabs, focused editor/share modals, Replica and Space settings
+  views. The Thread list separates `Worklines` from `Imported` migrated sources.
   The old top-level Library/Studio/Cloud/Shares product silos and the duplicate
   sidebar brand are gone. Turn numbering starts at 1 and both the Thread list
   and Turn timeline use offset-based Prev/Next pages with page counters.
-  The binding banner supports node-local Bind/Unbind (metadata only); Continue
-  planning sends the explicit node target, absolute cwd, provider, prompt and
-  consent without launching an agent process from the desktop route.
+  Turn checkboxes and Select page feed a cross-Thread Selection bar for
+  Compose / Merge / snapshot Share; Share always works on a Version snapshot
+  (selection share composes a snapshot Thread first). The binding banner
+  supports node-local Bind/Unbind (metadata only); Continue labels a valid
+  binding as `Resume session` and otherwise `Start new session from Thread`,
+  sending the explicit node target, absolute cwd, provider, prompt and consent
+  without launching an agent process from the desktop route.
 - All active surfaces call the Thread core envelope: `sivtr thread`, daemon
   `LocalRequest::Thread`, desktop `POST /api/thread` and MCP `sivtr_thread`
   (read/selection/version allowlist only; no process execution, arbitrary

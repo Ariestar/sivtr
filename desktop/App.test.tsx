@@ -124,7 +124,11 @@ function makeAttachmentTurn(): FixtureTurn {
   };
 }
 
-function baseFixture(options: { extraThreads?: number; manyTurns?: boolean } = {}) {
+function baseFixture(options: {
+  extraThreads?: number;
+  manyTurns?: boolean;
+  importedThreads?: number;
+} = {}) {
   const spaces = [
     {
       id: "personal",
@@ -132,7 +136,7 @@ function baseFixture(options: { extraThreads?: number; manyTurns?: boolean } = {
       kind: "personal",
       policy: "cloud-backed",
       created_at: "2026-12-19T09:00:00Z",
-      thread_count: 2 + (options.extraThreads ?? 0),
+      thread_count: 2 + (options.extraThreads ?? 0) + (options.importedThreads ?? 0),
     },
     {
       id: "team:core",
@@ -269,10 +273,50 @@ function baseFixture(options: { extraThreads?: number; manyTurns?: boolean } = {
       ],
     });
   }
+  for (let index = 0; index < (options.importedThreads ?? 0); index += 1) {
+    const id = `thread-imported-${index + 1}`;
+    const turn = makeTurn(200 + index, `imported session ${index + 1}`);
+    threads.push({
+      id,
+      space_id: "personal",
+      head_version: HASH(200 + index),
+      title: `Imported session ${index + 1}`,
+      labels: [],
+      tags: [],
+      project: "demo",
+      forked_from: null,
+      binding: null,
+      archived: false,
+      deleted: false,
+      policy: "inherit",
+      sync_state: "pending",
+      created_by: "migration",
+      created_at: "2026-12-19T08:00:00Z",
+      updated_at: "2026-12-19T08:00:00Z",
+      turns: [turn],
+      versions: [
+        {
+          id: HASH(200 + index),
+          parents: [],
+          turns: [turn.turn_id],
+          created_by: "migration",
+          created_at: "2026-12-19T08:00:00Z",
+          relation: "import",
+          labels: [],
+          annotations: [],
+        },
+      ],
+    });
+  }
   return { spaces, threads };
 }
 
-function fixture(options: { extraThreads?: number; manyTurns?: boolean; cloudConfigured?: boolean } = {}) {
+function fixture(options: {
+  extraThreads?: number;
+  manyTurns?: boolean;
+  cloudConfigured?: boolean;
+  importedThreads?: number;
+} = {}) {
   const state = baseFixture(options);
   const calls: JsonObject[] = [];
   let forkSequence = 1;
@@ -338,9 +382,14 @@ function fixture(options: { extraThreads?: number; manyTurns?: boolean; cloudCon
     if (op === "thread_list") {
       const spaceId = typeof payload.space === "string" ? payload.space : "personal";
       const query = typeof payload.query === "string" ? payload.query.toLowerCase() : "";
+      const origin = typeof payload.origin === "string" ? payload.origin : "all";
       const filtered = state.threads.filter(
         (thread) =>
           thread.space_id === spaceId &&
+          (origin === "all" ||
+            (origin === "imported"
+              ? thread.created_by === "migration"
+              : thread.created_by !== "migration")) &&
           (!query || `${thread.title} ${thread.project} ${thread.labels.join(" ")}`.toLowerCase().includes(query)),
       );
       const offset = Number(payload.offset ?? 0);
@@ -452,12 +501,33 @@ function fixture(options: { extraThreads?: number; manyTurns?: boolean; cloudCon
       return { thread, version, sources: payload.sources };
     }
     if (op === "thread_compose") {
+      const sources = Array.isArray(payload.sources) ? payload.sources : [];
+      const selectedTurns: FixtureTurn[] = [];
+      const parents: string[] = [];
+      for (const rawSource of sources) {
+        const source = rawSource as JsonObject;
+        const sourceThread = findThread(String(source.thread ?? source.from ?? ""));
+        if (!sourceThread) throw new Error("not_found: unknown compose source");
+        const version = versionFor(
+          sourceThread,
+          typeof source.version === "string" ? source.version : undefined,
+        );
+        parents.push(version.id);
+        const turnIds = Array.isArray(source.turns)
+          ? source.turns.map(String)
+          : version.turns;
+        for (const turnId of turnIds) {
+          if (selectedTurns.some((turn) => turn.turn_id === turnId)) continue;
+          const turn = sourceThread.turns.find((candidate) => candidate.turn_id === turnId);
+          if (turn) selectedTurns.push(turn);
+        }
+      }
       const base = state.threads[0];
       const id = "composed-1";
       const version: FixtureVersion = {
         id: HASH(950),
-        parents: [base.head_version],
-        turns: base.turns.map((turn) => turn.turn_id),
+        parents,
+        turns: selectedTurns.map((turn) => turn.turn_id),
         created_by: "local",
         created_at: "2026-12-19T12:30:00Z",
         relation: "compose",
@@ -471,10 +541,12 @@ function fixture(options: { extraThreads?: number; manyTurns?: boolean; cloudCon
         head_version: version.id,
         forked_from: null,
         binding: null,
+        created_by: "local",
+        turns: selectedTurns,
         versions: [version],
       };
       state.threads.unshift(thread);
-      return { thread, version };
+      return { thread, version, binding_cleared: true };
     }
     if (op === "thread_split") {
       const base = findThread(String(payload.thread));
@@ -870,7 +942,7 @@ test("binding actions and continue planning include node, cwd, provider and prom
   expect(boundTexts).toContain("node-b");
 
   await app.press("id:thread-continue");
-  await app.waitFor("text:Continue bound Thread");
+  await app.waitFor("text:Resume session");
   expect(app.texts().join("\n")).toContain("Bound session: codex / acp-sess-2");
   await app.type("id:continue-prompt", "continue with the next patch");
   await app.press("id:continue-consent");
@@ -914,13 +986,95 @@ test("unconfigured cloud shows local state without cloud-backed or pending label
   expect(replicaTexts).toContain("local only");
 });
 
+test("multi-Thread Turn selection composes a new Thread from selected Turns", async () => {
+  const { calls, modules } = fixture();
+  const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await app.waitFor("id:thread-detail");
+  await app.waitFor("text:Fix the overview");
+
+  await app.press("id:turn-select-turn-1");
+  await app.waitFor("id:selection-bar");
+  await app.waitFor("text:1 Turn(s) · 1 Thread(s)");
+
+  await app.press("id:thread-row-thread-fork");
+  await app.waitFor("text:Review the patch");
+  await app.press("id:turn-select-turn-file");
+  await app.waitFor("text:2 Turn(s) · 2 Thread(s)");
+
+  await app.press("id:selection-compose");
+  await app.waitFor("text:Compose Thread from selection");
+  await app.type("id:selection-compose-title", "Mixed context");
+  await app.press("id:selection-compose-confirm");
+  await app.waitUntil(() => calls.some((call) => call.op === "thread_compose"));
+  const composeCall = calls.find((call) => call.op === "thread_compose");
+  expect(composeCall?.title).toBe("Mixed context");
+  const sources = composeCall?.sources as JsonObject[];
+  expect(sources).toHaveLength(2);
+  expect(sources.some((source) => source.thread === "thread-live")).toBe(true);
+  expect(sources.some((source) => source.thread === "thread-fork")).toBe(true);
+  await app.waitFor("text:Mixed context");
+  expect(app.shows("id:selection-bar")).toBe(false);
+});
+
+test("selection share creates a snapshot Thread and opens Share; selection merge targets a Thread", async () => {
+  const { calls, modules } = fixture();
+  const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await app.waitFor("id:thread-detail");
+  await app.waitFor("text:Fix the overview");
+
+  await app.press("id:turn-select-turn-1");
+  await app.waitFor("id:selection-share");
+  await app.press("id:selection-share");
+  await app.waitFor("text:Snapshot & share selection");
+  await app.press("id:selection-compose-confirm");
+  await app.waitUntil(() => calls.some((call) => call.op === "thread_compose"));
+  await app.waitFor("id:thread-share");
+  expect(app.texts().join("\n")).toContain("Version-scoped snapshot share");
+  await app.press("id:share-close");
+
+  await app.press("id:thread-row-thread-live");
+  await app.waitFor("text:Fix the overview");
+  await app.press("id:turn-select-turn-1");
+  await app.press("id:thread-row-thread-fork");
+  await app.waitFor("text:Review the patch");
+  await app.press("id:turn-select-turn-1");
+  await app.press("id:selection-merge");
+  await app.waitFor("text:Merge selection into Thread");
+  expect(app.texts().join("\n")).toContain("Turns selected from the target Thread itself are skipped");
+  await app.press("id:selection-merge-confirm");
+  await app.waitUntil(() => calls.some((call) => call.op === "thread_merge"));
+  const mergeCall = calls.filter((call) => call.op === "thread_merge").at(-1);
+  expect(mergeCall?.thread).toBe("thread-fork");
+  const mergedSources = mergeCall?.sources as JsonObject[];
+  expect(mergedSources).toHaveLength(1);
+  expect(mergedSources[0]?.thread).toBe("thread-live");
+});
+
+test("Imported filter separates captured legacy sessions from authored worklines", async () => {
+  const { calls, modules } = fixture({ importedThreads: 2 });
+  const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await app.waitFor("id:thread-list");
+  await app.waitFor("text:Fix the overview");
+  const authored = app.texts().join("\n");
+  expect(authored).not.toContain("Imported session 1");
+  expect(
+    calls.some((call) => call.op === "thread_list" && call.origin === "authored"),
+  ).toBe(true);
+
+  await app.press("text:Imported");
+  await app.waitFor("text:Imported session 1");
+  expect(
+    calls.some((call) => call.op === "thread_list" && call.origin === "imported"),
+  ).toBe(true);
+});
+
 test("fork, versions/history, restore, merge and Studio edits call the Thread core", async () => {
   const { calls, modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
   await app.waitFor("id:thread-detail");
   await app.waitFor("text:Fix the overview");
 
-  await app.press("text:Versions");
+  await app.press("text:History");
   await app.waitFor("id:thread-versions");
   const versionsTexts = app.texts().join("\n");
   expect(versionsTexts).toContain("Head");
@@ -952,6 +1106,8 @@ test("fork, versions/history, restore, merge and Studio edits call the Thread co
     ),
   ).toBe(true);
 
+  await app.press("id:thread-more");
+  await app.waitFor("text:Thread actions");
   await app.press("id:thread-merge");
   await app.waitFor("text:Merge / cherry-pick Turns");
   await app.type("id:merge-source", "thread-fork");
@@ -961,7 +1117,7 @@ test("fork, versions/history, restore, merge and Studio edits call the Thread co
   const mergeCall = calls.find((call) => call.op === "thread_merge");
   expect(Array.isArray(mergeCall?.sources)).toBe(true);
 
-  await app.press("text:Studio");
+  await app.press("id:thread-edit");
   await app.waitFor("id:thread-studio");
   const studioTexts = app.texts().join("\n");
   expect(studioTexts).toContain("Thread Studio");
@@ -983,7 +1139,7 @@ test("Version snapshot share previews redacted disclosure and confirms the exact
   const { calls, modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
   await app.waitFor("id:thread-detail");
-  await app.press("id:thread-share-tab");
+  await app.press("id:thread-share-open");
   await app.waitFor("id:thread-share");
   const shareTexts = app.texts().join("\n");
   expect(shareTexts).toContain("Version-scoped snapshot share");

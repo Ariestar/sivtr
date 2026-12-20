@@ -223,6 +223,7 @@ export function listSpaces(): Promise<{ spaces: Space[] }> {
 export function listThreads(input: {
   space?: string;
   query?: string;
+  origin?: "authored" | "imported" | "all";
   offset?: number;
   limit?: number;
   include_archived?: boolean;
@@ -232,6 +233,7 @@ export function listThreads(input: {
     op: "thread_list",
     space: input.space,
     query: input.query,
+    origin: input.origin,
     offset: input.offset ?? 0,
     limit: input.limit ?? 25,
     include_archived: input.include_archived ?? false,
