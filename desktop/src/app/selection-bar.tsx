@@ -7,11 +7,7 @@ import {
   selectedTurns,
   selectionSources,
 } from "./selection-state";
-import {
-  refreshSpaces,
-  requestThreadRefresh,
-  requestThreadShare,
-} from "./thread-state";
+import { requestThreadRefresh, requestThreadShare } from "./thread-state";
 import { Button, IconButton } from "../ui/button";
 import { Modal } from "../ui/dialog";
 import { Icon } from "../ui/icon";
@@ -42,11 +38,6 @@ export function ThreadSelectionBar() {
   const mergeTarget = signal("");
   const busy = signal(false);
 
-  function currentSpace(): string {
-    const current = route();
-    return current.name === "space" ? current.spaceId : "personal";
-  }
-
   function openCompose(mode: "thread" | "share") {
     if (count() === 0) return;
     composeMode.set(mode);
@@ -57,7 +48,7 @@ export function ThreadSelectionBar() {
     if (count() === 0) return;
     const current = route();
     mergeTarget.set(
-      current.name === "space" && current.threadId ? current.threadId : "",
+      current.name === "threads" && current.threadId ? current.threadId : "",
     );
     mergeOpen.set(true);
   }
@@ -85,15 +76,8 @@ export function ThreadSelectionBar() {
           : "Thread created from selected Turns",
       );
       requestThreadRefresh();
-      void refreshSpaces();
       if (created?.id) {
-        navigate({
-          name: "space",
-          spaceId: created.space_id || currentSpace(),
-          view: "threads",
-          threadId: created.id,
-          tab: "workline",
-        });
+        navigate({ name: "threads", threadId: created.id, tab: "workline" });
         if (mode === "share") requestThreadShare();
       }
     } catch (error) {
@@ -127,14 +111,7 @@ export function ThreadSelectionBar() {
       mergeOpen.set(false);
       toast.success("Merged selected Turns into a new Version");
       requestThreadRefresh();
-      void refreshSpaces();
-      navigate({
-        name: "space",
-        spaceId: result.thread?.space_id || currentSpace(),
-        view: "threads",
-        threadId: target,
-        tab: "workline",
-      });
+      navigate({ name: "threads", threadId: target, tab: "workline" });
     } catch (error) {
       toast.error(shortError(error, "Could not merge selected Turns"));
     } finally {

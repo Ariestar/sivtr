@@ -12,8 +12,7 @@ use crate::cli::{
     ThreadContinueArgs, ThreadDeleteArgs, ThreadEditArgs, ThreadExcludeArgs, ThreadForkArgs,
     ThreadImportArgs, ThreadJsonArgs, ThreadLabelArgs, ThreadListArgs, ThreadMergeArgs,
     ThreadNewArgs, ThreadReorderArgs, ThreadRestoreArgs, ThreadSearchArgs, ThreadShareArgs,
-    ThreadShowArgs, ThreadSpacesArgs, ThreadSplitArgs, ThreadSyncArgs, ThreadUndoArgs,
-    ThreadVersionsArgs,
+    ThreadShowArgs, ThreadSplitArgs, ThreadSyncArgs, ThreadUndoArgs, ThreadVersionsArgs,
 };
 
 fn read_json_file(path: &Path) -> Result<Value> {
@@ -60,17 +59,8 @@ fn split_turn_values(values: &[String]) -> Vec<String> {
 
 fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
     let (map, json_flag) = match action {
-        ThreadAction::Spaces(ThreadSpacesArgs { json }) => (
-            {
-                let mut map = Map::new();
-                map.insert("op".into(), json!("space_list"));
-                map
-            },
-            json,
-        ),
         ThreadAction::List(args) => {
             let ThreadListArgs {
-                space,
                 query,
                 offset,
                 limit,
@@ -86,7 +76,6 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             );
             let mut map = Map::new();
             map.insert("op".into(), json!("thread_list"));
-            insert_opt(&mut map, "space", space);
             insert_opt(&mut map, "query", query);
             map.insert("offset".into(), json!(offset));
             map.insert("limit".into(), json!(limit));
@@ -138,7 +127,6 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
                 title,
                 text,
                 response,
-                space,
                 labels: label_values,
                 tags,
                 policy,
@@ -170,7 +158,6 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             insert_opt(&mut map, "title", title);
             insert_opt(&mut map, "text", text);
             insert_opt(&mut map, "response", response);
-            insert_opt(&mut map, "space", space);
             if !label_values.is_empty() {
                 map.insert("labels".into(), json!(labels(&label_values)));
             }
@@ -303,7 +290,6 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
                 thread,
                 version,
                 title,
-                space,
                 json,
             } = args;
             let mut map = Map::new();
@@ -314,7 +300,6 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             );
             insert_opt(&mut map, "version", version);
             insert_opt(&mut map, "title", title);
-            insert_opt(&mut map, "space", space);
             (map, json)
         }
         ThreadAction::Merge(args) => {
@@ -374,7 +359,6 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             let ThreadComposeArgs {
                 sources,
                 title,
-                space,
                 message,
                 json,
             } = args;
@@ -400,7 +384,6 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
                 ),
             );
             insert_opt(&mut map, "title", title);
-            insert_opt(&mut map, "space", space);
             insert_opt(&mut map, "message", message);
             (map, json)
         }
@@ -722,7 +705,6 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             let ThreadSearchArgs {
                 query,
                 provider,
-                space,
                 thread,
                 source_kind,
                 offset,
@@ -733,7 +715,6 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             map.insert("op".into(), json!("thread_search"));
             insert_opt(&mut map, "query", query);
             insert_opt(&mut map, "provider", provider);
-            insert_opt(&mut map, "space", space);
             insert_opt(&mut map, "thread", thread);
             insert_opt(&mut map, "source_kind", source_kind);
             map.insert("offset".into(), json!(offset));

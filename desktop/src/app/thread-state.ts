@@ -2,11 +2,9 @@ import { computed, signal } from "nsh";
 import { errorTextOr } from "../console/common";
 import { acpUpdateText } from "../console/thread-model";
 import {
-  listSpaces,
   listThreads,
   syncStateLabel,
   threadCall,
-  type Space,
   type SyncState,
   type ThreadStreamPoll,
   type ThreadSyncResult,
@@ -16,10 +14,7 @@ import { getCloudStatus, type CloudStatus } from "../lib/sivtr";
 import { toast } from "../ui/toast";
 import { navigate, route } from "./router";
 
-/** Shared Spaces, thread list refresh, cloud state and replica/sync state. */
-export const spaces = signal<Space[]>([]);
-export const spacesError = signal<string | null>(null);
-export const spacesLoaded = signal(false);
+/** Shared thread list refresh, cloud state and replica/sync state. */
 export const cloudStatus = signal<CloudStatus | null | undefined>(undefined);
 export const cloudReady = computed(
   () => cloudStatus() !== null && cloudStatus() !== undefined,
@@ -112,7 +107,6 @@ async function pollThreadStream(
     if (page.status === "done") {
       setThreadStream(threadId, { ...current, status: "done", text, error: "" });
       requestThreadRefresh();
-      void refreshSpaces();
       toast.success(
         current.mode === "resume" || current.mode === "resume_with_delta"
           ? "Resumed ACP session and committed Turn"
@@ -150,18 +144,8 @@ export function requestThreadRefresh(): void {
   threadRefreshVersion.update((value) => value + 1);
 }
 
-export function effectiveBackendLabel(policy: string): string {
+export function effectiveThreadSyncLabel(state: SyncState, policy: string): string {
   if (policy === "local-only") return "local-only";
-  if (!cloudLoaded()) return "checking cloud…";
-  return cloudReady() ? "cloud-backed" : "local";
-}
-
-export function effectiveThreadSyncLabel(
-  state: SyncState,
-  policy: string,
-  spacePolicy?: string,
-): string {
-  if (policy === "local-only" || spacePolicy === "local-only") return "local-only";
   if (!cloudLoaded()) return "checking cloud…";
   return cloudReady() ? syncStateLabel(state) : "local";
 }
@@ -181,18 +165,6 @@ export async function refreshCloudStatus(): Promise<void> {
   }
 }
 
-export async function refreshSpaces(): Promise<void> {
-  try {
-    const result = await listSpaces();
-    spaces.set(result.spaces ?? []);
-    spacesError.set(null);
-  } catch (error) {
-    spacesError.set(errorTextOr(error, "Could not load Spaces"));
-  } finally {
-    spacesLoaded.set(true);
-  }
-}
-
 export async function refreshWorkspaceFacets(): Promise<void> {
   try {
     const page = await listThreads({ offset: 0, limit: 1 });
@@ -205,25 +177,23 @@ export async function refreshWorkspaceFacets(): Promise<void> {
 
 export function focusThreadSearch(): void {
   const current = route();
-  if (current.name !== "space") {
-    navigate({ name: "space", spaceId: "personal", view: "threads" });
+  if (current.name !== "threads" || current.threadId) {
+    navigate({ name: "threads" });
   }
   threadSearchFocusRequest.update((value) => value + 1);
 }
 
 export function requestNewThread(): void {
   const current = route();
-  if (current.name !== "space") {
-    navigate({ name: "space", spaceId: "personal", view: "threads" });
-  } else if (current.view && current.view !== "threads") {
-    navigate({ ...current, view: "threads" });
+  if (current.name !== "threads" || current.threadId || current.archived) {
+    navigate({ name: "threads" });
   }
   newThreadRequested.update((value) => value + 1);
 }
 
 export function requestContinueThread(): void {
   const current = route();
-  if (current.name !== "space" || !current.threadId) {
+  if (current.name !== "threads" || !current.threadId) {
     toast.info("Open a Thread first");
     return;
   }
@@ -265,7 +235,7 @@ export async function syncNow(direction: "both" | "push" | "pull" = "both"): Pro
     toast.success(
       `Synced Thread graph · ${added} added, ${forwarded} updated, ${forked} forked`,
     );
-    await Promise.all([refreshSpaces(), refreshCloudStatus()]);
+    await refreshCloudStatus();
     requestThreadRefresh();
     return result;
   } catch (error) {

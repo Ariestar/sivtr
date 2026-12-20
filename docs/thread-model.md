@@ -7,10 +7,11 @@ specification remains [thread-prd.md](thread-prd.md).
 
 ## Domain and storage
 
-- `crates/sivtr-core/src/thread/` owns the canonical `Space`, `Thread`,
-  `Version`, `Turn`, `Run` and `TurnProvenance` types (`model.rs`).
+- `crates/sivtr-core/src/thread/` owns the canonical `Thread`, `Version`,
+  `Turn`, `Run` and `TurnProvenance` types (`model.rs`). There is no Space
+  entity or Space table.
 - Immutable Turn and Version manifests live in the shared Studio database
-  (`studio.db`): `studio.thread_spaces`, `studio.threads`, `studio.thread_versions`,
+  (`studio.db`): `studio.threads`, `studio.thread_versions`,
   `studio.thread_turns`, labels/annotations, history, node-local Runs,
   legacy ref mappings and migration records.
 - Turn bodies and attachments stay content-addressed in the reused Studio
@@ -49,10 +50,9 @@ All surfaces (`sivtr thread`, daemon `LocalRequest::Thread`, desktop
 `POST /api/thread`, MCP `sivtr_thread`) call the same core envelope
 `sivtr_core::thread::execute(conn, request)`:
 
-- `space_list`, `space_set_policy`, `space_create_team`
 - `thread_list`, `thread_show`, `thread_versions`, `thread_resolve`, `thread_search`
-  (`thread_list` filters by Space, query, workspace subset and `active`
-  (pinned or running Run), and returns workspace facets for the list filter)
+  (`thread_list` filters by query, workspace subset, `active` (pinned or running
+  Run) and `archived`, and returns workspace facets for the list filter)
 - `thread_create` / `thread_import`, `thread_append`, `thread_external_append`
 - `thread_fork`, `thread_merge` / `thread_cherry_pick`, `thread_compose`, `thread_split`
 - `thread_edit`, `thread_mask`, `thread_replace`, `thread_exclude`, `thread_reorder`
@@ -132,11 +132,11 @@ migrate without thousands of per-session commits.
   per-session drive policy maps to Thread replication policy.
 - Corrupt or hash-mismatched archive/Studio inputs fail migration explicitly.
 
-## Cloud, Spaces and shares
+## Cloud and shares
 
-- Default Spaces are cloud-backed; explicit `local-only` is the privacy
+- Each Thread has a replication policy: default `cloud-backed`; explicit `local-only` is the privacy
   exception and skips push/pull. Desktop reads the actual cloud status and
-  labels unconfigured Spaces/Threads as local instead of claiming cloud-backed
+  labels unconfigured Threads as local instead of claiming cloud-backed
   or pending sync.
 - `thread_sync` encrypts the Thread catalog and immutable Version/Turn/cell/blob
   objects over the existing cloud backend. Sync excludes Runs, leases and
@@ -149,17 +149,19 @@ migrate without thousands of per-session commits.
 
 ## Surfaces and removed legacy layer
 
-- The NSH desktop console is Spaces → Threads → Thread detail with `Workline`
-  and top-tab `Versions` (continuous Canvas lane graph), focused editor/share
-  modals, and footer Replica / Policy & keys views; there is no top-level Space
-  layer in the sidebar or workspace tabs. The sidebar lists `All Threads`,
-  derived `Workspaces` filters, and footer navigation. The Thread list has two sticky,
+- The NSH desktop console is Home Shelf → All Threads / Archive → Thread Room
+  with `Workline` and top-tab `Versions` (continuous Canvas lane graph), focused
+  editor/share modals, and footer Replica / Settings views; there is no Space
+  entity, Space table, Space sidebar layer or Workspace navigation tree.
+  Home shows the Live Shelf (pinned + running cards) and Recent Threads. Opening
+  a Thread opens the Thread Room: compact header, Context rail, Workline /
+  Versions center, and Agents / Runs rail. The sidebar lists Home, All Threads,
+  Archive, and footer navigation. The Thread list has two sticky,
   same-level, full-width section headers: `Main` (non-collapsible; pinned
   Threads and Threads with a running agent Run, streaming first) and `Threads`
   (collapsible) containing collapsible workspace groups, including
-  `No workspace`. Collapse state is remembered per device, and the selected
-  Thread stays visible when its group is collapsed. Thread data syncs across
-  devices, but Runs are node-local. There are no `bound` or `imported` row
+  `No workspace`. Collapse state is remembered per device. Thread data syncs
+  across devices, but Runs are node-local. There are no `bound` or `imported` row
   badges; migrated sources are regular Threads. Workspace filtering is multi-select. The old top-level
   Library/Studio/Cloud/Shares product silos and the duplicate sidebar brand
   are gone. Turn numbering starts at 1 and both the Thread list and Turn

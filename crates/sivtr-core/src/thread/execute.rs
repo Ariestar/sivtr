@@ -41,22 +41,6 @@ pub fn execute(conn: &Connection, request: Value) -> Result<Value> {
     }
     migrate::migrate_once(conn)?;
     match op.as_str() {
-        "space_list" => {
-            let mut value = ops::space_list(conn)?;
-            value["op"] = json!(op);
-            Ok(value)
-        }
-        "space_set_policy" => {
-            let mut value = ops::space_set_policy(conn, &fields)?;
-            value["op"] = json!(op);
-            Ok(value)
-        }
-        "space_create_team" => {
-            let group = ops::required_str(&fields, "group")
-                .or_else(|_| ops::required_str(&fields, "name"))?;
-            let space = store::ensure_group_space(conn, &group)?;
-            Ok(json!({"op": op, "space": space}))
-        }
         "thread_list" => {
             let mut value = ops::thread_list(conn, &fields)?;
             value["op"] = json!(op);

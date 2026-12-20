@@ -1,6 +1,6 @@
-//! Thread model: the root product object. A Space owns Threads; a Thread points
-//! at an immutable head Version; a Version orders immutable Turns. Runtime
-//! Runs/leases are node-local and never replicated.
+//! Thread model: the root product object. Threads point at immutable head
+//! Versions; a Version orders immutable Turns. Runtime Runs/leases are
+//! node-local and never replicated.
 
 pub mod execute;
 pub mod migrate;

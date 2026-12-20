@@ -8,21 +8,20 @@ import {
   token,
   untracked,
   View,
+  windowSize,
   type CanvasRenderingContext2D,
 } from "nsh";
 import {
   continueDialogRequested,
   dismissThreadStream,
   effectiveThreadSyncLabel,
-  refreshSpaces,
   requestThreadRefresh,
-  spaces,
   startThreadStream,
   threadRefreshVersion,
   threadShareRequested,
   threadStreams,
 } from "../app/thread-state";
-import { navigate, route, type ThreadTab } from "../app/router";
+import { goBack, navigate, route, type ThreadTab } from "../app/router";
 import {
   deselectTurns,
   isTurnSelected,
@@ -303,7 +302,7 @@ function RunBanner(props: {
     <View
       testID="run-banner"
       class={cn(
-        "mx-4 mt-3 gap-1.5 rounded-md border px-3 py-2",
+        "gap-1.5 rounded-md border px-3 py-2",
         running()
           ? "border-verified/30 bg-verified/10"
           : derived() || !props.isHead
@@ -363,15 +362,15 @@ function RunBanner(props: {
   );
 }
 
-export function ThreadDetailScreen(props: { threadId: string; spaceId: string }) {
+export function ThreadDetailScreen(props: { threadId: string }) {
   const currentTab = (): ThreadTab => {
     const current = route();
-    return current.name === "space" && current.tab === "history"
+    return current.name === "threads" && current.tab === "history"
       ? "history"
       : "workline";
   };
   const setTab = (tab: ThreadTab) => {
-    navigate({ name: "space", spaceId: props.spaceId, view: "threads", threadId: props.threadId, tab });
+    navigate({ name: "threads", threadId: props.threadId, tab });
   };
   const viewingVersion = linkedSignal<string | undefined>(() => {
     void props.threadId;
@@ -510,6 +509,8 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
     return current.version.relation !== "initial" && current.version.relation !== "append";
   });
   const activeRun = computed(() => show()?.active_run ?? null);
+  const runs = computed(() => show()?.runs ?? []);
+  const forkOrigin = computed(() => show()?.fork_origin ?? null);
   const headVersion = computed(
     () =>
       show()?.thread.head_version ??
@@ -527,9 +528,6 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
         current.last_version === targetVersion(),
     );
   });
-  const spacePolicy = computed(
-    () => spaces().find((space) => space.id === props.spaceId)?.policy ?? "local-only",
-  );
   const selectionVersionId = computed(() => show()?.version.id ?? "");
   const threadTitle = computed(() => thread()?.title ?? props.threadId);
 
@@ -618,7 +616,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
     const request = continueDialogRequested();
     if (request === 0 || request === handledContinueRequest) return;
     handledContinueRequest = request;
-    if (route().name === "space" && props.threadId) {
+    if (route().name === "threads" && props.threadId) {
       openContinue();
     }
   });
@@ -642,7 +640,6 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
       const result = await threadCall<Record<string, unknown>>(request);
       toast.success(success);
       requestThreadRefresh();
-      void refreshSpaces();
       return result;
     } catch (error) {
       toast.error(shortError(error, "Thread operation failed"));
@@ -668,13 +665,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
       const created = result.thread as Thread | undefined;
       const createdId = created?.id;
       if (createdId) {
-        navigate({
-          name: "space",
-          spaceId: props.spaceId,
-          view: "threads",
-          threadId: createdId,
-          tab: "workline",
-        });
+        navigate({ name: "threads", threadId: createdId, tab: "workline" });
       }
     }
   }
@@ -687,13 +678,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
     );
     const created = result?.thread as Thread | undefined;
     if (created?.id) {
-      navigate({
-        name: "space",
-        spaceId: props.spaceId,
-        view: "threads",
-        threadId: created.id,
-        tab: "workline",
-      });
+      navigate({ name: "threads", threadId: created.id, tab: "workline" });
     }
   }
 
@@ -763,13 +748,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
       composeTitle.set("");
       const created = result.thread as Thread | undefined;
       if (created?.id) {
-        navigate({
-          name: "space",
-          spaceId: props.spaceId,
-          view: "threads",
-          threadId: created.id,
-          tab: "workline",
-        });
+        navigate({ name: "threads", threadId: created.id, tab: "workline" });
       }
     }
   }
@@ -800,13 +779,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
       splitTitle.set("");
       const created = result.thread as Thread | undefined;
       if (created?.id) {
-        navigate({
-          name: "space",
-          spaceId: props.spaceId,
-          view: "threads",
-          threadId: created.id,
-          tab: "workline",
-        });
+        navigate({ name: "threads", threadId: created.id, tab: "workline" });
       }
     }
   }
@@ -1021,7 +994,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
     const request = threadShareRequested();
     if (request === 0 || request === handledShareRequest) return;
     handledShareRequest = request;
-    if (route().name === "space" && props.threadId) {
+    if (route().name === "threads" && props.threadId) {
       queueMicrotask(() => {
         threadShareRequested.set(0);
         sharePreview.set(null);
@@ -1168,11 +1141,6 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
             </Text>
           </View>
         </If>
-        <RunBanner
-          run={activeRun()}
-          derived={derivedHead()}
-          isHead={isHead()}
-        />
         <If when={!isHead()}>
           <View class="mx-4 mt-2 flex-row flex-wrap items-center gap-2 rounded-md border border-warn/30 bg-warn/10 px-3 py-2">
             <Icon name="History" size={13} tone="warn" />
@@ -1708,6 +1676,151 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
     );
   }
 
+  function renderContextRail() {
+    const currentVersion = () => show()?.version;
+    return (
+      <View
+        testID="thread-context-rail"
+        class="w-[210px] shrink-0 flex-col gap-2.5 border-r border-rule p-3"
+      >
+        <View class="flex-row items-center justify-between gap-2">
+          <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
+            Context
+          </Text>
+          <Badge
+            variant={isHead() ? "verified" : "warning"}
+            label={isHead() ? "Head" : "Version"}
+          />
+        </View>
+        <Text class="min-w-0 shrink truncate font-mono text-[10px] text-muted">
+          {shortHash(currentVersion()?.id ?? headVersion(), 12)} · {turns().length} Turn(s) on page
+        </Text>
+        <ScrollArea class="min-h-0 flex-1" contentClass="gap-1.5" testID="context-turn-list">
+          <Each of={turns()} key={(turn) => turn.turn_id}>
+            {(turn) => (
+              <View class="gap-0.5 rounded-md border border-rule bg-card px-2 py-1.5">
+                <Text class="font-mono text-[9px] text-muted">
+                  #{turn().number ?? turn().position ?? ""}
+                </Text>
+                <Text class="min-w-0 truncate text-[11px] text-ink">
+                  {turnPreview(turn())}
+                </Text>
+              </View>
+            )}
+          </Each>
+          <If when={turns().length === 0}>
+            <Text class="text-[11px] text-muted">No Turns in this Version.</Text>
+          </If>
+        </ScrollArea>
+        <Button
+          variant="outline"
+          size="sm"
+          testID="thread-edit"
+          disabled={currentThread() === undefined}
+          onPress={() => {
+            editTurnId.set("");
+            studioModal.set(true);
+          }}
+        >
+          <Icon name="Clapperboard" size={12} tone="ink" />
+          <Text class="text-[12px] font-medium">Edit context</Text>
+        </Button>
+      </View>
+    );
+  }
+
+  function renderRunsRail() {
+    return (
+      <View
+        testID="thread-runs-rail"
+        class="w-[250px] shrink-0 flex-col gap-2.5 border-l border-rule p-3"
+      >
+        <View class="flex-row items-center justify-between gap-2">
+          <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
+            Agents / Runs
+          </Text>
+          <Text class="text-[10px] tabular-nums text-muted">{runs().length}</Text>
+        </View>
+        <RunBanner
+          run={activeRun()}
+          derived={derivedHead()}
+          isHead={isHead()}
+        />
+        <Button
+          variant="outline"
+          size="sm"
+          testID="thread-run-from-version"
+          onPress={openContinue}
+        >
+          <Icon name="Play" size={12} tone="ink" />
+          <Text class="text-[12px] font-medium">
+            Run from {shortHash(targetVersion(), 8)}
+          </Text>
+        </Button>
+        <ScrollArea class="min-h-0 flex-1" contentClass="gap-2" testID="thread-run-list">
+          <Each of={runs()} key={(run) => run.id}>
+            {(run) => (
+              <View
+                testID={`thread-run-${run().id}`}
+                class={cn(
+                  "gap-1 rounded-md border px-2.5 py-2",
+                  run().status === "running"
+                    ? "border-verified/40 bg-verified/10"
+                    : "border-rule bg-card",
+                )}
+              >
+                <View class="flex-row items-center gap-1.5">
+                  <Icon
+                    name={run().status === "running" ? "LoaderCircle" : "Bot"}
+                    size={12}
+                    tone={run().status === "running" ? "verified" : "muted"}
+                    class={run().status === "running" ? "animate-spin" : undefined}
+                  />
+                  <Text class="min-w-0 flex-1 shrink truncate text-[12px] font-medium text-ink">
+                    {run().provider}
+                  </Text>
+                  <Badge
+                    variant={
+                      run().status === "failed"
+                        ? "danger"
+                        : run().status === "running"
+                          ? "verified"
+                          : "default"
+                    }
+                    label={run().status}
+                  />
+                </View>
+                <Text class="min-w-0 shrink truncate font-mono text-[10px] text-muted">
+                  session {run().session_id ?? "starting"}
+                </Text>
+                <Text class="font-mono text-[10px] text-muted">
+                  base {shortHash(run().base_version, 8)} · last {shortHash(run().last_version, 8)}
+                </Text>
+              </View>
+            )}
+          </Each>
+          <If when={runs().length === 0}>
+            <Text class="px-1 text-[11px] text-muted">No Runs yet.</Text>
+          </If>
+        </ScrollArea>
+        <View class="gap-1 border-t border-rule pt-2">
+          <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
+            Related
+          </Text>
+          <If when={forkOrigin() !== null && forkOrigin() !== undefined}>
+            <Text class="font-mono text-[10px] text-muted">
+              forked from {shortHash(forkOrigin()?.thread_id, 10)} @ {shortHash(forkOrigin()?.version_id, 10)}
+            </Text>
+          </If>
+          <If when={forkOrigin() === null || forkOrigin() === undefined}>
+            <Text class="text-[11px] text-muted">No linked fork origin.</Text>
+          </If>
+        </View>
+      </View>
+    );
+  }
+
+  const wideRoom = () => windowSize().width >= 900;
   const tabItems = [
     { value: "workline", label: "Workline" },
     { value: "history", label: "Versions" },
@@ -1730,84 +1843,102 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
           class="absolute left-0 right-0 top-0 z-30 h-[2px] bg-accent/60 animate-pulse"
         />
       </If>
-      <View class="shrink-0 gap-2.5 border-b border-rule px-4 py-3">
-        <View class="flex-row flex-wrap items-center gap-2">
-          <Text
-            testID="thread-title"
-            class="min-w-0 flex-1 shrink truncate text-[15px] font-semibold text-ink"
-          >
-            {currentThread()?.title ?? "Loading Thread…"}
+      <View class="shrink-0 flex-row flex-wrap items-center gap-2 border-b border-rule px-4 py-2.5">
+        <IconButton
+          icon="ArrowLeft"
+          label="Back"
+          testID="thread-back"
+          class="h-7 w-7"
+          iconSize={14}
+          onPress={() => goBack({ name: "threads" })}
+        />
+        <Text
+          testID="thread-title"
+          class="min-w-0 max-w-[320px] shrink truncate text-[15px] font-semibold text-ink"
+        >
+          {currentThread()?.title ?? "Loading Thread…"}
+        </Text>
+        <If when={currentThread() !== undefined}>
+          <Badge
+            variant={deleted() ? "danger" : archived() ? "warning" : "default"}
+            label={
+              deleted()
+                ? "Deleted"
+                : archived()
+                  ? "Archived"
+                  : effectiveThreadSyncLabel(
+                      currentThread()?.sync_state ?? "pending",
+                      currentThread()?.policy ?? "cloud-backed",
+                    )
+            }
+          />
+          <Text class="max-w-[220px] shrink truncate rounded-full border border-rule bg-card px-2 py-0.5 text-[10px] text-muted">
+            {currentThread()?.project?.trim() ||
+              currentThread()?.workspace_key?.trim() ||
+              "No workspace"}
           </Text>
-          <If when={currentThread() !== undefined}>
-            <Badge
-              variant={deleted() ? "danger" : archived() ? "warning" : "default"}
-              label={
-                deleted()
-                  ? "Deleted"
-                  : archived()
-                    ? "Archived"
-                    : effectiveThreadSyncLabel(
-                        currentThread()?.sync_state ?? "pending",
-                        currentThread()?.policy ?? "inherit",
-                        spacePolicy(),
-                      )
-              }
-            />
-            <Text class="font-mono text-[10px] text-muted">
-              {shortHash(currentThread()?.id, 10)}
-            </Text>
-          </If>
-        </View>
+          <Text class="shrink-0 rounded-full border border-rule bg-card px-2 py-0.5 font-mono text-[10px] text-muted">
+            {isHead() ? "Head " : "Version "}
+            {shortHash(show()?.version?.id ?? headVersion(), 8)}
+          </Text>
+        </If>
+        <View class="flex-1" />
         <View class="flex-row flex-wrap items-center gap-1.5">
-          <Button
-            variant="primary"
-            size="sm"
-            testID="thread-continue"
-            disabled={currentThread() === undefined}
-            onPress={openContinue}
-          >
-            <Icon name="Play" size={12} tone="accent-ink" />
-            <Text class="text-[12px] font-medium">Continue</Text>
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            testID="thread-fork"
+          <IconButton
+            icon="GitMerge"
+            label="Merge / cherry-pick"
+            testID="thread-merge"
+            class="h-7 w-7"
+            iconSize={13}
             disabled={actionBusy() !== null || currentThread() === undefined}
             onPress={() => {
-              forkTitle.set("");
-              forkModal.set(true);
+              mergeSource.set("");
+              mergeTurns.set("");
+              mergeModal.set(true);
             }}
-          >
-            <Icon name="GitFork" size={12} tone="ink" />
-            <Text class="text-[12px] font-medium">Fork</Text>
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            testID="thread-edit"
-            disabled={currentThread() === undefined}
+          />
+          <IconButton
+            icon="Layers"
+            label="Compose new Thread"
+            testID="thread-compose"
+            class="h-7 w-7"
+            iconSize={13}
             onPress={() => {
-              editTurnId.set("");
-              studioModal.set(true);
+              composeSources.set(props.threadId);
+              composeTitle.set("");
+              composeModal.set(true);
             }}
-          >
-            <Icon name="Clapperboard" size={12} tone="ink" />
-            <Text class="text-[12px] font-medium">Edit</Text>
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            testID="thread-share-open"
+          />
+          <IconButton
+            icon="Scissors"
+            label="Split Version"
+            testID="thread-split"
+            class="h-7 w-7"
+            iconSize={13}
             onPress={() => {
-              sharePreview.set(null);
-              shareCreated.set(null);
-              shareModal.set(true);
+              splitTurns.set("");
+              splitTitle.set("");
+              splitModal.set(true);
             }}
-          >
-            <Icon name="Share2" size={12} tone="ink" />
-            <Text class="text-[12px] font-medium">Share</Text>
-          </Button>
+          />
+          <IconButton
+            icon="Bookmark"
+            label={archived() ? "Unarchive Thread" : "Archive Thread"}
+            testID="thread-archive"
+            class="h-7 w-7"
+            iconSize={13}
+            disabled={actionBusy() !== null}
+            onPress={() => archiveModal.set(true)}
+          />
+          <IconButton
+            icon="Trash2"
+            label={deleted() ? "Undelete Thread" : "Delete Thread"}
+            testID="thread-delete"
+            class="h-7 w-7"
+            iconSize={13}
+            disabled={actionBusy() !== null}
+            onPress={() => deleteModal.set(true)}
+          />
           <Button
             variant="outline"
             size="sm"
@@ -1830,105 +1961,72 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
           <Button
             variant="outline"
             size="sm"
-            testID="thread-merge"
+            testID="thread-fork"
             disabled={actionBusy() !== null || currentThread() === undefined}
             onPress={() => {
-              mergeSource.set("");
-              mergeTurns.set("");
-              mergeModal.set(true);
+              forkTitle.set("");
+              forkModal.set(true);
             }}
           >
-            <Icon name="GitMerge" size={12} tone="ink" />
-            <Text class="text-[12px] font-medium">Merge</Text>
+            <Icon name="GitFork" size={12} tone="ink" />
+            <Text class="text-[12px] font-medium">Fork</Text>
           </Button>
           <Button
             variant="outline"
             size="sm"
-            testID="thread-compose"
+            testID="thread-share-open"
             onPress={() => {
-              composeSources.set(props.threadId);
-              composeTitle.set("");
-              composeModal.set(true);
+              sharePreview.set(null);
+              shareCreated.set(null);
+              shareModal.set(true);
             }}
           >
-            <Icon name="Layers" size={12} tone="ink" />
-            <Text class="text-[12px] font-medium">Compose</Text>
+            <Icon name="Share2" size={12} tone="ink" />
+            <Text class="text-[12px] font-medium">Share</Text>
           </Button>
           <Button
-            variant="outline"
+            variant="primary"
             size="sm"
-            testID="thread-split"
-            onPress={() => {
-              splitTurns.set("");
-              splitTitle.set("");
-              splitModal.set(true);
-            }}
+            testID="thread-continue"
+            disabled={currentThread() === undefined}
+            onPress={openContinue}
           >
-            <Icon name="Scissors" size={12} tone="ink" />
-            <Text class="text-[12px] font-medium">Split</Text>
+            <Icon name="Play" size={12} tone="accent-ink" />
+            <Text class="text-[12px] font-medium">Continue</Text>
           </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            testID="thread-archive"
-            disabled={actionBusy() !== null}
-            onPress={() => archiveModal.set(true)}
-          >
-            <Icon name="Bookmark" size={12} tone="ink" />
-            <Text class="text-[12px] font-medium">
-              {archived() ? "Unarchive" : "Archive"}
-            </Text>
-          </Button>
-          <Button
-            variant="danger-outline"
-            size="sm"
-            testID="thread-delete"
-            disabled={actionBusy() !== null}
-            onPress={() => deleteModal.set(true)}
-          >
-            <Icon name="Trash2" size={12} tone="danger" />
-            <Text class="text-[12px] font-medium text-danger">
-              {deleted() ? "Undelete" : "Delete"}
-            </Text>
-          </Button>
-        </View>
-        <View class="flex-row flex-wrap items-center gap-3">
-          <Text class="font-mono text-[11px] text-muted">
-            head {shortHash(headVersion(), 12)}
-          </Text>
-          <If when={currentThread()?.forked_from !== null && currentThread()?.forked_from !== undefined}>
-            <Text class="font-mono text-[11px] text-muted">
-              forked from {shortHash(currentThread()?.forked_from?.thread_id, 10)} @ {shortHash(currentThread()?.forked_from?.version_id, 10)}
-            </Text>
-          </If>
         </View>
       </View>
 
-      <Tabs
-        class="shrink-0 px-4"
-        items={tabItems}
-        value={currentTab()}
-        onChange={(value) => setTab(value as ThreadTab)}
-        accessibilityLabel="Thread views"
-      />
-
-      <If when={showFailed()}>
-        <ErrorState
-          message={shortError(showError(), "Could not load Thread")}
-          onRetry={() => requestThreadRefresh()}
-        />
-      </If>
-      <If when={loadingFirst()}>
-        <View class="gap-2 p-4">
-          <Skeleton class="h-6 w-1/3" />
-          <Skeleton class="h-24 w-full" />
-          <Skeleton class="h-24 w-full" />
+      <View class="flex-1 min-h-0 min-w-0 flex-row">
+        <If when={wideRoom()}>{renderContextRail()}</If>
+        <View class="flex-1 min-h-0 min-w-0 flex-col">
+          <Tabs
+            class="shrink-0 px-4"
+            items={tabItems}
+            value={currentTab()}
+            onChange={(value) => setTab(value as ThreadTab)}
+            accessibilityLabel="Thread views"
+          />
+          <If when={showFailed()}>
+            <ErrorState
+              message={shortError(showError(), "Could not load Thread")}
+              onRetry={() => requestThreadRefresh()}
+            />
+          </If>
+          <If when={loadingFirst()}>
+            <View class="gap-2 p-4">
+              <Skeleton class="h-6 w-1/3" />
+              <Skeleton class="h-24 w-full" />
+              <Skeleton class="h-24 w-full" />
+            </View>
+          </If>
+          <If when={show() !== undefined && !showFailed()}>
+            <If when={currentTab() === "workline"}>{renderTimeline()}</If>
+            <If when={currentTab() === "history"}>{renderVersions()}</If>
+          </If>
         </View>
-      </If>
-      <If when={show() !== undefined && !showFailed()}>
-        <If when={currentTab() === "workline"}>{renderTimeline()}</If>
-        <If when={currentTab() === "history"}>{renderVersions()}</If>
-      </If>
+        <If when={wideRoom()}>{renderRunsRail()}</If>
+      </View>
 
       <Modal
         open={studioModal()}

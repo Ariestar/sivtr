@@ -10,17 +10,13 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { Popover, ResizablePanel, ResizablePanelGroup } from "nsh/base";
+import { Popover } from "nsh/base";
 import {
   cloudStatus,
-  effectiveBackendLabel,
   effectiveThreadSyncLabel,
   newThreadRequested,
-  refreshSpaces,
+  requestNewThread,
   requestThreadRefresh,
-  spaces,
-  spacesError,
-  spacesLoaded,
   syncBusy,
   syncError,
   syncNow,
@@ -33,14 +29,13 @@ import {
   workspaceFacets,
   workspaceSelection,
 } from "../app/thread-state";
-import { navigate, route, type SpaceView } from "../app/router";
+import { goBack, navigate, route } from "../app/router";
 import { SidebarToggle } from "../app/toolbar";
 import { errorTextOr } from "../console/common";
 import { THREAD_PAGE_SIZE, shortHash } from "../console/thread-model";
 import {
   listThreads,
   threadCall,
-  type Space,
   type ThreadSummary,
   type WorkspaceFacet,
 } from "../lib/thread";
@@ -53,8 +48,6 @@ import { EmptyState, ErrorState, Skeleton } from "../ui/empty-state";
 import { Icon } from "../ui/icon";
 import { TextInput } from "../ui/input";
 import { ScrollArea } from "../ui/scroll";
-import { Select } from "../ui/select";
-import { Segmented } from "../ui/tabs";
 import { toast } from "../ui/toast";
 import { ThreadDetailScreen } from "./thread-detail";
 
@@ -64,7 +57,6 @@ function shortError(error: unknown, fallback: string): string {
 
 function ThreadRow(props: {
   thread: ThreadSummary;
-  spacePolicy: Space["policy"];
   selected: boolean;
   showWorkspace?: boolean;
   live?: boolean;
@@ -123,7 +115,7 @@ function ThreadRow(props: {
         <Text class="font-mono text-[10px] text-muted">{shortHash(thread().head_version, 8)}</Text>
         <Text class="text-[10px] text-muted">{thread().turn_count ?? 0} Turn(s)</Text>
         <Text class="text-[10px] text-muted">
-          {effectiveThreadSyncLabel(thread().sync_state, thread().policy, props.spacePolicy)}
+          {effectiveThreadSyncLabel(thread().sync_state, thread().policy)}
         </Text>
         <If when={props.showWorkspace !== false && Boolean(thread().project)}>
           <Text class="min-w-0 shrink truncate text-[10px] text-muted">{thread().project}</Text>
@@ -140,7 +132,7 @@ function ThreadRow(props: {
 
 const THREAD_LIST_COLLAPSE_KEY = ["sivtr", "desktop", "thread-list-collapse"].join(".");
 
-function ThreadsWorkspace(props: { spaceId: string }) {
+function ThreadsListScreen(props: { archived?: boolean }) {
   let searchInput: InputRef | undefined;
   let handledFocus = 0;
   const draftQuery = signal("");
@@ -194,11 +186,7 @@ function ThreadsWorkspace(props: { spaceId: string }) {
   function workspaceExpanded(key: string): boolean {
     return searchActive() || !collapsedWorkspaceSet().has(key);
   }
-  const workspaceMenuOpen = linkedSignal<boolean>(() => {
-    void props.spaceId;
-    return false;
-  });
-  const listWidth = signal(330);
+  const workspaceMenuOpen = signal(false);
   const newModal = signal(false);
   const newTitle = signal("");
   const newText = signal("");
@@ -206,9 +194,8 @@ function ThreadsWorkspace(props: { spaceId: string }) {
   let handledNewRequest = 0;
 
   const liveResource = resource(
-    () => `${props.spaceId}:${threadRefreshVersion()}`,
-    async () =>
-      listThreads({ active: true, offset: 0, limit: 100 }),
+    () => threadRefreshVersion(),
+    async () => listThreads({ active: true, offset: 0, limit: 100 }),
   );
   const liveThreads = computed(() => {
     const list = liveResource()?.threads ?? [];
@@ -226,7 +213,7 @@ function ThreadsWorkspace(props: { spaceId: string }) {
       : [...(workspaceSelection() ?? [])].sort().join("\u001f"),
   );
   const filterKey = computed(
-    () => `${props.spaceId}:${workspaceKey()}:${query()}:${threadRefreshVersion()}`,
+    () => `${workspaceKey()}:${query()}:${threadRefreshVersion()}`,
   );
   const pageIndex = linkedSignal<number>(() => {
     void filterKey();
@@ -238,7 +225,9 @@ function ThreadsWorkspace(props: { spaceId: string }) {
       query: query().trim() || undefined,
       workspaces:
         workspaceSelection() === null ? undefined : (workspaceSelection() ?? []),
-      active: false,
+      active: props.archived ? undefined : false,
+      archived: props.archived ? true : undefined,
+      include_archived: Boolean(props.archived),
       offset: (pageIndex() - 1) * THREAD_PAGE_SIZE,
       limit: THREAD_PAGE_SIZE,
     }),
@@ -250,9 +239,6 @@ function ThreadsWorkspace(props: { spaceId: string }) {
     threads().length === 0 ? 0 : (pageIndex() - 1) * THREAD_PAGE_SIZE + 1,
   );
   const pageEnd = computed(() => (pageIndex() - 1) * THREAD_PAGE_SIZE + threads().length);
-  const spacePolicy = computed<Space["policy"]>(
-    () => spaces().find((space) => space.id === props.spaceId)?.policy ?? "local-only",
-  );
   const workspaceFacets = computed<WorkspaceFacet[]>(
     () => pageResource()?.workspaces ?? [],
   );
@@ -310,26 +296,6 @@ function ThreadsWorkspace(props: { spaceId: string }) {
   function setAllWorkspaces(checked: boolean) {
     workspaceSelection.set(checked ? null : []);
   }
-  const selectedId = computed(() => {
-    const current = route();
-    if (current.name === "space" && current.threadId) return current.threadId;
-    return liveThreads()[0]?.id ?? threads()[0]?.id;
-  });
-  const selectedListThread = computed<ThreadSummary | undefined>(() => {
-    const id = selectedId();
-    if (!id) return undefined;
-    return threads().find((thread) => thread.id === id);
-  });
-  function selectedThreadInGroup(key: string): ThreadSummary | undefined {
-    if (workspaceExpanded(key)) return undefined;
-    const selected = selectedListThread();
-    return selected && (selected.workspace_key ?? "") === key ? selected : undefined;
-  }
-  const routeThreadId = computed(() => {
-    const current = route();
-    return current.name === "space" ? current.threadId : undefined;
-  });
-
   effect(() => {
     const request = threadSearchFocusRequest();
     if (request === 0 || request === handledFocus) return;
@@ -354,10 +320,6 @@ function ThreadsWorkspace(props: { spaceId: string }) {
     const target = Math.min(Math.max(1, next), totalPages());
     if (target === pageIndex()) return;
     pageIndex.set(target);
-    const current = route();
-    if (current.name === "space" && current.threadId) {
-      navigate({ name: "space", spaceId: props.spaceId, view: "threads" });
-    }
   }
 
   async function createThread() {
@@ -381,15 +343,8 @@ function ThreadsWorkspace(props: { spaceId: string }) {
       newText.set("");
       toast.success("Thread created with initial Version");
       requestThreadRefresh();
-      await refreshSpaces();
       if (created?.id) {
-        navigate({
-          name: "space",
-          spaceId: props.spaceId,
-          view: "threads",
-          threadId: created.id,
-          tab: "workline",
-        });
+        navigate({ name: "threads", threadId: created.id, tab: "workline" });
       }
     } catch (error) {
       toast.error(shortError(error, "Could not create Thread"));
@@ -402,8 +357,7 @@ function ThreadsWorkspace(props: { spaceId: string }) {
     return (
       <ThreadRow
         thread={thread}
-        spacePolicy={spacePolicy()}
-        selected={selectedId() === thread.id}
+        selected={false}
         showWorkspace
         live
         pinned={Boolean(thread.pinned)}
@@ -411,15 +365,7 @@ function ThreadsWorkspace(props: { spaceId: string }) {
           (threadStreams()[thread.id]?.status === "running") ||
           thread.active_run?.status === "running"
         }
-        onPress={() =>
-          navigate({
-            name: "space",
-            spaceId: props.spaceId,
-            view: "threads",
-            threadId: thread.id,
-            tab: "workline",
-          })
-        }
+        onPress={() => navigate({ name: "threads", threadId: thread.id, tab: "workline" })}
       />
     );
   }
@@ -428,18 +374,9 @@ function ThreadsWorkspace(props: { spaceId: string }) {
     return (
       <ThreadRow
         thread={thread}
-        spacePolicy={spacePolicy()}
-        selected={selectedId() === thread.id}
+        selected={false}
         showWorkspace={showWorkspace}
-        onPress={() =>
-          navigate({
-            name: "space",
-            spaceId: props.spaceId,
-            view: "threads",
-            threadId: thread.id,
-            tab: "workline",
-          })
-        }
+        onPress={() => navigate({ name: "threads", threadId: thread.id, tab: "workline" })}
       />
     );
   }
@@ -451,7 +388,9 @@ function ThreadsWorkspace(props: { spaceId: string }) {
         <View class="shrink-0 gap-2 border-b border-rule px-3 py-2.5">
           <View class="flex-row items-center justify-between gap-2">
             <View class="min-w-0 flex-row items-baseline gap-2">
-              <Text class="text-[13px] font-semibold text-ink">Threads</Text>
+              <Text class="text-[13px] font-semibold text-ink">
+                {props.archived ? "Archive" : "Threads"}
+              </Text>
               <Text class="text-[11px] tabular-nums text-muted" testID="thread-list-total">
                 {total()}
               </Text>
@@ -571,32 +510,34 @@ function ThreadsWorkspace(props: { spaceId: string }) {
         <If when={pageResource() !== undefined}>
           <ScrollArea class="min-h-0 flex-1" contentClass="gap-0" testID="thread-list-scroll">
             <View role="listbox" accessibilityLabel="Threads" testID="thread-list">
-              <View
-                testID="main-section-header"
-                class="sticky top-0 z-20 w-full flex-row items-center gap-2 border-b border-rule bg-background px-3 py-1.5"
-                tooltip={tooltipBubble(
-                  "Main shows pinned Threads and Threads with a running agent Run. Thread data syncs across devices; Runs stay node-local.",
-                  "bottom",
-                )}
-              >
-                <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
-                  Main
-                </Text>
-                <Text class="text-[10px] tabular-nums text-muted">{liveThreads().length}</Text>
-              </View>
-              <If
-                when={liveThreads().length > 0}
-                else={
-                  <View class="border-b border-rule px-3 py-2.5" testID="no-live-thread">
-                    <Text class="text-[11px] text-muted">
-                      No active Thread — pin one or start an agent Run
-                    </Text>
-                  </View>
-                }
-              >
-                <Each of={liveThreads()} key={(thread) => thread.id}>
-                  {(thread) => renderLiveThreadRow(thread())}
-                </Each>
+              <If when={!props.archived}>
+                <View
+                  testID="main-section-header"
+                  class="sticky top-0 z-20 w-full flex-row items-center gap-2 border-b border-rule bg-background px-3 py-1.5"
+                  tooltip={tooltipBubble(
+                    "Main shows pinned Threads and Threads with a running agent Run. Thread data syncs across devices; Runs stay node-local.",
+                    "bottom",
+                  )}
+                >
+                  <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
+                    Main
+                  </Text>
+                  <Text class="text-[10px] tabular-nums text-muted">{liveThreads().length}</Text>
+                </View>
+                <If
+                  when={liveThreads().length > 0}
+                  else={
+                    <View class="border-b border-rule px-3 py-2.5" testID="no-live-thread">
+                      <Text class="text-[11px] text-muted">
+                        No active Thread — pin one or start an agent Run
+                      </Text>
+                    </View>
+                  }
+                >
+                  <Each of={liveThreads()} key={(thread) => thread.id}>
+                    {(thread) => renderLiveThreadRow(thread())}
+                  </Each>
+                </If>
               </If>
               <View
                 testID="threads-section-header"
@@ -618,19 +559,12 @@ function ThreadsWorkspace(props: { spaceId: string }) {
                     tone="muted"
                   />
                   <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
-                    Threads
+                    {props.archived ? "Archived Threads" : "Threads"}
                   </Text>
                   <Text class="text-[10px] tabular-nums text-muted">{total()}</Text>
                 </View>
               </View>
-              <If
-                when={threadsExpanded()}
-                else={
-                  <If when={selectedListThread()}>
-                    {(thread) => renderThreadRow(thread(), false)}
-                  </If>
-                }
-              >
+              <If when={threadsExpanded()}>
                 <Each of={workspaceGroups()} key={(group) => group.key || "__none__"}>
                   {(group) => (
                     <View testID={`workspace-group-${group().key || "none"}`}>
@@ -663,11 +597,6 @@ function ThreadsWorkspace(props: { spaceId: string }) {
                         <Each of={group().threads} key={(thread) => thread.id}>
                           {(thread) => renderThreadRow(thread(), false)}
                         </Each>
-                      </If>
-                      <If when={!workspaceExpanded(group().key)}>
-                        <If when={selectedThreadInGroup(group().key)}>
-                          {(thread) => renderThreadRow(thread(), false)}
-                        </If>
                       </If>
                     </View>
                   )}
@@ -732,61 +661,9 @@ function ThreadsWorkspace(props: { spaceId: string }) {
     );
   }
 
-  const wide = () => windowSize().width >= 1100;
-  const showDetailOnly = () => !wide() && Boolean(routeThreadId());
-
   return (
     <View class="flex-1 min-h-0 min-w-0 flex-col" testID="threads-workspace">
-      <If when={showDetailOnly()}>
-        <View class="h-10 shrink-0 flex-row items-center gap-2 border-b border-rule px-3">
-          <Button
-            variant="ghost"
-            size="sm"
-            testID="thread-back"
-            onPress={() => navigate({ name: "space", spaceId: props.spaceId, view: "threads" })}
-          >
-            <Icon name="ArrowLeft" size={13} tone="muted" />
-            <Text class="text-[12px] font-medium">Threads</Text>
-          </Button>
-        </View>
-      </If>
-      <If when={wide()} else={<View class="flex-1 min-h-0 min-w-0">{showDetailOnly() ? (routeThreadId() ? <ThreadDetailScreen threadId={routeThreadId() ?? ""} spaceId={props.spaceId} /> : null) : renderListPane()}</View>}>
-        <ResizablePanelGroup
-          axis="horizontal"
-          class="flex-1 min-h-0 min-w-0"
-          handleClass="bg-rule"
-          handleThumbClass="h-5 w-[3px] rounded-full bg-muted opacity-0 group-hover:opacity-40 transition"
-          handleAccessibilityLabel="Resize Thread list"
-        >
-          <ResizablePanel
-            size={listWidth()}
-            minSize={260}
-            maxSize={460}
-            onResize={({ size }) => listWidth.set(size)}
-          >
-            {renderListPane()}
-          </ResizablePanel>
-          <ResizablePanel minSize={420}>
-            <View class="flex-1 min-h-0 min-w-0 bg-background">
-              <If
-                when={selectedId() !== undefined}
-                else={
-                  <EmptyState
-                    icon="FileStack"
-                    title="Select a Thread"
-                    description="Pick a Thread on the left to inspect its Turns, Versions and agent Runs."
-                  />
-                }
-              >
-                <If when={selectedId() !== undefined}>
-                  <ThreadDetailScreen threadId={selectedId() ?? ""} spaceId={props.spaceId} />
-                </If>
-              </If>
-            </View>
-          </ResizablePanel>
-        </ResizablePanelGroup>
-      </If>
-
+      {renderListPane()}
       <Modal
         open={newModal()}
         title="New Thread"
@@ -838,28 +715,217 @@ function ThreadsWorkspace(props: { spaceId: string }) {
     </View>
   );
 }
+function workspaceLabel(thread: ThreadSummary): string {
+  return thread.project?.trim() || thread.workspace_key?.trim() || "No workspace";
+}
 
-function replicaStateLabel(spacePolicy?: string): string {
-  if (spacePolicy === "local-only") return "Local only — policy disables sync";
+function HomeScreen() {
+  const workspaceKey = computed(() =>
+    workspaceSelection() === null
+      ? "*"
+      : [...(workspaceSelection() ?? [])].sort().join("\u001f"),
+  );
+  const workspaces =
+    workspaceSelection() === null ? undefined : (workspaceSelection() ?? []);
+  const activeResource = resource(
+    () => `home-active:${workspaceKey()}:${threadRefreshVersion()}`,
+    async () => listThreads({ active: true, workspaces, offset: 0, limit: 12 }),
+  );
+  const recentResource = resource(
+    () => `home-recent:${workspaceKey()}:${threadRefreshVersion()}`,
+    async () => listThreads({ active: false, workspaces, offset: 0, limit: 8 }),
+  );
+  const shelf = computed(() => activeResource()?.threads ?? []);
+  const recent = computed(() => recentResource()?.threads ?? []);
+  const chipSelected = (key: string) => {
+    const selection = workspaceSelection();
+    return selection === null || selection.includes(key);
+  };
+  function toggleChip(key: string) {
+    const selection = workspaceSelection();
+    if (selection === null) {
+      const all = workspaceFacets().map((facet) => facet.key);
+      workspaceSelection.set(all.filter((item) => item !== key));
+    } else if (selection.includes(key)) {
+      workspaceSelection.set(selection.filter((item) => item !== key));
+    } else {
+      const next = [...selection, key];
+      workspaceSelection.set(
+        next.length === workspaceFacets().length ? null : next,
+      );
+    }
+  }
+  return (
+    <View class="flex-1 min-h-0 min-w-0 flex-col bg-background" testID="home-screen">
+      <PageToolbar title="Home" subtitle="Live work" />
+      <ScrollArea class="min-h-0 flex-1" contentClass="gap-4 p-4" testID="home-scroll">
+        <View class="flex-row flex-wrap items-center gap-1.5">
+          <View
+            testID="home-filter-all"
+            role="button"
+            accessibilityLabel="All workspaces"
+            onPress={() => workspaceSelection.set(null)}
+            class={cn(
+              "h-7 shrink-0 flex-row items-center rounded-full border px-2.5 text-[11px] active:opacity-80",
+              workspaceSelection() === null
+                ? "border-rule bg-selection text-ink"
+                : "border-rule bg-card text-muted hover:bg-surface",
+            )}
+          >
+            <Text class="text-[11px]">All workspaces</Text>
+          </View>
+          <Each of={workspaceFacets()} key={(facet) => facet.key || "__none__"}>
+            {(facet) => (
+              <View
+                testID={`home-filter-${facet().key || "none"}`}
+                role="button"
+                accessibilityLabel={facet().label}
+                onPress={() => toggleChip(facet().key)}
+                class={cn(
+                  "h-7 shrink-0 flex-row items-center gap-1 rounded-full border px-2.5 active:opacity-80",
+                  chipSelected(facet().key)
+                    ? "border-rule bg-selection text-ink"
+                    : "border-rule bg-card text-muted hover:bg-surface",
+                )}
+              >
+                <Text class="text-[11px]">{facet().label}</Text>
+              </View>
+            )}
+          </Each>
+          <View class="flex-1" />
+          <Button
+            variant="primary"
+            size="sm"
+            testID="home-new-thread"
+            onPress={requestNewThread}
+          >
+            <Icon name="Plus" size={12} tone="accent-ink" />
+            <Text class="text-[12px] font-medium">New Thread</Text>
+          </Button>
+        </View>
+
+        <View class="flex-row items-center justify-between">
+          <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
+            Live Shelf
+          </Text>
+          <Text class="text-[11px] text-muted">pinned · running</Text>
+        </View>
+        <If
+          when={shelf().length > 0}
+          else={
+            <View class="rounded-lg border border-rule bg-surface px-4 py-6" testID="home-shelf-empty">
+              <Text class="text-[12px] text-muted">
+                No active Thread — pin one or start an agent Run.
+              </Text>
+            </View>
+          }
+        >
+          <View class="grid grid-cols-1 gap-3 lg:grid-cols-3" testID="home-shelf">
+            <Each of={shelf()} key={(thread) => thread.id}>
+              {(thread) => (
+                <View
+                  testID={`home-thread-${thread().id}`}
+                  role="button"
+                  accessibilityLabel={thread().title}
+                  onPress={() =>
+                    navigate({
+                      name: "threads",
+                      threadId: thread().id,
+                      tab: "workline",
+                    })
+                  }
+                  class="gap-2 rounded-lg border border-rule bg-card p-3 hover:bg-surface active:opacity-90"
+                >
+                  <Text class="min-w-0 shrink truncate text-[13px] font-semibold text-ink">
+                    {thread().title || "Untitled Thread"}
+                  </Text>
+                  <Text class="min-w-0 shrink truncate text-[11px] text-muted">
+                    {workspaceLabel(thread())} · Version {thread().version_count ?? 1}
+                  </Text>
+                  <View class="flex-row items-center gap-1.5">
+                    <If when={thread().active_run?.status === "running"}>
+                      <Icon name="LoaderCircle" size={12} tone="verified" class="animate-spin" />
+                      <Text class="text-[11px] text-ink">
+                        {thread().active_run?.provider} running
+                      </Text>
+                    </If>
+                    <If when={thread().active_run?.status !== "running"}>
+                      <Icon name="Pin" size={12} tone="muted" />
+                      <Text class="text-[11px] text-muted">Pinned</Text>
+                    </If>
+                    <View class="flex-1" />
+                    <Text class="font-mono text-[10px] text-muted">
+                      {shortHash(thread().head_version, 8)}
+                    </Text>
+                  </View>
+                </View>
+              )}
+            </Each>
+          </View>
+        </If>
+
+        <View class="flex-row items-center justify-between">
+          <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
+            Recent Threads
+          </Text>
+          <Text class="text-[11px] text-muted">workspace is just a tag</Text>
+        </View>
+        <View testID="home-recent">
+          <Each of={recent()} key={(thread) => thread.id}>
+            {(thread) => (
+              <View
+                testID={`home-recent-${thread().id}`}
+                role="button"
+                accessibilityLabel={thread().title}
+                onPress={() =>
+                  navigate({
+                    name: "threads",
+                    threadId: thread().id,
+                    tab: "workline",
+                  })
+                }
+                class="h-10 flex-row items-center gap-2 border-b border-rule px-1 hover:bg-surface active:opacity-80"
+              >
+                <View class="h-1.5 w-1.5 rounded-full bg-muted" />
+                <Text class="min-w-0 flex-1 shrink truncate text-[12px] text-ink">
+                  {thread().title || "Untitled Thread"}
+                </Text>
+                <Text class="max-w-[180px] shrink truncate rounded-full border border-rule px-2 py-0.5 text-[10px] text-muted">
+                  {workspaceLabel(thread())}
+                </Text>
+                <Text class="shrink-0 font-mono text-[10px] text-muted">
+                  V{thread().version_count ?? 1}
+                </Text>
+              </View>
+            )}
+          </Each>
+          <If when={recent().length === 0}>
+            <Text class="px-1 py-3 text-[11px] text-muted">
+              No other Threads yet.
+            </Text>
+          </If>
+        </View>
+      </ScrollArea>
+    </View>
+  );
+}
+
+function replicaStateLabel(): string {
   if (cloudStatus() === undefined) return "checking cloud…";
   if (cloudStatus() === null) return "Local only — no cloud remote configured";
   return syncSummary();
 }
 
-function ReplicaPanel(props: { spaceId: string }) {
+function ReplicaPanel() {
   const result = () => syncResult();
   const error = () => syncError();
-  const spacePolicy = computed<Space["policy"]>(
-    () => spaces().find((space) => space.id === props.spaceId)?.policy ?? "local-only",
-  );
-  const syncDisabled = () =>
-    syncBusy() || cloudStatus() === null || spacePolicy() === "local-only";
+  const syncDisabled = () => syncBusy() || cloudStatus() === null;
   const threads = () => {
     const current = syncResult();
     return current?.threads ?? current?.pull?.threads ?? current?.push?.threads ?? [];
   };
   return (
-    <ScrollArea class="min-h-0 flex-1" contentClass="gap-4 p-4" testID="space-replica">
+    <ScrollArea class="min-h-0 flex-1" contentClass="gap-4 p-4" testID="replica-panel">
       <View class="gap-1.5 rounded-md border border-rule bg-surface px-3 py-2.5">
         <View class="flex-row items-center gap-2">
           <Icon
@@ -867,18 +933,14 @@ function ReplicaPanel(props: { spaceId: string }) {
             size={14}
             tone="muted"
           />
-          <Text class="text-[13px] font-semibold text-ink">Space replica state</Text>
+          <Text class="text-[13px] font-semibold text-ink">Replica state</Text>
         </View>
         <Text class="text-[12px] leading-5 text-muted">
-          {spacePolicy() === "local-only"
-            ? "This Space is local-only. Replication is disabled by policy and bytes stay on this device."
-            : cloudStatus() === null
-              ? "Cloud sync is not configured. All Thread data stays local on this device; no Thread bytes are uploaded."
-              : "Cloud-backed Spaces replicate Thread metadata, Version DAG manifests, Turn bodies, cells, blobs, labels and tombstones. Agent Runs, leases and local paths never sync. Offline divergence forks a Thread — it never uses last-writer-wins."}
+          {cloudStatus() === null
+            ? "Cloud sync is not configured. All Thread data stays local on this device; no Thread bytes are uploaded."
+            : "Cloud-backed Threads replicate metadata, Version DAG manifests, Turn bodies, cells, blobs, labels and tombstones. Agent Runs, leases and local paths never sync. Offline divergence forks a Thread — it never uses last-writer-wins."}
         </Text>
-        <Text class="text-[11px] text-muted">
-          Space {props.spaceId} · {replicaStateLabel(spacePolicy())}
-        </Text>
+        <Text class="text-[11px] text-muted">{replicaStateLabel()}</Text>
       </View>
       <If when={cloudStatus() === null}>
         <View
@@ -888,7 +950,7 @@ function ReplicaPanel(props: { spaceId: string }) {
           <Text class="text-[12px] font-semibold text-ink">Cloud sync not configured</Text>
           <Text class="text-[12px] leading-5 text-muted">
             Add a cloud remote and library key in Settings to enable replication. Until then
-            this Space is local only.
+            Thread data stays local only.
           </Text>
           <View class="flex-row">
             <Button variant="outline" size="sm" onPress={() => navigate({ name: "settings" })}>
@@ -941,7 +1003,7 @@ function ReplicaPanel(props: { spaceId: string }) {
           <Text class="text-[12px] font-semibold text-danger">Replica unavailable</Text>
           <Text class="text-[12px] leading-5 text-ink">{error()}</Text>
           <Text class="text-[11px] text-muted">
-            Configure a cloud remote and library key in Settings. Local-only Spaces skip replication as an explicit privacy exception.
+            Configure a cloud remote and library key in Settings. Threads marked local-only skip replication as an explicit privacy exception.
           </Text>
           <View class="flex-row">
             <Button variant="outline" size="sm" onPress={() => navigate({ name: "settings" })}>
@@ -983,169 +1045,13 @@ function ReplicaPanel(props: { spaceId: string }) {
         <DetailRow label="Excluded" value="Runs, leases, cwd, local paths, process state" />
         <DetailRow label="Head updates" value="Compare-and-swap / fast-forward only" />
         <DetailRow label="Divergence" value="Fork Thread + merge candidate (no LWW)" />
-        <DetailRow label="Local-only" value="Explicit privacy exception; never uploaded" />
+        <DetailRow label="Local-only" value="Per-Thread policy; explicit privacy exception, never uploaded" />
       </View>
     </ScrollArea>
   );
 }
 
-function SpaceSettingsPanel(props: { space: Space }) {
-  const policyDraft = linkedSignal<Space["policy"]>(() => props.space.policy);
-  const saving = signal(false);
-  const name = computed(() => props.space.name);
-  const isTeam = computed(() => props.space.kind === "team");
-
-  async function savePolicy(next: Space["policy"]) {
-    if (saving()) return;
-    saving.set(true);
-    try {
-      await threadCall({
-        op: "space_set_policy",
-        space: props.space.id,
-        policy: next,
-      });
-      toast.success(`Space policy saved: ${next}`);
-      await refreshSpaces();
-    } catch (error) {
-      toast.error(shortError(error, "Could not save Space policy"));
-    } finally {
-      saving.set(false);
-    }
-  }
-
-  return (
-    <ScrollArea class="min-h-0 flex-1" contentClass="gap-4 p-4" testID="space-settings">
-      <View class="gap-2 rounded-lg border border-rule bg-card p-3">
-        <SectionTitle>Space policy</SectionTitle>
-        <Text class="text-[12px] leading-5 text-muted">
-          {name()} is a {isTeam() ? "team" : "personal"} Space. Cloud-backed is the
-          replication policy; local-only is the explicit privacy exception. With no cloud
-          remote configured, all data remains local on this device.
-        </Text>
-        <View class="flex-row flex-wrap items-center gap-2">
-          <Segmented
-            accessibilityLabel="Space replication policy"
-            items={[
-              { value: "cloud-backed", label: "Cloud-backed" },
-              { value: "local-only", label: "Local-only" },
-            ]}
-            value={policyDraft()}
-            onChange={(value) => policyDraft.set(value === "local-only" ? "local-only" : "cloud-backed")}
-          />
-          <Button
-            variant="primary"
-            size="sm"
-            testID="space-policy-save"
-            disabled={saving() || policyDraft() === props.space.policy}
-            busy={saving()}
-            onPress={() => {
-              void savePolicy(policyDraft());
-            }}
-          >
-            <Text class="text-[12px] font-medium">Save policy</Text>
-          </Button>
-          <Text class="font-mono text-[11px] text-muted">
-            current {props.space.policy}
-          </Text>
-        </View>
-      </View>
-
-      <View class="gap-2 rounded-lg border border-rule bg-card p-3">
-        <SectionTitle>Members &amp; roles</SectionTitle>
-        <If when={isTeam()}>
-          <DetailRow label="Team group" value={props.space.team_group ?? props.space.id} />
-          <DetailRow label="Owner" value="group owner · grant + roster authority" />
-          <DetailRow label="Members" value="group members · granted read on contributed Spaces" />
-          <Text class="text-[11px] leading-5 text-muted">
-            Team membership reuses the group/grant/mount roster; there is no duplicate team database or Thread copy.
-          </Text>
-        </If>
-        <If when={!isTeam()}>
-          <DetailRow label="Members" value="1 · this device profile" />
-          <DetailRow label="Role" value="Owner" />
-          <Text class="text-[11px] leading-5 text-muted">
-            Personal Space. Create or join a team group to share live replica access through the existing group/grant/mount model.
-          </Text>
-        </If>
-      </View>
-
-      <View class="gap-2 rounded-lg border border-rule bg-card p-3">
-        <SectionTitle>Cloud sync &amp; replica</SectionTitle>
-        <DetailRow label="Replica state" value={replicaStateLabel(props.space.policy)} />
-        <DetailRow label="Policy" value={props.space.policy} />
-        <DetailRow
-          label="Remote"
-          value={
-            syncResult()?.remote ??
-            syncResult()?.pull?.remote ??
-            syncResult()?.push?.remote ??
-            cloudStatus()?.remote ??
-            (cloudStatus() === undefined ? "checking cloud…" : "not configured")
-          }
-        />
-        <If when={cloudStatus() === null || props.space.policy === "local-only"}>
-          <Text class="text-[11px] leading-5 text-muted" testID="space-sync-unavailable">
-            {props.space.policy === "local-only"
-              ? "Local-only policy: sync is disabled and Thread data stays on this device."
-              : "No cloud remote configured: Thread data stays local until cloud sync is set up."}
-          </Text>
-        </If>
-        <View class="flex-row flex-wrap items-center gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            testID="space-settings-replica"
-            onPress={() => navigate({ name: "space", spaceId: props.space.id, view: "replica" })}
-          >
-            <Icon name="Cloud" size={13} tone="ink" />
-            <Text class="text-[12px] font-medium">Open Replica</Text>
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            testID="space-settings-sync"
-            disabled={
-              syncBusy() || cloudStatus() === null || props.space.policy === "local-only"
-            }
-            busy={syncBusy()}
-            onPress={() => {
-              void syncNow("both");
-            }}
-          >
-            <Text class="text-[12px] font-medium">Sync now</Text>
-          </Button>
-        </View>
-      </View>
-
-      <View class="gap-2 rounded-lg border border-rule bg-card p-3">
-        <SectionTitle>Retention</SectionTitle>
-        <Text class="text-[12px] leading-5 text-muted">
-          Archived and deleted Threads keep reversible tombstones. Content garbage collection runs only after no Version, share or replica reference remains. Retention windows are applied by the Space replica policy.
-        </Text>
-      </View>
-
-      <View class="gap-2 rounded-lg border border-rule bg-card p-3">
-        <SectionTitle>Keys</SectionTitle>
-        <Text class="text-[12px] leading-5 text-muted">
-          The library key encrypts cloud graph objects (Versions, Turns, cells, blobs) and capability payloads. S3 credentials stay in the OS keychain; local-only Spaces never upload bytes.
-        </Text>
-        <View class="flex-row flex-wrap items-center gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            testID="space-settings-keys"
-            onPress={() => navigate({ name: "settings" })}
-          >
-            <Icon name="KeyRound" size={13} tone="ink" />
-            <Text class="text-[12px] font-medium">Open keys &amp; credentials</Text>
-          </Button>
-        </View>
-      </View>
-    </ScrollArea>
-  );
-}
-
-function SpaceToolbar(props: { title: string; subtitle?: string; sync?: boolean }) {
+function PageToolbar(props: { title: string; subtitle?: string; sync?: boolean }) {
   const wide = () => windowSize().width >= 900;
   return (
     <View class="h-12 shrink-0 flex-row items-center gap-2 border-b border-rule bg-background px-3">
@@ -1167,7 +1073,7 @@ function SpaceToolbar(props: { title: string; subtitle?: string; sync?: boolean 
           <IconButton
             icon="RefreshCw"
             label="Sync Thread replica"
-            testID="space-sync-chip"
+            testID="threads-sync-chip"
             class="h-8 w-8"
             iconSize={14}
             disabled={syncBusy() || cloudStatus() === null}
@@ -1181,60 +1087,32 @@ function SpaceToolbar(props: { title: string; subtitle?: string; sync?: boolean 
   );
 }
 
-export function SpaceScreen() {
-  const current = () => {
-    const value = route();
-    return value.name === "space" ? value : { name: "space" as const, spaceId: "personal", view: "threads" as SpaceView };
-  };
-  const spaceId = () => current().spaceId;
-  const view = (): SpaceView => current().view ?? "threads";
-  const space = computed<Space | undefined>(() => spaces().find((item) => item.id === spaceId()));
-  const displaySpace = computed<Space>(() => {
-    const found = space();
-    if (found) return found;
-    return {
-      id: spaceId(),
-      name: spaceId() === "personal" ? "Personal" : spaceId(),
-      kind: "personal",
-      policy: "local-only",
-      created_at: "",
-    };
-  });
-
-  if (view() === "replica") {
+export function ThreadsScreen() {
+  const current = route();
+  if (current.name === "replica") {
     return (
       <View class="flex-1 min-h-0 min-w-0 flex-col bg-background" testID="replica-screen">
-        <SpaceToolbar title="Replica" subtitle={displaySpace().name} />
-        <ReplicaPanel spaceId={spaceId()} />
+        <PageToolbar title="Replica" />
+        <ReplicaPanel />
       </View>
     );
   }
-  if (view() === "workspace-settings") {
-    return (
-      <View class="flex-1 min-h-0 min-w-0 flex-col bg-background" testID="policy-screen">
-        <SpaceToolbar title="Policy & keys" subtitle={displaySpace().name} />
-        <SpaceSettingsPanel space={displaySpace()} />
-      </View>
-    );
-  }
-  const threadsTitle = computed(() => {
-    const selection = workspaceSelection();
-    if (selection === null) return "All Threads";
-    if (selection.length === 1) {
-      const key = selection[0] ?? "";
-      const facet = workspaceFacets().find((item) => item.key === key);
-      return facet?.label ?? (key || "No workspace");
+  if (current.name === "threads") {
+    const threadId = current.threadId;
+    if (threadId) {
+      return <ThreadDetailScreen threadId={threadId} />;
     }
-    return `${selection.length} workspaces`;
-  });
-  return (
-    <View class="flex-1 min-h-0 min-w-0 flex-col bg-background" testID="threads-screen">
-      <SpaceToolbar
-        title={threadsTitle()}
-        subtitle={`${threadPoolTotal()} Threads`}
-        sync
-      />
-      <ThreadsWorkspace spaceId={spaceId()} />
-    </View>
-  );
+    const archived = Boolean(current.archived);
+    return (
+      <View class="flex-1 min-h-0 min-w-0 flex-col bg-background" testID="threads-screen">
+        <PageToolbar
+          title={archived ? "Archive" : "All Threads"}
+          subtitle={`${threadPoolTotal()} Threads`}
+          sync
+        />
+        <ThreadsListScreen archived={archived} />
+      </View>
+    );
+  }
+  return <HomeScreen />;
 }

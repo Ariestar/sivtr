@@ -30,17 +30,8 @@ pub fn init(conn: &Connection) -> Result<()> {
     crate::studio::store::init(conn).context("open shared revision store for threads")?;
     conn.execute_batch(
         "
-        CREATE TABLE IF NOT EXISTS studio.thread_spaces(
-            id         TEXT PRIMARY KEY,
-            name       TEXT NOT NULL,
-            kind       TEXT NOT NULL CHECK(kind IN ('personal','team')),
-            policy     TEXT NOT NULL CHECK(policy IN ('cloud-backed','local-only')),
-            team_group TEXT,
-            created_at TEXT NOT NULL
-        );
         CREATE TABLE IF NOT EXISTS studio.threads(
             id                   TEXT PRIMARY KEY,
-            space_id             TEXT NOT NULL REFERENCES thread_spaces(id),
             head_version         TEXT NOT NULL,
             title                TEXT NOT NULL DEFAULT '',
             labels               TEXT NOT NULL DEFAULT '[]',
@@ -53,13 +44,13 @@ pub fn init(conn: &Connection) -> Result<()> {
             archived             INTEGER NOT NULL DEFAULT 0,
             deleted              INTEGER NOT NULL DEFAULT 0,
             pinned               INTEGER NOT NULL DEFAULT 0,
-            policy               TEXT NOT NULL DEFAULT 'inherit',
+            policy               TEXT NOT NULL DEFAULT 'cloud-backed',
             sync_state           TEXT NOT NULL DEFAULT 'pending',
             created_by           TEXT NOT NULL DEFAULT '',
             created_at           TEXT NOT NULL,
             updated_at           TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS studio.threads_space ON threads(space_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS studio.threads_updated ON threads(updated_at DESC);
         CREATE TABLE IF NOT EXISTS studio.thread_versions(
             id         TEXT PRIMARY KEY,
             manifest   BLOB NOT NULL,
@@ -151,7 +142,76 @@ pub fn init(conn: &Connection) -> Result<()> {
     .context("initialize thread schema")?;
     ensure_studio_column(conn, "threads", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_studio_column(conn, "thread_versions", "run_id", "TEXT")?;
-    ensure_default_space(conn)?;
+    migrate_drop_thread_space(conn)?;
+    Ok(())
+}
+
+fn studio_column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1, 'studio') WHERE name=?2)",
+        params![table, column],
+        |row| row.get(0),
+    )
+    .with_context(|| format!("inspect studio.{table} columns"))
+}
+
+fn migrate_drop_thread_space(conn: &Connection) -> Result<()> {
+    if !studio_column_exists(conn, "threads", "space_id")? {
+        conn.execute("DROP TABLE IF EXISTS studio.thread_spaces", [])
+            .context("drop legacy thread_spaces")?;
+        return Ok(());
+    }
+    let fk: i64 = conn
+        .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+        .context("read foreign_keys pragma")?;
+    if fk != 0 {
+        conn.execute_batch("PRAGMA foreign_keys=OFF")
+            .context("disable foreign_keys for threads rebuild")?;
+    }
+    let migrated = conn.execute_batch(
+        "
+        DROP TABLE IF EXISTS studio.threads_without_space;
+        CREATE TABLE studio.threads_without_space(
+            id                   TEXT PRIMARY KEY,
+            head_version         TEXT NOT NULL,
+            title                TEXT NOT NULL DEFAULT '',
+            labels               TEXT NOT NULL DEFAULT '[]',
+            tags                 TEXT NOT NULL DEFAULT '[]',
+            workspace_key        TEXT NOT NULL DEFAULT '',
+            workspace_path       TEXT NOT NULL DEFAULT '',
+            project              TEXT NOT NULL DEFAULT '',
+            forked_from_thread   TEXT,
+            forked_from_version  TEXT,
+            archived             INTEGER NOT NULL DEFAULT 0,
+            deleted              INTEGER NOT NULL DEFAULT 0,
+            pinned               INTEGER NOT NULL DEFAULT 0,
+            policy               TEXT NOT NULL DEFAULT 'cloud-backed',
+            sync_state           TEXT NOT NULL DEFAULT 'pending',
+            created_by           TEXT NOT NULL DEFAULT '',
+            created_at           TEXT NOT NULL,
+            updated_at           TEXT NOT NULL
+        );
+        INSERT INTO studio.threads_without_space(
+            id,head_version,title,labels,tags,workspace_key,workspace_path,project,
+            forked_from_thread,forked_from_version,archived,deleted,pinned,policy,
+            sync_state,created_by,created_at,updated_at
+        )
+        SELECT id,head_version,title,labels,tags,workspace_key,workspace_path,project,
+            forked_from_thread,forked_from_version,archived,deleted,COALESCE(pinned,0),
+            CASE WHEN policy='inherit' THEN 'cloud-backed' ELSE policy END,
+            sync_state,created_by,created_at,updated_at
+        FROM studio.threads;
+        DROP TABLE studio.threads;
+        ALTER TABLE studio.threads_without_space RENAME TO threads;
+        DROP INDEX IF EXISTS studio.threads_space;
+        CREATE INDEX IF NOT EXISTS studio.threads_updated ON threads(updated_at DESC);
+        DROP TABLE IF EXISTS studio.thread_spaces;
+        ",
+    );
+    if fk != 0 {
+        let _ = conn.execute_batch("PRAGMA foreign_keys=ON");
+    }
+    migrated.context("migrate threads without Space")?;
     Ok(())
 }
 
@@ -178,116 +238,6 @@ fn ensure_studio_column(
     Ok(())
 }
 
-/// Default personal/team Space policy follows the PRD: cloud-backed by
-/// default, with explicit local-only as the privacy exception.
-pub fn default_space_policy() -> SpacePolicy {
-    SpacePolicy::CloudBacked
-}
-
-pub fn ensure_default_space(conn: &Connection) -> Result<Space> {
-    if let Some(space) = get_space_optional(conn, DEFAULT_SPACE_ID)? {
-        return Ok(space);
-    }
-    let space = Space {
-        id: DEFAULT_SPACE_ID.to_string(),
-        name: "Personal".to_string(),
-        kind: SpaceKind::Personal,
-        policy: default_space_policy(),
-        team_group: None,
-        created_at: now(),
-    };
-    insert_space(conn, &space)?;
-    Ok(space)
-}
-
-pub fn insert_space(conn: &Connection, space: &Space) -> Result<()> {
-    conn.execute(
-        "INSERT INTO studio.thread_spaces(id,name,kind,policy,team_group,created_at)
-         VALUES (?1,?2,?3,?4,?5,?6)",
-        params![
-            space.id,
-            space.name,
-            match space.kind {
-                SpaceKind::Personal => "personal",
-                SpaceKind::Team => "team",
-            },
-            space.policy.as_str(),
-            space.team_group,
-            space.created_at,
-        ],
-    )
-    .context("insert thread space")?;
-    Ok(())
-}
-
-fn space_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Space> {
-    Ok(Space {
-        id: row.get(0)?,
-        name: row.get(1)?,
-        kind: match row.get::<_, String>(2)?.as_str() {
-            "team" => SpaceKind::Team,
-            _ => SpaceKind::Personal,
-        },
-        policy: SpacePolicy::parse(&row.get::<_, String>(3)?).map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, error.into())
-        })?,
-        team_group: row.get(4)?,
-        created_at: row.get(5)?,
-    })
-}
-
-pub fn get_space_optional(conn: &Connection, id: &str) -> Result<Option<Space>> {
-    conn.query_row(
-        "SELECT id,name,kind,policy,team_group,created_at FROM studio.thread_spaces WHERE id=?1",
-        [id],
-        space_from_row,
-    )
-    .optional()
-    .context("read thread space")
-}
-
-pub fn get_space(conn: &Connection, id: &str) -> Result<Space> {
-    get_space_optional(conn, id)?
-        .ok_or_else(|| error(ThreadErrorCode::NotFound, format!("unknown space `{id}`")))
-}
-
-pub fn list_spaces(conn: &Connection) -> Result<Vec<Space>> {
-    let mut stmt = conn
-        .prepare("SELECT id,name,kind,policy,team_group,created_at FROM studio.thread_spaces ORDER BY created_at,id")
-        .context("list spaces")?;
-    let rows = stmt.query_map([], space_from_row).context("query spaces")?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .context("read spaces")
-}
-
-pub fn update_space_policy(conn: &Connection, id: &str, policy: SpacePolicy) -> Result<Space> {
-    let changed = conn
-        .execute(
-            "UPDATE studio.thread_spaces SET policy=?2 WHERE id=?1",
-            params![id, policy.as_str()],
-        )
-        .context("update space policy")?;
-    ensure!(changed > 0, "unknown space `{id}`");
-    get_space(conn, id)
-}
-
-pub fn ensure_group_space(conn: &Connection, group: &str) -> Result<Space> {
-    let id = format!("team:{}", group.to_ascii_lowercase());
-    if let Some(space) = get_space_optional(conn, &id)? {
-        return Ok(space);
-    }
-    let space = Space {
-        id: id.clone(),
-        name: group.to_string(),
-        kind: SpaceKind::Team,
-        policy: SpacePolicy::CloudBacked,
-        team_group: Some(group.to_string()),
-        created_at: now(),
-    };
-    insert_space(conn, &space)?;
-    Ok(space)
-}
-
 fn parse_json_array(text: &str, field: &str) -> Result<Vec<String>> {
     serde_json::from_str(text).with_context(|| format!("corrupt thread {field}"))
 }
@@ -307,7 +257,6 @@ fn thread_from_row(row: &rusqlite::Row<'_>) -> Result<Thread> {
     let sync_text: String = row.get("sync_state")?;
     Ok(Thread {
         id: row.get("id")?,
-        space_id: row.get("space_id")?,
         head_version: row.get("head_version")?,
         title: row.get("title")?,
         labels: parse_json_array(&row.get::<_, String>("labels")?, "labels")?,
@@ -329,7 +278,7 @@ fn thread_from_row(row: &rusqlite::Row<'_>) -> Result<Thread> {
     })
 }
 
-const THREAD_COLUMNS: &str = "id,space_id,head_version,title,labels,tags,workspace_key,workspace_path,project,forked_from_thread,forked_from_version,archived,deleted,pinned,policy,sync_state,created_by,created_at,updated_at";
+const THREAD_COLUMNS: &str = "id,head_version,title,labels,tags,workspace_key,workspace_path,project,forked_from_thread,forked_from_version,archived,deleted,pinned,policy,sync_state,created_by,created_at,updated_at";
 
 fn query_thread(
     conn: &Connection,
@@ -349,13 +298,12 @@ fn query_thread(
 pub fn insert_thread(conn: &Connection, thread: &Thread) -> Result<()> {
     conn.execute(
         "INSERT INTO studio.threads(
-            id,space_id,head_version,title,labels,tags,workspace_key,workspace_path,project,
+            id,head_version,title,labels,tags,workspace_key,workspace_path,project,
             forked_from_thread,forked_from_version,archived,deleted,pinned,policy,sync_state,
             created_by,created_at,updated_at
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,'',?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,'',?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
         params![
             thread.id,
-            thread.space_id,
             thread.head_version,
             thread.title,
             serde_json::to_string(&thread.labels)?,
@@ -444,7 +392,6 @@ pub struct WorkspaceFacet {
 #[allow(clippy::too_many_arguments)]
 pub fn list_threads_query(
     conn: &Connection,
-    space_id: Option<&str>,
     include_archived: bool,
     include_deleted: bool,
     query: Option<&str>,
@@ -452,38 +399,37 @@ pub fn list_threads_query(
     limit: u32,
     workspaces: Option<&str>,
     active: Option<bool>,
+    archived: Option<bool>,
 ) -> Result<(usize, Vec<Thread>)> {
     let needle = query
         .map(|value| value.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    let filter = "WHERE (?1 IS NULL OR space_id = ?1)
-       AND (?2 OR archived = 0)
-       AND (?3 OR deleted = 0)
-       AND (?4 = ''
-            OR instr(lower(title), ?4) > 0
-            OR instr(lower(tags), ?4) > 0
-            OR instr(lower(project), ?4) > 0
-            OR instr(lower(workspace_key), ?4) > 0)
-       AND (?7 IS NULL OR workspace_key IN (SELECT value FROM json_each(?7)))
-       AND (?8 IS NULL
-            OR (?8 = 1 AND (pinned = 1 OR EXISTS (
+    let filter = "WHERE (?1 OR archived = 0)
+       AND (?2 OR deleted = 0)
+       AND (?3 = ''
+            OR instr(lower(title), ?3) > 0
+            OR instr(lower(tags), ?3) > 0
+            OR instr(lower(project), ?3) > 0
+            OR instr(lower(workspace_key), ?3) > 0)
+       AND (?4 IS NULL OR workspace_key IN (SELECT value FROM json_each(?4)))
+       AND (?5 IS NULL
+            OR (?5 = 1 AND (pinned = 1 OR EXISTS (
                 SELECT 1 FROM studio.thread_runs r
                 WHERE r.thread_id = studio.threads.id AND r.status = 'running')))
-            OR (?8 = 0 AND NOT (pinned = 1 OR EXISTS (
+            OR (?5 = 0 AND NOT (pinned = 1 OR EXISTS (
                 SELECT 1 FROM studio.thread_runs r
-                WHERE r.thread_id = studio.threads.id AND r.status = 'running'))))";
+                WHERE r.thread_id = studio.threads.id AND r.status = 'running'))))
+       AND (?6 IS NULL OR archived = ?6)";
     let total: i64 = conn
         .query_row(
             &format!("SELECT COUNT(*) FROM studio.threads {filter}"),
             params![
-                space_id,
                 include_archived,
                 include_deleted,
                 needle,
-                0i64,
-                0i64,
                 workspaces,
-                active
+                active,
+                archived
             ],
             |row| row.get(0),
         )
@@ -492,19 +438,19 @@ pub fn list_threads_query(
     let limit = if limit == 0 { -1 } else { i64::from(limit) };
     let sql = format!(
         "SELECT {THREAD_COLUMNS} FROM studio.threads {filter}
-         ORDER BY updated_at DESC, id DESC LIMIT ?5 OFFSET ?6"
+         ORDER BY updated_at DESC, id DESC LIMIT ?7 OFFSET ?8"
     );
     let mut stmt = conn.prepare(&sql).context("prepare thread list")?;
     let mut rows = stmt
         .query(params![
-            space_id,
             include_archived,
             include_deleted,
             needle,
-            limit,
-            i64::from(offset),
             workspaces,
-            active
+            active,
+            archived,
+            limit,
+            i64::from(offset)
         ])
         .context("query threads")?;
     let mut threads = Vec::new();
@@ -518,7 +464,6 @@ pub fn list_threads_query(
 /// itself so selected options stay visible as the subset changes.
 pub fn list_workspace_facets(
     conn: &Connection,
-    space_id: Option<&str>,
     include_archived: bool,
     include_deleted: bool,
     query: Option<&str>,
@@ -526,14 +471,13 @@ pub fn list_workspace_facets(
     let needle = query
         .map(|value| value.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    let filter = "WHERE (?1 IS NULL OR space_id = ?1)
-       AND (?2 OR archived = 0)
-       AND (?3 OR deleted = 0)
-       AND (?4 = ''
-            OR instr(lower(title), ?4) > 0
-            OR instr(lower(tags), ?4) > 0
-            OR instr(lower(project), ?4) > 0
-            OR instr(lower(workspace_key), ?4) > 0)";
+    let filter = "WHERE (?1 OR archived = 0)
+       AND (?2 OR deleted = 0)
+       AND (?3 = ''
+            OR instr(lower(title), ?3) > 0
+            OR instr(lower(tags), ?3) > 0
+            OR instr(lower(project), ?3) > 0
+            OR instr(lower(workspace_key), ?3) > 0)";
     let mut stmt = conn
         .prepare(&format!(
             "SELECT workspace_key, MAX(project), COUNT(*)
@@ -542,16 +486,13 @@ pub fn list_workspace_facets(
         ))
         .context("prepare workspace facets")?;
     let rows = stmt
-        .query_map(
-            params![space_id, include_archived, include_deleted, needle],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            },
-        )
+        .query_map(params![include_archived, include_deleted, needle], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
         .context("query workspace facets")?;
     let mut facets = Vec::new();
     for row in rows {

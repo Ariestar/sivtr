@@ -1,34 +1,26 @@
 import { signal } from "nsh";
 
-export type SpaceView = "threads" | "replica" | "workspace-settings";
 export type ThreadTab = "workline" | "history";
 
 export type AppRoute =
-  | {
-      name: "space";
-      spaceId: string;
-      view?: SpaceView;
-      threadId?: string;
-      tab?: ThreadTab;
-    }
+  | { name: "home" }
+  | { name: "threads"; threadId?: string; tab?: ThreadTab; archived?: boolean }
+  | { name: "replica" }
   | { name: "settings" };
 
-export type NavKey = "threads" | "replica" | "policy" | "settings";
+export type NavKey = "home" | "threads" | "archive" | "replica" | "settings";
 
-export const DEFAULT_SPACE_ID = "personal";
-export const DEFAULT_ROUTE: AppRoute = { name: "space", spaceId: DEFAULT_SPACE_ID };
+export const DEFAULT_ROUTE: AppRoute = { name: "home" };
 
 export const route = signal<AppRoute>(DEFAULT_ROUTE);
 
 const history: AppRoute[] = [];
 
 function routeKey(value: AppRoute): string {
-  switch (value.name) {
-    case "space":
-      return `space:${value.spaceId}:${value.view ?? "threads"}:${value.threadId ?? ""}:${value.tab ?? "workline"}`;
-    default:
-      return value.name;
+  if (value.name === "threads") {
+    return `threads:${value.archived ? "archive" : "all"}:${value.threadId ?? ""}:${value.tab ?? "workline"}`;
   }
+  return value.name;
 }
 
 export function navigate(next: AppRoute): void {
@@ -54,30 +46,20 @@ export function canGoBack(): boolean {
 
 export function routeTitle(current: AppRoute): string {
   switch (current.name) {
-    case "space":
-      switch (current.view) {
-        case "replica":
-          return "Replica";
-        case "workspace-settings":
-          return "Policy & keys";
-        default:
-          return "Threads";
-      }
+    case "home":
+      return "Home";
+    case "threads":
+      return current.archived ? "Archive" : "All Threads";
+    case "replica":
+      return "Replica";
     case "settings":
       return "Settings";
   }
 }
 
 export function activeNav(current: AppRoute): NavKey {
-  if (current.name === "settings") return "settings";
-  switch (current.view) {
-    case "replica":
-      return "replica";
-    case "workspace-settings":
-      return "policy";
-    default:
-      return "threads";
-  }
+  if (current.name === "threads") return current.archived ? "archive" : "threads";
+  return current.name;
 }
 
 export function isNavActive(current: AppRoute, key: NavKey): boolean {
@@ -85,25 +67,21 @@ export function isNavActive(current: AppRoute, key: NavKey): boolean {
 }
 
 export function navTarget(key: NavKey): AppRoute {
-  const spaceId = currentSpaceId();
   switch (key) {
+    case "home":
+      return { name: "home" };
     case "threads":
-      return { name: "space", spaceId, view: "threads" };
+      return { name: "threads" };
+    case "archive":
+      return { name: "threads", archived: true };
     case "replica":
-      return { name: "space", spaceId, view: "replica" };
-    case "policy":
-      return { name: "space", spaceId, view: "workspace-settings" };
+      return { name: "replica" };
     case "settings":
       return { name: "settings" };
   }
 }
 
-export function currentSpaceId(): string {
-  const current = route();
-  return current.name === "space" ? current.spaceId : DEFAULT_SPACE_ID;
-}
-
 export function currentThreadId(): string | undefined {
   const current = route();
-  return current.name === "space" ? current.threadId : undefined;
+  return current.name === "threads" ? current.threadId : undefined;
 }

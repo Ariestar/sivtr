@@ -10,24 +10,21 @@ import { paletteOpen, sidebarOpen, sidebarWidth } from "./shell-state";
 import { RouteToolbar } from "./toolbar";
 import {
   refreshCloudStatus,
-  refreshSpaces,
   refreshWorkspaceFacets,
   syncSummary,
   threadPoolTotal,
   threadRefreshVersion,
-  workspaceFacets,
   workspaceSelection,
 } from "./thread-state";
 import { tooltipBubble } from "../console/controls";
 import { cn } from "../lib/utils";
 import { Icon, type IconName } from "../ui/icon";
 import { ToastHost } from "../ui/toast";
-import { SpaceScreen } from "../screens/space";
+import { ThreadsScreen } from "../screens/threads";
 import { SettingsScreen } from "../screens/settings";
 
 const FOOTER_ITEMS: { key: NavKey; label: string; icon: IconName }[] = [
   { key: "replica", label: "Replica", icon: "Cloud" },
-  { key: "policy", label: "Policy & keys", icon: "KeyRound" },
   { key: "settings", label: "Settings", icon: "Settings" },
 ];
 
@@ -82,10 +79,6 @@ function SidebarItem(props: {
 }
 
 function Sidebar() {
-  const selectedWorkspace = (key: string) => {
-    const selection = workspaceSelection();
-    return selection !== null && selection.includes(key);
-  };
   return (
     <View
       class="flex-1 min-h-0 min-w-0 flex-col bg-sidebar border-r border-sidebar-border"
@@ -110,48 +103,33 @@ function Sidebar() {
 
       <Scroll class="min-h-0 flex-1" contentClass="px-2 pb-3 gap-0.5">
         <View class="flex-row items-center justify-between px-2 pb-1 pt-2">
-          <Text class="text-[11px] font-medium text-muted">Threads</Text>
+          <Text class="text-[11px] font-medium text-muted">Workspace</Text>
         </View>
+        <SidebarItem
+          testID="nav-home"
+          label="Home"
+          icon="LayoutDashboard"
+          selected={activeNav(route()) === "home"}
+          onPress={() => navigate(navTarget("home"))}
+        />
         <SidebarItem
           testID="nav-threads"
           label="All Threads"
-          icon="Layers"
+          icon="ListTree"
           count={threadPoolTotal()}
           selected={activeNav(route()) === "threads"}
-          onPress={() => navigate(navTarget("threads"))}
-        />
-
-        <View class="flex-row items-center justify-between px-2 pb-1 pt-3">
-          <Text class="text-[11px] font-medium text-muted">Workspaces</Text>
-          <Text class="text-[11px] tabular-nums text-muted">{workspaceFacets().length}</Text>
-        </View>
-        <SidebarItem
-          testID="workspace-nav-all"
-          label="All workspaces"
-          icon="ListTree"
-          selected={workspaceSelection() === null}
           onPress={() => {
             workspaceSelection.set(null);
             navigate(navTarget("threads"));
           }}
         />
-        <Each of={workspaceFacets()} key={(facet) => facet.key || "__none__"}>
-          {(facet) => (
-            <SidebarItem
-              testID={`workspace-nav-${facet().key || "none"}`}
-              label={facet().label}
-              icon="FolderGit2"
-              count={facet().count}
-              selected={selectedWorkspace(facet().key)}
-              onPress={() => {
-                const current = workspaceSelection();
-                const onlyThis = current?.length === 1 && current[0] === facet().key;
-                workspaceSelection.set(onlyThis ? null : [facet().key]);
-                navigate(navTarget("threads"));
-              }}
-            />
-          )}
-        </Each>
+        <SidebarItem
+          testID="nav-archive"
+          label="Archive"
+          icon="History"
+          selected={activeNav(route()) === "archive"}
+          onPress={() => navigate(navTarget("archive"))}
+        />
       </Scroll>
 
       <View class="shrink-0 gap-0.5 border-t border-sidebar-border p-2">
@@ -225,18 +203,18 @@ function ScreenRouter() {
         </View>
       );
     }
-    if (current.name === "space") {
-      return <SpaceScreen />;
+    if (current.name === "replica" || current.name === "threads") {
+      return <ThreadsScreen />;
     }
     // Legacy route values are not navigable from the Thread shell; return home.
-    return <SpaceScreen />;
+    return <ThreadsScreen />;
   };
   return <View class="flex-1 min-h-0 min-w-0 flex-col bg-background">{screen()}</View>;
 }
 
 export function AppShell() {
   resource(async () => {
-    await Promise.all([refreshSpaces(), refreshCloudStatus(), refreshWorkspaceFacets()]);
+    await Promise.all([refreshCloudStatus(), refreshWorkspaceFacets()]);
     return true;
   });
   resource(

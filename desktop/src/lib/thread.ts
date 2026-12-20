@@ -1,20 +1,8 @@
 /** Thread model client types and request helpers for the NSH desktop console. */
 import { fetchJson } from "./utils";
 
-export type SpaceKind = "personal" | "team";
-export type SpacePolicy = "cloud-backed" | "local-only";
 export type SyncState = "synced" | "pending" | "local-only" | "diverged";
-export type ReplicationPolicy = "inherit" | "cloud-backed" | "local-only";
-
-export type Space = {
-  id: string;
-  name: string;
-  kind: SpaceKind;
-  policy: SpacePolicy;
-  team_group?: string | null;
-  created_at: string;
-  thread_count?: number;
-};
+export type ReplicationPolicy = "cloud-backed" | "local-only";
 
 export type ForkOrigin = { thread_id: string; version_id: string };
 
@@ -39,7 +27,6 @@ export type Run = {
 
 export type Thread = {
   id: string;
-  space_id: string;
   head_version: string;
   title: string;
   labels: string[];
@@ -249,15 +236,11 @@ function threadApiRequest<T>(request: Record<string, unknown>): Promise<T> {
   });
 }
 
-export function listSpaces(): Promise<{ spaces: Space[] }> {
-  return threadApiRequest({ op: "space_list" });
-}
-
 export function listThreads(input: {
-  space?: string;
   query?: string;
   workspaces?: string[];
   active?: boolean;
+  archived?: boolean;
   offset?: number;
   limit?: number;
   include_archived?: boolean;
@@ -265,10 +248,10 @@ export function listThreads(input: {
 }): Promise<ThreadListPage> {
   return threadApiRequest({
     op: "thread_list",
-    space: input.space,
     query: input.query,
     workspaces: input.workspaces,
     active: input.active,
+    archived: input.archived,
     offset: input.offset ?? 0,
     limit: input.limit ?? 25,
     include_archived: input.include_archived ?? false,
