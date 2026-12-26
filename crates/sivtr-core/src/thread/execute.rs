@@ -10,7 +10,7 @@ use crate::record::WorkRef;
 use super::model::*;
 use super::ops;
 use super::store;
-use super::{binding, migrate, search, share, sync};
+use super::{migrate, run, search, share, sync};
 
 /// Execute one Thread request envelope `{ "op": "...", ... }`.
 pub fn execute(conn: &Connection, request: Value) -> Result<Value> {
@@ -175,25 +175,23 @@ pub fn execute(conn: &Connection, request: Value) -> Result<Value> {
             Ok(value)
         }
         "thread_share" => share::execute(conn, &fields),
-        "thread_bind" => binding::bind(conn, &fields),
-        "thread_unbind" => binding::unbind(conn, &fields),
         "thread_continue_plan" => {
-            let mut value = binding::continue_plan_json(conn, &fields)?;
+            let mut value = run::continue_plan_json(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
         }
         "thread_continue" => {
             if ops::optional_bool(&fields, "execute", false)? {
                 let (cmd_value, cwd) = validate_command_target(&fields)?;
-                let argv = parse_command_argv(&cmd_value)?;
+                let argv = run::parse_command_argv(&cmd_value)?;
                 let mut process = AcpProcess::spawn(&argv, Some(std::path::Path::new(&cwd)))
                     .context("failed to start ACP agent")?;
-                let mut value = binding::continue_with_driver(conn, &fields, &mut process)?;
+                let mut value = run::continue_with_driver(conn, &fields, &mut process)?;
                 value["op"] = json!(op);
                 value["execution"] = json!("executed");
                 Ok(value)
             } else {
-                let mut value = binding::continue_plan_json(conn, &fields)?;
+                let mut value = run::continue_plan_json(conn, &fields)?;
                 value["op"] = json!(op);
                 value["execution"] = json!("plan_only");
                 value["note"] = json!(
@@ -218,47 +216,17 @@ pub fn continue_streaming(
     on_update: &mut dyn FnMut(&Value) -> Result<()>,
 ) -> Result<Value> {
     let (cmd_value, cwd) = validate_command_target(fields)?;
-    let argv = parse_command_argv(&cmd_value)?;
+    let argv = run::parse_command_argv(&cmd_value)?;
     let mut process = AcpProcess::spawn(&argv, Some(std::path::Path::new(&cwd)))
         .context("failed to start ACP agent")?;
-    let mut value = binding::continue_with_driver_streaming(conn, fields, &mut process, on_update)?;
+    let mut value = run::continue_with_driver_streaming(conn, fields, &mut process, on_update)?;
     value["op"] = json!("thread_continue_stream");
     value["execution"] = json!("executed");
     Ok(value)
 }
 
-fn parse_command_argv(value: &Value) -> Result<Vec<String>> {
-    let argv: Vec<String> = match value {
-        Value::Array(items) => items
-            .iter()
-            .map(|item| {
-                item.as_str().map(str::to_string).ok_or_else(|| {
-                    error(
-                        ThreadErrorCode::ExecutionRejected,
-                        "`command` entries must be strings",
-                    )
-                })
-            })
-            .collect::<Result<Vec<_>>>()?,
-        Value::String(text) => text.split_whitespace().map(str::to_string).collect(),
-        _ => {
-            return Err(error(
-                ThreadErrorCode::ExecutionRejected,
-                "`command` must be an argv array or command string",
-            ))
-        }
-    };
-    if argv.is_empty() {
-        return Err(error(
-            ThreadErrorCode::ExecutionRejected,
-            "`command` must not be empty",
-        ));
-    }
-    Ok(argv)
-}
-
 fn validate_command_target(fields: &Map<String, Value>) -> Result<(Value, String)> {
-    let (_, cwd) = binding::validate_execution_target(fields)?;
+    let (_, cwd) = run::validate_execution_target(fields)?;
     let command = fields.get("command").cloned().ok_or_else(|| {
         error(
             ThreadErrorCode::ExecutionRejected,
@@ -270,10 +238,10 @@ fn validate_command_target(fields: &Map<String, Value>) -> Result<(Value, String
 
 fn live_create(conn: &Connection, fields: &Map<String, Value>, op: &str) -> Result<Value> {
     let (cmd_value, cwd) = validate_command_target(fields)?;
-    let argv = parse_command_argv(&cmd_value)?;
+    let argv = run::parse_command_argv(&cmd_value)?;
     let mut process = AcpProcess::spawn(&argv, Some(std::path::Path::new(&cwd)))
         .context("failed to start ACP agent")?;
-    let mut value = binding::create_live_with_driver(conn, fields, &mut process)?;
+    let mut value = run::create_live_with_driver(conn, fields, &mut process)?;
     value["op"] = json!(op);
     Ok(value)
 }

@@ -22,13 +22,13 @@ Sivtr is a **cloud-native, offline-capable Thread version workspace**.
   privacy exception.
 
 Session is removed from the product/domain model. A provider or terminal session
-is an internal capture source and, when live, a runtime binding on a Thread.
+is an internal capture source and, when live, a node-local Run on a Thread.
 
 ## 2. Core concepts
 
 ```text
 Space (personal / team)
-  └─ Thread                one line of work; stable id, head Version, optional binding
+  └─ Thread                one line of work; stable id, head Version, pinned/Run state
        └─ Version          immutable snapshot; id, parents[], ordered turns[]
             └─ Turn        immutable logical work round; content, provenance, derivation
 ```
@@ -86,7 +86,7 @@ Thread {
   title
   labels / tags
   forked_from?        { thread_id, version_id }
-  binding?            optional live agent session handle
+  pinned?             user working-set pin (Main section)
 }
 ```
 
@@ -106,39 +106,46 @@ Thread {
 - Spaces own cloud replication policy, membership/roles, retention, sharing
   policy and server/local search scope.
 
-### 2.5 Binding
+### 2.5 Run
 
-Binding is a runtime field on a live Thread, not a standalone Session object:
+Run is the node-local agent execution lifecycle, not Thread content and not a
+standalone product Session:
 
 ```text
-binding {
+run {
+  id
+  thread_id
+  base_version        Version the native session started from
+  last_version        latest Version produced by this Run
   provider
-  session_id          actual ACP or provider-native session id
-  cwd
-  transport           acp | native
-  capabilities        resume | replay | ...
-  lease_holder / until
+  profile_fingerprint hash(provider, cwd, ACP command argv)
+  command             ACP argv (node-local, not serialized to clients)
+  node_id / cwd
+  session_id?         actual ACP/provider-native session id
+  status              running | idle | failed | cancelled
+  lease_until?
 }
 ```
 
-- The main line of an active agent Thread is bound to the agent session that is
-  actually producing its Turns.
-- Only one active lease holder per binding. Concurrent continuation requires a
-  fork/new agent session.
-- Binding is node-local, never synced to cloud or shared. Continuing a Thread on
-  another device requires a new binding or replay into a new session.
-- ACP is a runtime protocol, not identity. ACP session ids belong to the
-  provider/machine/profile and do not survive as Thread identity.
-- Binding is cleared when the head becomes a derived Version that the agent
-  session does not know: fork, merge, cherry-pick, compose, content edit/mask,
-  reorder that diverges from the bound context, or restore. Continuing such a
-  Version creates a new agent session seeded from selected Turns (replay).
-- Native/ACP continuation is allowed only when the bound session is still valid
-  and its head matches the Thread head. Existing external native-session appends
-  map through the binding; if the Thread head diverged, preserve both sides as a
-  merge candidate/fork instead of overwriting.
-- Resume/X provider execution may be verified with fake/synthetic ACP fixtures;
-  real-provider launch tests remain separately authorized.
+- Threads exist without any Run; all 955 migrated Threads have zero Runs.
+- Runs are node-local, never synced to cloud or shared. `Version.run_id` links
+  an output Version to the Run that produced it.
+- At most one `running` Run per Thread (partial unique index). Old idle/failed
+  Runs are retained so returning to a provider/Version can reuse a warm session.
+- `Main` is not binding-based: it shows pinned Threads plus Threads with a
+  `running` Run. Pin is Thread metadata; Run state is node-local.
+- Resume happens only when provider, profile fingerprint, node, cwd and native
+  session match and the Run's `last_version` Turn list is a prefix of the target
+  Version. Append-only continuation is `resume_with_delta`: `session/load` on
+  the same session, sending only new Turns so provider token prefix cache stays
+  warm. Prefix-breaking edits (mask/replace/exclude/reorder/restore/merge/
+  compose/fork), or provider/model/command changes, start a new native session
+  (`replay`, seeded from selected Turns).
+- Run output is committed as a child of the planned target Version. If head
+  moved while the Run was running, the output becomes a branch Version in
+  Version history instead of being discarded or overwriting head.
+- A running Run with an expired lease or one left over after daemon restart is
+  marked failed at startup so it cannot block the Thread forever.
 
 ### 2.6 Capture source
 
@@ -173,24 +180,24 @@ scope:thread/...                                    # remote node / team / mount
 
 | Operation | Required result |
 | --- | --- |
-| Create live Thread | Create agent session (`session/new` for ACP or equivalent), set binding, capture prompt/update Turn and initial Version |
-| Import capture source | Normalize source into Turns, create Thread + initial Version; set binding only when source is live/resumable |
-| Append | Produce new Version with parent = old head; only bound producer can keep binding |
-| External source append | Append only through matching binding; divergent Thread produces conflict/merge candidate, never silent overwrite |
-| Fork | New Thread, head = current Version, `forked_from`, no binding; zero body copy |
-| Cherry-pick / merge into Thread | New Version with parents = target head + source Version(s), ordered selected Turns; binding cleared |
-| Compose new Thread | New Thread with multi-parent initial Version from selected Turns/Versions; binding cleared |
+| Create live Thread | Create agent session (`session/new`), persist an idle Run, capture prompt/update Turn and initial Version |
+| Import capture source | Normalize source into Turns, create Thread + initial Version; no Run is created |
+| Append | Produce new Version with parent = old head; matching Run producer advances its `last_version` |
+| External source append | Append only through matching Run/provider/session/lease; divergent Thread produces conflict/merge candidate, never silent overwrite |
+| Fork | New Thread, head = current Version, `forked_from`, no inherited Runs; zero body copy |
+| Cherry-pick / merge into Thread | New Version with parents = target head + source Version(s), ordered selected Turns; Run history retained |
+| Compose new Thread | New Thread with multi-parent initial Version from selected Turns/Versions; no inherited Runs |
 | Split | New Thread whose head Version selects a subset of Turns; original unchanged |
-| Edit / mask / replace | Derived Turn (`derived_from`) + new Version; binding cleared when content diverges |
-| Exclude / reorder | New Version with changed `turns[]`; binding cleared when agent context no longer matches |
+| Edit / mask / replace | Derived Turn (`derived_from`) + new Version; prefix-breaking edit causes next Continue to replay |
+| Exclude / reorder | New Version with changed `turns[]`; prefix-breaking edit causes next Continue to replay |
 | Undo / restore | New Version with restored Turn order; history unchanged |
-| Continue / resume | Use valid binding only when head matches; otherwise create new agent session seeded by selected Turns (replay), never pretend the same native session |
+| Continue / resume | Resume or resume-with-delta only for a compatible Run/session with a matching prefix; otherwise replay into a new native session seeded by selected Turns |
 | Workspace checkpoint | Existing workspace snapshot tied to a Version or pointed to by a label; restore stays explicit and isolated |
 | Share snapshot | Capability grant on an exact Version; recipient projection uses disclosure/redaction before bytes leave |
 | Team share | Live replica access inside a shared Space; external/public links remain frozen snapshot grants by default |
 | Archive / delete | Reversible archive/tombstone semantics; content GC only after no references/shares remain |
 | Search | Index Turns; return Thread/Version/Turn refs and provenance facets |
-| Sync | Push/pull Version graph, Turn bodies, blobs and tombstones; bindings never sync |
+| Sync | Push/pull Version graph, Turn bodies, blobs and tombstones; Runs, leases and local paths never sync |
 
 Required validation and failures:
 
@@ -213,7 +220,7 @@ Required validation and failures:
   updates are accepted only by CAS/fast-forward.
 - Sync payloads cover Thread metadata, Version DAG manifests, Turn envelopes,
   content cells/blobs, attachments, labels, shares/grants, tombstones and
-  retention metadata. Runtime bindings, leases, local paths and process state
+  retention metadata. Runtime Runs, leases, local paths and process state
   are excluded.
 - Existing encrypted cloud backend, versioning, group/org sync and capability
   shares are the storage/transport layer; no new hosted SaaS service is required
@@ -230,11 +237,11 @@ Required validation and failures:
 ## 6. Runtime architecture
 
 ```text
-crates/sivtr-core/src/thread/       Thread/Turn/Version/binding domain, ops, migration
+crates/sivtr-core/src/thread/       Thread/Turn/Version/Run domain, ops, migration
 crates/sivtr-core/src/studio/       reusable revision/blob/disclosure/workspace engine
 crates/sivtr-core/src/cloud/        Thread graph replication over existing backend
 crates/sivtr-core/src/share/        Version grants and team Space capabilities
-src/remote/                         independent node daemon: replica, capture, bindings, exec, IPC
+src/remote/                         independent node daemon: replica, capture, Runs, exec, IPC
 src/commands/                       CLI thread surface
 src/mcp/                            MCP Thread tool
 desktop/                            NSH client: Threads workspace, no duplicate domain logic
@@ -263,16 +270,16 @@ deploy/cloudflare-share/            frozen snapshot renderer
   - History of Versions with a continuous Canvas lane graph, parents, fork
     origin, merge provenance, labels and restore; editor and Share open as
     focused modals.
-  - Primary actions: continue (Resume session when binding is valid, otherwise
-    Start new session from Thread), fork, edit, share, merge/cherry-pick,
-    compose, split, archive/delete — flat in the header, no More menu.
-  - Binding state, node-local Bind/Unbind metadata, target node/cwd; unbound
-    derived versions explain that continuing starts a new agent session.
+  - Primary actions: Continue (Resume / Resume with delta / Replay plan),
+    Pin/Unpin, fork, edit, share, merge/cherry-pick, compose, split,
+    archive/delete — flat in the header, no More menu.
+  - Run banner shows provider, session, base/last Version, node, cwd and status;
+    no manual Bind/Unbind UI.
   - Continuation can plan only or start an explicit-node ACP stream with an
     argv command; ACP `session/update` notifications stream into the Workline
     and the completed Turn/Version commits once at the end.
-  - The Thread list has sticky full-width `Main` (local bound Threads, per
-    device) and collapsible `Threads` sections; `Threads` contains collapsible
+  - The Thread list has sticky full-width `Main` (pinned Threads + running
+    Runs) and collapsible `Threads` sections; `Threads` contains collapsible
     workspace groups with multi-select workspace filtering.
 - Space settings: members/roles, cloud sync/replica state, retention, keys.
 - Remove top-level parallel `Library` / `Studio` / `Cloud` / `Shares` silos;
@@ -336,7 +343,7 @@ deploy/cloudflare-share/            frozen snapshot renderer
 - Free-form collaborative document / scrapbook editor.
 - Semantic/line-level conflict resolution, automatic summaries or model routing.
 - Provider session identity as Thread identity.
-- Syncing or transferring live agent bindings, leases or process state.
+- Syncing or transferring node-local Runs, leases or process state.
 - Hosted SaaS deployment, OIDC/account backend or real external publishing in
   this repo task.
 - Rewriting provider-native logs when Thread content is edited or masked.
@@ -346,7 +353,7 @@ deploy/cloudflare-share/            frozen snapshot renderer
 1. **M0 — Contracts and migration design**
    - Define Rust/TS types, invariants, URI path, error codes and schema.
    - Add failing contract tests for identity, CAS, fork zero-copy, merge
-     parents, binding invalidation, legacy provenance migration and legacy ref
+     parents, Run lifecycle, legacy provenance migration and legacy ref
      rejection.
 2. **M1 — Core domain and migration**
    - Implement `sivtr-core::thread` storage/ops on the reusable revision engine.
@@ -358,11 +365,11 @@ deploy/cloudflare-share/            frozen snapshot renderer
      search/query ref output.
    - Remove legacy session/studio entry points; all surfaces call the Thread
      core envelope only.
-4. **M3 — Runtime bindings**
-   - Implement ACP/native binding metadata, leases, append capture and conflict
+4. **M3 — Runtime Runs**
+   - Implement node-local Run/session metadata, leases, append capture and conflict
      detection; continue/replay through explicit node target with synthetic ACP
      fixtures.
-   - Clear/invalidate bindings on every derived operation.
+   - Keep Run history; prefix-breaking edits start a new session on next Continue.
 5. **M4 — Cloud, team and sharing**
    - Replicate Thread/Version/Turn/blob graphs over the existing encrypted cloud
      backend; fast-forward/CAS sync, divergence fork/merge candidates, tombstones.
@@ -387,10 +394,10 @@ deploy/cloudflare-share/            frozen snapshot renderer
 - Invariants covered by tests:
   - immutable Turn/Version bytes survive source changes, reorder, edit, undo and
     restore;
-  - fork is zero-copy and does not inherit a live binding;
+  - fork is zero-copy and does not inherit Runs;
   - merge/compose produces multi-parent Versions with ordered stable Turn refs;
   - head CAS rejects stale writes and exposes current head;
-  - derived heads invalidate binding; external append divergence does not
+  - prefix-breaking edits force replay; external append divergence does not
     overwrite;
   - offline sync fast-forwards or forks/merges, never last-writer-wins;
   - migration is idempotent, lossless for content/attachments/shares, and

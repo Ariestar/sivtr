@@ -34,7 +34,7 @@ type FixtureThread = {
   project: string;
   workspace_key?: string;
   forked_from?: { thread_id: string; version_id: string } | null;
-  binding?: Record<string, unknown> | null;
+  pinned?: boolean;
   archived: boolean;
   deleted: boolean;
   policy: string;
@@ -44,6 +44,23 @@ type FixtureThread = {
   updated_at: string;
   turns: FixtureTurn[];
   versions: FixtureVersion[];
+};
+
+type FixtureRun = {
+  id: string;
+  thread_id: string;
+  base_version: string;
+  last_version: string;
+  provider: string;
+  profile_fingerprint: string;
+  node_id: string;
+  cwd: string;
+  session_id: string | null;
+  status: "running" | "idle" | "failed" | "cancelled";
+  lease_until?: string | null;
+  error?: string | null;
+  created_at: string;
+  updated_at: string;
 };
 
 const HASH = (n: number) => `${n.toString(16)}${"0".repeat(63)}`.slice(0, 64);
@@ -187,16 +204,7 @@ function baseFixture(options: {
       project: "demo",
       workspace_key: "demo",
       forked_from: null,
-      binding: {
-        provider: "codex",
-        session_id: "acp-sess-1",
-        cwd: "/home/dev/demo/app",
-        transport: "acp",
-        capabilities: ["resume", "replay"],
-        lease_holder: "node-a",
-        until: "2027-01-01T00:00:00Z",
-        bound_version: HASH(1),
-      },
+      pinned: true,
       archived: false,
       deleted: false,
       policy: "inherit",
@@ -217,7 +225,6 @@ function baseFixture(options: {
       project: options.multiWorkspace ? "other" : "demo",
       workspace_key: options.multiWorkspace ? "other" : "demo",
       forked_from: { thread_id: "thread-live", version_id: HASH(1) },
-      binding: null,
       archived: false,
       deleted: false,
       policy: "inherit",
@@ -255,7 +262,6 @@ function baseFixture(options: {
       project: "demo",
       workspace_key: "demo",
       forked_from: null,
-      binding: null,
       archived: false,
       deleted: false,
       policy: "inherit",
@@ -291,7 +297,6 @@ function baseFixture(options: {
       project: "demo",
       workspace_key: "demo",
       forked_from: null,
-      binding: null,
       archived: false,
       deleted: false,
       policy: "inherit",
@@ -339,6 +344,25 @@ function fixture(options: {
   const calls: JsonObject[] = [];
   const cloudCalls: JsonObject[] = [];
   let forkSequence = 1;
+  let runSequence = 2;
+  const runs: FixtureRun[] = [
+    {
+      id: "run-1",
+      thread_id: "thread-live",
+      base_version: HASH(1),
+      last_version: HASH(1),
+      provider: "codex",
+      profile_fingerprint: "fixture-profile",
+      node_id: "local",
+      cwd: "/home/dev/demo/app",
+      session_id: "acp-sess-1",
+      status: "idle",
+      lease_until: "2027-01-01T00:00:00Z",
+      error: null,
+      created_at: "2026-12-19T10:00:00Z",
+      updated_at: "2026-12-19T10:00:00Z",
+    },
+  ];
 
   function findThread(id: string): FixtureThread | undefined {
     return state.threads.find((thread) => thread.id === id);
@@ -351,11 +375,72 @@ function fixture(options: {
     return head ?? thread.versions[0];
   }
 
+  function runsFor(threadId: string): FixtureRun[] {
+    return runs.filter((run) => run.thread_id === threadId);
+  }
+
+  function activeRunFor(threadId: string): FixtureRun | null {
+    const threadRuns = runsFor(threadId);
+    return (
+      threadRuns.find((run) => run.status === "running") ??
+      threadRuns[0] ??
+      null
+    );
+  }
+
+  function isActive(thread: FixtureThread): boolean {
+    return Boolean(thread.pinned) || runs.some((run) => run.thread_id === thread.id && run.status === "running");
+  }
+
+  let streamRunId: string | null = null;
+  let streamMode = "resume";
+
+  function planForContinue(thread: FixtureThread, payload: JsonObject): JsonObject {
+    const targetId =
+      typeof payload.version === "string" ? payload.version : thread.head_version;
+    const target = versionFor(thread, targetId);
+    const provider = String(payload.provider ?? "codex");
+    const run = activeRunFor(thread.id);
+    let mode = "replay";
+    let deltaTurnIds: string[] = [];
+    let runId: string | null = null;
+    let sessionId: string | null = null;
+    if (run && run.session_id && (run.status === "idle" || run.status === "running")) {
+      const last = versionFor(thread, run.last_version);
+      const prefix =
+        target.turns.length >= last.turns.length &&
+        last.turns.every((turnId, index) => target.turns[index] === turnId);
+      if (prefix) {
+        deltaTurnIds = target.turns.slice(last.turns.length);
+        mode = deltaTurnIds.length === 0 ? "resume" : "resume_with_delta";
+        runId = run.id;
+        sessionId = run.session_id;
+      }
+    }
+    return {
+      mode,
+      reason: mode === "replay" ? "no_compatible_run" : "",
+      thread_id: thread.id,
+      target_version: target.id,
+      provider,
+      run_id: runId,
+      profile_fingerprint: "fixture-profile",
+      session_id: sessionId,
+      cwd: String(payload.cwd),
+      seed_turn_ids: mode === "replay" ? target.turns : [],
+      seed_text: mode === "replay" ? "fixture seed" : "",
+      delta_turn_ids: deltaTurnIds,
+      delta_text: deltaTurnIds.length > 0 ? "fixture delta" : "",
+    };
+  }
+
   function summary(thread: FixtureThread): JsonObject {
     return {
       ...thread,
+      pinned: Boolean(thread.pinned),
       turn_count: versionFor(thread, thread.head_version).turns.length,
       version_count: thread.versions.length,
+      active_run: runs.find((run) => run.thread_id === thread.id && run.status === "running") ?? null,
     };
   }
 
@@ -378,7 +463,8 @@ function fixture(options: {
         position: offset + index + 1,
       })),
       fork_origin: thread.forked_from ?? null,
-      binding: thread.binding ?? null,
+      active_run: activeRunFor(thread.id),
+      runs: runsFor(thread.id),
     };
   }
 
@@ -414,13 +500,13 @@ function fixture(options: {
         if (facet) facet.count += 1;
         else facetMap.set(key, { key, label, count: 1 });
       }
-      const bound = typeof payload.bound === "boolean" ? payload.bound : undefined;
+      const active = typeof payload.active === "boolean" ? payload.active : undefined;
       const workspaces = Array.isArray(payload.workspaces)
         ? (payload.workspaces as string[])
         : undefined;
       const filtered = base.filter((thread) => {
-        if (bound === true && !thread.binding) return false;
-        if (bound === false && thread.binding) return false;
+        if (active === true && !isActive(thread)) return false;
+        if (active === false && isActive(thread)) return false;
         if (workspaces && !workspaces.includes(thread.workspace_key ?? "")) return false;
         return true;
       });
@@ -472,8 +558,7 @@ function fixture(options: {
           : `${thread.title} (fork)`,
         head_version: versionId,
         forked_from: { thread_id: thread.id, version_id: versionId },
-        binding: null,
-        created_at: "2026-12-19T12:00:00Z",
+          created_at: "2026-12-19T12:00:00Z",
         updated_at: "2026-12-19T12:00:00Z",
       };
       state.threads.push(fork);
@@ -501,8 +586,7 @@ function fixture(options: {
         tags: [],
         project: "demo",
         forked_from: null,
-        binding: null,
-        archived: false,
+          archived: false,
         deleted: false,
         policy: "inherit",
         sync_state: "pending",
@@ -532,7 +616,6 @@ function fixture(options: {
       };
       thread.versions.push(version);
       thread.head_version = id;
-      thread.binding = null;
       return { thread, version, sources: payload.sources };
     }
     if (op === "thread_compose") {
@@ -575,13 +658,12 @@ function fixture(options: {
         title: String(payload.title ?? "Composed Thread"),
         head_version: version.id,
         forked_from: null,
-        binding: null,
-        created_by: "local",
+          created_by: "local",
         turns: selectedTurns,
         versions: [version],
       };
       state.threads.unshift(thread);
-      return { thread, version, binding_cleared: true };
+      return { thread, version };
     }
     if (op === "thread_split") {
       const base = findThread(String(payload.thread));
@@ -602,8 +684,7 @@ function fixture(options: {
         id,
         title: String(payload.title ?? `${base.title} (split)`),
         head_version: version.id,
-        binding: null,
-        versions: [version],
+          versions: [version],
       };
       state.threads.unshift(thread);
       return { thread, version };
@@ -625,7 +706,6 @@ function fixture(options: {
       };
       thread.versions.push(version);
       thread.head_version = id;
-      thread.binding = null;
       return { thread, version, derived_turn_id: "derived-turn", original_turn_id: "turn-1" };
     }
     if (op === "thread_exclude" || op === "thread_reorder" || op === "thread_undo" || op === "thread_restore") {
@@ -645,7 +725,6 @@ function fixture(options: {
       };
       thread.versions.push(version);
       thread.head_version = id;
-      thread.binding = null;
       return { thread, version };
     }
     if (op === "thread_archive") {
@@ -654,26 +733,12 @@ function fixture(options: {
       thread.archived = payload.archived !== false;
       return { thread, archived: thread.archived };
     }
-    if (op === "thread_bind") {
+    if (op === "thread_update") {
       const thread = findThread(String(payload.thread));
       if (!thread) throw new Error("not_found: unknown thread");
-      thread.binding = {
-        provider: String(payload.provider),
-        session_id: String(payload.session_id),
-        cwd: String(payload.cwd),
-        transport: payload.transport ?? "acp",
-        capabilities: Array.isArray(payload.capabilities) ? payload.capabilities : [],
-        ...(typeof payload.lease_holder === "string" ? { lease_holder: payload.lease_holder } : {}),
-        ...(typeof payload.until === "string" ? { until: payload.until } : {}),
-        bound_version: thread.head_version,
-      };
-      return { thread, binding: thread.binding };
-    }
-    if (op === "thread_unbind") {
-      const thread = findThread(String(payload.thread));
-      if (!thread) throw new Error("not_found: unknown thread");
-      thread.binding = null;
-      return { thread, binding: null };
+      if (typeof payload.pinned === "boolean") thread.pinned = payload.pinned;
+      if (typeof payload.title === "string") thread.title = payload.title;
+      return { thread };
     }
     if (op === "thread_delete") {
       const thread = findThread(String(payload.thread));
@@ -690,21 +755,38 @@ function fixture(options: {
     if (op === "thread_continue_stream_start") {
       const thread = findThread(String(payload.thread));
       if (!thread) throw new Error("not_found: unknown thread");
-      const mode = thread.binding ? "resume" : "replay";
+      const plan = planForContinue(thread, payload);
+      let run = plan.run_id ? runs.find((candidate) => candidate.id === plan.run_id) : undefined;
+      if (!run) {
+        run = {
+          id: `run-${runSequence++}`,
+          thread_id: thread.id,
+          base_version: String(plan.target_version),
+          last_version: String(plan.target_version),
+          provider: String(plan.provider),
+          profile_fingerprint: "fixture-profile",
+          node_id: "local",
+          cwd: String(plan.cwd),
+          session_id: "acp-stream",
+          status: "running",
+          lease_until: null,
+          error: null,
+          created_at: "2026-12-19T13:00:00Z",
+          updated_at: "2026-12-19T13:00:00Z",
+        };
+        runs.unshift(run);
+      } else {
+        run.status = "running";
+        run.updated_at = "2026-12-19T13:00:00Z";
+      }
+      streamRunId = run.id;
+      streamMode = String(plan.mode);
       return {
         job_id: "stream-job-1",
-        mode,
-        reason: "",
-        plan: {
-          mode,
-          thread_id: thread.id,
-          head_version: thread.head_version,
-          provider: String(payload.provider ?? "codex"),
-          cwd: String(payload.cwd),
-          transport: "acp",
-          capabilities: [mode],
-          seed_turn_ids: [],
-        },
+        mode: plan.mode,
+        reason: plan.reason,
+        plan,
+        run,
       };
     }
     if (op === "thread_stream_poll") {
@@ -749,43 +831,27 @@ function fixture(options: {
           next_cursor: 2,
         };
       }
+      const run = streamRunId ? runs.find((candidate) => candidate.id === streamRunId) : undefined;
+      if (run) {
+        run.status = "idle";
+        run.updated_at = "2026-12-19T13:05:00Z";
+      }
       return {
         job_id: payload.job_id,
         status: "done",
         updates: [],
         next_cursor: 2,
-        result: { mode: "resume", session_id: "acp-sess-1" },
+        result: {
+          mode: streamMode,
+          session_id: run?.session_id ?? "acp-sess-1",
+          run,
+        },
       };
     }
     if (op === "thread_continue_plan") {
       const thread = findThread(String(payload.thread));
       if (!thread) throw new Error("not_found: unknown thread");
-      const bound = thread.binding !== null && thread.binding !== undefined;
-      const plan = bound
-        ? {
-            mode: "resume",
-            reason: "",
-            thread_id: thread.id,
-            head_version: thread.head_version,
-            provider: "codex",
-            session_id: "acp-sess-1",
-            cwd: String(payload.cwd),
-            transport: "acp",
-            capabilities: ["resume"],
-            seed_turn_ids: [],
-          }
-        : {
-            mode: "replay",
-            reason: "unbound",
-            thread_id: thread.id,
-            head_version: thread.head_version,
-            provider: "codex",
-            session_id: null,
-            cwd: String(payload.cwd),
-            transport: "acp",
-            capabilities: ["replay"],
-            seed_turn_ids: [thread.turns[0]?.turn_id ?? "turn-1"],
-          };
+      const plan = planForContinue(thread, payload);
       return { plan, mode: plan.mode, reason: plan.reason };
     }
     if (op === "thread_share") {
@@ -1011,15 +1077,15 @@ test("opens on Spaces with Threads list/detail, no duplicate brand or legacy sil
   expect(texts.join("\n")).toContain("Inspect the patch");
   expect(texts.join("\n")).toContain("handled: Inspect the patch");
 
-  await app.waitFor("id:binding-banner");
-  const boundTexts = app.texts().join("\n");
-  expect(boundTexts).toContain("Live binding");
-  expect(boundTexts).toContain("acp-sess-1");
-  expect(boundTexts).toContain("/home/dev/demo/app");
+  await app.waitFor("id:run-banner");
+  const runTexts = app.texts().join("\n");
+  expect(runTexts).toContain("Agent Run");
+  expect(runTexts).toContain("acp-sess-1");
+  expect(runTexts).toContain("/home/dev/demo/app");
 
   await app.press("id:thread-row-thread-fork");
   await app.waitUntil(() => app.texts().join("\n").includes("Review the patch"));
-  await app.waitFor("text:No live binding");
+  await app.waitFor("text:No agent Run yet");
   const unbound = app.texts().join("\n");
   expect(unbound).toContain("new agent session");
   expect(unbound).toContain("diagram.png");
@@ -1068,49 +1134,29 @@ test("Thread list and Turn timeline switch pages with Prev/Next controls", async
   expect(calls.some((call) => call.op === "thread_list" && Number(call.offset) === 25)).toBe(true);
 });
 
-test("binding actions and continue planning include node, cwd, provider and prompt", async () => {
+test("Run banner, pinning and continue planning include node, cwd, provider, command and prompt", async () => {
   const { calls, modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
-  await app.waitFor("id:binding-banner");
-  await app.waitFor("text:Live binding");
+  await app.waitFor("id:run-banner");
+  await app.waitFor("text:Agent Run");
+  expect(app.texts().join("\n")).toContain("acp-sess-1");
 
-  await app.press("id:thread-unbind");
-  await app.waitFor("text:Clear live binding?");
-  await app.press("id:unbind-confirm");
-  await app.waitUntil(() => calls.some((call) => call.op === "thread_unbind"));
-  await app.waitFor("text:No live binding");
-
-  await app.press("id:thread-bind");
-  await app.waitFor("text:Bind live session");
-  await app.type("id:bind-provider", "codex");
-  await app.type("id:bind-session-id", "acp-sess-2");
-  await app.type("id:bind-cwd", "/home/dev/demo/app");
-  await app.type("id:bind-capabilities", "resume, replay");
-  await app.type("id:bind-lease-holder", "node-b");
-  await app.press("id:bind-confirm");
-  await app.waitUntil(() => calls.some((call) => call.op === "thread_bind"));
-  const bindCall = calls.find((call) => call.op === "thread_bind");
-  expect(bindCall?.provider).toBe("codex");
-  expect(bindCall?.session_id).toBe("acp-sess-2");
-  expect(bindCall?.cwd).toBe("/home/dev/demo/app");
-  expect(bindCall?.transport).toBe("acp");
-  expect(bindCall?.capabilities).toEqual(["resume", "replay"]);
-  expect(bindCall?.lease_holder).toBe("node-b");
-  expect(typeof bindCall?.expected).toBe("string");
-  await app.waitFor("text:Live binding");
-  const boundTexts = app.texts().join("\n");
-  expect(boundTexts).toContain("acp-sess-2");
-  expect(boundTexts).toContain("node-b");
+  await app.press("id:thread-pin");
+  await app.waitUntil(() =>
+    calls.some((call) => call.op === "thread_update" && call.pinned === false),
+  );
 
   await app.press("id:thread-continue");
-  await app.waitFor("text:Resume session");
-  expect(app.texts().join("\n")).toContain("Bound session: codex / acp-sess-2");
+  await app.waitFor("text:Resume agent session");
+  expect(app.texts().join("\n")).toContain("Latest Run: codex / acp-sess-1");
+  await app.type("id:continue-command", "codex-acp --stdio");
   await app.type("id:continue-prompt", "continue with the next patch");
   await app.press("id:continue-consent");
   await app.press("id:continue-plan");
   await app.waitUntil(() => calls.some((call) => call.op === "thread_continue_plan"));
   const planCall = calls.find((call) => call.op === "thread_continue_plan");
   expect(planCall?.provider).toBe("codex");
+  expect(planCall?.command).toEqual(["codex-acp", "--stdio"]);
   expect(planCall?.prompt).toBe("continue with the next patch");
   expect(planCall?.node).toBe("local");
   expect(planCall?.cwd).toBe("/home/dev/demo/app");
@@ -1136,7 +1182,7 @@ test("live ACP continuation streams updates into the Workline", async () => {
   await app.waitFor("text:Fix the overview");
 
   await app.press("id:thread-continue");
-  await app.waitFor("text:Resume session");
+  await app.waitFor("text:Resume agent session");
   await app.type("id:continue-command", "codex-acp --stdio");
   await app.type("id:continue-prompt", "stream the next patch");
   await app.press("id:continue-consent");
@@ -1178,7 +1224,7 @@ test("unconfigured cloud shows local state without cloud-backed or pending label
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
   await app.waitFor("id:space-screen");
   await app.waitFor("id:thread-detail");
-  await app.waitFor("id:binding-banner");
+  await app.waitFor("id:run-banner");
   const texts = app.texts().join("\n");
   expect(texts).toContain("Personal Space · local");
   expect(texts).not.toContain("Personal Space · cloud-backed");

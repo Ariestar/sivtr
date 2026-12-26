@@ -192,7 +192,7 @@ impl VersionPanel {
                     format!("thread {thread_id}"),
                     format!("restored_from {}", entry.revision),
                     format!("new_version {revision}"),
-                    "history unchanged; binding cleared".to_owned(),
+                    "history unchanged; new immutable Version".to_owned(),
                 ];
                 self.reload(conn, Some((&thread_id, &revision)));
             }
@@ -212,7 +212,7 @@ impl VersionPanel {
                 self.detail = vec![
                     format!("thread {thread_id}"),
                     format!("revision {}", entry.revision),
-                    "zero body copy; no live binding".to_owned(),
+                    "zero body copy; no inherited Runs".to_owned(),
                 ];
                 self.reload(conn, Some((&thread_id, &entry.revision)));
             }

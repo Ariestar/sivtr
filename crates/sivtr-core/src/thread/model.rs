@@ -1,4 +1,4 @@
-//! Canonical Thread / Version / Turn / Space / Binding model.
+//! Canonical Thread / Version / Turn / Space / Run model.
 
 use anyhow::Error;
 use serde::{Deserialize, Serialize};
@@ -22,12 +22,12 @@ pub enum ThreadErrorCode {
     InvalidRef,
     NotFound,
     HeadConflict,
-    BindingConflict,
+    RunConflict,
     LeaseConflict,
     CorruptContent,
     ForbiddenScope,
     ExecutionRejected,
-    BindingMissing,
+    RunMissing,
     ExternalAppendDiverged,
     SyncConflict,
     ReadOnly,
@@ -43,12 +43,12 @@ impl ThreadErrorCode {
             Self::InvalidRef => "invalid_ref",
             Self::NotFound => "not_found",
             Self::HeadConflict => "head_conflict",
-            Self::BindingConflict => "binding_conflict",
+            Self::RunConflict => "run_conflict",
             Self::LeaseConflict => "lease_conflict",
             Self::CorruptContent => "corrupt_content",
             Self::ForbiddenScope => "forbidden_scope",
             Self::ExecutionRejected => "execution_rejected",
-            Self::BindingMissing => "binding_missing",
+            Self::RunMissing => "run_missing",
             Self::ExternalAppendDiverged => "external_append_diverged",
             Self::SyncConflict => "sync_conflict",
             Self::ReadOnly => "read_only",
@@ -229,44 +229,65 @@ pub struct ForkOrigin {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum BindingTransport {
-    Acp,
-    Native,
+pub enum RunStatus {
+    Running,
+    Idle,
+    Failed,
+    Cancelled,
 }
 
-impl BindingTransport {
+impl RunStatus {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Acp => "acp",
-            Self::Native => "native",
+            Self::Running => "running",
+            Self::Idle => "idle",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
         }
     }
 
     pub fn parse(value: &str) -> anyhow::Result<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "acp" => Ok(Self::Acp),
-            "native" => Ok(Self::Native),
-            other => anyhow::bail!("unknown binding transport `{other}`; expected acp or native"),
+            "running" => Ok(Self::Running),
+            "idle" => Ok(Self::Idle),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            other => anyhow::bail!(
+                "unknown run status `{other}`; expected running, idle, failed, or cancelled"
+            ),
         }
     }
 }
 
-/// Node-local runtime binding on a live Thread. Never synced to cloud or shares.
+/// Node-local agent session lifecycle attached to a Thread Version.
+///
+/// A Run is never synchronized and never owns Thread content. It records the
+/// native session, agent profile fingerprint and the Versions it produced so
+/// continuations can reuse a cache-compatible prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Binding {
+pub struct Run {
+    pub id: String,
+    pub thread_id: String,
+    /// Version the native session was created from.
+    pub base_version: String,
+    /// Latest Version produced by this Run (starts at `base_version`).
+    pub last_version: String,
     pub provider: String,
-    pub session_id: String,
+    pub profile_fingerprint: String,
+    /// ACP argv used for this session. Hidden from serialized responses.
+    #[serde(skip_serializing, default)]
+    pub command: Vec<String>,
+    pub node_id: String,
     pub cwd: String,
-    pub transport: BindingTransport,
-    #[serde(default)]
-    pub capabilities: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub lease_holder: Option<String>,
-    /// Lease expiry (RFC 3339). `None` means no expiry.
+    pub session_id: Option<String>,
+    pub status: RunStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub until: Option<String>,
-    /// Version the bound session is known to have produced.
-    pub bound_version: String,
+    pub lease_until: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -343,6 +364,8 @@ pub struct Version {
     pub labels: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<VersionAnnotation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 /// Immutable manifest of one Version snapshot. Its canonical JSON bytes hash to
@@ -370,14 +393,14 @@ pub struct Thread {
     pub labels: Vec<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub pinned: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub project: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub workspace_key: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<ForkOrigin>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub binding: Option<Binding>,
     #[serde(default)]
     pub archived: bool,
     #[serde(default)]

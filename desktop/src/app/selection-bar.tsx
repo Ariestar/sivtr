@@ -279,7 +279,7 @@ export function ThreadSelectionBar() {
       <Modal
         open={mergeOpen()}
         title="Merge selection into Thread"
-        description="Creates a new Version on the target Thread from the selected Turns. Derived heads clear any live binding."
+        description="Creates a new Version on the target Thread from the selected Turns. Prefix-breaking edits start a new agent session."
         onOpenChange={(open) => {
           if (!open && !busy()) mergeOpen.set(false);
         }}

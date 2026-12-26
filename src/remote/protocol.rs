@@ -270,7 +270,7 @@ pub struct LocalEnvelope {
 pub enum LocalRequest {
     Status,
     Shutdown,
-    /// Thread model operations (Spaces, Threads, Versions, Turns, bindings,
+    /// Thread model operations (Spaces, Threads, Versions, Turns, Runs,
     /// shares and sync). Local control listener and trusted adapters only.
     Thread {
         request: serde_json::Value,

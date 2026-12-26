@@ -10,7 +10,7 @@ import { threadRequest } from "../lib/daemon";
 /**
  * Thread model endpoint for the native desktop console. Every request is
  * validated and rebuilt from allowlisted fields; cloud URL/key overrides,
- * arbitrary file paths and unknown fields are never forwarded. Binding is
+ * arbitrary file paths and unknown fields are never forwarded. Runs are
  * node-local metadata only; ACP execution requires an explicit streaming
  * continuation start with node target, absolute cwd, consent and an argv
  * command (`thread_continue_stream_start`), and is polled via
@@ -47,8 +47,6 @@ const THREAD_OPS = [
   "thread_delete",
   "thread_share",
   "thread_sync",
-  "thread_bind",
-  "thread_unbind",
   "thread_continue_plan",
   "thread_continue_stream_start",
   "thread_continue_stream_cancel",
@@ -65,7 +63,7 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
     "space",
     "query",
     "workspaces",
-    "bound",
+    "active",
     "offset",
     "limit",
     "include_archived",
@@ -140,7 +138,7 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
   thread_undo: ["thread", "ref", "expected"],
   thread_restore: ["thread", "ref", "version", "expected"],
   thread_label: ["thread", "ref", "version", "label", "remove"],
-  thread_update: ["thread", "ref", "title", "labels", "tags", "policy"],
+  thread_update: ["thread", "ref", "title", "labels", "tags", "policy", "pinned"],
   thread_archive: ["thread", "ref", "archived"],
   thread_delete: ["thread", "ref", "deleted"],
   thread_share: [
@@ -156,45 +154,29 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
     "id",
   ],
   thread_sync: ["direction"],
-  thread_bind: [
-    "thread",
-    "ref",
-    "provider",
-    "session_id",
-    "cwd",
-    "transport",
-    "capabilities",
-    "lease_holder",
-    "until",
-    "expected",
-    "replace",
-  ],
-  thread_unbind: ["thread", "ref", "expected", "lease_holder", "force"],
   thread_continue_plan: [
     "thread",
     "ref",
+    "version",
     "node",
     "cwd",
     "consent",
     "provider",
-    "transport",
-    "capabilities",
     "turns",
     "prompt",
+    "command",
   ],
   thread_continue_stream_start: [
     "thread",
     "ref",
+    "version",
     "node",
     "cwd",
     "consent",
     "provider",
-    "transport",
-    "capabilities",
     "turns",
     "prompt",
     "command",
-    "lease_holder",
     "until",
   ],
   thread_continue_stream_cancel: ["job_id"],
@@ -423,7 +405,7 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
           return item.trim();
         });
       }
-      putBool("bound");
+      putBool("active");
       putInt("offset", 0, 1_000_000);
       putInt("limit", 1, 200);
       putBool("include_archived");
@@ -615,6 +597,7 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       if (body.policy !== undefined) {
         out.policy = enumField(body.policy, "policy", ["inherit", "cloud-backed", "local-only"]);
       }
+      putBool("pinned");
       break;
     case "thread_archive":
       putString("thread", 256);
@@ -657,47 +640,23 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
         "status",
       ]) ?? "both";
       break;
-    case "thread_bind":
-      putString("thread", 256);
-      putString("ref", 512);
-      if (!out.thread && !out.ref) fail("thread_bind requires thread or ref");
-      out.provider = boundedString(body.provider, "provider", 128);
-      out.session_id = boundedString(body.session_id, "session_id", 256);
-      out.cwd = boundedString(body.cwd, "cwd", 1_024);
-      if (!ABSOLUTE_PATH.test(String(out.cwd))) fail("cwd must be an absolute path");
-      if (body.transport !== undefined) {
-        out.transport = enumField(body.transport, "transport", ["acp", "native"]);
-      }
-      putArray("capabilities", 32, 64);
-      putString("lease_holder", 128);
-      putString("until", 64);
-      putString("expected", 128);
-      putBool("replace");
-      break;
-    case "thread_unbind":
-      putString("thread", 256);
-      putString("ref", 512);
-      if (!out.thread && !out.ref) fail("thread_unbind requires thread or ref");
-      putString("expected", 128);
-      putString("lease_holder", 128);
-      putBool("force");
-      break;
     case "thread_continue_plan":
       putString("thread", 256);
       putString("ref", 512);
       if (!out.thread && !out.ref) fail("thread_continue_plan requires thread or ref");
+      putString("version", 256);
       out.node = boundedString(body.node, "node", 128);
       out.cwd = boundedString(body.cwd, "cwd", 1_024);
       if (!ABSOLUTE_PATH.test(String(out.cwd))) fail("cwd must be an absolute path");
       if (body.consent !== true) fail("consent: true is required for execution planning");
       out.consent = true;
       putString("provider", 128);
-      if (body.transport !== undefined) {
-        out.transport = enumField(body.transport, "transport", ["acp", "native"]);
-      }
-      putArray("capabilities", 32, 64);
       putArray("turns", 512, 256);
       putText("prompt");
+      putArray("command", 128, 512);
+      if (!Array.isArray(out.command) || out.command.length === 0) {
+        fail("command must be a non-empty argv array");
+      }
       break;
     case "thread_continue_stream_start":
       putString("thread", 256);
@@ -705,23 +664,19 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       if (!out.thread && !out.ref) {
         fail("thread_continue_stream_start requires thread or ref");
       }
+      putString("version", 256);
       out.node = boundedString(body.node, "node", 128);
       out.cwd = boundedString(body.cwd, "cwd", 1_024);
       if (!ABSOLUTE_PATH.test(String(out.cwd))) fail("cwd must be an absolute path");
       if (body.consent !== true) fail("consent: true is required for ACP execution");
       out.consent = true;
       putString("provider", 128);
-      if (body.transport !== undefined) {
-        out.transport = enumField(body.transport, "transport", ["acp", "native"]);
-      }
-      putArray("capabilities", 32, 64);
       putArray("turns", 512, 256);
       putText("prompt");
       putArray("command", 128, 512);
       if (!Array.isArray(out.command) || out.command.length === 0) {
         fail("command must be a non-empty argv array");
       }
-      putString("lease_holder", 128);
       putString("until", 64);
       break;
     case "thread_stream_poll":
@@ -772,12 +727,14 @@ export async function handleThreadPost(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const code = /^([a-z_]+):\s/.exec(message)?.[1] ?? "";
-    if (code === "head_conflict") return jsonResponse({ error: message, code }, 409);
+    if (code === "head_conflict" || code === "run_conflict" || code === "lease_conflict") {
+      return jsonResponse({ error: message, code }, 409);
+    }
     if (code === "not_found") return jsonResponse({ error: message, code }, 404);
     if (code === "forbidden_scope" || code === "read_only") {
       return jsonResponse({ error: message, code }, 403);
     }
-    if (code.startsWith("invalid_") || code === "execution_rejected" || code === "binding_missing") {
+    if (code.startsWith("invalid_") || code === "execution_rejected" || code === "run_missing") {
       return jsonResponse({ error: message, code }, 400);
     }
     return jsonResponse({ error: message, code }, 500);

@@ -260,7 +260,7 @@ fn tool_error(error: impl std::fmt::Display) -> McpError {
         || message.starts_with("head_conflict")
         || message.starts_with("invalid_")
         || message.starts_with("not_found")
-        || message.starts_with("binding_")
+        || message.starts_with("run_")
         || message.starts_with("lease_")
         || message.starts_with("execution_rejected")
         || message.starts_with("forbidden_scope")

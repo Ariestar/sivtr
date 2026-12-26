@@ -49,10 +49,6 @@ pub enum ThreadAction {
     Delete(ThreadDeleteArgs),
     /// Preview or create a Version-scoped snapshot share
     Share(ThreadShareArgs),
-    /// Bind a Thread to a live ACP/native session
-    Bind(ThreadBindArgs),
-    /// Clear a Thread binding
-    Unbind(ThreadUnbindArgs),
     /// Plan or execute continue/resume/replay on an explicit node target
     Continue(ThreadContinueArgs),
     /// Search Turns and return Thread/Version/Turn refs with provenance facets
@@ -89,6 +85,12 @@ pub struct ThreadListArgs {
     pub include_archived: bool,
     #[arg(long)]
     pub include_deleted: bool,
+    /// Only pinned Threads or Threads with a running agent Run
+    #[arg(long)]
+    pub active: bool,
+    /// Exclude pinned Threads and Threads with a running agent Run
+    #[arg(long)]
+    pub inactive: bool,
     #[arg(long)]
     pub json: bool,
 }
@@ -166,7 +168,7 @@ pub struct ThreadNewArgs {
     #[arg(long = "command", num_args = 1..)]
     pub command: Vec<String>,
     #[arg(long)]
-    pub lease_holder: Option<String>,
+    pub until: Option<String>,
     #[arg(long)]
     pub json: bool,
 }
@@ -209,7 +211,7 @@ pub struct ThreadAppendArgs {
     pub session_id: Option<String>,
     #[arg(long)]
     pub lease_holder: Option<String>,
-    /// Append as external source producer (requires matching binding)
+    /// Append as external source producer (requires matching Run session)
     #[arg(long)]
     pub external: bool,
     #[arg(long)]
@@ -443,52 +445,10 @@ pub struct ThreadShareArgs {
 }
 
 #[derive(Args, Debug)]
-pub struct ThreadBindArgs {
-    pub target: Option<String>,
-    #[arg(long)]
-    pub thread: Option<String>,
-    #[arg(long)]
-    pub provider: String,
-    #[arg(long)]
-    pub session_id: String,
-    #[arg(long)]
-    pub cwd: String,
-    #[arg(long)]
-    pub transport: Option<String>,
-    #[arg(long = "capability")]
-    pub capabilities: Vec<String>,
-    #[arg(long)]
-    pub lease_holder: Option<String>,
-    #[arg(long)]
-    pub until: Option<String>,
-    #[arg(long)]
-    pub expected: Option<String>,
-    #[arg(long)]
-    pub replace: bool,
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Args, Debug)]
 pub struct ThreadTargetArgs {
     pub target: Option<String>,
     #[arg(long)]
     pub thread: Option<String>,
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Args, Debug)]
-pub struct ThreadUnbindArgs {
-    pub target: Option<String>,
-    #[arg(long)]
-    pub thread: Option<String>,
-    #[arg(long)]
-    pub expected: Option<String>,
-    #[arg(long)]
-    pub lease_holder: Option<String>,
-    #[arg(long)]
-    pub force: bool,
     #[arg(long)]
     pub json: bool,
 }
@@ -499,6 +459,8 @@ pub struct ThreadContinueArgs {
     #[arg(long)]
     pub thread: Option<String>,
     #[arg(long)]
+    pub version: Option<String>,
+    #[arg(long)]
     pub node: Option<String>,
     #[arg(long)]
     pub cwd: Option<String>,
@@ -508,12 +470,6 @@ pub struct ThreadContinueArgs {
     pub prompt: Option<String>,
     #[arg(long)]
     pub provider: Option<String>,
-    #[arg(long)]
-    pub transport: Option<String>,
-    #[arg(long = "capability")]
-    pub capabilities: Vec<String>,
-    #[arg(long)]
-    pub lease_holder: Option<String>,
     #[arg(long)]
     pub until: Option<String>,
     /// Turn ids/positions selected as replay seed

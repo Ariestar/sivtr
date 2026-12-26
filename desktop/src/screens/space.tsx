@@ -28,7 +28,7 @@ import {
   syncSummary,
   threadRefreshVersion,
   threadSearchFocusRequest,
-  threadStream,
+  threadStreams,
 } from "../app/thread-state";
 import { navigate, route, type SpaceView } from "../app/router";
 import { SidebarToggle } from "../app/toolbar";
@@ -65,6 +65,7 @@ function ThreadRow(props: {
   selected: boolean;
   showWorkspace?: boolean;
   live?: boolean;
+  pinned?: boolean;
   streaming?: boolean;
   onPress: () => void;
 }) {
@@ -93,7 +94,7 @@ function ThreadRow(props: {
             class="h-4 w-4 shrink-0 flex-row items-center justify-center"
           >
             <Icon
-              name={props.streaming ? "LoaderCircle" : "Bot"}
+              name={props.streaming ? "LoaderCircle" : props.pinned ? "Pin" : "Bot"}
               size={12}
               tone="muted"
               class={props.streaming ? "animate-spin" : undefined}
@@ -208,14 +209,15 @@ function ThreadsWorkspace(props: { spaceId: string }) {
   const liveResource = resource(
     () => `${props.spaceId}:${threadRefreshVersion()}`,
     async () =>
-      listThreads({ space: props.spaceId, bound: true, offset: 0, limit: 100 }),
+      listThreads({ space: props.spaceId, active: true, offset: 0, limit: 100 }),
   );
   const liveThreads = computed(() => {
     const list = liveResource()?.threads ?? [];
-    const activeId = threadStream()?.threadId;
-    if (!activeId) return list;
+    const streams = threadStreams();
+    const streaming = (id: string) =>
+      streams[id]?.status === "running" && Boolean(streams[id]);
     return [...list].sort(
-      (left, right) => Number(right.id === activeId) - Number(left.id === activeId),
+      (left, right) => Number(streaming(right.id)) - Number(streaming(left.id)),
     );
   });
 
@@ -238,7 +240,7 @@ function ThreadsWorkspace(props: { spaceId: string }) {
       query: query().trim() || undefined,
       workspaces:
         workspaceSelection() === null ? undefined : (workspaceSelection() ?? []),
-      bound: false,
+      active: false,
       offset: (pageIndex() - 1) * THREAD_PAGE_SIZE,
       limit: THREAD_PAGE_SIZE,
     }),
@@ -407,8 +409,10 @@ function ThreadsWorkspace(props: { spaceId: string }) {
         selected={selectedId() === thread.id}
         showWorkspace
         live
+        pinned={Boolean(thread.pinned)}
         streaming={
-          threadStream()?.threadId === thread.id && threadStream()?.status === "running"
+          (threadStreams()[thread.id]?.status === "running") ||
+          thread.active_run?.status === "running"
         }
         onPress={() =>
           navigate({
@@ -574,7 +578,7 @@ function ThreadsWorkspace(props: { spaceId: string }) {
                 testID="main-section-header"
                 class="sticky top-0 z-20 w-full flex-row items-center gap-2 border-b border-rule bg-background px-3 py-1.5"
                 tooltip={tooltipBubble(
-                  "Main shows Threads bound to an agent on this device. Thread data syncs across devices; bindings stay node-local, so Main is per device.",
+                  "Main shows pinned Threads and Threads with a running agent Run. Thread data syncs across devices; Runs stay node-local.",
                   "bottom",
                 )}
               >
@@ -588,7 +592,7 @@ function ThreadsWorkspace(props: { spaceId: string }) {
                 else={
                   <View class="border-b border-rule px-3 py-2.5" testID="no-live-thread">
                     <Text class="text-[11px] text-muted">
-                      No bound Thread on this device
+                      No active Thread — pin one or start an agent Run
                     </Text>
                   </View>
                 }
@@ -773,7 +777,7 @@ function ThreadsWorkspace(props: { spaceId: string }) {
                   <EmptyState
                     icon="FileStack"
                     title="Select a Thread"
-                    description="Pick a Thread on the left to inspect its Turns, Versions and binding."
+                    description="Pick a Thread on the left to inspect its Turns, Versions and agent Runs."
                   />
                 }
               >
@@ -873,7 +877,7 @@ function ReplicaPanel(props: { spaceId: string }) {
             ? "This Space is local-only. Replication is disabled by policy and bytes stay on this device."
             : cloudStatus() === null
               ? "Cloud sync is not configured. All Thread data stays local on this device; no Thread bytes are uploaded."
-              : "Cloud-backed Spaces replicate Thread metadata, Version DAG manifests, Turn bodies, cells, blobs, labels and tombstones. Runtime bindings, leases and local paths never sync. Offline divergence forks a Thread — it never uses last-writer-wins."}
+              : "Cloud-backed Spaces replicate Thread metadata, Version DAG manifests, Turn bodies, cells, blobs, labels and tombstones. Agent Runs, leases and local paths never sync. Offline divergence forks a Thread — it never uses last-writer-wins."}
         </Text>
         <Text class="text-[11px] text-muted">
           Space {props.spaceId} · {replicaStateLabel(spacePolicy())}
@@ -979,7 +983,7 @@ function ReplicaPanel(props: { spaceId: string }) {
       <View class="gap-2 rounded-lg border border-rule bg-card p-3">
         <Text class="text-[13px] font-semibold text-ink">Replication rules</Text>
         <DetailRow label="Payload" value="Threads, Versions, Turns, cells, blobs, labels, tombstones" />
-        <DetailRow label="Excluded" value="Bindings, leases, cwd, local paths, process state" />
+        <DetailRow label="Excluded" value="Runs, leases, cwd, local paths, process state" />
         <DetailRow label="Head updates" value="Compare-and-swap / fast-forward only" />
         <DetailRow label="Divergence" value="Fork Thread + merge candidate (no LWW)" />
         <DetailRow label="Local-only" value="Explicit privacy exception; never uploaded" />

@@ -108,6 +108,13 @@ async fn run_async() -> Result<()> {
     });
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
+    match sivtr_core::archive::open()
+        .and_then(|conn| sivtr_core::thread::store::recover_interrupted_runs(&conn))
+    {
+        Ok(_) => {}
+        Err(error) => crate::output::warning(format!("thread run recovery failed: {error:#}")),
+    }
+
     match sivtr_core::config::SivtrConfig::load() {
         Ok(config) if config.capture.enabled => {
             spawn_capture(shutdown_tx.subscribe());
