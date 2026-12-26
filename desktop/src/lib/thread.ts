@@ -240,7 +240,6 @@ export function listSpaces(): Promise<{ spaces: Space[] }> {
 export function listThreads(input: {
   space?: string;
   query?: string;
-  origin?: "authored" | "imported" | "all";
   workspaces?: string[];
   bound?: boolean;
   offset?: number;
@@ -252,7 +251,6 @@ export function listThreads(input: {
     op: "thread_list",
     space: input.space,
     query: input.query,
-    origin: input.origin,
     workspaces: input.workspaces,
     bound: input.bound,
     offset: input.offset ?? 0,

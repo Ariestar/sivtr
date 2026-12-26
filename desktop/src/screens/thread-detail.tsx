@@ -1,11 +1,14 @@
 import {
+  Canvas,
   computed,
   effect,
   linkedSignal,
   signal,
   Text,
+  token,
   untracked,
   View,
+  type CanvasRenderingContext2D,
 } from "nsh";
 import {
   continueDialogRequested,
@@ -77,6 +80,87 @@ import { toast } from "../ui/toast";
 
 function shortError(error: unknown, fallback: string): string {
   return errorTextOr(error, fallback).replace(/^Request failed \(\d+\):?\s*/, "");
+}
+
+const VERSION_ROW_HEIGHT = 104;
+const VERSION_LANE_WIDTH = 20;
+
+function drawVersionGraph(
+  cx: CanvasRenderingContext2D,
+  graph: ReturnType<typeof buildVersionGraph>,
+  activeId: string | undefined,
+  rowHeight: number,
+) {
+  const { width, height } = cx.canvas;
+  cx.clearRect(0, 0, width, height);
+  cx.lineCap = "round";
+  cx.lineJoin = "round";
+  const line = token("rule");
+  const ink = token("ink");
+  const muted = token("muted");
+  const background = token("background");
+  const laneX = (lane: number) => lane * VERSION_LANE_WIDTH + VERSION_LANE_WIDTH / 2;
+
+  for (let index = 0; index < graph.rows.length; index += 1) {
+    const row = graph.rows[index];
+    if (!row) continue;
+    const top = index * rowHeight;
+    const mid = top + rowHeight / 2;
+    const bottom = top + rowHeight;
+
+    cx.strokeStyle = line;
+    cx.lineWidth = 1.5;
+    for (const lane of row.through) {
+      cx.beginPath();
+      cx.moveTo(laneX(lane), top);
+      cx.lineTo(laneX(lane), bottom);
+      cx.stroke();
+    }
+    for (const lane of row.top) {
+      cx.beginPath();
+      cx.moveTo(laneX(lane), top);
+      cx.lineTo(laneX(lane), mid);
+      cx.stroke();
+    }
+    for (const lane of row.bottom) {
+      cx.beginPath();
+      cx.moveTo(laneX(lane), mid);
+      cx.lineTo(laneX(lane), bottom);
+      cx.stroke();
+    }
+    for (const edge of row.edges) {
+      const fromX = laneX(edge.from);
+      const toX = laneX(edge.to);
+      if (fromX === toX) continue;
+      cx.beginPath();
+      cx.moveTo(fromX, mid);
+      cx.bezierCurveTo(fromX, mid + 10, toX, mid - 10, toX, mid);
+      cx.stroke();
+    }
+
+    const x = laneX(row.lane);
+    const active = activeId === row.version.id;
+    const head = row.version.is_head === true;
+    cx.beginPath();
+    cx.arc(x, mid, active ? 4.5 : head ? 4 : 3.5, 0, Math.PI * 2);
+    if (head || active) {
+      cx.fillStyle = ink;
+      cx.fill();
+    } else {
+      cx.fillStyle = background;
+      cx.fill();
+      cx.strokeStyle = muted;
+      cx.lineWidth = 1.5;
+      cx.stroke();
+    }
+    if (active) {
+      cx.beginPath();
+      cx.arc(x, mid, 7.5, 0, Math.PI * 2);
+      cx.strokeStyle = ink;
+      cx.lineWidth = 1.2;
+      cx.stroke();
+    }
+  }
 }
 
 function SegmentView(props: { segment: TurnSegment }) {
@@ -554,7 +638,6 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
   const deleteModal = signal(false);
   const shareModal = signal(false);
   const studioModal = signal(false);
-  const moreModal = signal(false);
   const restoreTarget = signal<ThreadVersion | null>(null);
   let handledContinueRequest = 0;
   let handledShareRequest = 0;
@@ -1292,7 +1375,8 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
     }
     const forkOrigin = thread()?.forked_from;
     const graph = versionGraph();
-    const graphWidth = graph.laneCount * 18 + 8;
+    const graphWidth = Math.max(24, graph.laneCount * VERSION_LANE_WIDTH + 10);
+    const graphHeight = graph.rows.length * VERSION_ROW_HEIGHT;
     return (
       <ScrollArea class="min-h-0 flex-1" contentClass="gap-0" testID="thread-versions">
         <If when={forkOrigin !== null && forkOrigin !== undefined}>
@@ -1304,166 +1388,142 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
             </Text>
           </View>
         </If>
-        <View testID="version-graph">
+        <View testID="version-graph" class="relative">
           <Each of={graph.rows} key={(row) => row.version.id}>
             {(row) => (
               <View
                 testID={`version-${row().version.id}`}
-                class="flex-row gap-3 border-b border-rule/70 px-4 py-3 last:border-b-0 hover:bg-surface/40"
+                class="gap-1 border-b border-rule/70 pr-4 hover:bg-surface/40 last:border-b-0"
+                style={{
+                  height: VERSION_ROW_HEIGHT,
+                  paddingLeft: graphWidth + 8,
+                  paddingTop: 8,
+                  paddingBottom: 8,
+                  overflow: "hidden",
+                }}
               >
-                <View
-                  class="relative shrink-0"
-                  style={{ width: graphWidth, minHeight: 64 }}
-                >
-                  <Each of={row().through} key={(lane) => `through-${lane}`}>
-                    {(lane) => (
-                      <View
-                        class="absolute top-0 bottom-0 w-[2px] bg-rule"
-                        style={{ left: lane() * 18 + 7 }}
-                      />
-                    )}
-                  </Each>
-                  <Each of={row().top} key={(lane) => `top-${lane}`}>
-                    {(lane) => (
-                      <View
-                        class="absolute top-0 w-[2px] bg-rule"
-                        style={{ left: lane() * 18 + 7, height: "50%" }}
-                      />
-                    )}
-                  </Each>
-                  <Each of={row().bottom} key={(lane) => `bottom-${lane}`}>
-                    {(lane) => (
-                      <View
-                        class="absolute bottom-0 w-[2px] bg-rule"
-                        style={{ left: lane() * 18 + 7, height: "50%" }}
-                      />
-                    )}
-                  </Each>
-                  <Each
-                    of={row().edges}
-                    key={(edge) => `edge-${edge.from}-${edge.to}`}
-                  >
-                    {(edge) => (
-                      <View
-                        class="absolute h-[2px] bg-rule"
-                        style={{
-                          left: Math.min(edge().from, edge().to) * 18 + 7,
-                          width: Math.abs(edge().from - edge().to) * 18,
-                          top: "50%",
-                          marginTop: -1,
-                        }}
-                      />
-                    )}
-                  </Each>
-                  <View
-                    class={cn(
-                      "absolute h-2.5 w-2.5 rounded-full border-2",
-                      row().version.is_head
-                        ? "border-verified bg-verified"
-                        : "border-ink bg-card",
-                    )}
-                    style={{
-                      left: row().lane * 18 + 2,
-                      top: "50%",
-                      marginTop: -5,
-                    }}
+                <View class="flex-row flex-wrap items-center gap-2">
+                  <Text class="font-mono text-[12px] font-semibold text-ink">
+                    {shortHash(row().version.id, 12)}
+                  </Text>
+                  <If when={row().version.is_head === true}>
+                    <Badge variant="verified" label="Head" />
+                  </If>
+                  <Badge
+                    variant="default"
+                    label={versionRelationLabel(row().version.relation)}
                   />
+                  <Text class="min-w-0 flex-1 shrink truncate text-[11px] text-muted">
+                    {row().version.created_by} ·{" "}
+                    {row().version.created_at?.slice(0, 16).replace("T", " ")}
+                  </Text>
+                  <View class="flex-row items-center gap-1.5">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      testID={`view-version-${shortHash(row().version.id)}`}
+                      onPress={() => viewingVersion.set(row().version.id)}
+                    >
+                      <Text class="text-[12px] font-medium">View</Text>
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      testID={`restore-version-${shortHash(row().version.id)}`}
+                      disabled={actionBusy() !== null}
+                      onPress={() => restoreTarget.set(row().version)}
+                    >
+                      <Text class="text-[12px] font-medium">Restore</Text>
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      testID={`fork-version-${shortHash(row().version.id)}`}
+                      disabled={actionBusy() !== null}
+                      onPress={() => {
+                        void forkVersion(row().version);
+                      }}
+                    >
+                      <Text class="text-[12px] font-medium">Fork</Text>
+                    </Button>
+                  </View>
                 </View>
-                <View class="min-w-0 flex-1 gap-1.5">
-                  <View class="flex-row flex-wrap items-center gap-2">
-                    <Text class="font-mono text-[12px] font-semibold text-ink">
-                      {shortHash(row().version.id, 12)}
-                    </Text>
-                    <If when={row().version.is_head === true}>
-                      <Badge variant="verified" label="Head" />
-                    </If>
-                    <Badge
-                      variant="default"
-                      label={versionRelationLabel(row().version.relation)}
-                    />
-                    <Text class="min-w-0 flex-1 shrink truncate text-[11px] text-muted">
-                      {row().version.created_by} ·{" "}
-                      {row().version.created_at?.slice(0, 16).replace("T", " ")}
-                    </Text>
-                    <View class="flex-row items-center gap-1.5">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        testID={`view-version-${shortHash(row().version.id)}`}
-                        onPress={() => viewingVersion.set(row().version.id)}
-                      >
-                        <Text class="text-[12px] font-medium">View</Text>
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        testID={`restore-version-${shortHash(row().version.id)}`}
-                        disabled={actionBusy() !== null}
-                        onPress={() => restoreTarget.set(row().version)}
-                      >
-                        <Text class="text-[12px] font-medium">Restore</Text>
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        testID={`fork-version-${shortHash(row().version.id)}`}
-                        disabled={actionBusy() !== null}
-                        onPress={() => {
-                          void forkVersion(row().version);
-                        }}
-                      >
-                        <Text class="text-[12px] font-medium">Fork</Text>
-                      </Button>
-                    </View>
-                  </View>
-                  <View class="flex-row flex-wrap items-center gap-2">
-                    <Text class="text-[11px] text-muted">
-                      {versionParentsText(row().version.parents ?? [])}
-                    </Text>
-                    <Text class="text-[11px] text-muted">
-                      · {(row().version.turns ?? []).length} Turn(s)
-                    </Text>
-                    <Text class="font-mono text-[10px] text-muted">
-                      {(row().version.turns ?? [])
-                        .map((turn) => shortHash(turn, 8))
-                        .join(" · ")}
-                    </Text>
-                  </View>
+                <View class="flex-row items-center gap-2">
+                  <Text class="shrink-0 text-[11px] text-muted">
+                    {versionParentsText(row().version.parents ?? [])}
+                  </Text>
+                  <Text class="shrink-0 text-[11px] text-muted">
+                    · {(row().version.turns ?? []).length} Turn(s)
+                  </Text>
                   <If when={Boolean(row().version.message)}>
-                    <Text class="text-[12px] text-ink">{row().version.message}</Text>
+                    <Text class="min-w-0 flex-1 shrink truncate text-[12px] text-ink">
+                      {row().version.message}
+                    </Text>
                   </If>
-                  <If
-                    when={
-                      (row().version.labels ?? []).length > 0 ||
-                      (row().version.annotations ?? []).length > 0
-                    }
-                  >
-                    <View class="flex-row flex-wrap items-center gap-1.5">
-                      <Each of={row().version.labels ?? []} key={(label) => label}>
-                        {(label) => <Badge variant="default" label={label()} />}
-                      </Each>
-                      <Each
-                        of={row().version.annotations ?? []}
-                        key={(annotation) =>
-                          `${annotation.kind}-${annotation.position}`
-                        }
-                      >
-                        {(annotation) => (
-                          <Badge
-                            variant="default"
-                            label={`${annotation().kind}:${annotation().position}${annotation().label ? ` ${annotation().label}` : ""}`}
-                          />
-                        )}
-                      </Each>
-                    </View>
-                  </If>
-                  <Text class="font-mono text-[10px] text-muted">
-                    {row().version.id}
+                </View>
+                <View class="flex-row items-center gap-2">
+                  <Text class="min-w-0 flex-1 shrink truncate font-mono text-[10px] text-muted">
+                    {(row().version.turns ?? [])
+                      .map((turn) => shortHash(turn, 8))
+                      .join(" · ")}
+                  </Text>
+                  <Text class="shrink-0 font-mono text-[10px] text-muted">
+                    {shortHash(row().version.id, 16)}
                   </Text>
                 </View>
+                <If
+                  when={
+                    (row().version.labels ?? []).length > 0 ||
+                    (row().version.annotations ?? []).length > 0
+                  }
+                >
+                  <View class="flex-row flex-wrap items-center gap-1.5">
+                    <Each of={row().version.labels ?? []} key={(label) => label}>
+                      {(label) => <Badge variant="default" label={label()} />}
+                    </Each>
+                    <Each
+                      of={row().version.annotations ?? []}
+                      key={(annotation) =>
+                        `${annotation.kind}-${annotation.position}`
+                      }
+                    >
+                      {(annotation) => (
+                        <Badge
+                          variant="default"
+                          label={`${annotation().kind}:${annotation().position}${annotation().label ? ` ${annotation().label}` : ""}`}
+                        />
+                      )}
+                    </Each>
+                  </View>
+                </If>
               </View>
             )}
           </Each>
+          <Canvas
+            testID="version-graph-canvas"
+            style={{
+              position: "absolute",
+              left: 0,
+              top: 0,
+              width: graphWidth,
+              height: graphHeight,
+              pointerEvents: "none",
+              zIndex: 5,
+            }}
+            draw={(cx) => {
+              const currentGraph = versionGraph();
+              const rowHeight =
+                currentGraph.rows.length > 0
+                  ? graphHeight / currentGraph.rows.length
+                  : VERSION_ROW_HEIGHT;
+              drawVersionGraph(
+                cx,
+                currentGraph,
+                viewingVersion() ?? headVersion(),
+                rowHeight,
+              );
+            }}
+          />
         </View>
       </ScrollArea>
     );
@@ -1841,14 +1901,68 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
             <Text class="text-[12px] font-medium">Share</Text>
           </Button>
           <Button
-            variant="ghost"
+            variant="outline"
             size="sm"
-            testID="thread-more"
-            disabled={currentThread() === undefined}
-            onPress={() => moreModal.set(true)}
+            testID="thread-merge"
+            disabled={actionBusy() !== null || currentThread() === undefined}
+            onPress={() => {
+              mergeSource.set("");
+              mergeTurns.set("");
+              mergeModal.set(true);
+            }}
           >
-            <Icon name="SlidersHorizontal" size={12} tone="muted" />
-            <Text class="text-[12px] font-medium">More</Text>
+            <Icon name="GitMerge" size={12} tone="ink" />
+            <Text class="text-[12px] font-medium">Merge</Text>
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            testID="thread-compose"
+            onPress={() => {
+              composeSources.set(props.threadId);
+              composeTitle.set("");
+              composeModal.set(true);
+            }}
+          >
+            <Icon name="Layers" size={12} tone="ink" />
+            <Text class="text-[12px] font-medium">Compose</Text>
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            testID="thread-split"
+            onPress={() => {
+              splitTurns.set("");
+              splitTitle.set("");
+              splitModal.set(true);
+            }}
+          >
+            <Icon name="Scissors" size={12} tone="ink" />
+            <Text class="text-[12px] font-medium">Split</Text>
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            testID="thread-archive"
+            disabled={actionBusy() !== null}
+            onPress={() => archiveModal.set(true)}
+          >
+            <Icon name="Bookmark" size={12} tone="ink" />
+            <Text class="text-[12px] font-medium">
+              {archived() ? "Unarchive" : "Archive"}
+            </Text>
+          </Button>
+          <Button
+            variant="danger-outline"
+            size="sm"
+            testID="thread-delete"
+            disabled={actionBusy() !== null}
+            onPress={() => deleteModal.set(true)}
+          >
+            <Icon name="Trash2" size={12} tone="danger" />
+            <Text class="text-[12px] font-medium text-danger">
+              {deleted() ? "Undelete" : "Delete"}
+            </Text>
           </Button>
         </View>
         <View class="flex-row flex-wrap items-center gap-3">
@@ -1891,98 +2005,6 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
         <If when={currentTab() === "workline"}>{renderTimeline()}</If>
         <If when={currentTab() === "history"}>{renderVersions()}</If>
       </If>
-
-      <Modal
-        open={moreModal()}
-        title="Thread actions"
-        description="Advanced operations on this Thread. Context-changing edits create new Versions and clear any live binding."
-        onOpenChange={moreModal.set}
-        footer={
-          <Button
-            variant="outline"
-            testID="thread-more-close"
-            onPress={() => moreModal.set(false)}
-          >
-            <Text class="text-[13px] font-medium">Close</Text>
-          </Button>
-        }
-      >
-        <View class="flex-row flex-wrap gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            testID="thread-merge"
-            disabled={actionBusy() !== null}
-            onPress={() => {
-              moreModal.set(false);
-              mergeSource.set("");
-              mergeTurns.set("");
-              mergeModal.set(true);
-            }}
-          >
-            <Icon name="GitMerge" size={12} tone="ink" />
-            <Text class="text-[12px] font-medium">Merge / cherry-pick</Text>
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            testID="thread-compose"
-            onPress={() => {
-              moreModal.set(false);
-              composeSources.set(props.threadId);
-              composeTitle.set("");
-              composeModal.set(true);
-            }}
-          >
-            <Icon name="Layers" size={12} tone="ink" />
-            <Text class="text-[12px] font-medium">Compose new Thread</Text>
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            testID="thread-split"
-            onPress={() => {
-              moreModal.set(false);
-              splitTurns.set("");
-              splitTitle.set("");
-              splitModal.set(true);
-            }}
-          >
-            <Icon name="Scissors" size={12} tone="ink" />
-            <Text class="text-[12px] font-medium">Split Version</Text>
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            testID="thread-archive"
-            disabled={actionBusy() !== null}
-            onPress={() => {
-              moreModal.set(false);
-              archiveModal.set(true);
-            }}
-          >
-            <Icon name="Bookmark" size={12} tone="ink" />
-            <Text class="text-[12px] font-medium">
-              {archived() ? "Unarchive" : "Archive"}
-            </Text>
-          </Button>
-          <Button
-            variant="danger-outline"
-            size="sm"
-            testID="thread-delete"
-            disabled={actionBusy() !== null}
-            onPress={() => {
-              moreModal.set(false);
-              deleteModal.set(true);
-            }}
-          >
-            <Icon name="Trash2" size={12} tone="danger" />
-            <Text class="text-[12px] font-medium text-danger">
-              {deleted() ? "Undelete" : "Delete"}
-            </Text>
-          </Button>
-        </View>
-      </Modal>
 
       <Modal
         open={studioModal()}

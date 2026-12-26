@@ -49,8 +49,8 @@ All surfaces (`sivtr thread`, daemon `LocalRequest::Thread`, desktop
 
 - `space_list`, `space_set_policy`, `space_create_team`
 - `thread_list`, `thread_show`, `thread_versions`, `thread_resolve`, `thread_search`
-  (`thread_list` accepts `origin=authored|imported|all` so the desktop can keep
-  migrated capture sessions out of the authored workline list)
+  (`thread_list` filters by Space, query, workspace subset and `bound`, and
+  returns workspace facets for the list filter)
 - `thread_create` / `thread_import`, `thread_append`, `thread_external_append`
 - `thread_fork`, `thread_merge` / `thread_cherry_pick`, `thread_compose`, `thread_split`
 - `thread_edit`, `thread_mask`, `thread_replace`, `thread_exclude`, `thread_reorder`
@@ -137,14 +137,20 @@ migrate without thousands of per-session commits.
 ## Surfaces and removed legacy layer
 
 - The NSH desktop console is Spaces → Threads → Thread detail with `Workline`
-  and top-tab `Versions` (git-style lane graph), focused editor/share modals,
-  Replica and Space settings views. The Thread list is one list with a
-  `Live on this device` section for all locally bound Threads, then Threads
-  grouped by workspace with multi-select workspace filtering; migrated sources
-  are regular Threads with an `imported` badge rather than a separate list.
-  The old top-level Library/Studio/Cloud/Shares product silos and the duplicate
-  sidebar brand are gone. Turn numbering starts at 1 and both the Thread list
-  and Turn timeline use offset-based Prev/Next pages with page counters.
+  and top-tab `Versions` (continuous Canvas lane graph), focused editor/share
+  modals, Replica and Space settings views. The Thread list has two sticky,
+  same-level, full-width section headers: `Main` (non-collapsible, local bound
+  Threads on this device, streaming first; a symbol marks live rows instead of
+  a `bound` badge) and `Threads` (collapsible) containing collapsible workspace
+  groups, including `No workspace`. Collapse state is remembered per device,
+  and the selected Thread stays visible when its group is collapsed. Thread
+  data syncs across devices, but bindings are node-local, so `Main` is per
+  device. There are no `bound` or `imported` row badges; migrated sources are
+  regular Threads. Workspace filtering is multi-select. The old top-level
+  Library/Studio/Cloud/Shares product silos and the duplicate sidebar brand
+  are gone. Turn numbering starts at 1 and both the Thread list and Turn
+  timeline use offset-based Prev/Next pages with page counters. Thread actions
+  are flat in the header (no `More` menu).
   Turn checkboxes and Select page feed a cross-Thread Selection bar for
   Compose / Merge / snapshot Share; Share always works on a Version snapshot
   (selection share composes a snapshot Thread first). Turn message bodies render

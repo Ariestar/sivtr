@@ -695,14 +695,6 @@ pub fn thread_list(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
     let include_archived = optional_bool(fields, "include_archived", false)?;
     let include_deleted = optional_bool(fields, "include_deleted", false)?;
     let query = optional_str(fields, "query")?;
-    let origin = optional_str(fields, "origin")?;
-    if let Some(value) = origin.as_deref() {
-        ensure!(
-            matches!(value, "authored" | "imported" | "all"),
-            "unknown thread origin `{value}`; expected authored, imported, or all"
-        );
-    }
-    let origin_filter = origin.as_deref().filter(|value| *value != "all");
     let workspaces = match fields.get("workspaces") {
         None | Some(Value::Null) => None,
         Some(Value::Array(items)) => {
@@ -747,7 +739,6 @@ pub fn thread_list(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
         query.as_deref(),
         offset,
         limit,
-        origin_filter,
         workspaces.as_deref(),
         bound,
     )?;
@@ -760,7 +751,6 @@ pub fn thread_list(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
             include_archived,
             include_deleted,
             query.as_deref(),
-            origin_filter,
         )?
     };
     let mut rows = Vec::with_capacity(threads.len());

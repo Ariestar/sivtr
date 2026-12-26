@@ -401,14 +401,9 @@ function fixture(options: {
     if (op === "thread_list") {
       const spaceId = typeof payload.space === "string" ? payload.space : "personal";
       const query = typeof payload.query === "string" ? payload.query.toLowerCase() : "";
-      const origin = typeof payload.origin === "string" ? payload.origin : "all";
       const base = state.threads.filter(
         (thread) =>
           thread.space_id === spaceId &&
-          (origin === "all" ||
-            (origin === "imported"
-              ? thread.created_by === "migration"
-              : thread.created_by !== "migration")) &&
           (!query || `${thread.title} ${thread.project} ${thread.labels.join(" ")}`.toLowerCase().includes(query)),
       );
       const facetMap = new Map<string, { key: string; label: string; count: number }>();
@@ -1260,18 +1255,45 @@ test("selection share creates a snapshot Thread and opens Share; selection merge
   expect(mergedSources[0]?.thread).toBe("thread-live");
 });
 
-test("Thread list is one list with Live top and multi-select workspace grouping", async () => {
+test("Thread list groups Main and collapsible workspace Threads with multi-select filtering", async () => {
   const { calls, modules } = fixture({ importedThreads: 2, multiWorkspace: true });
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
   await app.waitFor("id:thread-list");
   await app.waitFor("text:Fix the overview");
   const initial = app.texts().join("\n");
-  expect(initial).toContain("LIVE ON THIS DEVICE");
+  expect(initial).toContain("MAIN");
   expect(initial).toContain("Imported session 1");
   expect(initial).not.toContain("Worklines");
-  expect(initial).not.toContain("Imported\n");
+  expect(initial).not.toContain("LIVE ON THIS DEVICE");
+  expect(initial.split("\n")).not.toContain("imported");
+  expect(initial.split("\n")).not.toContain("bound");
+  expect(app.shows("id:main-section-header")).toBe(true);
+  expect(app.shows("id:threads-section-header")).toBe(true);
+  expect(app.shows("id:thread-live-indicator-thread-live")).toBe(true);
   expect(app.shows("id:workspace-group-demo")).toBe(true);
   expect(app.shows("id:workspace-group-other")).toBe(true);
+
+  await app.press("id:threads-section-toggle");
+  await app.waitUntil(() => !app.shows("id:workspace-group-demo"));
+  expect(app.shows("id:workspace-group-other")).toBe(false);
+  expect(app.shows("id:thread-live-indicator-thread-live")).toBe(true);
+  await app.press("id:threads-section-toggle");
+  await app.waitFor("id:workspace-group-demo");
+
+  await app.press("id:workspace-toggle-demo");
+  await app.waitUntil(() => !app.texts().join("\n").includes("Imported session 1"));
+  expect(app.texts().join("\n")).toContain("Review the patch");
+  await app.press("id:workspace-toggle-demo");
+  await app.waitFor("text:Imported session 1");
+
+  await app.press("id:thread-row-thread-fork");
+  await app.waitFor("text:Review the patch");
+  await app.press("id:threads-section-toggle");
+  await app.waitUntil(() => !app.shows("id:workspace-group-demo"));
+  expect(app.shows("id:thread-row-thread-fork")).toBe(true);
+  expect(app.shows("id:thread-row-thread-imported-1")).toBe(false);
+  await app.press("id:threads-section-toggle");
+  await app.waitFor("id:workspace-group-demo");
 
   await app.press("id:workspace-filter");
   await app.waitFor("id:workspace-option-demo");
@@ -1292,6 +1314,48 @@ test("Thread list is one list with Live top and multi-select workspace grouping"
   await app.waitFor("text:Imported session 1");
 });
 
+test("sidebar toggle is available on Threads and Settings and Settings nav stays fixed", async () => {
+  const { modules } = fixture();
+  const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await app.waitFor("id:space-screen");
+  await app.waitFor("id:thread-detail");
+  expect(app.shows("id:sidebar-toggle")).toBe(true);
+  await app.press("id:sidebar-toggle");
+  await app.waitUntil(() => !app.shows("id:app-sidebar"));
+  expect(app.shows("id:sidebar-toggle")).toBe(true);
+  await app.press("id:sidebar-toggle");
+  await app.waitFor("id:app-sidebar");
+
+  await app.press("id:nav-settings");
+  await app.waitFor("id:settings-screen");
+  await app.waitFor("id:settings-nav");
+  expect(app.shows("id:sidebar-toggle")).toBe(true);
+  const screen = app.layout("id:settings-screen");
+  const nav = app.layout("id:settings-nav");
+  expect(screen).not.toBeNull();
+  expect(nav).not.toBeNull();
+  expect(Math.abs((nav?.y ?? 9999) - (screen?.y ?? 0))).toBeLessThan(2);
+  expect((nav?.height ?? 0)).toBeGreaterThanOrEqual((screen?.height ?? 0) - 2);
+
+  await app.press("id:sidebar-toggle");
+  await app.waitUntil(() => !app.shows("id:app-sidebar"));
+  expect(app.shows("id:sidebar-toggle")).toBe(true);
+});
+
+test("Main and Threads section headers stick while the Thread list scrolls", async () => {
+  const { modules } = fixture({ extraThreads: 24 });
+  const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await app.waitFor("id:thread-list");
+  await app.waitFor("text:Extra Thread 1");
+  const scroll = app.layout("id:thread-list-scroll");
+  expect(scroll).not.toBeNull();
+  await app.scroll("id:thread-list-scroll", 600);
+  const header = app.layout("id:threads-section-header");
+  expect(header).not.toBeNull();
+  expect(Math.abs((header?.y ?? 9999) - (scroll?.y ?? 0))).toBeLessThan(4);
+  expect(app.shows("id:main-section-header")).toBe(true);
+});
+
 test("fork, versions/history, restore, merge and Studio edits call the Thread core", async () => {
   const { calls, modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
@@ -1301,6 +1365,7 @@ test("fork, versions/history, restore, merge and Studio edits call the Thread co
   await app.press("text:Versions");
   await app.waitFor("id:thread-versions");
   await app.waitFor("id:version-graph");
+  expect(app.shows("id:version-graph-canvas")).toBe(true);
   const versionsTexts = app.texts().join("\n");
   expect(versionsTexts).toContain("Head");
   expect(versionsTexts).toContain("Merge");
@@ -1331,8 +1396,6 @@ test("fork, versions/history, restore, merge and Studio edits call the Thread co
     ),
   ).toBe(true);
 
-  await app.press("id:thread-more");
-  await app.waitFor("text:Thread actions");
   await app.press("id:thread-merge");
   await app.waitFor("text:Merge / cherry-pick Turns");
   await app.type("id:merge-source", "thread-fork");

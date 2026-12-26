@@ -5,8 +5,8 @@ import {
   linkedSignal,
   resource,
   signal,
+  Storage,
   Text,
-  untracked,
   View,
   windowSize,
 } from "nsh";
@@ -31,6 +31,7 @@ import {
   threadStream,
 } from "../app/thread-state";
 import { navigate, route, type SpaceView } from "../app/router";
+import { SidebarToggle } from "../app/toolbar";
 import { errorTextOr } from "../console/common";
 import { THREAD_PAGE_SIZE, shortHash } from "../console/thread-model";
 import {
@@ -43,7 +44,7 @@ import {
 import { cn } from "../lib/utils";
 import { Badge } from "../ui/badge";
 import { Button, IconButton } from "../ui/button";
-import { CheckRow, DetailRow, SectionTitle } from "../console/controls";
+import { CheckRow, DetailRow, SectionTitle, tooltipBubble } from "../console/controls";
 import { ConfirmDialog, Modal } from "../ui/dialog";
 import { EmptyState, ErrorState, Skeleton } from "../ui/empty-state";
 import { Icon } from "../ui/icon";
@@ -63,6 +64,8 @@ function ThreadRow(props: {
   spacePolicy: Space["policy"];
   selected: boolean;
   showWorkspace?: boolean;
+  live?: boolean;
+  streaming?: boolean;
   onPress: () => void;
 }) {
   const thread = () => props.thread;
@@ -79,6 +82,24 @@ function ThreadRow(props: {
       )}
     >
       <View class="flex-row items-center gap-2">
+        <If when={props.live}>
+          <View
+            testID={
+              props.streaming
+                ? `thread-streaming-indicator-${thread().id}`
+                : `thread-live-indicator-${thread().id}`
+            }
+            accessibilityLabel={props.streaming ? "Working on this device" : "Active on this device"}
+            class="h-4 w-4 shrink-0 flex-row items-center justify-center"
+          >
+            <Icon
+              name={props.streaming ? "LoaderCircle" : "Bot"}
+              size={12}
+              tone="muted"
+              class={props.streaming ? "animate-spin" : undefined}
+            />
+          </View>
+        </If>
         <Text
           class={cn(
             "min-w-0 flex-1 shrink truncate text-[13px]",
@@ -87,17 +108,11 @@ function ThreadRow(props: {
         >
           {thread().title || "Untitled Thread"}
         </Text>
-        <If when={thread().binding !== null && thread().binding !== undefined}>
-          <Badge variant="verified" label="bound" />
-        </If>
         <If when={thread().archived}>
           <Badge variant="warning" label="archived" />
         </If>
         <If when={thread().deleted}>
           <Badge variant="danger" label="deleted" />
-        </If>
-        <If when={thread().created_by === "migration"}>
-          <Badge variant="default" label="imported" />
         </If>
       </View>
       <View class="flex-row flex-wrap items-center gap-2">
@@ -119,11 +134,62 @@ function ThreadRow(props: {
   );
 }
 
+const THREAD_LIST_COLLAPSE_KEY = ["sivtr", "desktop", "thread-list-collapse"].join(".");
+
 function ThreadsWorkspace(props: { spaceId: string }) {
   let searchInput: InputRef | undefined;
   let handledFocus = 0;
   const draftQuery = signal("");
   const query = signal("");
+  const collapsedThreads = signal(false);
+  const collapsedWorkspaces = signal<string[]>([]);
+  let collapseWrite = Promise.resolve();
+  void (async () => {
+    try {
+      const raw = await Storage.getItem(THREAD_LIST_COLLAPSE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as { threads?: unknown; workspaces?: unknown };
+      if (typeof parsed.threads === "boolean") collapsedThreads.set(parsed.threads);
+      if (Array.isArray(parsed.workspaces)) {
+        collapsedWorkspaces.set(
+          parsed.workspaces.filter((item): item is string => typeof item === "string"),
+        );
+      }
+    } catch (error) {
+      console.warn("Could not restore Thread list collapse state", error);
+    }
+  })();
+  function persistCollapse() {
+    const payload = JSON.stringify({
+      threads: collapsedThreads(),
+      workspaces: collapsedWorkspaces(),
+    });
+    collapseWrite = collapseWrite.then(async () => {
+      try {
+        await Storage.setItem(THREAD_LIST_COLLAPSE_KEY, payload);
+      } catch (error) {
+        console.warn("Could not save Thread list collapse state", error);
+      }
+    });
+  }
+  function toggleThreadsCollapsed() {
+    collapsedThreads.set(!collapsedThreads());
+    persistCollapse();
+  }
+  function toggleWorkspaceCollapsed(key: string) {
+    const current = collapsedWorkspaces();
+    const next = current.includes(key)
+      ? current.filter((item) => item !== key)
+      : [...current, key];
+    collapsedWorkspaces.set(next);
+    persistCollapse();
+  }
+  const searchActive = computed(() => query().trim().length > 0);
+  const threadsExpanded = computed(() => searchActive() || !collapsedThreads());
+  const collapsedWorkspaceSet = computed(() => new Set(collapsedWorkspaces()));
+  function workspaceExpanded(key: string): boolean {
+    return searchActive() || !collapsedWorkspaceSet().has(key);
+  }
   const workspaceSelection = linkedSignal<string[] | null>(() => {
     void props.spaceId;
     return null;
@@ -249,6 +315,16 @@ function ThreadsWorkspace(props: { spaceId: string }) {
     if (current.name === "space" && current.threadId) return current.threadId;
     return liveThreads()[0]?.id ?? threads()[0]?.id;
   });
+  const selectedListThread = computed<ThreadSummary | undefined>(() => {
+    const id = selectedId();
+    if (!id) return undefined;
+    return threads().find((thread) => thread.id === id);
+  });
+  function selectedThreadInGroup(key: string): ThreadSummary | undefined {
+    if (workspaceExpanded(key)) return undefined;
+    const selected = selectedListThread();
+    return selected && (selected.workspace_key ?? "") === key ? selected : undefined;
+  }
   const routeThreadId = computed(() => {
     const current = route();
     return current.name === "space" ? current.threadId : undefined;
@@ -321,6 +397,30 @@ function ThreadsWorkspace(props: { spaceId: string }) {
     } finally {
       newBusy.set(false);
     }
+  }
+
+  function renderLiveThreadRow(thread: ThreadSummary) {
+    return (
+      <ThreadRow
+        thread={thread}
+        spacePolicy={spacePolicy()}
+        selected={selectedId() === thread.id}
+        showWorkspace
+        live
+        streaming={
+          threadStream()?.threadId === thread.id && threadStream()?.status === "running"
+        }
+        onPress={() =>
+          navigate({
+            name: "space",
+            spaceId: props.spaceId,
+            view: "threads",
+            threadId: thread.id,
+            tab: "workline",
+          })
+        }
+      />
+    );
   }
 
   function renderThreadRow(thread: ThreadSummary, showWorkspace: boolean) {
@@ -470,10 +570,18 @@ function ThreadsWorkspace(props: { spaceId: string }) {
         <If when={pageResource() !== undefined}>
           <ScrollArea class="min-h-0 flex-1" contentClass="gap-0" testID="thread-list-scroll">
             <View role="listbox" accessibilityLabel="Threads" testID="thread-list">
-              <View class="border-b border-rule/70 bg-surface/60 px-3 py-1.5">
+              <View
+                testID="main-section-header"
+                class="sticky top-0 z-20 w-full flex-row items-center gap-2 border-b border-rule bg-background px-3 py-1.5"
+                tooltip={tooltipBubble(
+                  "Main shows Threads bound to an agent on this device. Thread data syncs across devices; bindings stay node-local, so Main is per device.",
+                  "bottom",
+                )}
+              >
                 <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
-                  Live on this device
+                  Main
                 </Text>
+                <Text class="text-[10px] tabular-nums text-muted">{liveThreads().length}</Text>
               </View>
               <If
                 when={liveThreads().length > 0}
@@ -486,33 +594,84 @@ function ThreadsWorkspace(props: { spaceId: string }) {
                 }
               >
                 <Each of={liveThreads()} key={(thread) => thread.id}>
-                  {(thread) => renderThreadRow(thread(), true)}
+                  {(thread) => renderLiveThreadRow(thread())}
                 </Each>
               </If>
-              <View class="flex-row items-center justify-between border-b border-rule/70 bg-surface/60 px-3 py-1.5">
-                <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
-                  Threads
-                </Text>
-                <Text class="text-[10px] tabular-nums text-muted">{total()}</Text>
+              <View
+                testID="threads-section-header"
+                class="sticky top-0 z-20 w-full flex-row items-center justify-between gap-2 border-b border-rule bg-background px-3 py-1.5"
+              >
+                <View
+                  testID="threads-section-toggle"
+                  role="button"
+                  accessibilityLabel={
+                    threadsExpanded() ? "Collapse Threads" : "Expand Threads"
+                  }
+                  accessibilityState={{ expanded: threadsExpanded() }}
+                  onPress={toggleThreadsCollapsed}
+                  class="min-w-0 flex-1 flex-row items-center gap-1.5 active:opacity-80"
+                >
+                  <Icon
+                    name={threadsExpanded() ? "ChevronDown" : "ChevronRight"}
+                    size={11}
+                    tone="muted"
+                  />
+                  <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
+                    Threads
+                  </Text>
+                  <Text class="text-[10px] tabular-nums text-muted">{total()}</Text>
+                </View>
               </View>
-              <Each of={workspaceGroups()} key={(group) => group.key || "__none__"}>
-                {(group) => (
-                  <View testID={`workspace-group-${group().key || "none"}`}>
-                    <View class="flex-row items-center gap-2 border-b border-rule/50 bg-surface/30 px-3 py-1.5">
-                      <Icon name="FolderGit2" size={11} tone="muted" />
-                      <Text class="min-w-0 flex-1 shrink truncate text-[11px] font-medium text-muted">
-                        {group().label}
-                      </Text>
-                      <Text class="text-[10px] tabular-nums text-muted">
-                        {group().total}
-                      </Text>
+              <If
+                when={threadsExpanded()}
+                else={
+                  <If when={selectedListThread()}>
+                    {(thread) => renderThreadRow(thread(), false)}
+                  </If>
+                }
+              >
+                <Each of={workspaceGroups()} key={(group) => group.key || "__none__"}>
+                  {(group) => (
+                    <View testID={`workspace-group-${group().key || "none"}`}>
+                      <View
+                        testID={`workspace-toggle-${group().key || "none"}`}
+                        role="button"
+                        accessibilityLabel={
+                          workspaceExpanded(group().key)
+                            ? `Collapse ${group().label}`
+                            : `Expand ${group().label}`
+                        }
+                        accessibilityState={{ expanded: workspaceExpanded(group().key) }}
+                        onPress={() => toggleWorkspaceCollapsed(group().key)}
+                        class="h-8 w-full flex-row items-center gap-1.5 border-b border-rule/50 bg-surface/30 px-3 hover:bg-surface active:opacity-80"
+                      >
+                        <Icon
+                          name={workspaceExpanded(group().key) ? "ChevronDown" : "ChevronRight"}
+                          size={11}
+                          tone="muted"
+                        />
+                        <Icon name="FolderGit2" size={11} tone="muted" />
+                        <Text class="min-w-0 flex-1 shrink truncate text-[11px] font-medium text-muted">
+                          {group().label}
+                        </Text>
+                        <Text class="text-[10px] tabular-nums text-muted">
+                          {group().total}
+                        </Text>
+                      </View>
+                      <If when={workspaceExpanded(group().key)}>
+                        <Each of={group().threads} key={(thread) => thread.id}>
+                          {(thread) => renderThreadRow(thread(), false)}
+                        </Each>
+                      </If>
+                      <If when={!workspaceExpanded(group().key)}>
+                        <If when={selectedThreadInGroup(group().key)}>
+                          {(thread) => renderThreadRow(thread(), false)}
+                        </If>
+                      </If>
                     </View>
-                    <Each of={group().threads} key={(thread) => thread.id}>
-                      {(thread) => renderThreadRow(thread(), false)}
-                    </Each>
-                  </View>
-                )}
-              </Each>
+                  )}
+                </Each>
+              </If>
             </View>
             <If when={workspaceGroups().length === 0}>
               <EmptyState
@@ -1008,6 +1167,9 @@ export function SpaceScreen() {
   return (
     <View class="flex-1 min-h-0 min-w-0 flex-col bg-background" testID="space-screen">
       <View class="h-12 shrink-0 flex-row items-center gap-2 border-b border-rule bg-background px-3">
+        <If when={windowSize().width >= 900}>
+          <SidebarToggle />
+        </If>
         <View class="min-w-0 flex-1 shrink flex-row items-baseline gap-2">
           <Text class="min-w-0 shrink truncate text-[13px] font-semibold text-ink" testID="route-title">
             {displaySpace().name}

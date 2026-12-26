@@ -490,14 +490,12 @@ export function SettingsScreen() {
 
   return (
     <>
-      <Scroll
-        ref={scroller}
+      <View
         testID="settings-screen"
-        class="min-h-0 flex-1"
-        contentClass="grow"
+        class="flex min-h-0 min-w-0 flex-1 flex-col-reverse bg-background lg:flex-row"
       >
-        <View class="mx-auto w-full max-w-[1120px]">
-          <View class="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_200px]">
+        <Scroll ref={scroller} class="min-h-0 flex-1" contentClass="grow">
+          <View class="mx-auto w-full max-w-[1040px]">
             <View class="min-w-0">
               <View class="sticky top-0 z-20 flex-row flex-wrap items-center justify-between gap-2 border-b border-rule bg-background px-4 py-2.5 sm:px-5">
                 <Text role="status" class={cn("text-[12px]", configStatus().className)}>
@@ -1094,35 +1092,38 @@ export function SettingsScreen() {
                 </View>
               </View>
             </View>
-            <View class="border-t border-rule bg-surface/50 lg:border-l lg:border-t-0">
-              <View
-                role="navigation"
-                accessibilityLabel="Settings sections"
-                class="flex-row flex-wrap gap-0.5 p-2 lg:flex-col"
-              >
-                <Each of={SETTINGS_SECTIONS} key={(item) => item.key}>
-                  {(item) => (
-                    <View
-                      role="button"
-                      accessibilityLabel={item().label}
-                      accessibilityState={{ selected: activeSection() === item().key }}
-                      onPress={() => jumpToSection(item().key)}
-                      class={cn(
-                        "h-8 shrink-0 flex-row items-center whitespace-nowrap rounded-md px-2.5 transition-colors active:opacity-80",
-                        activeSection() === item().key
-                          ? "bg-selection text-ink"
-                          : "text-muted hover:bg-surface hover:text-ink",
-                      )}
-                    >
-                      <Text class="text-[13px]">{item().label}</Text>
-                    </View>
+          </View>
+        </Scroll>
+        <View
+          testID="settings-nav"
+          class="shrink-0 border-t border-rule bg-background lg:w-[200px] lg:border-l lg:border-t-0"
+        >
+          <View
+            role="navigation"
+            accessibilityLabel="Settings sections"
+            class="flex-row flex-wrap gap-0.5 p-2 lg:flex-col"
+          >
+            <Each of={SETTINGS_SECTIONS} key={(item) => item.key}>
+              {(item) => (
+                <View
+                  role="button"
+                  accessibilityLabel={item().label}
+                  accessibilityState={{ selected: activeSection() === item().key }}
+                  onPress={() => jumpToSection(item().key)}
+                  class={cn(
+                    "h-8 shrink-0 flex-row items-center whitespace-nowrap rounded-md px-2.5 transition-colors active:opacity-80",
+                    activeSection() === item().key
+                      ? "bg-selection text-ink"
+                      : "text-muted hover:bg-surface hover:text-ink",
                   )}
-                </Each>
-              </View>
-            </View>
+                >
+                  <Text class="text-[13px]">{item().label}</Text>
+                </View>
+              )}
+            </Each>
           </View>
         </View>
-      </Scroll>
+      </View>
 
       <ConfirmDialog
         open={confirmAction() !== null}
