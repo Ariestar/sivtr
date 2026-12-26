@@ -117,7 +117,7 @@ fn fork_is_zero_copy_and_has_no_binding() {
         "thread": thread_id,
         "provider": "codex",
         "session_id": "sess-1",
-        "cwd": "C:/repo",
+        "cwd": std::env::current_dir().expect("absolute test cwd"),
         "capabilities": ["resume", "replay"],
         "lease_holder": "node-a",
     });
@@ -246,7 +246,7 @@ fn edit_creates_derived_turn_and_invalidates_binding() {
             "thread": thread_id,
             "provider": "codex",
             "session_id": "sess-edit",
-            "cwd": "C:/repo",
+            "cwd": std::env::current_dir().expect("absolute test cwd"),
             "lease_holder": "node-a",
         }),
     )
@@ -370,7 +370,7 @@ fn external_append_divergence_forks_candidate_and_never_overwrites() {
             "thread": thread_id,
             "provider": "codex",
             "session_id": "native-1",
-            "cwd": "C:/repo",
+            "cwd": std::env::current_dir().expect("absolute test cwd"),
             "capabilities": ["resume"],
         }),
     )
@@ -923,7 +923,7 @@ fn cloud_sync_fast_forwards_and_forks_divergence_without_lww() {
             "thread": fork_id,
             "provider": "codex",
             "session_id": "secret-local-session",
-            "cwd": "C:/repo",
+            "cwd": std::env::current_dir().expect("absolute test cwd"),
         }),
     )
     .expect("bind fork");
@@ -1188,7 +1188,7 @@ fn binding_lease_exclusivity_and_derived_operations_clear_binding() {
             "thread": thread_id,
             "provider": "codex",
             "session_id": "sess-lease",
-            "cwd": "C:/repo",
+            "cwd": std::env::current_dir().expect("absolute test cwd"),
             "capabilities": ["resume"],
             "lease_holder": "node-a",
             "until": "2099-01-01T00:00:00Z",
@@ -1203,7 +1203,7 @@ fn binding_lease_exclusivity_and_derived_operations_clear_binding() {
             "thread": thread_id,
             "provider": "codex",
             "session_id": "sess-other",
-            "cwd": "C:/repo",
+            "cwd": std::env::current_dir().expect("absolute test cwd"),
             "lease_holder": "node-b",
         }),
     )
@@ -1216,7 +1216,7 @@ fn binding_lease_exclusivity_and_derived_operations_clear_binding() {
             "thread": thread_id,
             "provider": "codex",
             "session_id": "sess-lease",
-            "cwd": "C:/repo",
+            "cwd": std::env::current_dir().expect("absolute test cwd"),
             "lease_holder": "node-b",
             "replace": true,
         }),
