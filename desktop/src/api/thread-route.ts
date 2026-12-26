@@ -57,7 +57,7 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
   space_list: [],
   space_set_policy: ["space", "policy"],
   space_create_team: ["group", "name"],
-  thread_list: ["space", "query", "offset", "limit", "include_archived", "include_deleted"],
+  thread_list: ["space", "query", "origin", "offset", "limit", "include_archived", "include_deleted"],
   thread_show: [
     "ref",
     "thread",
@@ -382,6 +382,9 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
     case "thread_list":
       putString("space", 128);
       putString("query", 512);
+      if (body.origin !== undefined) {
+        out.origin = enumField(body.origin, "origin", ["authored", "imported", "all"]);
+      }
       putInt("offset", 0, 1_000_000);
       putInt("limit", 1, 200);
       putBool("include_archived");

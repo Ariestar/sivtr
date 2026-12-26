@@ -15,14 +15,25 @@ import {
   requestThreadRefresh,
   spaces,
   threadRefreshVersion,
+  threadShareRequested,
 } from "../app/thread-state";
 import { navigate, route, type ThreadTab } from "../app/router";
+import {
+  deselectTurns,
+  isTurnSelected,
+  selectTurns,
+  selectionKey,
+  toggleTurnSelection,
+  type SelectedTurn,
+} from "../app/selection-state";
 import { errorTextOr } from "../console/common";
 import {
   TURN_PAGE_SIZE,
   provenanceLine,
   shortHash,
   segmentFields,
+  turnNumber,
+  turnPreview,
   turnNumberLabel,
   turnSegments,
   versionParentsText,
@@ -118,15 +129,39 @@ function SegmentView(props: { segment: TurnSegment }) {
   );
 }
 
-function TurnCard(props: { turn: Turn; number: string; onSelect?: () => void }) {
+function TurnCard(props: {
+  turn: Turn;
+  number: string;
+  selected: boolean;
+  onToggleSelection: () => void;
+  onEdit?: () => void;
+}) {
   const turn = () => props.turn;
   const segments = () => turnSegments(turn());
   return (
     <View
       testID={`turn-${turn().turn_id}`}
-      class="gap-2.5 border-b border-rule px-4 py-3 last:border-b-0"
+      class={cn(
+        "gap-2.5 border-b border-rule px-4 py-3 last:border-b-0",
+        props.selected && "bg-selection/50",
+      )}
     >
       <View class="flex-row flex-wrap items-center gap-2">
+        <View
+          testID={`turn-select-${turn().turn_id}`}
+          role="checkbox"
+          accessibilityLabel={`Select Turn ${props.number}`}
+          accessibilityState={{ checked: props.selected }}
+          onPress={props.onToggleSelection}
+          class={cn(
+            "h-4 w-4 shrink-0 flex-row items-center justify-center rounded-sm border active:opacity-70",
+            props.selected ? "border-accent bg-accent" : "border-rule bg-card",
+          )}
+        >
+          <If when={props.selected}>
+            <Icon name="Check" size={11} tone="accent-ink" />
+          </If>
+        </View>
         <Text
           testID="turn-number"
           class="font-mono text-[12px] font-semibold text-ink"
@@ -143,6 +178,16 @@ function TurnCard(props: { turn: Turn; number: string; onSelect?: () => void }) 
         <Text class="shrink-0 font-mono text-[10px] text-muted">
           {shortHash(turn().turn_id, 8)}
         </Text>
+        <If when={Boolean(props.onEdit)}>
+          <IconButton
+            icon="Clapperboard"
+            label="Edit Turn"
+            testID={`turn-edit-${turn().turn_id}`}
+            class="h-6 w-6"
+            iconSize={12}
+            onPress={() => props.onEdit?.()}
+          />
+        </If>
       </View>
       <View class="gap-2">
         <Each of={segments()} key={(segment) => segment.key}>
@@ -250,7 +295,9 @@ function BindingBanner(props: {
 export function ThreadDetailScreen(props: { threadId: string; spaceId: string }) {
   const currentTab = (): ThreadTab => {
     const current = route();
-    return current.name === "space" ? (current.tab ?? "timeline") : "timeline";
+    return current.name === "space" && current.tab === "history"
+      ? "history"
+      : "workline";
   };
   const setTab = (tab: ThreadTab) => {
     navigate({ name: "space", spaceId: props.spaceId, view: "threads", threadId: props.threadId, tab });
@@ -304,9 +351,53 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
   });
   const binding = computed(() => show()?.thread.binding ?? show()?.binding ?? null);
   const headVersion = computed(() => show()?.thread.head_version ?? versionsResource()?.head ?? "");
+  const canResume = computed(() => {
+    const current = binding();
+    return Boolean(current && isHead() && current.bound_version === headVersion());
+  });
   const spacePolicy = computed(
     () => spaces().find((space) => space.id === props.spaceId)?.policy ?? "local-only",
   );
+  const selectionVersionId = computed(() => show()?.version.id ?? "");
+  const threadTitle = computed(() => thread()?.title ?? props.threadId);
+
+  function selectionItemFor(turn: Turn): SelectedTurn {
+    const index = turns().findIndex((candidate) => candidate.turn_id === turn.turn_id);
+    return {
+      key: selectionKey(props.threadId, selectionVersionId(), turn.turn_id),
+      threadId: props.threadId,
+      threadTitle: threadTitle(),
+      versionId: selectionVersionId(),
+      turnId: turn.turn_id,
+      number:
+        turn.number ??
+        turn.position ??
+        turnNumber(turn, index < 0 ? 0 : index, (turnPage() - 1) * TURN_PAGE_SIZE),
+      preview: turnPreview(turn),
+    };
+  }
+
+  function toggleTurn(turn: Turn) {
+    toggleTurnSelection(selectionItemFor(turn));
+  }
+
+  const pageAllSelected = computed(() => {
+    const items = turns();
+    const versionId = selectionVersionId();
+    return (
+      items.length > 0 &&
+      items.every((turn) => isTurnSelected(selectionKey(props.threadId, versionId, turn.turn_id)))
+    );
+  });
+
+  function togglePageSelection() {
+    const items = turns().map(selectionItemFor);
+    if (pageAllSelected()) {
+      deselectTurns(items.map((item) => item.key));
+    } else {
+      selectTurns(items);
+    }
+  }
 
   function goToTurnPage(next: number) {
     const target = Math.min(Math.max(1, next), totalTurnPages());
@@ -345,8 +436,12 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
   const unbindConfirm = signal(false);
   const archiveModal = signal(false);
   const deleteModal = signal(false);
+  const shareModal = signal(false);
+  const studioModal = signal(false);
+  const moreModal = signal(false);
   const restoreTarget = signal<ThreadVersion | null>(null);
   let handledContinueRequest = 0;
+  let handledShareRequest = 0;
 
   effect(() => {
     const request = continueDialogRequested();
@@ -419,7 +514,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
           spaceId: props.spaceId,
           view: "threads",
           threadId: createdId,
-          tab: "timeline",
+          tab: "workline",
         });
       }
     }
@@ -438,7 +533,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
         spaceId: props.spaceId,
         view: "threads",
         threadId: created.id,
-        tab: "timeline",
+        tab: "workline",
       });
     }
   }
@@ -514,7 +609,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
           spaceId: props.spaceId,
           view: "threads",
           threadId: created.id,
-          tab: "timeline",
+          tab: "workline",
         });
       }
     }
@@ -551,7 +646,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
           spaceId: props.spaceId,
           view: "threads",
           threadId: created.id,
-          tab: "timeline",
+          tab: "workline",
         });
       }
     }
@@ -767,6 +862,20 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
   const shareCreated = signal<ThreadSharePreview | null>(null);
   const shareBusy = signal(false);
 
+  effect(() => {
+    const request = threadShareRequested();
+    if (request === 0 || request === handledShareRequest) return;
+    handledShareRequest = request;
+    if (route().name === "space" && props.threadId) {
+      queueMicrotask(() => {
+        threadShareRequested.set(0);
+        sharePreview.set(null);
+        shareCreated.set(null);
+        shareModal.set(true);
+      });
+    }
+  });
+
   async function previewShare() {
     if (shareBusy()) return;
     shareBusy.set(true);
@@ -862,6 +971,14 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
                     index(),
                     (turnPage() - 1) * TURN_PAGE_SIZE,
                   )}
+                  selected={isTurnSelected(
+                    selectionKey(props.threadId, selectionVersionId(), turn().turn_id),
+                  )}
+                  onToggleSelection={() => toggleTurn(turn())}
+                  onEdit={() => {
+                    editTurnId.set(turn().turn_id);
+                    studioModal.set(true);
+                  }}
                 />
               );
             }}
@@ -879,6 +996,17 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
             Showing {turnPageStart()}–{turnPageEnd()} of {totalTurns()} Turn(s)
           </Text>
           <View class="flex-row items-center gap-1.5">
+            <Button
+              variant="ghost"
+              size="sm"
+              testID="turn-select-page"
+              disabled={turns().length === 0}
+              onPress={togglePageSelection}
+            >
+              <Text class="text-[11px] font-medium">
+                {pageAllSelected() ? "Clear page" : "Select page"}
+              </Text>
+            </Button>
             <IconButton
               icon="ChevronLeft"
               label="Previous Turns page"
@@ -1024,7 +1152,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
     }
     const currentTurns = turns();
     return (
-      <ScrollArea class="min-h-0 flex-1" contentClass="gap-4 p-4" testID="thread-studio">
+      <ScrollArea class="h-[460px]" contentClass="gap-4 p-4" testID="thread-studio">
         <View class="gap-1 rounded-md border border-rule bg-surface px-3 py-2.5">
           <View class="flex-row items-center gap-2">
             <Icon name="Clapperboard" size={14} tone="muted" />
@@ -1148,7 +1276,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
                   size="sm"
                   onPress={() => {
                     editTurnId.set(turn().turn_id);
-                    setTab("studio");
+                    studioModal.set(true);
                   }}
                 >
                   <Text class="text-[11px] font-medium">Edit</Text>
@@ -1165,7 +1293,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
     const preview = sharePreview();
     const created = shareCreated();
     return (
-      <ScrollArea class="min-h-0 flex-1" contentClass="gap-4 p-4" testID="thread-share">
+      <ScrollArea class="h-[420px]" contentClass="gap-4 p-4" testID="thread-share">
         <View class="gap-1.5 rounded-md border border-rule bg-surface px-3 py-2.5">
           <View class="flex-row items-center gap-2">
             <Icon name="ShieldCheck" size={14} tone="muted" />
@@ -1285,10 +1413,8 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
   }
 
   const tabItems = [
-    { value: "timeline", label: "Timeline" },
-    { value: "versions", label: "Versions" },
-    { value: "studio", label: "Studio" },
-    { value: "share", label: "Share" },
+    { value: "workline", label: "Workline" },
+    { value: "history", label: "History" },
   ];
   const loadingFirst = computed(() => show() === undefined && showResource.error() === undefined);
   const currentThread = computed(() => thread());
@@ -1354,49 +1480,25 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
           <Button
             variant="outline"
             size="sm"
-            testID="thread-merge"
-            disabled={actionBusy() !== null || currentThread() === undefined}
-            onPress={() => {
-              mergeSource.set("");
-              mergeTurns.set("");
-              mergeModal.set(true);
-            }}
-          >
-            <Icon name="GitMerge" size={12} tone="ink" />
-            <Text class="text-[12px] font-medium">Merge</Text>
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            testID="thread-compose"
-            onPress={() => {
-              composeSources.set(props.threadId);
-              composeTitle.set("");
-              composeModal.set(true);
-            }}
-          >
-            <Icon name="Layers" size={12} tone="ink" />
-            <Text class="text-[12px] font-medium">Compose</Text>
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            testID="thread-split"
+            testID="thread-edit"
             disabled={currentThread() === undefined}
             onPress={() => {
-              splitTurns.set("");
-              splitTitle.set("");
-              splitModal.set(true);
+              editTurnId.set("");
+              studioModal.set(true);
             }}
           >
-            <Icon name="Scissors" size={12} tone="ink" />
-            <Text class="text-[12px] font-medium">Split</Text>
+            <Icon name="Clapperboard" size={12} tone="ink" />
+            <Text class="text-[12px] font-medium">Edit</Text>
           </Button>
           <Button
             variant="outline"
             size="sm"
-            testID="thread-share-tab"
-            onPress={() => setTab("share")}
+            testID="thread-share-open"
+            onPress={() => {
+              sharePreview.set(null);
+              shareCreated.set(null);
+              shareModal.set(true);
+            }}
           >
             <Icon name="Share2" size={12} tone="ink" />
             <Text class="text-[12px] font-medium">Share</Text>
@@ -1404,22 +1506,12 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
           <Button
             variant="ghost"
             size="sm"
-            testID="thread-archive"
-            disabled={actionBusy() !== null || currentThread() === undefined}
-            onPress={() => archiveModal.set(true)}
+            testID="thread-more"
+            disabled={currentThread() === undefined}
+            onPress={() => moreModal.set(true)}
           >
-            <Icon name="Bookmark" size={12} tone="muted" />
-            <Text class="text-[12px] font-medium">{archived() ? "Unarchive" : "Archive"}</Text>
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            testID="thread-delete"
-            disabled={actionBusy() !== null || currentThread() === undefined}
-            onPress={() => deleteModal.set(true)}
-          >
-            <Icon name="Trash2" size={12} tone="danger" />
-            <Text class="text-[12px] font-medium text-danger">{deleted() ? "Undelete" : "Delete"}</Text>
+            <Icon name="SlidersHorizontal" size={12} tone="muted" />
+            <Text class="text-[12px] font-medium">More</Text>
           </Button>
         </View>
         <View class="flex-row flex-wrap items-center gap-3">
@@ -1459,11 +1551,142 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
         </View>
       </If>
       <If when={show() !== undefined}>
-        <If when={currentTab() === "timeline"}>{renderTimeline()}</If>
-        <If when={currentTab() === "versions"}>{renderVersions()}</If>
-        <If when={currentTab() === "studio"}>{renderStudio()}</If>
-        <If when={currentTab() === "share"}>{renderShare()}</If>
+        <If when={currentTab() === "workline"}>{renderTimeline()}</If>
+        <If when={currentTab() === "history"}>{renderVersions()}</If>
       </If>
+
+      <Modal
+        open={moreModal()}
+        title="Thread actions"
+        description="Advanced operations on this Thread. Context-changing edits create new Versions and clear any live binding."
+        onOpenChange={moreModal.set}
+        footer={
+          <Button
+            variant="outline"
+            testID="thread-more-close"
+            onPress={() => moreModal.set(false)}
+          >
+            <Text class="text-[13px] font-medium">Close</Text>
+          </Button>
+        }
+      >
+        <View class="flex-row flex-wrap gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            testID="thread-merge"
+            disabled={actionBusy() !== null}
+            onPress={() => {
+              moreModal.set(false);
+              mergeSource.set("");
+              mergeTurns.set("");
+              mergeModal.set(true);
+            }}
+          >
+            <Icon name="GitMerge" size={12} tone="ink" />
+            <Text class="text-[12px] font-medium">Merge / cherry-pick</Text>
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            testID="thread-compose"
+            onPress={() => {
+              moreModal.set(false);
+              composeSources.set(props.threadId);
+              composeTitle.set("");
+              composeModal.set(true);
+            }}
+          >
+            <Icon name="Layers" size={12} tone="ink" />
+            <Text class="text-[12px] font-medium">Compose new Thread</Text>
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            testID="thread-split"
+            onPress={() => {
+              moreModal.set(false);
+              splitTurns.set("");
+              splitTitle.set("");
+              splitModal.set(true);
+            }}
+          >
+            <Icon name="Scissors" size={12} tone="ink" />
+            <Text class="text-[12px] font-medium">Split Version</Text>
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            testID="thread-archive"
+            disabled={actionBusy() !== null}
+            onPress={() => {
+              moreModal.set(false);
+              archiveModal.set(true);
+            }}
+          >
+            <Icon name="Bookmark" size={12} tone="ink" />
+            <Text class="text-[12px] font-medium">
+              {archived() ? "Unarchive" : "Archive"}
+            </Text>
+          </Button>
+          <Button
+            variant="danger-outline"
+            size="sm"
+            testID="thread-delete"
+            disabled={actionBusy() !== null}
+            onPress={() => {
+              moreModal.set(false);
+              deleteModal.set(true);
+            }}
+          >
+            <Icon name="Trash2" size={12} tone="danger" />
+            <Text class="text-[12px] font-medium text-danger">
+              {deleted() ? "Undelete" : "Delete"}
+            </Text>
+          </Button>
+        </View>
+      </Modal>
+
+      <Modal
+        open={studioModal()}
+        title="Thread editor"
+        description="Edits derive immutable Turns and a new Version. Derived heads clear any live binding."
+        onOpenChange={(open) => {
+          if (!open && actionBusy() === null) studioModal.set(false);
+        }}
+        footer={
+          <Button
+            variant="outline"
+            testID="studio-close"
+            onPress={() => studioModal.set(false)}
+          >
+            <Text class="text-[13px] font-medium">Close</Text>
+          </Button>
+        }
+      >
+        {renderStudio()}
+      </Modal>
+
+      <Modal
+        open={shareModal()}
+        title="Share Version snapshot"
+        description="Frozen capability grant scoped to this exact immutable Version."
+        onOpenChange={(open) => {
+          if (!open && !shareBusy()) shareModal.set(false);
+        }}
+        footer={
+          <Button
+            variant="outline"
+            testID="share-close"
+            disabled={shareBusy()}
+            onPress={() => shareModal.set(false)}
+          >
+            <Text class="text-[13px] font-medium">Close</Text>
+          </Button>
+        }
+      >
+        {renderShare()}
+      </Modal>
 
       <Modal
         open={forkModal()}
@@ -1648,11 +1871,11 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
 
       <Modal
         open={continueModal()}
-        title={binding() ? "Continue bound Thread" : "Continue unbound / derived Version"}
+        title={canResume() ? "Resume session" : "Start new session from Thread"}
         description={
-          binding()
-            ? "Resume the bound agent session through ACP session/load on an explicit node target."
-            : "No valid binding for this head. Continuing creates a new agent session (session/new) seeded from the selected Turns — it never pretends to be the old native session."
+          canResume()
+            ? "Reattach the bound agent session with ACP session/load on an explicit node target. The session context matches this head, so no replay is needed."
+            : "No resumable session for this head. Continuing starts a new agent session (session/new) seeded from this Version's Turns — context edits, forks, composes and stale bindings require replay."
         }
         onOpenChange={continueModal.set}
         footer={
@@ -1669,7 +1892,9 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
                 void submitContinue();
               }}
             >
-              <Text class="text-[13px] font-medium">Plan continuation</Text>
+              <Text class="text-[13px] font-medium">
+                {canResume() ? "Resume session" : "Start new session"}
+              </Text>
             </Button>
           </View>
         }

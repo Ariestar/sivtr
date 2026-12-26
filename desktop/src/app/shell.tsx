@@ -4,6 +4,7 @@ import { Menu } from "nsh/desktop";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { APP_SHORTCUTS, applicationMenuItems, shortcutLabel } from "./commands";
 import { CommandPalette } from "./command-palette";
+import { ThreadSelectionBar } from "./selection-bar";
 import { activeNav, navigate, navTarget, route, routeTitle, DEFAULT_ROUTE, type NavKey } from "./router";
 import { paletteOpen, sidebarOpen, sidebarWidth } from "./shell-state";
 import { RouteToolbar } from "./toolbar";
@@ -281,6 +282,7 @@ export function AppShell() {
           <MobileNav />
         </If>
       </View>
+      <ThreadSelectionBar />
       <ToastHost />
       <CommandPalette />
     </View>

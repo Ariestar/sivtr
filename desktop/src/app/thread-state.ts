@@ -25,6 +25,7 @@ export const threadRefreshVersion = signal(0);
 export const threadSearchFocusRequest = signal(0);
 export const newThreadRequested = signal(0);
 export const continueDialogRequested = signal(0);
+export const threadShareRequested = signal(0);
 
 export const syncBusy = signal(false);
 export const syncSummary = signal<string>("Local");
@@ -103,6 +104,10 @@ export function requestContinueThread(): void {
     return;
   }
   continueDialogRequested.update((value) => value + 1);
+}
+
+export function requestThreadShare(): void {
+  threadShareRequested.update((value) => value + 1);
 }
 
 export async function syncNow(direction: "both" | "push" | "pull" = "both"): Promise<ThreadSyncResult | null> {

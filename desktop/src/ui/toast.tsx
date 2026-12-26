@@ -58,7 +58,7 @@ export function ToastHost() {
     <View
       class="gap-2"
       accessibilityLiveRegion="polite"
-      style={{ position: "absolute", right: 16, bottom: 16, zIndex: 50, maxWidth: 360 }}
+      style={{ position: "absolute", right: 16, bottom: 68, zIndex: 50, maxWidth: 360 }}
     >
       <Each of={toasts()} key={(item) => item.id}>
         {(item) => (

@@ -54,6 +54,7 @@ describe("Thread desktop API contract", () => {
       op: "thread_list",
       space: " personal ",
       query: "  fix  ",
+      origin: "authored",
       offset: 0,
       limit: 25,
     });
@@ -63,6 +64,7 @@ describe("Thread desktop API contract", () => {
         op: "thread_list",
         space: "personal",
         query: "fix",
+        origin: "authored",
         offset: 0,
         limit: 25,
       },
