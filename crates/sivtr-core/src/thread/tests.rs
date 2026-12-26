@@ -119,7 +119,7 @@ fn fork_is_zero_copy_and_has_no_binding() {
         "thread": thread_id,
         "provider": "codex",
         "session_id": "sess-1",
-        "cwd": "C:/repo",
+        "cwd": std::env::current_dir().expect("absolute test cwd"),
         "capabilities": ["resume", "replay"],
         "lease_holder": "node-a",
     });
@@ -248,7 +248,7 @@ fn edit_creates_derived_turn_and_invalidates_binding() {
             "thread": thread_id,
             "provider": "codex",
             "session_id": "sess-edit",
-            "cwd": "C:/repo",
+            "cwd": std::env::current_dir().expect("absolute test cwd"),
             "lease_holder": "node-a",
         }),
     )
@@ -372,7 +372,7 @@ fn external_append_divergence_forks_candidate_and_never_overwrites() {
             "thread": thread_id,
             "provider": "codex",
             "session_id": "native-1",
-            "cwd": "C:/repo",
+            "cwd": std::env::current_dir().expect("absolute test cwd"),
             "capabilities": ["resume"],
         }),
     )
@@ -607,7 +607,7 @@ fn unbind_requires_matching_lease_unless_forced() {
             "thread": thread_id,
             "provider": "codex",
             "session_id": "sess-unbind",
-            "cwd": "C:/repo",
+            "cwd": std::env::current_dir().expect("absolute test cwd"),
             "lease_holder": "node-a",
             "until": "2099-01-01T00:00:00Z",
         }),
@@ -636,7 +636,7 @@ fn unbind_requires_matching_lease_unless_forced() {
             "thread": thread_id,
             "provider": "codex",
             "session_id": "sess-unbind",
-            "cwd": "C:/repo",
+            "cwd": std::env::current_dir().expect("absolute test cwd"),
             "lease_holder": "node-a",
             "until": "2099-01-01T00:00:00Z",
         }),
@@ -877,7 +877,7 @@ fn thread_list_filters_pages_and_loads_bindings_without_per_row_queries() {
             "thread": ids[0],
             "provider": "codex",
             "session_id": "page-session",
-            "cwd": "C:/repo",
+            "cwd": std::env::current_dir().expect("absolute test cwd"),
             "capabilities": ["resume"],
         }),
     )
@@ -911,12 +911,13 @@ fn thread_list_filters_pages_and_loads_bindings_without_per_row_queries() {
 
 #[test]
 fn thread_list_filters_workspaces_and_bound_threads() {
+    let repo_a_path = if cfg!(windows) { "C:/repo-a" } else { "/repo-a" };
     let conn = open();
     let mut ids = Vec::new();
     for (title, cwd) in [
-        ("Repo A one", "C:/repo-a"),
+        ("Repo A one", repo_a_path),
         ("Repo B one", "C:/repo-b"),
-        ("Repo A two", "C:/repo-a"),
+        ("Repo A two", repo_a_path),
     ] {
         let created = execute(
             &conn,
@@ -932,7 +933,7 @@ fn thread_list_filters_workspaces_and_bound_threads() {
             "thread": ids[0],
             "provider": "codex",
             "session_id": "sess-bound",
-            "cwd": "C:/repo-a",
+            "cwd": repo_a_path,
         }),
     )
     .expect("bind");
@@ -945,7 +946,7 @@ fn thread_list_filters_workspaces_and_bound_threads() {
         .iter()
         .find(|facet| facet["label"] == json!("repo-a"))
         .expect("repo-a facet");
-    assert_eq!(repo_a["key"], json!("C:/repo-a"));
+    assert_eq!(repo_a["key"], json!(repo_a_path));
     assert_eq!(repo_a["count"], json!(2));
 
     let unbound = execute(&conn, json!({"op": "thread_list", "bound": false})).expect("unbound");
@@ -977,7 +978,7 @@ fn thread_list_filters_workspaces_and_bound_threads() {
 
     let invalid = execute(
         &conn,
-        json!({"op": "thread_list", "workspaces": "C:/repo-a"}),
+        json!({"op": "thread_list", "workspaces": repo_a_path}),
     )
     .expect_err("invalid workspaces");
     assert!(format!("{invalid:#}").contains("workspaces"));
@@ -1192,7 +1193,7 @@ fn cloud_sync_fast_forwards_and_forks_divergence_without_lww() {
             "thread": fork_id,
             "provider": "codex",
             "session_id": "secret-local-session",
-            "cwd": "C:/repo",
+            "cwd": std::env::current_dir().expect("absolute test cwd"),
         }),
     )
     .expect("bind fork");
@@ -1472,7 +1473,7 @@ fn binding_lease_exclusivity_and_derived_operations_clear_binding() {
             "thread": thread_id,
             "provider": "codex",
             "session_id": "sess-lease",
-            "cwd": "C:/repo",
+            "cwd": std::env::current_dir().expect("absolute test cwd"),
             "capabilities": ["resume"],
             "lease_holder": "node-a",
             "until": "2099-01-01T00:00:00Z",
@@ -1487,7 +1488,7 @@ fn binding_lease_exclusivity_and_derived_operations_clear_binding() {
             "thread": thread_id,
             "provider": "codex",
             "session_id": "sess-other",
-            "cwd": "C:/repo",
+            "cwd": std::env::current_dir().expect("absolute test cwd"),
             "lease_holder": "node-b",
         }),
     )
@@ -1500,7 +1501,7 @@ fn binding_lease_exclusivity_and_derived_operations_clear_binding() {
             "thread": thread_id,
             "provider": "codex",
             "session_id": "sess-lease",
-            "cwd": "C:/repo",
+            "cwd": std::env::current_dir().expect("absolute test cwd"),
             "lease_holder": "node-b",
             "replace": true,
         }),
