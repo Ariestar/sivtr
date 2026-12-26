@@ -305,6 +305,11 @@ function fixture(options: {
   importedThreads?: number;
   multiWorkspace?: boolean;
   richText?: boolean;
+  attention?: {
+    activities?: JsonObject[];
+    requests?: JsonObject[];
+    policies?: Record<string, string>;
+  };
 } = {}) {
   const state = baseFixture(options);
   if (options.richText) {
@@ -444,9 +449,94 @@ function fixture(options: {
     };
   }
 
+  const tasks: {id:string; title:string; done:boolean; threads:string[]}[] = [];
+  const activities: JsonObject[] = [...(options.attention?.activities ?? [])];
+  const requests: JsonObject[] = [...(options.attention?.requests ?? [])];
+  const policies: Record<string, string> = { ...(options.attention?.policies ?? {}) };
+  const terminals: Record<string, { text: string; done: boolean }> = {};
+  const cancelledJobs = new Set<string>();
+  function nextActivitySeq(): number {
+    return activities.reduce((max, item) => Math.max(max, Number(item.seq ?? 0)), 0) + 1;
+  }
   function handleThread(payload: JsonObject): JsonObject {
     calls.push(payload);
     const op = payload.op;
+    if (op === 'attention_snapshot') return {activities, requests, policies, tasks};
+    if (op === 'attention_answer') {
+      const requestId = String(payload.request ?? '');
+      const index = requests.findIndex((item) => item.id === requestId);
+      if (index < 0) throw new Error('not_found: request is no longer pending');
+      const options = requests[index]?.options;
+      if (Array.isArray(options) && !options.some((option) => (option as JsonObject).id === payload.option)) {
+        throw new Error('invalid_request: unknown option');
+      }
+      requests.splice(index, 1);
+      return {answered: requestId};
+    }
+    if (op === 'attention_policy') {
+      const thread = String(payload.thread ?? '');
+      const policy = String(payload.policy ?? '');
+      policies[thread] = policy;
+      return {policy};
+    }
+    if (op === 'attention_task') {
+      let task = payload.id ? tasks.find((item) => item.id === String(payload.id)) : undefined;
+      if (!payload.id) {
+        const id = String(tasks.length + 1);
+        task = {id, title: String(payload.title ?? ''), done: false, threads: []};
+        tasks.unshift(task);
+      }
+      if (!task) throw new Error('not_found: task');
+      if (typeof payload.done === 'boolean') task.done = payload.done;
+      if (typeof payload.thread === 'string' && payload.thread) {
+        if (payload.unlink === true) {
+          task.threads = task.threads.filter((id) => id !== payload.thread);
+        } else if (!task.threads.includes(payload.thread)) {
+          task.threads.push(payload.thread);
+        }
+      }
+      return {id: task.id};
+    }
+    if (op === 'terminal_start') {
+      if (payload.consent !== true) throw new Error('invalid_request: terminal requires explicit consent');
+      const command = Array.isArray(payload.command) ? payload.command.map(String) : [];
+      const id = `terminal-${Object.keys(terminals).length + 1}`;
+      terminals[id] = {text: `$ ${command.join(' ')}\n`, done: false};
+      activities.push({
+        id,
+        thread: String(payload.thread ?? ''),
+        kind: 'terminal',
+        title: command.join(' ') || 'terminal',
+        state: 'running',
+        seq: nextActivitySeq(),
+        participant: 'main',
+        edges: [],
+      });
+      return {id};
+    }
+    if (op === 'terminal_read') {
+      const term = terminals[String(payload.id ?? '')];
+      if (!term) throw new Error('not_found: terminal session');
+      return {text: term.text, done: term.done};
+    }
+    if (op === 'terminal_input') {
+      if (payload.consent !== true) throw new Error('invalid_request: terminal input requires explicit consent');
+      const id = String(payload.id ?? '');
+      const term = terminals[id];
+      if (!term) throw new Error('not_found: terminal session');
+      if (term.done) throw new Error('invalid_request: terminal session has ended');
+      term.text += `> ${String(payload.text ?? '')}\n`;
+      return {id};
+    }
+    if (op === 'terminal_stop') {
+      const id = String(payload.id ?? '');
+      const term = terminals[id];
+      if (!term) throw new Error('not_found: terminal session');
+      term.done = true;
+      const activity = activities.find((item) => item.id === id);
+      if (activity) activity.state = 'completed';
+      return {id, done: true};
+    }
     if (op === "thread_list") {
       const query = typeof payload.query === "string" ? payload.query.toLowerCase() : "";
       const base = state.threads.filter(
@@ -469,6 +559,11 @@ function fixture(options: {
         if (active === true && !isActive(thread)) return false;
         if (active === false && isActive(thread)) return false;
         if (workspaces && !workspaces.includes(thread.workspace_key ?? "")) return false;
+        if (payload.archived === true && !thread.archived) return false;
+        if (payload.archived === false && thread.archived) return false;
+        if (payload.archived === undefined && payload.include_archived !== true && thread.archived) {
+          return false;
+        }
         return true;
       });
       const offset = Number(payload.offset ?? 0);
@@ -749,8 +844,22 @@ function fixture(options: {
         run,
       };
     }
+    if (op === "thread_continue_stream_cancel") {
+      const jobId = String(payload.job_id ?? "");
+      cancelledJobs.add(jobId);
+      return { cancelled: true, job_id: jobId };
+    }
     if (op === "thread_stream_poll") {
       const cursor = Number(payload.cursor ?? 0);
+      if (cancelledJobs.has(String(payload.job_id ?? ""))) {
+        return {
+          job_id: payload.job_id,
+          status: "error",
+          error: "cancelled by user",
+          updates: [],
+          next_cursor: cursor,
+        };
+      }
       if (cursor === 0) {
         return {
           job_id: payload.job_id,
@@ -1016,7 +1125,7 @@ async function openThreadRoom(
   await app.waitFor("id:thread-detail");
 }
 
-test("opens on Home shelf, opens Thread Room, no Space or Workspace hierarchy, and numbers from #1", async () => {
+test("opens on Now, opens Thread Room, no Space or Workspace hierarchy, and numbers from #1", async () => {
   const { modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
   await app.waitFor("id:home-screen");
@@ -1024,6 +1133,8 @@ test("opens on Home shelf, opens Thread Room, no Space or Workspace hierarchy, a
 
   expect(app.shows("id:app-sidebar")).toBe(true);
   expect(app.shows("id:nav-home")).toBe(true);
+  expect(app.shows("id:nav-inbox")).toBe(true);
+  expect(app.shows("id:nav-tasks")).toBe(true);
   expect(app.shows("id:nav-threads")).toBe(true);
   expect(app.shows("id:nav-archive")).toBe(true);
   expect(app.shows("id:nav-replica")).toBe(true);
@@ -1035,9 +1146,9 @@ test("opens on Home shelf, opens Thread Room, no Space or Workspace hierarchy, a
 
   expect(app.texts()).not.toContain("sivtr");
   const texts = app.texts();
-  expect(texts).toContain("Home");
-  expect(texts).toContain("LIVE SHELF");
-  expect(texts).toContain("RECENT THREADS");
+  expect(texts).toContain("Now");
+  expect(texts).toContain("IN PROGRESS");
+  expect(texts).toContain("PICK UP WHERE YOU LEFT OFF");
   expect(texts).toContain("All Threads");
   expect(texts).toContain("Archive");
   expect(texts).toContain("Replica");
@@ -1055,8 +1166,8 @@ test("opens on Home shelf, opens Thread Room, no Space or Workspace hierarchy, a
   await app.waitFor("id:thread-detail");
   await app.waitFor("text:Fix the overview");
   await app.waitFor("id:run-banner");
-  await app.waitFor("id:thread-context-rail");
-  await app.waitFor("id:thread-runs-rail");
+  expect(app.shows("id:thread-context-rail")).toBe(false);
+  expect(app.shows("id:thread-runs-rail")).toBe(false);
   const roomTexts = app.texts().join("\n");
   expect(roomTexts).toContain("Agent Run");
   expect(roomTexts).toContain("acp-sess-1");
@@ -1142,7 +1253,10 @@ test("Run banner, pinning and continue planning include node, cwd, provider, com
 
   await app.press("id:thread-continue");
   await app.waitFor("text:Resume agent session");
-  expect(app.texts().join("\n")).toContain("Latest Run: codex / acp-sess-1");
+  const bannerTexts = app.texts().join("\n");
+  expect(bannerTexts).toContain("Agent Run");
+  expect(bannerTexts).toContain("codex · session acp-sess-1");
+  expect(bannerTexts).toContain("node local · cwd /home/dev/demo/app");
   await app.type("id:continue-command", "codex-acp --stdio");
   await app.type("id:continue-prompt", "continue with the next patch");
   await app.press("id:continue-consent");
@@ -1187,8 +1301,11 @@ test("live ACP continuation streams updates into the Workline", async () => {
   expect(startCall?.prompt).toBe("stream the next patch");
   expect(startCall?.consent).toBe(true);
   await app.waitFor("id:stream-panel");
-  await app.waitFor("text:streamed answer");
   await app.waitUntil(() => app.texts().join("\n").includes("Turn committed to this Thread"));
+  const pollCursors = calls
+    .filter((call) => call.op === "thread_stream_poll")
+    .map((call) => Number(call.cursor));
+  expect(pollCursors.slice(0, 3)).toEqual([0, 1, 2]);
   expect(
     calls.some(
       (call) => call.op === "thread_stream_poll" && Number(call.cursor) === 0,
@@ -1199,6 +1316,7 @@ test("live ACP continuation streams updates into the Workline", async () => {
       (call) => call.op === "thread_stream_poll" && Number(call.cursor) === 1,
     ),
   ).toBe(true);
+  await app.waitFor("text:streamed answer");
 });
 
 test("narrow desktop width keeps Thread Room reachable with a back button", async () => {
@@ -1395,21 +1513,32 @@ test("Main and Threads section headers stick while the Thread list scrolls", asy
   expect(app.shows("id:main-section-header")).toBe(true);
 });
 
-test("fork, versions/history, restore, merge and Studio edits call the Thread core", async () => {
+test("fork, Version graph history, restore, merge, compose and split call the Thread core", async () => {
   const { calls, modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
   await openThreadRoom(app);
   await app.waitFor("text:Fix the overview");
 
-  await app.press("text:Versions");
-  await app.waitFor("id:thread-versions");
+  await app.waitFor("id:room-git-graph");
   await app.waitFor("id:version-graph");
   expect(app.shows("id:version-graph-canvas")).toBe(true);
+  expect(app.shows(`id:version-${HASH(2)}`)).toBe(true);
+  expect(app.shows(`id:version-${HASH(1)}`)).toBe(true);
   const versionsTexts = app.texts().join("\n");
   expect(versionsTexts).toContain("Head");
   expect(versionsTexts).toContain("Merge");
   expect(versionsTexts).toContain("release");
-  expect(versionsTexts).toContain("note");
+  expect(versionsTexts).toContain("checkpoint");
+  expect(versionsTexts).toContain("bookmark:1 note");
+  expect(versionsTexts).toContain("cherry-pick one turn");
+  expect(versionsTexts).toContain("root version");
+
+  await app.press("id:room-git-toggle");
+  await app.waitUntil(() => !app.shows("id:room-git-graph"));
+  expect(app.shows("id:version-graph")).toBe(false);
+  await app.press("id:room-git-toggle");
+  await app.waitFor("id:room-git-graph");
+  await app.waitFor("id:version-graph-canvas");
 
   await app.press("id:restore-version-20000000");
   await app.waitFor("text:Restore earlier Version?");
@@ -1419,19 +1548,8 @@ test("fork, versions/history, restore, merge and Studio edits call the Thread co
     calls.some(
       (call) =>
         call.op === "thread_restore" &&
-        typeof call.version === "string" &&
-        call.version.length === 64,
-    ),
-  ).toBe(true);
-
-  await app.press("id:thread-fork");
-  await app.waitFor("text:Fork Thread");
-  await app.type("id:fork-title", "Branch experiment");
-  await app.press("id:fork-confirm");
-  await app.waitUntil(() => calls.some((call) => call.op === "thread_fork"));
-  expect(
-    calls.some(
-      (call) => call.op === "thread_fork" && call.title === "Branch experiment",
+        call.thread === "thread-live" &&
+        call.version === HASH(2),
     ),
   ).toBe(true);
 
@@ -1443,23 +1561,50 @@ test("fork, versions/history, restore, merge and Studio edits call the Thread co
   await app.waitUntil(() => calls.some((call) => call.op === "thread_merge"));
   const mergeCall = calls.find((call) => call.op === "thread_merge");
   expect(Array.isArray(mergeCall?.sources)).toBe(true);
+  expect((mergeCall?.sources as JsonObject[])[0]?.thread).toBe("thread-fork");
+  expect((mergeCall?.sources as JsonObject[])[0]?.turns).toEqual(["turn-1"]);
 
-  await app.press("id:thread-edit");
-  await app.waitFor("id:thread-studio");
-  const studioTexts = app.texts().join("\n");
-  expect(studioTexts).toContain("Thread Studio");
-  expect(studioTexts).toContain("derived_from");
-  await app.type("id:studio-turn-id", "turn-1");
-  await app.press("id:studio-apply-edit");
-  await app.waitUntil(() => calls.some((call) => call.op === "thread_edit"));
+  await app.press("id:thread-compose");
+  await app.waitFor("id:compose-sources");
+  await app.type("id:compose-title", "Composed next");
+  await app.press("id:compose-confirm");
+  await app.waitUntil(() => calls.some((call) => call.op === "thread_compose"));
+  const composeCall = calls.find((call) => call.op === "thread_compose");
+  expect(composeCall?.title).toBe("Composed next");
+  expect((composeCall?.sources as JsonObject[])[0]?.thread).toBe("thread-live");
+  await app.waitFor("text:Composed next");
+
+  await app.press("id:nav-home");
+  await app.waitFor("id:home-screen");
+  await app.press("id:home-thread-thread-live");
+  await app.waitFor("id:thread-detail");
+  await app.press("id:thread-split");
+  await app.waitFor("text:Split Version into new Thread");
+  await app.type("id:split-turns", "turn-1");
+  await app.type("id:split-title", "Split branch");
+  await app.press("id:split-confirm");
+  await app.waitUntil(() => calls.some((call) => call.op === "thread_split"));
+  const splitCall = calls.find((call) => call.op === "thread_split");
+  expect(splitCall?.thread).toBe("thread-live");
+  expect(splitCall?.turns).toEqual(["turn-1"]);
+  expect(splitCall?.title).toBe("Split branch");
+  await app.waitFor("text:Split branch");
+
+  await app.press("id:nav-home");
+  await app.waitFor("id:home-screen");
+  await app.press("id:home-thread-thread-live");
+  await app.waitFor("id:thread-detail");
+  await app.press("id:thread-fork");
+  await app.waitFor("text:Fork Thread");
+  await app.type("id:fork-title", "Branch experiment");
+  await app.press("id:fork-confirm");
+  await app.waitUntil(() => calls.some((call) => call.op === "thread_fork"));
   expect(
     calls.some(
-      (call) =>
-        call.op === "thread_edit" &&
-        call.turn_id === "turn-1" &&
-        Array.isArray(call.edits),
+      (call) => call.op === "thread_fork" && call.title === "Branch experiment",
     ),
   ).toBe(true);
+  await app.waitFor("text:Branch experiment");
 });
 
 test("Version snapshot share previews redacted disclosure and confirms the exact digest", async () => {
@@ -1553,4 +1698,463 @@ test("Settings configures cloud remote and generates the library key through the
   const apply = cloudCalls.find((call) => "CloudSetupApply" in call)?.CloudSetupApply as JsonObject;
   expect(apply.generate_key_if_missing).toBe(true);
   expect(app.shows("id:cloud-key-generate")).toBe(true);
+});
+
+
+test('Inbox returns to the interrupted view and tasks stay independent', async () => {
+  const {modules, calls} = fixture();
+  const app = await open('./App.tsx',{width:1240,height:820,modules});
+  await app.waitFor('id:home-screen');
+  await app.press('id:nav-inbox');
+  await app.waitFor('id:inbox-empty');
+  await app.press('id:attention-return');
+  await app.waitFor('id:home-screen');
+  await app.press('id:nav-tasks');
+  await app.waitFor('id:task-title');
+  await app.type('id:task-title', 'Resolve the build');
+  await app.press('id:task-create');
+  await app.waitFor('id:task-toggle-1');
+  await app.press('id:task-toggle-1');
+  await app.waitUntil(() => calls.some(c => c.op === 'attention_task' && c.done === true));
+  await app.press('id:task-add-1');
+  await app.waitUntil(() => app.texts().join("\n").includes("Fix the overview"));
+  await app.press('text:Fix the overview');
+  await app.waitUntil(() => calls.some(c => c.op === 'attention_task' && c.thread === 'thread-live' && c.unlink !== true));
+  await app.waitUntil(() => app.texts().join("\n").includes("Unlink"));
+  await app.press('text:Unlink');
+  await app.waitUntil(() => calls.some(c => c.op === 'attention_task' && c.thread === 'thread-live' && c.unlink === true));
+});
+
+test("Now filters active and recent Threads by workspace chips and opens Inbox", async () => {
+  const { calls, modules } = fixture({ multiWorkspace: true });
+  const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await app.waitFor("id:home-screen");
+  await app.waitFor("id:home-thread-thread-live");
+  await app.waitFor("id:home-recent-thread-fork");
+  expect(app.shows("id:home-filter-all")).toBe(true);
+  expect(app.shows("id:home-filter-demo")).toBe(true);
+  expect(app.shows("id:home-filter-other")).toBe(true);
+
+  await app.press("id:home-filter-demo");
+  await app.waitUntil(() => !app.shows("id:home-thread-thread-live"));
+  await app.waitFor("id:home-shelf-empty");
+  await app.waitFor("id:home-recent-thread-fork");
+  expect(
+    calls.some(
+      (call) =>
+        call.op === "thread_list" &&
+        call.active === true &&
+        Array.isArray(call.workspaces) &&
+        (call.workspaces as string[]).join(",") === "other",
+    ),
+  ).toBe(true);
+
+  await app.press("id:home-filter-all");
+  await app.waitFor("id:home-thread-thread-live");
+  await app.press("id:home-filter-other");
+  await app.waitUntil(() => !app.shows("id:home-recent-thread-fork"));
+  await app.waitFor("id:home-thread-thread-live");
+  expect(app.texts().join("\n")).toContain("No other Threads yet.");
+
+  await app.press("id:home-inbox");
+  await app.waitFor("id:inbox-empty");
+  await app.press("id:attention-return");
+  await app.waitFor("id:home-screen");
+});
+
+test('Inbox gates permission answers behind disclosure review and inspection returns to Inbox', async () => {
+  const { calls, modules } = fixture({
+    attention: {
+      requests: [
+        {
+          id: 'req-perm',
+          thread: 'thread-live',
+          activity: 'act-agent',
+          kind: 'permission',
+          question: 'Run cargo test?',
+          detail: '{\n  "command": ["cargo", "test"]\n}',
+          options: [
+            { id: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { id: 'allow-always', name: 'Allow always', kind: 'allow_always' },
+            { id: 'reject-once', name: 'Reject once', kind: 'reject_once' },
+          ],
+        },
+      ],
+      activities: [
+        {
+          id: 'act-agent',
+          thread: 'thread-live',
+          kind: 'agent',
+          title: 'Fix the overview',
+          state: 'waiting',
+          seq: 1,
+          participant: 'main',
+          edges: [],
+        },
+      ],
+    },
+  });
+  const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await app.waitFor("id:home-screen");
+  await app.waitUntil(() => app.texts().join("\n").includes("Needs your attention"));
+  expect(app.texts().join("\n")).toContain("Run cargo test?");
+
+  await app.press("id:nav-inbox");
+  await app.waitFor("id:attention-screen");
+  await app.waitFor("id:request-req-perm");
+  const inboxTexts = app.texts().join("\n");
+  expect(inboxTexts).toContain("Fix the overview");
+  expect(inboxTexts).toContain("permission");
+  expect(inboxTexts).toContain("Run cargo test?");
+  expect(inboxTexts).not.toContain('"command"');
+  expect(app.enabled("id:answer-req-perm-allow-once")).toBe(false);
+  expect(app.enabled("id:answer-req-perm-allow-always")).toBe(false);
+  expect(app.enabled("id:answer-req-perm-reject-once")).toBe(true);
+  await expect(app.press("id:answer-req-perm-allow-once")).rejects.toMatchObject({
+    code: "ERR_NSH_TEST_DISABLED",
+  });
+  expect(calls.some((call) => call.op === "attention_answer")).toBe(false);
+
+  await app.press("id:request-open-req-perm");
+  await app.waitFor("id:thread-detail");
+  await app.waitFor("id:room-inspector");
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Inspect");
+  expect(app.texts().join("\n")).toContain("Fix the overview");
+  await app.press("id:attention-return");
+  await app.waitFor("id:attention-screen");
+  await app.waitFor("id:request-req-perm");
+  expect(calls.some((call) => call.op === "attention_answer")).toBe(false);
+
+  await app.press("id:request-details-req-perm");
+  await app.waitUntil(() => app.texts().join("\n").includes('"cargo"'));
+  expect(app.texts().join("\n")).toContain("Hide details");
+  expect(app.enabled("id:answer-req-perm-allow-once")).toBe(true);
+  await app.press("id:answer-req-perm-allow-once");
+  await app.waitUntil(() =>
+    calls.some(
+      (call) =>
+        call.op === "attention_answer" &&
+        call.request === "req-perm" &&
+        call.option === "allow-once",
+    ),
+  );
+  await app.waitFor("id:inbox-empty");
+  expect(app.shows("id:request-req-perm")).toBe(false);
+});
+
+test("Interrupting a focused Room draft from Inbox returns to the same draft, selection and Focus", async () => {
+  const { modules } = fixture();
+  const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await openThreadRoom(app);
+  await app.waitFor("text:Fix the overview");
+  await app.type("id:continue-prompt", "keep this draft");
+  await app.press("id:turn-select-turn-1");
+  await app.waitFor("id:selection-bar");
+  await app.waitFor("text:1 Turn(s) · 1 Thread(s)");
+
+  await app.press("id:room-focus-toggle");
+  await app.waitUntil(() => !app.shows("id:room-rail"));
+  expect(app.shows("id:app-sidebar")).toBe(false);
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Focus");
+  expect(app.texts().join("\n")).toContain("Exit Focus");
+  expect(app.shows("id:selection-bar")).toBe(true);
+  expect(app.shows("id:room-composer")).toBe(true);
+
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:attention-screen");
+  await app.waitFor("id:inbox-empty");
+  await app.press("id:attention-return");
+  await app.waitFor("id:thread-detail");
+  await app.waitUntil(() => !app.shows("id:room-rail"));
+  expect(app.shows("id:app-sidebar")).toBe(false);
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Focus");
+  expect(app.texts("id:selection-count").join(" ")).toContain("1 Turn(s) · 1 Thread(s)");
+  expect(app.value("id:continue-prompt")).toBe("keep this draft");
+
+  await app.press("id:room-focus-toggle");
+  await app.waitFor("id:room-rail");
+  await app.waitFor("id:app-sidebar");
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Glance");
+  await app.press("id:nav-home");
+  await app.waitFor("id:home-screen");
+  await app.press("id:home-thread-thread-live");
+  await app.waitFor("id:thread-detail");
+  expect(app.value("id:continue-prompt")).toBe("keep this draft");
+
+  await app.press("id:nav-home");
+  await app.waitFor("id:home-screen");
+  await app.press("id:home-recent-thread-fork");
+  await app.waitFor("id:thread-detail");
+  await app.waitUntil(() => app.texts().join("\n").includes("Review the patch"));
+  expect(app.value("id:continue-prompt")).toBe("");
+});
+
+test("Focus mode hides rail and sidebar, Escape returns to Glance, and route changes clear Focus", async () => {
+  const { modules } = fixture();
+  const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await openThreadRoom(app);
+  await app.waitFor("id:room-rail");
+  await app.waitFor("id:app-sidebar");
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Glance");
+
+  await app.press("id:room-focus-toggle");
+  await app.waitUntil(() => !app.shows("id:room-rail"));
+  expect(app.shows("id:app-sidebar")).toBe(false);
+  expect(app.shows("id:turn-list")).toBe(true);
+  expect(app.shows("id:room-composer")).toBe(true);
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Focus");
+  expect(app.texts().join("\n")).toContain("Exit Focus");
+
+  await app.keyboard.press("escape");
+  await app.waitFor("id:room-rail");
+  await app.waitFor("id:app-sidebar");
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Glance");
+
+  await app.press("id:room-focus-toggle");
+  await app.waitUntil(() => !app.shows("id:room-rail"));
+  await app.keyboard.press("mod+1");
+  await app.waitFor("id:home-screen");
+  await app.waitFor("id:app-sidebar");
+  await app.press("id:home-thread-thread-live");
+  await app.waitFor("id:thread-detail");
+  await app.waitFor("id:room-rail");
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Glance");
+});
+
+test("Glance activity graph inspects parent and child calls, Version results and parallel forks", async () => {
+  const { calls, modules } = fixture({
+    attention: {
+      activities: [
+        {
+          id: 'act-root',
+          thread: 'thread-live',
+          kind: 'agent',
+          title: 'Plan patch',
+          state: 'running',
+          seq: 1,
+          participant: 'main',
+          detail: 'Planning the patch',
+          version: HASH(2),
+          edges: [{ kind: 'awaits', target: 'act-tool' }],
+        },
+        {
+          id: 'act-tool',
+          thread: 'thread-live',
+          parent: 'act-root',
+          kind: 'tool',
+          title: 'Apply patch',
+          state: 'completed',
+          seq: 2,
+          participant: 'main',
+          edges: [],
+        },
+        {
+          id: 'act-check',
+          thread: 'thread-live',
+          parent: 'act-tool',
+          kind: 'check',
+          title: 'Verify tests',
+          state: 'failed',
+          seq: 3,
+          participant: 'main',
+          edges: [],
+        },
+      ],
+    },
+  });
+  const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await openThreadRoom(app);
+  await app.waitFor("id:activity-graph");
+  await app.waitFor("id:activity-row-act-root");
+  await app.waitFor("id:activity-row-act-tool");
+  await app.waitFor("id:activity-row-act-check");
+  expect(app.shows("id:activity-graph-canvas")).toBe(true);
+  expect(app.texts("id:room-mode-label").join(" ")).toContain("GLANCE");
+  const glanceTexts = app.texts().join("\n");
+  expect(glanceTexts).toContain("Plan patch");
+  expect(glanceTexts).toContain("Apply patch");
+  expect(glanceTexts).toContain("Verify tests");
+  expect(app.shows("id:room-git-graph")).toBe(true);
+  expect(app.shows("id:version-graph-canvas")).toBe(true);
+
+  await app.press("id:activity-row-act-root");
+  await app.waitFor("id:room-inspector");
+  expect(app.texts("id:room-mode-label").join(" ")).toContain("INSPECT");
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Inspect");
+  const rootTexts = app.texts().join("\n");
+  expect(rootTexts).toContain("Plan patch");
+  expect(rootTexts).toContain("Planning the patch");
+  expect(rootTexts).toContain("root activity");
+  expect(rootTexts).toContain("awaits");
+  expect(rootTexts).toContain("act-tool");
+  expect(app.shows("id:room-child-act-tool")).toBe(true);
+  expect(app.shows("id:room-child-act-check")).toBe(true);
+  await app.waitFor("id:room-result-version-20000000");
+  const resultTexts = app.texts().join("\n");
+  expect(resultTexts).toContain("Activity result");
+  expect(resultTexts).toContain("Parallel fork");
+  expect(resultTexts).toContain("Merge");
+  expect(resultTexts).toContain("cherry-pick one turn");
+  expect(app.shows("id:room-result-view-20000000")).toBe(true);
+
+  await app.press("id:room-child-act-check");
+  await app.waitUntil(() => app.texts().join("\n").includes("Verify tests"));
+  const checkTexts = app.texts().join("\n");
+  expect(checkTexts).toContain("failed");
+  expect(checkTexts).toContain("child call");
+  await app.waitFor("id:room-parent-link");
+  expect(checkTexts).toContain("Apply patch");
+  await app.waitFor("id:room-parallel-version-20000000");
+  expect(app.texts().join("\n")).toContain("head unchanged");
+  expect(app.shows("id:room-parallel-view-20000000")).toBe(true);
+
+  await app.press("id:room-inspect-back");
+  await app.waitUntil(() => app.texts("id:room-inspector").join("\n").includes("Apply patch"));
+  await app.press("id:room-inspect-back");
+  await app.waitUntil(() => app.texts("id:room-inspector").join("\n").includes("Plan patch"));
+  await app.press("id:room-inspect-back");
+  await app.waitFor("id:room-glance");
+  await app.waitFor("id:activity-graph");
+  expect(app.texts("id:room-mode-label").join(" ")).toContain("GLANCE");
+
+  await app.press("id:activity-row-act-root");
+  await app.waitFor("id:room-result-view-20000000");
+  await app.press("id:room-result-view-20000000");
+  await app.waitFor("text:Viewing immutable Version 2000000000");
+  await app.waitFor("text:Showing 1–1 of 1 Turn(s)");
+  expect(app.texts().join("\n")).toContain("Inspect the patch");
+  expect(app.texts().join("\n")).not.toContain("Run the tests");
+  expect(
+    calls.some(
+      (call) => call.op === "thread_show" && call.thread === "thread-live" && call.version === HASH(2),
+    ),
+  ).toBe(true);
+
+  await app.press("text:Back to head");
+  await app.waitFor("text:Showing 1–2 of 2 Turn(s)");
+  await app.waitUntil(() => app.texts().join("\n").includes("Run the tests"));
+
+  await app.press("id:room-policy-quiet");
+  await app.waitUntil(() =>
+    calls.some(
+      (call) =>
+        call.op === "attention_policy" && call.thread === "thread-live" && call.policy === "quiet",
+    ),
+  );
+  await app.press("id:room-policy-background");
+  await app.waitUntil(() =>
+    calls.some(
+      (call) =>
+        call.op === "attention_policy" &&
+        call.thread === "thread-live" &&
+        call.policy === "background",
+    ),
+  );
+});
+
+test("Terminal composer starts a consent-gated session and Inspect reads, inputs and stops it", async () => {
+  const { calls, modules } = fixture({
+    attention: {
+      activities: [
+        {
+          id: 'act-agent',
+          thread: 'thread-live',
+          kind: 'agent',
+          title: 'Agent work',
+          state: 'running',
+          seq: 1,
+          participant: 'main',
+          edges: [],
+        },
+        {
+          id: 'term-child',
+          thread: 'thread-live',
+          parent: 'act-agent',
+          kind: 'terminal',
+          title: 'Child shell',
+          state: 'running',
+          seq: 2,
+          participant: 'main',
+          edges: [],
+        },
+      ],
+    },
+  });
+  const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await openThreadRoom(app);
+  await app.waitFor("id:room-composer");
+  await app.waitFor("id:live-act-agent");
+  expect(app.texts().join("\n")).toContain("Background");
+  await app.press("id:room-mode-terminal");
+  await app.waitFor("id:room-terminal-command");
+  expect(app.texts().join("\n")).toContain("Terminal session");
+  expect(app.value("id:continue-cwd")).toBe("/home/dev/demo/app");
+  await app.type("id:room-terminal-command", "echo ready");
+
+  await app.press("id:room-terminal-start");
+  await app.waitFor("id:room-composer-error");
+  expect(app.texts("id:room-composer-error").join(" ")).toContain("Execution requires explicit consent");
+  expect(calls.some((call) => call.op === "terminal_start")).toBe(false);
+
+  await app.press("id:continue-consent");
+  await app.press("id:room-terminal-start");
+  await app.waitUntil(() => calls.some((call) => call.op === "terminal_start"));
+  const startCall = calls.find((call) => call.op === "terminal_start");
+  expect(startCall).toEqual({
+    op: "terminal_start",
+    thread: "thread-live",
+    cwd: "/home/dev/demo/app",
+    command: ["echo", "ready"],
+    consent: true,
+  });
+  await app.waitFor("id:activity-row-terminal-1");
+
+  await app.press("id:activity-row-term-child");
+  await app.waitFor("id:room-inspect-terminal");
+  expect(app.texts().join("\n")).toContain(
+    "Child terminal call — only root terminal activities owned by this Thread can be read, given input, or stopped.",
+  );
+  expect(app.shows("id:room-terminal-output")).toBe(false);
+  expect(app.shows("id:room-terminal-input")).toBe(false);
+  expect(app.shows("id:room-terminal-stop")).toBe(false);
+  await app.press("id:room-inspect-close");
+  await app.waitFor("id:room-glance");
+
+  await app.press("id:activity-row-terminal-1");
+  await app.waitFor("id:room-inspect-terminal");
+  await app.waitFor("id:room-terminal-output");
+  await app.waitUntil(() => app.texts("id:room-terminal-output").join("\n").includes("$ echo ready"));
+  expect(calls.some((call) => call.op === "terminal_read" && call.id === "terminal-1")).toBe(true);
+
+  await app.type("id:room-terminal-input", "hello");
+  await app.press("id:room-terminal-send");
+  await app.waitUntil(() =>
+    calls.some(
+      (call) =>
+        call.op === "terminal_input" &&
+        call.id === "terminal-1" &&
+        call.text === "hello" &&
+        call.consent === true,
+    ),
+  );
+  await app.waitUntil(() => app.texts("id:room-terminal-output").join("\n").includes("> hello"));
+  expect(app.value("id:room-terminal-input")).toBe("");
+
+  await app.type("id:room-terminal-input", "next");
+  await app.submit("id:room-terminal-input");
+  await app.waitUntil(() =>
+    calls.some(
+      (call) =>
+        call.op === "terminal_input" &&
+        call.id === "terminal-1" &&
+        call.text === "next\n" &&
+        call.consent === true,
+    ),
+  );
+
+  await app.press("id:room-terminal-stop");
+  await app.waitUntil(() => calls.some((call) => call.op === "terminal_stop" && call.id === "terminal-1"));
+  await app.waitFor("text:Terminal session ended.");
+  expect(app.shows("id:room-terminal-stop")).toBe(false);
+  expect(app.shows("id:room-terminal-input")).toBe(false);
 });

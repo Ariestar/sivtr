@@ -1,27 +1,17 @@
+import type { ScrollRef } from "nsh";
 import {
-  Canvas,
   computed,
   effect,
+  keymap,
   linkedSignal,
   signal,
   Text,
-  token,
   untracked,
   View,
   windowSize,
-  type CanvasRenderingContext2D,
 } from "nsh";
-import {
-  continueDialogRequested,
-  dismissThreadStream,
-  effectiveThreadSyncLabel,
-  requestThreadRefresh,
-  startThreadStream,
-  threadRefreshVersion,
-  threadShareRequested,
-  threadStreams,
-} from "../app/thread-state";
-import { goBack, navigate, route, type ThreadTab } from "../app/router";
+import { desk, focusMode, inspectId, returnStack, returnToFocus } from "../app/attention-state";
+import { goBack, navigate, route } from "../app/router";
 import {
   deselectTurns,
   isTurnSelected,
@@ -30,22 +20,6 @@ import {
   toggleTurnSelection,
   type SelectedTurn,
 } from "../app/selection-state";
-import { errorTextOr } from "../console/common";
-import {
-  TURN_PAGE_SIZE,
-  buildVersionGraph,
-  provenanceLine,
-  shortHash,
-  segmentFields,
-  splitCommandLine,
-  turnNumber,
-  turnPreview,
-  turnNumberLabel,
-  turnSegments,
-  versionParentsText,
-  versionRelationLabel,
-  type TurnSegment,
-} from "../console/thread-model";
 import {
   cacheThreadShow,
   cacheThreadVersions,
@@ -53,12 +27,36 @@ import {
   cachedThreadVersions,
 } from "../app/thread-cache";
 import {
+  cancelThreadStream,
+  continueDialogRequested,
+  dismissStreamJob,
+  effectiveThreadSyncLabel,
+  rememberRoomScroll,
+  requestThreadRefresh,
+  roomScrollTop,
+  streamJobs,
+  threadRefreshVersion,
+  threadShareRequested,
+  type ThreadStreamState,
+} from "../app/thread-state";
+import { errorTextOr } from "../console/common";
+import { CheckRow } from "../console/controls";
+import {
+  TURN_PAGE_SIZE,
+  provenanceLine,
+  shortHash,
+  segmentFields,
+  turnNumber,
+  turnNumberLabel,
+  turnPreview,
+  turnSegments,
+  type TurnSegment,
+} from "../console/thread-model";
+import {
+  getThreadVersions,
   showThread,
   threadCall,
-  getThreadVersions,
-  type Run,
   type Thread,
-  type ThreadContinuePlan,
   type ThreadSharePreview,
   type ThreadShowResult,
   type ThreadVersion,
@@ -67,99 +65,19 @@ import {
 import { cn } from "../lib/utils";
 import { Badge } from "../ui/badge";
 import { Button, IconButton, TextLink } from "../ui/button";
-import { CheckRow } from "../console/controls";
 import { ConfirmDialog, Modal } from "../ui/dialog";
 import { EmptyState, ErrorState, Skeleton } from "../ui/empty-state";
-import { Icon } from "../ui/icon";
+import { Icon, type IconName } from "../ui/icon";
 import { TextInput } from "../ui/input";
 import { MarkdownView } from "../ui/markdown";
-import { Segmented, Tabs } from "../ui/tabs";
 import { ScrollArea } from "../ui/scroll";
+import { Segmented } from "../ui/tabs";
 import { toast } from "../ui/toast";
+import { RoomComposer } from "./room-composer";
+import { RoomRail } from "./room-activity";
 
 function shortError(error: unknown, fallback: string): string {
   return errorTextOr(error, fallback).replace(/^Request failed \(\d+\):?\s*/, "");
-}
-
-const VERSION_ROW_HEIGHT = 104;
-const VERSION_LANE_WIDTH = 20;
-
-function drawVersionGraph(
-  cx: CanvasRenderingContext2D,
-  graph: ReturnType<typeof buildVersionGraph>,
-  activeId: string | undefined,
-  rowHeight: number,
-) {
-  const { width, height } = cx.canvas;
-  cx.clearRect(0, 0, width, height);
-  cx.lineCap = "round";
-  cx.lineJoin = "round";
-  const line = token("rule");
-  const ink = token("ink");
-  const muted = token("muted");
-  const background = token("background");
-  const laneX = (lane: number) => lane * VERSION_LANE_WIDTH + VERSION_LANE_WIDTH / 2;
-
-  for (let index = 0; index < graph.rows.length; index += 1) {
-    const row = graph.rows[index];
-    if (!row) continue;
-    const top = index * rowHeight;
-    const mid = top + rowHeight / 2;
-    const bottom = top + rowHeight;
-
-    cx.strokeStyle = line;
-    cx.lineWidth = 1.5;
-    for (const lane of row.through) {
-      cx.beginPath();
-      cx.moveTo(laneX(lane), top);
-      cx.lineTo(laneX(lane), bottom);
-      cx.stroke();
-    }
-    for (const lane of row.top) {
-      cx.beginPath();
-      cx.moveTo(laneX(lane), top);
-      cx.lineTo(laneX(lane), mid);
-      cx.stroke();
-    }
-    for (const lane of row.bottom) {
-      cx.beginPath();
-      cx.moveTo(laneX(lane), mid);
-      cx.lineTo(laneX(lane), bottom);
-      cx.stroke();
-    }
-    for (const edge of row.edges) {
-      const fromX = laneX(edge.from);
-      const toX = laneX(edge.to);
-      if (fromX === toX) continue;
-      cx.beginPath();
-      cx.moveTo(fromX, mid);
-      cx.bezierCurveTo(fromX, mid + 10, toX, mid - 10, toX, mid);
-      cx.stroke();
-    }
-
-    const x = laneX(row.lane);
-    const active = activeId === row.version.id;
-    const head = row.version.is_head === true;
-    cx.beginPath();
-    cx.arc(x, mid, active ? 4.5 : head ? 4 : 3.5, 0, Math.PI * 2);
-    if (head || active) {
-      cx.fillStyle = ink;
-      cx.fill();
-    } else {
-      cx.fillStyle = background;
-      cx.fill();
-      cx.strokeStyle = muted;
-      cx.lineWidth = 1.5;
-      cx.stroke();
-    }
-    if (active) {
-      cx.beginPath();
-      cx.arc(x, mid, 7.5, 0, Math.PI * 2);
-      cx.strokeStyle = ink;
-      cx.lineWidth = 1.2;
-      cx.stroke();
-    }
-  }
 }
 
 function SegmentView(props: { segment: TurnSegment }) {
@@ -172,7 +90,9 @@ function SegmentView(props: { segment: TurnSegment }) {
           <Text class="text-[12px] font-medium text-ink">{view().name}</Text>
           <Text class="font-mono text-[11px] text-muted">{view().mediaType}</Text>
           <If when={Boolean(view().hash)}>
-            <Text class="font-mono text-[10px] text-muted">{shortHash(view().hash, 10)}</Text>
+            <Text class="font-mono text-[10px] text-muted">
+              {shortHash(view().hash, 10)}
+            </Text>
           </If>
           <If when={Boolean(view().bytes)}>
             <Text class="font-mono text-[10px] text-muted">{view().bytes}</Text>
@@ -196,7 +116,9 @@ function SegmentView(props: { segment: TurnSegment }) {
         <View class="gap-1">
           <View class="flex-row flex-wrap items-center gap-1.5">
             <Icon name="Terminal" size={12} tone="muted" />
-            <Text class="font-mono text-[11px] font-medium text-ink">{view().target}</Text>
+            <Text class="font-mono text-[11px] font-medium text-ink">
+              {view().target}
+            </Text>
             <If when={Boolean(view().status)}>
               <Badge variant="default" label={view().status} />
             </If>
@@ -226,7 +148,6 @@ function TurnCard(props: {
   number: string;
   selected: boolean;
   onToggleSelection: () => void;
-  onEdit?: () => void;
 }) {
   const turn = () => props.turn;
   const segments = () => turnSegments(turn());
@@ -265,21 +186,14 @@ function TurnCard(props: {
           {provenanceLine(turn().provenance)}
         </Text>
         <If when={Boolean(turn().derived_from)}>
-          <Badge variant="warning" label={`derived from ${shortHash(turn().derived_from, 8)}`} />
+          <Badge
+            variant="warning"
+            label={`derived from ${shortHash(turn().derived_from, 8)}`}
+          />
         </If>
         <Text class="shrink-0 font-mono text-[10px] text-muted">
           {shortHash(turn().turn_id, 8)}
         </Text>
-        <If when={Boolean(props.onEdit)}>
-          <IconButton
-            icon="Clapperboard"
-            label="Edit Turn"
-            testID={`turn-edit-${turn().turn_id}`}
-            class="h-6 w-6"
-            iconSize={12}
-            onPress={() => props.onEdit?.()}
-          />
-        </If>
       </View>
       <View class="gap-2">
         <Each of={segments()} key={(segment) => segment.key}>
@@ -290,106 +204,188 @@ function TurnCard(props: {
   );
 }
 
-function RunBanner(props: {
-  run: Run | null | undefined;
-  derived: boolean;
-  isHead: boolean;
-}) {
-  const run = () => props.run;
-  const derived = () => props.derived;
-  const running = () => run()?.status === "running";
+function streamIcon(status: string): IconName {
+  if (status === "running") return "LoaderCircle";
+  if (status === "error") return "TriangleAlert";
+  if (status === "cancelled") return "Ban";
+  return "CheckCircle2";
+}
+
+function streamTone(status: string): "verified" | "danger" | "warn" | "muted" {
+  if (status === "running" || status === "done") return "verified";
+  if (status === "error") return "danger";
+  if (status === "cancelled") return "warn";
+  return "muted";
+}
+
+function StreamJobCard(props: { job: ThreadStreamState; primary: boolean }) {
+  const job = () => props.job;
+  const primary = () => props.primary;
+  const resultVersion = () => job().result?.version?.id ?? "";
+  const resultTurns = () => job().result?.version?.turns?.length ?? 0;
+  const branch = () => job().result?.branch === true;
+  const canInspect = () => desk().activities.some((item) => item.id === job().jobId);
+
   return (
     <View
-      testID="run-banner"
+      testID={`stream-job-${job().jobId}`}
       class={cn(
-        "gap-1.5 rounded-md border px-3 py-2",
-        running()
-          ? "border-verified/30 bg-verified/10"
-          : derived() || !props.isHead
-            ? "border-warn/30 bg-warn/10"
-            : "border-rule bg-surface",
+        "gap-1 rounded-md border px-2.5 py-2",
+        job().status === "error"
+          ? "border-danger/30 bg-danger/10"
+          : job().status === "done"
+            ? "border-verified/30 bg-verified/10"
+            : job().status === "cancelled"
+              ? "border-warn/30 bg-warn/10"
+              : "border-rule bg-card",
       )}
     >
-      <If when={run() !== null && run() !== undefined}>
-        <View class="flex-row flex-wrap items-center gap-2">
-          <Icon
-            name={running() ? "LoaderCircle" : "Bot"}
-            size={12}
-            tone={running() ? "verified" : "muted"}
-            class={running() ? "animate-spin" : undefined}
-          />
-          <Text class="text-[12px] font-semibold text-ink">Agent Run</Text>
-          <Badge
-            variant={
-              run()?.status === "failed"
-                ? "danger"
-                : run()?.status === "cancelled"
-                  ? "warning"
-                  : running()
-                    ? "verified"
-                    : "default"
-            }
-            label={run()?.status ?? "idle"}
-          />
-          <Text class="font-mono text-[11px] text-ink">
-            {run()?.provider} · session {run()?.session_id ?? "starting"}
-          </Text>
-        </View>
-        <Text class="font-mono text-[11px] text-muted">
-          node {run()?.node_id} · cwd {run()?.cwd} · base {shortHash(run()?.base_version, 10)} · last {shortHash(run()?.last_version, 10)}
+      <View class="flex-row flex-wrap items-center gap-1.5">
+        <Icon
+          name={streamIcon(job().status)}
+          size={12}
+          tone={streamTone(job().status)}
+          class={job().status === "running" ? "animate-spin" : undefined}
+        />
+        <Text class="text-[12px] font-semibold text-ink">Live session stream</Text>
+        <Badge
+          variant={
+            job().status === "error"
+              ? "danger"
+              : job().status === "cancelled"
+                ? "warning"
+                : job().status === "done"
+                  ? "verified"
+                  : "default"
+          }
+          label={job().status}
+        />
+        <If when={job().mode.length > 0}>
+          <Badge variant="default" label={job().mode} />
+        </If>
+        <If when={job().participant.length > 0}>
+          <Badge variant="default" label={job().participant} />
+        </If>
+        <Text class="min-w-0 flex-1 shrink truncate font-mono text-[10px] text-muted">
+          {job().jobId}
         </Text>
-        <Text class="text-[11px] leading-4 text-muted">
-          {running()
-            ? "ACP updates stream here; the Turn and Version commit when the agent finishes."
-            : "Continue resumes this native session and sends only new Turns when the target Version extends it; prefix-breaking edits start a new session."}
+        <If when={canInspect()}>
+          <Button
+            variant="ghost"
+            size="sm"
+            class="h-6 px-2"
+            testID={`stream-inspect-${job().jobId}`}
+            onPress={() => inspectId.set(job().jobId)}
+          >
+            <Text class="text-[10px] font-medium">Inspect</Text>
+          </Button>
+        </If>
+        <If when={job().status === "running"}>
+          <Button
+            variant="outline"
+            size="sm"
+            class="h-6 px-2"
+            testID={`stream-cancel-${job().jobId}`}
+            disabled={job().cancelRequested}
+            onPress={() => {
+              void cancelThreadStream(job().jobId);
+            }}
+          >
+            <Text class="text-[10px] font-medium">
+              {job().cancelRequested ? "Cancelling…" : "Cancel"}
+            </Text>
+          </Button>
+        </If>
+        <If when={job().status !== "running"}>
+          <IconButton
+            icon="X"
+            label="Dismiss stream"
+            testID={`stream-dismiss-${job().jobId}`}
+            class="h-6 w-6"
+            iconSize={11}
+            onPress={() => dismissStreamJob(job().jobId)}
+          />
+        </If>
+      </View>
+      <If when={job().text.length > 0}>
+        <ScrollArea class="max-h-24" contentClass="gap-0">
+          <MarkdownView
+            text={job().text}
+            testID={primary() ? "stream-markdown" : `stream-markdown-${job().jobId}`}
+          />
+        </ScrollArea>
+      </If>
+      <If when={job().error.length > 0}>
+        <Text
+          testID={`stream-error-${job().jobId}`}
+          class="text-[11px] leading-4 text-danger"
+        >
+          {job().error}
         </Text>
       </If>
-      <If when={!(run() !== null && run() !== undefined)}>
-        <View class="flex-row flex-wrap items-center gap-2">
-          <Icon name="Bot" size={12} tone="muted" />
-          <Text class="text-[12px] font-semibold text-ink">No agent Run yet</Text>
-          <If when={derived() || !props.isHead}>
-            <Badge variant="warning" label="Derived / historical version" />
+      <If when={job().status === "done"}>
+        <View
+          testID={`stream-result-${job().jobId}`}
+          class="flex-row flex-wrap items-center gap-1.5"
+        >
+          <Text class="text-[11px] leading-4 text-muted">
+            Turn committed to this Thread
+            {branch() ? " · saved to a separate version (parallel fork)" : ""}
+          </Text>
+          <If when={resultVersion().length > 0}>
+            <Text class="font-mono text-[10px] text-ink">
+              Version {shortHash(resultVersion(), 10)}
+              {resultTurns() > 0 ? ` · ${resultTurns()} Turn(s)` : ""}
+            </Text>
           </If>
         </View>
-        <Text class="text-[11px] leading-4 text-muted">
-          {derived() || !props.isHead
-            ? "Continuing this Version starts a new agent session seeded from its Turns — it never pretends to be an old native session."
-            : "Continue starts a new agent session on an explicit node target with absolute cwd and consent."}
+      </If>
+      <If when={job().status === "cancelled"}>
+        <Text class="text-[11px] leading-4 text-warn">
+          Stream cancelled — no Turn committed.
+        </Text>
+      </If>
+      <If when={job().status === "running"}>
+        <Text class="text-[10px] leading-4 text-muted">
+          ACP session/update notifications stream here; the Turn and Version commit on
+          completion. Other jobs and Threads stay independent.
+        </Text>
+      </If>
+      <If when={branch() && job().status === "done"}>
+        <Text class="text-[10px] leading-4 text-warn">
+          The head advanced elsewhere while this run finished, so the result was kept
+          as a parallel version.
         </Text>
       </If>
     </View>
   );
 }
 
+const roomPages = new Map<string, number>();
+const roomVersions = new Map<string, string>();
+
 export function ThreadDetailScreen(props: { threadId: string }) {
-  const currentTab = (): ThreadTab => {
-    const current = route();
-    return current.name === "threads" && current.tab === "history"
-      ? "history"
-      : "workline";
-  };
-  const setTab = (tab: ThreadTab) => {
-    navigate({ name: "threads", threadId: props.threadId, tab });
-  };
-  const viewingVersion = linkedSignal<string | undefined>(() => {
-    void props.threadId;
-    return undefined;
+  const viewingVersion = linkedSignal<string | undefined>(() => roomVersions.get(props.threadId));
+  effect(() => {
+    const id = props.threadId;
+    const version = viewingVersion();
+    if (version) roomVersions.set(id, version);
+    else roomVersions.delete(id);
   });
+  const turnContextKey = computed(
+    () => `${props.threadId}:${viewingVersion() ?? "head"}`,
+  );
   const turnBaseKey = computed(
-    () => `${props.threadId}:${viewingVersion() ?? "head"}:${threadRefreshVersion()}`,
+    () => `${turnContextKey()}:${threadRefreshVersion()}`,
   );
   const turnPage = linkedSignal<number>(() => {
-    void turnBaseKey();
-    return 1;
+    return roomPages.get(turnContextKey()) ?? 1;
   });
   const pageKey = computed(() => `${turnBaseKey()}:${turnPage()}`);
   const initialShow = untracked(() =>
     cachedThreadShow(props.threadId, viewingVersion(), turnPage()),
   );
-  const initialVersions = untracked(() =>
-    currentTab() === "history" ? cachedThreadVersions(props.threadId) : undefined,
-  );
+  const initialVersions = untracked(() => cachedThreadVersions(props.threadId));
   const show = signal<ThreadShowResult | undefined>(initialShow);
   const showError = signal<unknown>(undefined);
   const showLoading = signal(false);
@@ -400,9 +396,9 @@ export function ThreadDetailScreen(props: { threadId: string }) {
   const versions = computed(() =>
     versionsThread() === props.threadId ? versionsList() : [],
   );
-  const versionGraph = computed(() => buildVersionGraph(versions()));
   let lastShowKey = "";
   let showRequestGeneration = 0;
+
   effect(() => {
     const key = pageKey();
     if (key === lastShowKey) return;
@@ -447,12 +443,12 @@ export function ThreadDetailScreen(props: { threadId: string }) {
       }
     })();
   });
+
   let lastVersionsKey = "";
   let versionsRequestGeneration = 0;
   effect(() => {
-    const tab = currentTab();
     const key = `${props.threadId}:${threadRefreshVersion()}`;
-    if (tab !== "history" || key === lastVersionsKey) return;
+    if (key === lastVersionsKey) return;
     lastVersionsKey = key;
     const threadId = props.threadId;
     const cached = cachedThreadVersions(threadId);
@@ -488,9 +484,14 @@ export function ThreadDetailScreen(props: { threadId: string }) {
       }
     })();
   });
-  const thread = computed<Thread | undefined>(() => show()?.thread);
-  const turns = computed(() => show()?.turns ?? []);
-  const totalTurns = computed(() => show()?.total_turns ?? turns().length);
+
+  const showForThread = computed<ThreadShowResult | undefined>(() => {
+    const value = show();
+    return value && value.thread.id === props.threadId ? value : undefined;
+  });
+  const thread = computed<Thread | undefined>(() => showForThread()?.thread);
+  const turns = computed(() => showForThread()?.turns ?? []);
+  const totalTurns = computed(() => showForThread()?.total_turns ?? turns().length);
   const totalTurnPages = computed(() =>
     Math.max(1, Math.ceil(totalTurns() / TURN_PAGE_SIZE)),
   );
@@ -500,21 +501,16 @@ export function ThreadDetailScreen(props: { threadId: string }) {
   const turnPageEnd = computed(
     () => (turnPage() - 1) * TURN_PAGE_SIZE + turns().length,
   );
-  const isHead = computed(() => show()?.is_head ?? true);
-  const derivedHead = computed(() => {
-    const current = show();
-    if (!current) return false;
-    if (!current.is_head) return true;
-    if (current.thread.forked_from) return true;
-    return current.version.relation !== "initial" && current.version.relation !== "append";
-  });
-  const activeRun = computed(() => show()?.active_run ?? null);
-  const runs = computed(() => show()?.runs ?? []);
-  const forkOrigin = computed(() => show()?.fork_origin ?? null);
+  const isHead = computed(() => showForThread()?.is_head ?? true);
+  const activeRun = computed(() => showForThread()?.active_run ?? null);
+  const forkOrigin = computed(
+    () => showForThread()?.fork_origin ?? thread()?.forked_from ?? null,
+  );
   const headVersion = computed(
     () =>
-      show()?.thread.head_version ??
+      thread()?.head_version ??
       versions().find((version) => version.is_head)?.id ??
+      show()?.thread.head_version ??
       "",
   );
   const targetVersion = computed(() => viewingVersion() ?? headVersion());
@@ -528,7 +524,7 @@ export function ThreadDetailScreen(props: { threadId: string }) {
         current.last_version === targetVersion(),
     );
   });
-  const selectionVersionId = computed(() => show()?.version.id ?? "");
+  const selectionVersionId = computed(() => showForThread()?.version.id ?? "");
   const threadTitle = computed(() => thread()?.title ?? props.threadId);
 
   function selectionItemFor(turn: Turn): SelectedTurn {
@@ -556,7 +552,9 @@ export function ThreadDetailScreen(props: { threadId: string }) {
     const versionId = selectionVersionId();
     return (
       items.length > 0 &&
-      items.every((turn) => isTurnSelected(selectionKey(props.threadId, versionId, turn.turn_id)))
+      items.every((turn) =>
+        isTurnSelected(selectionKey(props.threadId, versionId, turn.turn_id)),
+      )
     );
   });
 
@@ -571,7 +569,10 @@ export function ThreadDetailScreen(props: { threadId: string }) {
 
   function goToTurnPage(next: number) {
     const target = Math.min(Math.max(1, next), totalTurnPages());
-    if (target !== turnPage()) turnPage.set(target);
+    if (target !== turnPage()) {
+      roomPages.set(turnContextKey(), target);
+      turnPage.set(target);
+    }
   }
 
   // --- Modals / actions ----------------------------------------------------
@@ -587,53 +588,28 @@ export function ThreadDetailScreen(props: { threadId: string }) {
   const splitModal = signal(false);
   const splitTurns = signal("");
   const splitTitle = signal("");
-  const continueModal = signal(false);
-  const continueNode = signal("local");
-  const continueCwd = signal("");
-  const continueProvider = signal("");
-  const continueCommand = signal("");
-  const continueConsent = signal(false);
-  const continuePrompt = signal("");
-  const continueResult = signal<ThreadContinuePlan | null>(null);
-  const activeStream = computed(() => threadStreams()[props.threadId] ?? null);
-  const streamThreadId = computed(() => activeStream()?.threadId ?? "");
-  const streamJobId = computed(() => activeStream()?.jobId ?? "");
-  const streamStatus = computed<"idle" | "running" | "done" | "error">(
-    () => activeStream()?.status ?? "idle",
-  );
-  const streamMode = computed(() => activeStream()?.mode ?? "");
-  const streamText = computed(() => activeStream()?.text ?? "");
-  const streamError = computed(() => activeStream()?.error ?? "");
   const archiveModal = signal(false);
   const deleteModal = signal(false);
   const shareModal = signal(false);
-  const studioModal = signal(false);
   const restoreTarget = signal<ThreadVersion | null>(null);
-  let handledContinueRequest = 0;
-  let handledShareRequest = 0;
+  const composerFocusRequest = signal(0);
+  let handledContinueRequest = untracked(() => continueDialogRequested());
+  let handledShareRequest = untracked(() => threadShareRequested());
 
   effect(() => {
     const request = continueDialogRequested();
     if (request === 0 || request === handledContinueRequest) return;
     handledContinueRequest = request;
     if (route().name === "threads" && props.threadId) {
-      openContinue();
+      composerFocusRequest.update((value) => value + 1);
     }
   });
 
-  function openContinue() {
-    const current = untracked(() => activeRun());
-    continueNode.set(current?.node_id ?? "local");
-    continueCwd.set(current?.cwd ?? "");
-    continueProvider.set(current?.provider ?? "");
-    continueCommand.set("");
-    continueConsent.set(false);
-    continuePrompt.set("");
-    continueResult.set(null);
-    continueModal.set(true);
-  }
-
-  async function runAction(key: string, request: Record<string, unknown>, success: string): Promise<Record<string, unknown> | null> {
+  async function runAction(
+    key: string,
+    request: Record<string, unknown>,
+    success: string,
+  ): Promise<Record<string, unknown> | null> {
     if (actionBusy()) return null;
     actionBusy.set(key);
     try {
@@ -665,9 +641,15 @@ export function ThreadDetailScreen(props: { threadId: string }) {
       const created = result.thread as Thread | undefined;
       const createdId = created?.id;
       if (createdId) {
-        navigate({ name: "threads", threadId: createdId, tab: "workline" });
+        openOtherThread(createdId);
       }
     }
+  }
+
+  function openOtherThread(threadId: string) {
+    inspectId.set("");
+    focusMode.set(false);
+    navigate({ name: "threads", threadId, tab: "workline" });
   }
 
   async function forkVersion(version: ThreadVersion) {
@@ -678,7 +660,7 @@ export function ThreadDetailScreen(props: { threadId: string }) {
     );
     const created = result?.thread as Thread | undefined;
     if (created?.id) {
-      navigate({ name: "threads", threadId: created.id, tab: "workline" });
+      openOtherThread(created.id);
     }
   }
 
@@ -748,7 +730,7 @@ export function ThreadDetailScreen(props: { threadId: string }) {
       composeTitle.set("");
       const created = result.thread as Thread | undefined;
       if (created?.id) {
-        navigate({ name: "threads", threadId: created.id, tab: "workline" });
+        openOtherThread(created.id);
       }
     }
   }
@@ -779,91 +761,8 @@ export function ThreadDetailScreen(props: { threadId: string }) {
       splitTitle.set("");
       const created = result.thread as Thread | undefined;
       if (created?.id) {
-        navigate({ name: "threads", threadId: created.id, tab: "workline" });
+        openOtherThread(created.id);
       }
-    }
-  }
-
-  async function submitContinue() {
-    if (!continueConsent()) {
-      toast.info("Execution requires explicit consent");
-      return;
-    }
-    const command = splitCommandLine(continueCommand());
-    if (command.length === 0) {
-      toast.info("Enter the ACP agent command to plan a continuation");
-      return;
-    }
-    const run = untracked(() => activeRun());
-    actionBusy.set("continue");
-    try {
-      const result = await threadCall<ThreadContinuePlan>({
-        op: "thread_continue_plan",
-        thread: props.threadId,
-        version: viewingVersion() ?? undefined,
-        node: continueNode().trim(),
-        cwd: continueCwd().trim(),
-        consent: true,
-        provider: continueProvider().trim() || run?.provider || undefined,
-        command,
-        prompt: continuePrompt().trim() || undefined,
-      });
-      continueResult.set(result);
-      const mode = result.plan?.mode ?? result.mode;
-      const delta = result.plan?.delta_turn_ids.length ?? 0;
-      toast.success(
-        mode === "resume"
-          ? `Resume plan ready for session ${result.plan?.session_id ?? ""}`
-          : mode === "resume_with_delta"
-            ? `Resume plan ready (${delta} delta Turn(s) sent to session ${result.plan?.session_id ?? ""})`
-            : "Replay plan ready — continuing starts a new agent session",
-      );
-    } catch (error) {
-      toast.error(shortError(error, "Continue planning failed"));
-    } finally {
-      actionBusy.set(null);
-    }
-  }
-
-  async function startContinueStream() {
-    if (!continueConsent()) {
-      toast.info("Execution requires explicit consent");
-      return;
-    }
-    const command = splitCommandLine(continueCommand());
-    if (command.length === 0) {
-      toast.info("Enter the ACP agent command to start a live session");
-      return;
-    }
-    if (actionBusy()) return;
-    const run = untracked(() => activeRun());
-    const threadId = props.threadId;
-    actionBusy.set("continue");
-    try {
-      const result = await threadCall<{
-        job_id?: string;
-        mode?: string;
-        plan?: { mode?: string };
-      }>({
-        op: "thread_continue_stream_start",
-        thread: threadId,
-        version: viewingVersion() ?? undefined,
-        node: continueNode().trim(),
-        cwd: continueCwd().trim(),
-        consent: true,
-        provider: continueProvider().trim() || run?.provider || undefined,
-        prompt: continuePrompt().trim() || undefined,
-        command,
-      });
-      const jobId = result.job_id;
-      if (!jobId) throw new Error("stream start returned no job id");
-      continueModal.set(false);
-      startThreadStream(threadId, jobId, result.mode ?? result.plan?.mode ?? "");
-      requestThreadRefresh();
-    } catch (error) {
-      toast.error(shortError(error, "Could not start live ACP session"));
-    } finally {
-      actionBusy.set(null);
     }
   }
 
@@ -882,102 +781,6 @@ export function ThreadDetailScreen(props: { threadId: string }) {
       restoreTarget.set(null);
       viewingVersion.set(undefined);
     }
-  }
-
-  // --- Studio editing ------------------------------------------------------
-  const editTurnId = signal("");
-  const editAction = signal<"mask" | "replace">("mask");
-  const editIndex = signal("1");
-  const editPath = signal("/parts/0/content");
-  const editValue = signal("");
-  const excludeTurns = signal("");
-  const reorderTurns = signal("");
-
-  function submitEdit() {
-    const turnId = editTurnId().trim();
-    if (!turnId) {
-      toast.info("Enter a Turn id to edit");
-      return;
-    }
-    const index = Number(editIndex());
-    const edit: Record<string, unknown> = {
-      action: editAction(),
-      index: Number.isSafeInteger(index) && index > 0 ? index : 1,
-      path: editPath().trim(),
-    };
-    if (editAction() === "replace") {
-      try {
-        edit.value = JSON.parse(editValue());
-      } catch {
-        edit.value = editValue();
-      }
-    }
-    void runAction(
-      "edit",
-      {
-        op: "thread_edit",
-        thread: props.threadId,
-        expected: headVersion(),
-        turn_id: turnId,
-        edits: [edit],
-        message: `${editAction()} via Thread Studio`,
-      },
-      "Derived Turn created · new immutable Version",
-    );
-  }
-
-  function submitExclude() {
-    const list = excludeTurns()
-      .split(/[,\s]+/)
-      .map((value) => value.trim())
-      .filter(Boolean);
-    if (list.length === 0) {
-      toast.info("Enter Turn ids to exclude");
-      return;
-    }
-    void runAction(
-      "exclude",
-      {
-        op: "thread_exclude",
-        thread: props.threadId,
-        expected: headVersion(),
-        turns: list,
-      },
-      "Excluded Turns in a new Version",
-    );
-  }
-
-  function submitReorder() {
-    const list = reorderTurns()
-      .split(/[,\s]+/)
-      .map((value) => value.trim())
-      .filter(Boolean);
-    if (list.length === 0) {
-      toast.info("Enter every Turn id in the new order");
-      return;
-    }
-    void runAction(
-      "reorder",
-      {
-        op: "thread_reorder",
-        thread: props.threadId,
-        expected: headVersion(),
-        turns: list,
-      },
-      "Reordered Turns in a new Version",
-    );
-  }
-
-  function submitUndo() {
-    void runAction(
-      "undo",
-      {
-        op: "thread_undo",
-        thread: props.threadId,
-        expected: headVersion(),
-      },
-      "Undo created a new Version restoring the previous Turns",
-    );
   }
 
   // --- Share ---------------------------------------------------------------
@@ -1059,8 +862,143 @@ export function ThreadDetailScreen(props: { threadId: string }) {
   const archived = computed(() => thread()?.archived ?? false);
   const deleted = computed(() => thread()?.deleted ?? false);
 
+  // --- Room modes: Focus / Glance / Inspect --------------------------------
+  const modalOpen = computed(
+    () =>
+      forkModal() ||
+      mergeModal() ||
+      composeModal() ||
+      splitModal() ||
+      shareModal() ||
+      shareConfirm() ||
+      archiveModal() ||
+      deleteModal() ||
+      restoreTarget() !== null,
+  );
+  const narrowRail = signal(false);
+  const showRail = computed(() => {
+    if (focusMode()) return false;
+    if (inspectId().length > 0) return true;
+    return windowSize().width >= 820 || narrowRail();
+  });
+  const roomModeLabel = computed(() =>
+    inspectId().length > 0 ? "Inspect" : focusMode() ? "Focus" : "Glance",
+  );
+
+  function toggleFocus() {
+    if (focusMode()) {
+      focusMode.set(false);
+    } else {
+      inspectId.set("");
+      focusMode.set(true);
+    }
+  }
+
+  function unwindInspect() {
+    const current = inspectId();
+    if (!current) return;
+    const activity = desk().activities.find((item) => item.id === current);
+    const parent = activity?.parent;
+    if (
+      parent &&
+      desk().activities.some(
+        (item) => item.id === parent && item.thread === props.threadId,
+      )
+    ) {
+      inspectId.set(parent);
+    } else {
+      inspectId.set("");
+    }
+  }
+
+  function unwindEscape() {
+    if (inspectId().length > 0) {
+      unwindInspect();
+      return;
+    }
+    if (viewingVersion() !== undefined) {
+      viewingVersion.set(undefined);
+      return;
+    }
+    if (focusMode()) focusMode.set(false);
+  }
+
+  effect(() => {
+    const blocked = modalOpen();
+    const hasLayer =
+      inspectId().length > 0 || viewingVersion() !== undefined || focusMode();
+    if (blocked || !hasLayer) return;
+    return keymap.bind(
+      "escape",
+      () => {
+        unwindEscape();
+      },
+      { overFocused: true },
+    );
+  });
+
+  // Keep inspect/focus honest when the Room unmounts. Interrupt-driven
+  // navigation into another Thread or Inbox owns inspectId/focusMode itself.
+  effect(() => {
+    return () => {
+      const current = route();
+      if (current.name === "inbox") return;
+      if (current.name === "threads" && Boolean(current.threadId)) return;
+      untracked(() => {
+        inspectId.set("");
+        focusMode.set(false);
+      });
+    };
+  });
+
+  effect(() => {
+    const id = props.threadId;
+    const current = inspectId();
+    if (!id || !current) return;
+    const found = desk().activities.find((item) => item.id === current);
+    if (found && found.thread !== id) inspectId.set("");
+  });
+
+  // --- Main timeline scroll, preserved per Thread --------------------------
+  let timelineScroller: ScrollRef | undefined;
+  let restoredScrollThread = "";
+  effect(() => {
+    const threadId = props.threadId;
+    const loaded = showForThread() !== undefined;
+    if (!loaded) return;
+    if (restoredScrollThread === threadId) return;
+    restoredScrollThread = threadId;
+    const y = roomScrollTop(threadId);
+    if (y <= 0) return;
+    const apply = () => {
+      timelineScroller?.scrollTo({ y, animated: false });
+    };
+    queueMicrotask(apply);
+    setTimeout(apply, 0);
+  });
+
+  const threadJobs = computed(() =>
+    Object.values(streamJobs())
+      .filter((job) => job.threadId === props.threadId)
+      .sort((left, right) => left.seq - right.seq),
+  );
+  const primaryJobId = computed(() => {
+    const jobs = threadJobs();
+    if (jobs.length === 0) return "";
+    for (let index = jobs.length - 1; index >= 0; index -= 1) {
+      const job = jobs[index];
+      if (job && job.status === "running") return job.jobId;
+    }
+    return jobs[jobs.length - 1]?.jobId ?? "";
+  });
+
+  function viewVersion(version: ThreadVersion) {
+    viewingVersion.set(version.id);
+    inspectId.set("");
+  }
+
   function renderTimeline() {
-    const current = show();
+    const current = showForThread();
     if (!current) {
       return (
         <View class="flex-1 min-h-0 items-center justify-center">
@@ -1068,76 +1006,24 @@ export function ThreadDetailScreen(props: { threadId: string }) {
         </View>
       );
     }
+    const origin = forkOrigin();
     return (
-      <ScrollArea class="min-h-0 flex-1" contentClass="pb-6" testID="thread-timeline">
-        <If when={streamStatus() !== "idle" && streamThreadId() === props.threadId}>
-          <View
-            class={cn(
-              "mx-4 mt-3 gap-1.5 rounded-md border px-3 py-2",
-              streamStatus() === "error"
-                ? "border-danger/30 bg-danger/10"
-                : streamStatus() === "done"
-                  ? "border-verified/30 bg-verified/10"
-                  : "border-rule bg-card",
-            )}
-            testID="stream-panel"
-          >
-            <View class="flex-row items-center gap-2">
-              <Icon
-                name={
-                  streamStatus() === "running"
-                    ? "LoaderCircle"
-                    : streamStatus() === "error"
-                      ? "TriangleAlert"
-                      : "CheckCircle2"
-                }
-                size={13}
-                tone={
-                  streamStatus() === "error"
-                    ? "danger"
-                    : streamStatus() === "done"
-                      ? "verified"
-                      : "muted"
-                }
-                class={streamStatus() === "running" ? "animate-spin" : undefined}
-              />
-              <Text class="text-[12px] font-semibold text-ink">Live session stream</Text>
-              <Badge
-                variant={
-                  streamStatus() === "error"
-                    ? "danger"
-                    : streamStatus() === "done"
-                      ? "verified"
-                      : "default"
-                }
-                label={streamStatus()}
-              />
-              <If when={streamMode().length > 0}>
-                <Badge variant="default" label={streamMode()} />
-              </If>
-              <Text class="min-w-0 flex-1 shrink truncate font-mono text-[10px] text-muted">
-                {streamJobId()}
-              </Text>
-              <IconButton
-                icon="X"
-                label="Dismiss stream"
-                testID="stream-dismiss"
-                class="h-7 w-7"
-                onPress={() => dismissThreadStream(props.threadId)}
-              />
-            </View>
-            <If when={streamText().length > 0}>
-              <MarkdownView text={streamText()} testID="stream-markdown" />
-            </If>
-            <If when={streamError().length > 0}>
-              <Text class="text-[12px] leading-5 text-danger">{streamError()}</Text>
-            </If>
-            <Text class="text-[11px] leading-4 text-muted">
-              {streamStatus() === "running"
-                ? "ACP session/update notifications stream here; the Turn and Version commit on completion."
-                : streamStatus() === "done"
-                  ? "Turn committed to this Thread; Versions has the new snapshot."
-                  : ""}
+      <ScrollArea
+        ref={(node) => {
+          timelineScroller = node;
+        }}
+        testID="thread-timeline"
+        class="min-h-0 flex-1"
+        contentClass="pb-4"
+        contentOffset={{ y: roomScrollTop(props.threadId) }}
+        onScroll={(event) => rememberRoomScroll(props.threadId, event.offset.y)}
+      >
+        <If when={origin !== null && origin !== undefined}>
+          <View class="mx-4 mt-3 flex-row flex-wrap items-center gap-2 rounded-md border border-rule bg-surface px-3 py-2">
+            <Icon name="GitFork" size={13} tone="muted" />
+            <Text class="text-[12px] font-medium text-ink">Fork origin</Text>
+            <Text class="font-mono text-[11px] text-muted">
+              {shortHash(origin?.thread_id, 10)} @ {shortHash(origin?.version_id, 10)}
             </Text>
           </View>
         </If>
@@ -1147,13 +1033,19 @@ export function ThreadDetailScreen(props: { threadId: string }) {
             <Text class="text-[12px] font-medium text-ink">
               Viewing immutable Version {shortHash(current.version.id, 10)}
             </Text>
-            <TextLink label="Back to head" onPress={() => viewingVersion.set(undefined)} />
+            <TextLink
+              label="Back to head"
+              onPress={() => viewingVersion.set(undefined)}
+            />
           </View>
         </If>
         <View class="mt-2" testID="turn-list">
           <Each of={turns()} key={(turn) => turn.turn_id}>
             {(turn) => {
-              const index = () => turns().findIndex((candidate) => candidate.turn_id === turn().turn_id);
+              const index = () =>
+                turns().findIndex(
+                  (candidate) => candidate.turn_id === turn().turn_id,
+                );
               return (
                 <TurnCard
                   turn={turn()}
@@ -1163,13 +1055,13 @@ export function ThreadDetailScreen(props: { threadId: string }) {
                     (turnPage() - 1) * TURN_PAGE_SIZE,
                   )}
                   selected={isTurnSelected(
-                    selectionKey(props.threadId, selectionVersionId(), turn().turn_id),
+                    selectionKey(
+                      props.threadId,
+                      selectionVersionId(),
+                      turn().turn_id,
+                    ),
                   )}
                   onToggleSelection={() => toggleTurn(turn())}
-                  onEdit={() => {
-                    editTurnId.set(turn().turn_id);
-                    studioModal.set(true);
-                  }}
                 />
               );
             }}
@@ -1206,7 +1098,10 @@ export function ThreadDetailScreen(props: { threadId: string }) {
               disabled={turnPage() <= 1}
               onPress={() => goToTurnPage(turnPage() - 1)}
             />
-            <Text class="text-[11px] tabular-nums text-muted" testID="turn-page-info">
+            <Text
+              class="text-[11px] tabular-nums text-muted"
+              testID="turn-page-info"
+            >
               Page {turnPage()} of {totalTurnPages()}
             </Text>
             <IconButton
@@ -1223,336 +1118,6 @@ export function ThreadDetailScreen(props: { threadId: string }) {
     );
   }
 
-  function renderVersions() {
-    const versionsErrorValue = versionsError();
-    if (versionsErrorValue !== undefined && versions().length === 0) {
-      return (
-        <ErrorState
-          message={shortError(versionsErrorValue, "Could not load Version history")}
-          onRetry={() => requestThreadRefresh()}
-        />
-      );
-    }
-    if (versions().length === 0) {
-      if (!versionsLoading()) {
-        return (
-          <EmptyState
-            icon="GitBranch"
-            title="No Versions yet"
-            description="This Thread has no Version history."
-          />
-        );
-      }
-      return (
-        <View class="flex-1 items-center justify-center">
-          <Skeleton class="h-24 w-full" />
-        </View>
-      );
-    }
-    const forkOrigin = thread()?.forked_from;
-    const graph = versionGraph();
-    const graphWidth = Math.max(24, graph.laneCount * VERSION_LANE_WIDTH + 10);
-    const graphHeight = graph.rows.length * VERSION_ROW_HEIGHT;
-    return (
-      <ScrollArea class="min-h-0 flex-1" contentClass="gap-0" testID="thread-versions">
-        <If when={forkOrigin !== null && forkOrigin !== undefined}>
-          <View class="mx-4 my-3 flex-row flex-wrap items-center gap-2 rounded-md border border-rule bg-surface px-3 py-2">
-            <Icon name="GitFork" size={13} tone="muted" />
-            <Text class="text-[12px] font-medium text-ink">Fork origin</Text>
-            <Text class="font-mono text-[11px] text-muted">
-              {shortHash(forkOrigin?.thread_id, 10)} @ {shortHash(forkOrigin?.version_id, 10)}
-            </Text>
-          </View>
-        </If>
-        <View testID="version-graph" class="relative">
-          <Each of={graph.rows} key={(row) => row.version.id}>
-            {(row) => (
-              <View
-                testID={`version-${row().version.id}`}
-                class="gap-1 border-b border-rule/70 pr-4 hover:bg-surface/40 last:border-b-0"
-                style={{
-                  height: VERSION_ROW_HEIGHT,
-                  paddingLeft: graphWidth + 8,
-                  paddingTop: 8,
-                  paddingBottom: 8,
-                  overflow: "hidden",
-                }}
-              >
-                <View class="flex-row flex-wrap items-center gap-2">
-                  <Text class="font-mono text-[12px] font-semibold text-ink">
-                    {shortHash(row().version.id, 12)}
-                  </Text>
-                  <If when={row().version.is_head === true}>
-                    <Badge variant="verified" label="Head" />
-                  </If>
-                  <Badge
-                    variant="default"
-                    label={versionRelationLabel(row().version.relation)}
-                  />
-                  <Text class="min-w-0 flex-1 shrink truncate text-[11px] text-muted">
-                    {row().version.created_by} ·{" "}
-                    {row().version.created_at?.slice(0, 16).replace("T", " ")}
-                  </Text>
-                  <View class="flex-row items-center gap-1.5">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      testID={`view-version-${shortHash(row().version.id)}`}
-                      onPress={() => viewingVersion.set(row().version.id)}
-                    >
-                      <Text class="text-[12px] font-medium">View</Text>
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      testID={`restore-version-${shortHash(row().version.id)}`}
-                      disabled={actionBusy() !== null}
-                      onPress={() => restoreTarget.set(row().version)}
-                    >
-                      <Text class="text-[12px] font-medium">Restore</Text>
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      testID={`fork-version-${shortHash(row().version.id)}`}
-                      disabled={actionBusy() !== null}
-                      onPress={() => {
-                        void forkVersion(row().version);
-                      }}
-                    >
-                      <Text class="text-[12px] font-medium">Fork</Text>
-                    </Button>
-                  </View>
-                </View>
-                <View class="flex-row items-center gap-2">
-                  <Text class="shrink-0 text-[11px] text-muted">
-                    {versionParentsText(row().version.parents ?? [])}
-                  </Text>
-                  <Text class="shrink-0 text-[11px] text-muted">
-                    · {(row().version.turns ?? []).length} Turn(s)
-                  </Text>
-                  <If when={Boolean(row().version.message)}>
-                    <Text class="min-w-0 flex-1 shrink truncate text-[12px] text-ink">
-                      {row().version.message}
-                    </Text>
-                  </If>
-                </View>
-                <View class="flex-row items-center gap-2">
-                  <Text class="min-w-0 flex-1 shrink truncate font-mono text-[10px] text-muted">
-                    {(row().version.turns ?? [])
-                      .map((turn) => shortHash(turn, 8))
-                      .join(" · ")}
-                  </Text>
-                  <Text class="shrink-0 font-mono text-[10px] text-muted">
-                    {shortHash(row().version.id, 16)}
-                  </Text>
-                </View>
-                <If
-                  when={
-                    (row().version.labels ?? []).length > 0 ||
-                    (row().version.annotations ?? []).length > 0
-                  }
-                >
-                  <View class="flex-row flex-wrap items-center gap-1.5">
-                    <Each of={row().version.labels ?? []} key={(label) => label}>
-                      {(label) => <Badge variant="default" label={label()} />}
-                    </Each>
-                    <Each
-                      of={row().version.annotations ?? []}
-                      key={(annotation) =>
-                        `${annotation.kind}-${annotation.position}`
-                      }
-                    >
-                      {(annotation) => (
-                        <Badge
-                          variant="default"
-                          label={`${annotation().kind}:${annotation().position}${annotation().label ? ` ${annotation().label}` : ""}`}
-                        />
-                      )}
-                    </Each>
-                  </View>
-                </If>
-              </View>
-            )}
-          </Each>
-          <Canvas
-            testID="version-graph-canvas"
-            style={{
-              position: "absolute",
-              left: 0,
-              top: 0,
-              width: graphWidth,
-              height: graphHeight,
-              pointerEvents: "none",
-              zIndex: 5,
-            }}
-            draw={(cx) => {
-              const currentGraph = versionGraph();
-              const rowHeight =
-                currentGraph.rows.length > 0
-                  ? graphHeight / currentGraph.rows.length
-                  : VERSION_ROW_HEIGHT;
-              drawVersionGraph(
-                cx,
-                currentGraph,
-                viewingVersion() ?? headVersion(),
-                rowHeight,
-              );
-            }}
-          />
-        </View>
-      </ScrollArea>
-    );
-  }
-
-  function renderStudio() {
-    const current = show();
-    if (!current) {
-      return (
-        <View class="flex-1 items-center justify-center">
-          <Skeleton class="h-24 w-full" />
-        </View>
-      );
-    }
-    const currentTurns = turns();
-    return (
-      <ScrollArea class="h-[460px]" contentClass="gap-4 p-4" testID="thread-studio">
-        <View class="gap-1 rounded-md border border-rule bg-surface px-3 py-2.5">
-          <View class="flex-row items-center gap-2">
-            <Icon name="Clapperboard" size={14} tone="muted" />
-            <Text class="text-[13px] font-semibold text-ink">Thread Studio · editor mode</Text>
-          </View>
-          <Text class="text-[12px] leading-5 text-muted">
-            Edits derive new immutable Turns (derived_from) and a new Version. Original Turn bytes stay untouched. Prefix-breaking edits start a new agent session seeded from selected Turns.
-          </Text>
-        </View>
-
-        <View class="gap-2 rounded-lg border border-rule bg-card p-3">
-          <Text class="text-[13px] font-semibold text-ink">Edit / mask / replace a Turn</Text>
-          <View class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <TextInput
-              testID="studio-turn-id"
-              accessibilityLabel="Turn id to edit"
-              placeholder="Turn id"
-              value={editTurnId()}
-              onChange={editTurnId.set}
-            />
-            <Segmented
-              accessibilityLabel="Edit action"
-              items={[
-                { value: "mask", label: "Mask" },
-                { value: "replace", label: "Replace" },
-              ]}
-              value={editAction()}
-              onChange={(value) => editAction.set(value === "replace" ? "replace" : "mask")}
-            />
-            <TextInput
-              testID="studio-edit-index"
-              accessibilityLabel="Body item index"
-              placeholder="Item index (1-based)"
-              value={editIndex()}
-              onChange={editIndex.set}
-            />
-            <TextInput
-              testID="studio-edit-path"
-              accessibilityLabel="JSON pointer path"
-              placeholder="/parts/0/content"
-              value={editPath()}
-              onChange={editPath.set}
-            />
-          </View>
-          <If when={editAction() === "replace"}>
-            <TextInput
-              testID="studio-edit-value"
-              accessibilityLabel="Replacement JSON value"
-              placeholder="Replacement value (JSON or text)"
-              value={editValue()}
-              onChange={editValue.set}
-            />
-          </If>
-          <View class="flex-row items-center justify-between gap-2">
-            <Text class="min-w-0 flex-1 truncate text-[11px] text-muted">
-              {currentTurns.length > 0
-                ? `Available Turns: ${currentTurns.map((turn) => shortHash(turn.turn_id)).join(", ")}`
-                : "This Version has no Turns"}
-            </Text>
-            <Button
-              variant="primary"
-              size="sm"
-              testID="studio-apply-edit"
-              disabled={actionBusy() !== null}
-              busy={actionBusy() === "edit"}
-              onPress={submitEdit}
-            >
-              <Text class="text-[12px] font-medium">Apply derived Turn</Text>
-            </Button>
-          </View>
-        </View>
-
-        <View class="gap-2 rounded-lg border border-rule bg-card p-3">
-          <Text class="text-[13px] font-semibold text-ink">Exclude / reorder Turn manifest</Text>
-          <View class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <View class="gap-1">
-              <Text class="text-[11px] text-muted">Exclude Turn ids</Text>
-              <TextInput
-                testID="studio-exclude-turns"
-                accessibilityLabel="Exclude Turn ids"
-                placeholder="turn-id-a, turn-id-b"
-                value={excludeTurns()}
-                onChange={excludeTurns.set}
-              />
-            </View>
-            <View class="gap-1">
-              <Text class="text-[11px] text-muted">Reorder (all Turn ids in order)</Text>
-              <TextInput
-                testID="studio-reorder-turns"
-                accessibilityLabel="Reorder Turn ids"
-                placeholder="turn-id-b, turn-id-a"
-                value={reorderTurns()}
-                onChange={reorderTurns.set}
-              />
-            </View>
-          </View>
-          <View class="flex-row flex-wrap items-center gap-2">
-            <Button variant="outline" size="sm" testID="studio-apply-exclude" onPress={submitExclude}>
-              <Text class="text-[12px] font-medium">Exclude Turns</Text>
-            </Button>
-            <Button variant="outline" size="sm" testID="studio-apply-reorder" onPress={submitReorder}>
-              <Text class="text-[12px] font-medium">Reorder Turns</Text>
-            </Button>
-            <Button variant="ghost" size="sm" testID="studio-apply-undo" onPress={submitUndo}>
-              <Icon name="Undo2" size={13} tone="muted" />
-              <Text class="text-[12px] font-medium">Undo last Version</Text>
-            </Button>
-          </View>
-        </View>
-
-        <View class="gap-2 rounded-lg border border-rule bg-card p-3">
-          <Text class="text-[13px] font-semibold text-ink">Turn manifest</Text>
-          <Each of={currentTurns} key={(turn) => turn.turn_id}>
-            {(turn) => (
-              <View class="flex-row flex-wrap items-center gap-2 border-b border-rule/60 py-1.5 last:border-b-0">
-                <Text class="font-mono text-[11px] text-ink">{shortHash(turn().turn_id, 12)}</Text>
-                <Text class="font-mono text-[10px] text-muted">{turn().turn_id}</Text>
-                <Text class="text-[11px] text-muted">{turn().provenance.source_kind}</Text>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onPress={() => {
-                    editTurnId.set(turn().turn_id);
-                    studioModal.set(true);
-                  }}
-                >
-                  <Text class="text-[11px] font-medium">Edit</Text>
-                </Button>
-              </View>
-            )}
-          </Each>
-        </View>
-      </ScrollArea>
-    );
-  }
-
   function renderShare() {
     const preview = sharePreview();
     const created = shareCreated();
@@ -1561,10 +1126,15 @@ export function ThreadDetailScreen(props: { threadId: string }) {
         <View class="gap-1.5 rounded-md border border-rule bg-surface px-3 py-2.5">
           <View class="flex-row items-center gap-2">
             <Icon name="ShieldCheck" size={14} tone="muted" />
-            <Text class="text-[13px] font-semibold text-ink">Version-scoped snapshot share</Text>
+            <Text class="text-[13px] font-semibold text-ink">
+              Version-scoped snapshot share
+            </Text>
           </View>
           <Text class="text-[12px] leading-5 text-muted">
-            Shares are capability grants on this exact immutable Version. Secrets and local paths are redacted before bytes leave this device. Hosted links are server-side decrypted by the share Worker; device capabilities are end-to-end encrypted to a registered recipient.
+            Shares are capability grants on this exact immutable Version. Secrets and
+            local paths are redacted before bytes leave this device. Hosted links are
+            server-side decrypted by the share Worker; device capabilities are
+            end-to-end encrypted to a registered recipient.
           </Text>
         </View>
 
@@ -1631,7 +1201,11 @@ export function ThreadDetailScreen(props: { threadId: string }) {
               variant="primary"
               size="sm"
               testID="share-create"
-              disabled={shareBusy() || !preview?.digest || (shareMode() === "device" && !shareRecipient().trim())}
+              disabled={
+                shareBusy() ||
+                !preview?.digest ||
+                (shareMode() === "device" && !shareRecipient().trim())
+              }
               onPress={() => shareConfirm.set(true)}
             >
               <Text class="text-[12px] font-medium">Create fixed snapshot share</Text>
@@ -1640,29 +1214,47 @@ export function ThreadDetailScreen(props: { threadId: string }) {
         </View>
 
         <If when={preview !== null}>
-          <View class="gap-2 rounded-lg border border-rule bg-card p-3" testID="share-preview-panel">
+          <View
+            class="gap-2 rounded-lg border border-rule bg-card p-3"
+            testID="share-preview-panel"
+          >
             <Text class="text-[13px] font-semibold text-ink">Disclosure preview</Text>
             <View class="flex-row flex-wrap items-center gap-2">
               <Badge variant="verified" label="Frozen snapshot" />
-              <Badge variant="default" label={String(preview?.record_count ?? 0) + " record(s)"} />
-              <Badge variant="default" label={String(preview?.attachment_count ?? 0) + " attachment(s)"} />
-              <Badge variant="warning" label={String(preview?.redactions ?? 0) + " redaction(s)"} />
+              <Badge
+                variant="default"
+                label={String(preview?.record_count ?? 0) + " record(s)"}
+              />
+              <Badge
+                variant="default"
+                label={String(preview?.attachment_count ?? 0) + " attachment(s)"}
+              />
+              <Badge
+                variant="warning"
+                label={String(preview?.redactions ?? 0) + " redaction(s)"}
+              />
             </View>
             <Text class="font-mono text-[11px] text-muted">scope {preview?.scope}</Text>
             <Text class="font-mono text-[10px] text-muted">
               digest {preview?.digest}
             </Text>
             <Text class="text-[11px] text-muted">
-              The confirmation digest locks the exact redacted payload. Any Version change requires a new preview.
+              The confirmation digest locks the exact redacted payload. Any Version
+              change requires a new preview.
             </Text>
           </View>
         </If>
 
         <If when={created !== null}>
-          <View class="gap-2 rounded-lg border border-verified/30 bg-verified/10 p-3" testID="share-created-panel">
+          <View
+            class="gap-2 rounded-lg border border-verified/30 bg-verified/10 p-3"
+            testID="share-created-panel"
+          >
             <View class="flex-row items-center gap-2">
               <Icon name="CheckCircle2" size={14} tone="verified" />
-              <Text class="text-[13px] font-semibold text-ink">Snapshot share created</Text>
+              <Text class="text-[13px] font-semibold text-ink">
+                Snapshot share created
+              </Text>
             </View>
             <Text class="font-mono text-[11px] text-ink">
               {created?.url ?? created?.id ?? ""}
@@ -1676,167 +1268,34 @@ export function ThreadDetailScreen(props: { threadId: string }) {
     );
   }
 
-  function renderContextRail() {
-    const currentVersion = () => show()?.version;
-    return (
-      <View
-        testID="thread-context-rail"
-        class="w-[210px] shrink-0 flex-col gap-2.5 border-r border-rule p-3"
-      >
-        <View class="flex-row items-center justify-between gap-2">
-          <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
-            Context
-          </Text>
-          <Badge
-            variant={isHead() ? "verified" : "warning"}
-            label={isHead() ? "Head" : "Version"}
-          />
-        </View>
-        <Text class="min-w-0 shrink truncate font-mono text-[10px] text-muted">
-          {shortHash(currentVersion()?.id ?? headVersion(), 12)} · {turns().length} Turn(s) on page
-        </Text>
-        <ScrollArea class="min-h-0 flex-1" contentClass="gap-1.5" testID="context-turn-list">
-          <Each of={turns()} key={(turn) => turn.turn_id}>
-            {(turn) => (
-              <View class="gap-0.5 rounded-md border border-rule bg-card px-2 py-1.5">
-                <Text class="font-mono text-[9px] text-muted">
-                  #{turn().number ?? turn().position ?? ""}
-                </Text>
-                <Text class="min-w-0 truncate text-[11px] text-ink">
-                  {turnPreview(turn())}
-                </Text>
-              </View>
-            )}
-          </Each>
-          <If when={turns().length === 0}>
-            <Text class="text-[11px] text-muted">No Turns in this Version.</Text>
-          </If>
-        </ScrollArea>
-        <Button
-          variant="outline"
-          size="sm"
-          testID="thread-edit"
-          disabled={currentThread() === undefined}
-          onPress={() => {
-            editTurnId.set("");
-            studioModal.set(true);
-          }}
-        >
-          <Icon name="Clapperboard" size={12} tone="ink" />
-          <Text class="text-[12px] font-medium">Edit context</Text>
-        </Button>
-      </View>
-    );
-  }
-
-  function renderRunsRail() {
-    return (
-      <View
-        testID="thread-runs-rail"
-        class="w-[250px] shrink-0 flex-col gap-2.5 border-l border-rule p-3"
-      >
-        <View class="flex-row items-center justify-between gap-2">
-          <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
-            Agents / Runs
-          </Text>
-          <Text class="text-[10px] tabular-nums text-muted">{runs().length}</Text>
-        </View>
-        <RunBanner
-          run={activeRun()}
-          derived={derivedHead()}
-          isHead={isHead()}
-        />
-        <Button
-          variant="outline"
-          size="sm"
-          testID="thread-run-from-version"
-          onPress={openContinue}
-        >
-          <Icon name="Play" size={12} tone="ink" />
-          <Text class="text-[12px] font-medium">
-            Run from {shortHash(targetVersion(), 8)}
-          </Text>
-        </Button>
-        <ScrollArea class="min-h-0 flex-1" contentClass="gap-2" testID="thread-run-list">
-          <Each of={runs()} key={(run) => run.id}>
-            {(run) => (
-              <View
-                testID={`thread-run-${run().id}`}
-                class={cn(
-                  "gap-1 rounded-md border px-2.5 py-2",
-                  run().status === "running"
-                    ? "border-verified/40 bg-verified/10"
-                    : "border-rule bg-card",
-                )}
-              >
-                <View class="flex-row items-center gap-1.5">
-                  <Icon
-                    name={run().status === "running" ? "LoaderCircle" : "Bot"}
-                    size={12}
-                    tone={run().status === "running" ? "verified" : "muted"}
-                    class={run().status === "running" ? "animate-spin" : undefined}
-                  />
-                  <Text class="min-w-0 flex-1 shrink truncate text-[12px] font-medium text-ink">
-                    {run().provider}
-                  </Text>
-                  <Badge
-                    variant={
-                      run().status === "failed"
-                        ? "danger"
-                        : run().status === "running"
-                          ? "verified"
-                          : "default"
-                    }
-                    label={run().status}
-                  />
-                </View>
-                <Text class="min-w-0 shrink truncate font-mono text-[10px] text-muted">
-                  session {run().session_id ?? "starting"}
-                </Text>
-                <Text class="font-mono text-[10px] text-muted">
-                  base {shortHash(run().base_version, 8)} · last {shortHash(run().last_version, 8)}
-                </Text>
-              </View>
-            )}
-          </Each>
-          <If when={runs().length === 0}>
-            <Text class="px-1 text-[11px] text-muted">No Runs yet.</Text>
-          </If>
-        </ScrollArea>
-        <View class="gap-1 border-t border-rule pt-2">
-          <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
-            Related
-          </Text>
-          <If when={forkOrigin() !== null && forkOrigin() !== undefined}>
-            <Text class="font-mono text-[10px] text-muted">
-              forked from {shortHash(forkOrigin()?.thread_id, 10)} @ {shortHash(forkOrigin()?.version_id, 10)}
-            </Text>
-          </If>
-          <If when={forkOrigin() === null || forkOrigin() === undefined}>
-            <Text class="text-[11px] text-muted">No linked fork origin.</Text>
-          </If>
-        </View>
-      </View>
-    );
-  }
-
-  const wideRoom = () => windowSize().width >= 900;
-  const tabItems = [
-    { value: "workline", label: "Workline" },
-    { value: "history", label: "Versions" },
-  ];
   const showFailed = computed(
-    () => showError() !== undefined && show()?.thread.id !== props.threadId,
+    () => showError() !== undefined && showForThread() === undefined,
   );
-  const loadingFirst = computed(() => show() === undefined && showError() === undefined);
+  const loadingFirst = computed(
+    () => showForThread() === undefined && showError() === undefined,
+  );
   const currentThread = computed(() => thread());
+  const versionsErrorMessage = computed(() =>
+    versionsError() !== undefined
+      ? shortError(versionsError(), "Could not load Version history")
+      : "",
+  );
 
   if (!props.threadId) {
-    return <EmptyState icon="FileStack" title="Select a Thread" description="Choose a Thread from the list." />;
+    return (
+      <EmptyState
+        icon="FileStack"
+        title="Select a Thread"
+        description="Choose a Thread from the list."
+      />
+    );
   }
 
   return (
-    <View class="relative flex-1 min-h-0 min-w-0 flex-col bg-background" testID="thread-detail">
+    <View
+      class="relative flex-1 min-h-0 min-w-0 flex-col bg-background"
+      testID="thread-detail"
+    >
       <If when={showLoading()}>
         <View
           testID="thread-loading-bar"
@@ -1850,7 +1309,7 @@ export function ThreadDetailScreen(props: { threadId: string }) {
           testID="thread-back"
           class="h-7 w-7"
           iconSize={14}
-          onPress={() => goBack({ name: "threads" })}
+          onPress={() => returnStack().length ? returnToFocus() : goBack({ name: "threads" })}
         />
         <Text
           testID="thread-title"
@@ -1879,11 +1338,49 @@ export function ThreadDetailScreen(props: { threadId: string }) {
           </Text>
           <Text class="shrink-0 rounded-full border border-rule bg-card px-2 py-0.5 font-mono text-[10px] text-muted">
             {isHead() ? "Head " : "Version "}
-            {shortHash(show()?.version?.id ?? headVersion(), 8)}
+            {shortHash(showForThread()?.version?.id ?? headVersion(), 8)}
           </Text>
         </If>
+        <View
+          testID="room-mode-badge"
+          class="shrink-0 flex-row items-center gap-1 rounded-full border border-rule bg-surface px-2 py-0.5"
+        >
+          <Icon
+            name={
+              inspectId().length > 0
+                ? "Eye"
+                : focusMode()
+                  ? "Focus"
+                  : "Activity"
+            }
+            size={10}
+            tone="muted"
+          />
+          <Text class="font-mono text-[10px] text-muted">{roomModeLabel()}</Text>
+        </View>
         <View class="flex-1" />
         <View class="flex-row flex-wrap items-center gap-1.5">
+          <If when={windowSize().width < 820 && !focusMode()}>
+            <Button variant="ghost" size="sm" testID="room-narrow-graph" onPress={() => { inspectId.set(""); narrowRail.set(!showRail()); }}>
+              <Text class="text-[12px]">{showRail() ? "Conversation" : "Activity"}</Text>
+            </Button>
+          </If>
+          <Button
+            variant="outline"
+            size="sm"
+            testID="room-focus-toggle"
+            onPress={toggleFocus}
+          >
+            <Icon
+              name={focusMode() ? "PanelLeftOpen" : "Focus"}
+              size={12}
+              tone="ink"
+            />
+            <Text class="text-[12px] font-medium">
+              {focusMode() ? "Exit Focus" : "Focus"}
+            </Text>
+          </Button>
+          <If when={!focusMode()}>
           <IconButton
             icon="GitMerge"
             label="Merge / cherry-pick"
@@ -1989,24 +1486,20 @@ export function ThreadDetailScreen(props: { threadId: string }) {
             size="sm"
             testID="thread-continue"
             disabled={currentThread() === undefined}
-            onPress={openContinue}
+            onPress={() => {
+              composerFocusRequest.update((value) => value + 1);
+            }}
           >
             <Icon name="Play" size={12} tone="accent-ink" />
             <Text class="text-[12px] font-medium">Continue</Text>
           </Button>
+          </If>
         </View>
       </View>
 
       <View class="flex-1 min-h-0 min-w-0 flex-row">
-        <If when={wideRoom()}>{renderContextRail()}</If>
+        <If when={!showRail() || windowSize().width >= 820}>
         <View class="flex-1 min-h-0 min-w-0 flex-col">
-          <Tabs
-            class="shrink-0 px-4"
-            items={tabItems}
-            value={currentTab()}
-            onChange={(value) => setTab(value as ThreadTab)}
-            accessibilityLabel="Thread views"
-          />
           <If when={showFailed()}>
             <ErrorState
               message={shortError(showError(), "Could not load Thread")}
@@ -2014,39 +1507,62 @@ export function ThreadDetailScreen(props: { threadId: string }) {
             />
           </If>
           <If when={loadingFirst()}>
-            <View class="gap-2 p-4">
+            <View class="flex-1 gap-2 p-4">
               <Skeleton class="h-6 w-1/3" />
               <Skeleton class="h-24 w-full" />
               <Skeleton class="h-24 w-full" />
             </View>
           </If>
-          <If when={show() !== undefined && !showFailed()}>
-            <If when={currentTab() === "workline"}>{renderTimeline()}</If>
-            <If when={currentTab() === "history"}>{renderVersions()}</If>
+          <If when={showForThread() !== undefined && !showFailed()}>
+            {renderTimeline()}
           </If>
+          <If when={threadJobs().length > 0}>
+            <View
+              testID="stream-panel"
+              class="max-h-[190px] shrink-0 gap-1.5 overflow-hidden border-t border-rule bg-surface px-3 py-2"
+            >
+              <ScrollArea class="max-h-[170px]" contentClass="gap-1.5">
+                <Each of={threadJobs()} key={(job) => job.jobId}>
+                  {(job) => (
+                    <StreamJobCard
+                      job={job()}
+                      primary={job().jobId === primaryJobId()}
+                    />
+                  )}
+                </Each>
+              </ScrollArea>
+            </View>
+          </If>
+          <RoomComposer
+            threadId={props.threadId}
+            viewingVersion={viewingVersion()}
+            versionId={selectionVersionId()}
+            headVersion={headVersion()}
+            versionTurnIds={showForThread()?.version.turns ?? []}
+            activeRun={activeRun()}
+            canResume={canResume()}
+            focusRequest={composerFocusRequest()}
+          />
         </View>
-        <If when={wideRoom()}>{renderRunsRail()}</If>
+        </If>
+        <If when={showRail()}>
+          <RoomRail
+            threadId={props.threadId}
+            versions={versions()}
+            versionsLoading={versionsLoading()}
+            versionsError={versionsErrorMessage()}
+            headVersion={headVersion()}
+            viewingVersion={viewingVersion()}
+            actionBusy={actionBusy()}
+            onRetryVersions={() => requestThreadRefresh()}
+            onViewVersion={viewVersion}
+            onRestoreVersion={(version) => restoreTarget.set(version)}
+            onForkVersion={(version) => {
+              void forkVersion(version);
+            }}
+          />
+        </If>
       </View>
-
-      <Modal
-        open={studioModal()}
-        title="Thread editor"
-        description="Edits derive immutable Turns and a new Version. Prefix-breaking edits start a new agent session."
-        onOpenChange={(open) => {
-          if (!open && actionBusy() === null) studioModal.set(false);
-        }}
-        footer={
-          <Button
-            variant="outline"
-            testID="studio-close"
-            onPress={() => studioModal.set(false)}
-          >
-            <Text class="text-[13px] font-medium">Close</Text>
-          </Button>
-        }
-      >
-        {renderStudio()}
-      </Modal>
 
       <Modal
         open={shareModal()}
@@ -2098,7 +1614,11 @@ export function ThreadDetailScreen(props: { threadId: string }) {
           <TextInput
             testID="fork-title"
             accessibilityLabel="Fork title"
-            placeholder={currentThread()?.title ? `${currentThread()?.title} (fork)` : "Fork title"}
+            placeholder={
+              currentThread()?.title
+                ? `${currentThread()?.title} (fork)`
+                : "Fork title"
+            }
             value={forkTitle()}
             onChange={forkTitle.set}
           />
@@ -2131,7 +1651,9 @@ export function ThreadDetailScreen(props: { threadId: string }) {
       >
         <View class="gap-2">
           <View class="gap-1">
-            <Text class="text-[12px] font-medium text-ink">Source Thread id or ref</Text>
+            <Text class="text-[12px] font-medium text-ink">
+              Source Thread id or ref
+            </Text>
             <TextInput
               testID="merge-source"
               accessibilityLabel="Merge source"
@@ -2141,7 +1663,9 @@ export function ThreadDetailScreen(props: { threadId: string }) {
             />
           </View>
           <View class="gap-1">
-            <Text class="text-[12px] font-medium text-ink">Selected Turn ids (optional, all when empty)</Text>
+            <Text class="text-[12px] font-medium text-ink">
+              Selected Turn ids (optional, all when empty)
+            </Text>
             <TextInput
               testID="merge-turns"
               accessibilityLabel="Merge turns"
@@ -2179,7 +1703,9 @@ export function ThreadDetailScreen(props: { threadId: string }) {
       >
         <View class="gap-2">
           <View class="gap-1">
-            <Text class="text-[12px] font-medium text-ink">Source Threads or version refs (one per line)</Text>
+            <Text class="text-[12px] font-medium text-ink">
+              Source Threads or version refs (one per line)
+            </Text>
             <TextInput
               testID="compose-sources"
               accessibilityLabel="Compose sources"
@@ -2228,7 +1754,9 @@ export function ThreadDetailScreen(props: { threadId: string }) {
       >
         <View class="gap-2">
           <View class="gap-1">
-            <Text class="text-[12px] font-medium text-ink">Turn ids for the new Thread</Text>
+            <Text class="text-[12px] font-medium text-ink">
+              Turn ids for the new Thread
+            </Text>
             <TextInput
               testID="split-turns"
               accessibilityLabel="Split turns"
@@ -2247,146 +1775,6 @@ export function ThreadDetailScreen(props: { threadId: string }) {
               onChange={splitTitle.set}
             />
           </View>
-        </View>
-      </Modal>
-
-      <Modal
-        open={continueModal()}
-        title={canResume() ? "Resume agent session" : "Start new session from Version"}
-        description={
-          canResume()
-            ? "Reuse the existing native session with ACP session/load on an explicit node target. The target Version matches its last Version, so the prompt prefix cache stays warm."
-            : "Start a new native session (session/new) seeded from this Version's Turns. A prefix-compatible Version continues the existing session and sends only new Turns instead."
-        }
-        onOpenChange={continueModal.set}
-        footer={
-          <View class="flex-row flex-wrap justify-end gap-2">
-            <Button variant="outline" onPress={() => continueModal.set(false)}>
-              <Text class="text-[13px] font-medium">Close</Text>
-            </Button>
-            <Button
-              variant="outline"
-              testID="continue-plan"
-              disabled={
-                actionBusy() !== null ||
-                !continueConsent() ||
-                continueCommand().trim().length === 0
-              }
-              busy={actionBusy() === "continue"}
-              onPress={() => {
-                void submitContinue();
-              }}
-            >
-              <Text class="text-[13px] font-medium">Plan only</Text>
-            </Button>
-            <Button
-              variant="primary"
-              testID="continue-stream-start"
-              disabled={
-                actionBusy() !== null ||
-                !continueConsent() ||
-                continueCommand().trim().length === 0
-              }
-              busy={actionBusy() === "continue"}
-              onPress={() => {
-                void startContinueStream();
-              }}
-            >
-              <Text class="text-[13px] font-medium">Start live</Text>
-            </Button>
-          </View>
-        }
-      >
-        <View class="gap-2.5">
-          <View class="rounded-md border border-rule bg-surface px-3 py-2">
-            <Text class="text-[12px] leading-5 text-muted">
-              {activeRun()
-                ? `Latest Run: ${activeRun()?.provider} / ${activeRun()?.session_id ?? "no session"} · ${activeRun()?.cwd} · base ${shortHash(activeRun()?.base_version, 10)}`
-                : "No agent Run yet: continuing starts a new native session seeded from this Version's Turns."}
-            </Text>
-            <Text class="text-[11px] leading-4 text-muted">
-              Plan only checks resume, resume-with-delta or replay without launching a process.
-              Append-only Versions reuse the session and send only new Turns; prefix-breaking edits
-              start a new session. ACP command is required for planning and execution.
-            </Text>
-          </View>
-          <View class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <View class="gap-1">
-              <Text class="text-[12px] font-medium text-ink">Node target</Text>
-              <TextInput
-                testID="continue-node"
-                accessibilityLabel="Node target"
-                placeholder="local"
-                value={continueNode()}
-                onChange={continueNode.set}
-              />
-            </View>
-            <View class="gap-1">
-              <Text class="text-[12px] font-medium text-ink">Absolute cwd</Text>
-              <TextInput
-                testID="continue-cwd"
-                accessibilityLabel="Absolute cwd"
-                placeholder="/absolute/path"
-                value={continueCwd()}
-                onChange={continueCwd.set}
-              />
-            </View>
-            <View class="gap-1">
-              <Text class="text-[12px] font-medium text-ink">Provider</Text>
-              <TextInput
-                testID="continue-provider"
-                accessibilityLabel="Continue provider"
-                placeholder="codex"
-                value={continueProvider()}
-                onChange={continueProvider.set}
-              />
-            </View>
-          </View>
-          <View class="gap-1">
-            <Text class="text-[12px] font-medium text-ink">Prompt (resume)</Text>
-            <TextInput
-              testID="continue-prompt"
-              accessibilityLabel="Continue prompt"
-              multiline
-              placeholder="What should the agent do next?"
-              value={continuePrompt()}
-              onChange={continuePrompt.set}
-            />
-          </View>
-          <View class="gap-1">
-            <Text class="text-[12px] font-medium text-ink">ACP agent command (live)</Text>
-            <TextInput
-              testID="continue-command"
-              accessibilityLabel="ACP agent command"
-              placeholder="codex-acp"
-              value={continueCommand()}
-              onChange={continueCommand.set}
-            />
-            <Text class="text-[11px] leading-4 text-muted">
-              Required for Plan only and Start live; argv is split on whitespace and supports quotes.
-            </Text>
-          </View>
-          <CheckRow
-            testID="continue-consent"
-            checked={continueConsent()}
-            onChange={continueConsent.set}
-            label="I consent to execution on this node target"
-          />
-          <If when={continueResult() !== null}>
-            <View class="gap-1.5 rounded-md border border-verified/30 bg-verified/10 px-3 py-2" testID="continue-plan-result">
-              <Text class="text-[12px] font-semibold text-ink">
-                Plan: {continueResult()?.plan?.mode ?? continueResult()?.mode} ({continueResult()?.plan?.reason || continueResult()?.reason || "ready"})
-              </Text>
-              <Text class="font-mono text-[11px] text-muted">
-                provider {continueResult()?.plan?.provider}
-                {(continueResult()?.plan?.mode ?? continueResult()?.mode) === "resume"
-                  ? ` · resume session ${continueResult()?.plan?.session_id ?? ""}`
-                  : (continueResult()?.plan?.mode ?? continueResult()?.mode) === "resume_with_delta"
-                    ? ` · resume session ${continueResult()?.plan?.session_id ?? ""} with ${continueResult()?.plan?.delta_turn_ids.length ?? 0} delta Turn(s)`
-                    : " · new agent session (replay seed from selected Turns)"}
-              </Text>
-            </View>
-          </If>
         </View>
       </Modal>
 
@@ -2453,7 +1841,8 @@ export function ThreadDetailScreen(props: { threadId: string }) {
       >
         <View class="rounded-md border border-rule bg-surface px-3 py-2">
           <Text class="font-mono text-[11px] text-ink">
-            {shortHash(restoreTarget()?.id, 16)} · {restoreTarget()?.turns.length ?? 0} Turn(s)
+            {shortHash(restoreTarget()?.id, 16)} ·{" "}
+            {restoreTarget()?.turns.length ?? 0} Turn(s)
           </Text>
         </View>
       </ConfirmDialog>
@@ -2477,7 +1866,9 @@ export function ThreadDetailScreen(props: { threadId: string }) {
             preview digest {sharePreview()?.digest}
           </Text>
           <Text class="text-[11px] text-muted">
-            {sharePreview()?.record_count ?? 0} record(s) · {sharePreview()?.attachment_count ?? 0} attachment(s) · {sharePreview()?.redactions ?? 0} redaction(s)
+            {sharePreview()?.record_count ?? 0} record(s) ·{" "}
+            {sharePreview()?.attachment_count ?? 0} attachment(s) ·{" "}
+            {sharePreview()?.redactions ?? 0} redaction(s)
           </Text>
         </View>
       </ConfirmDialog>

@@ -264,6 +264,221 @@ describe("Thread desktop API contract", () => {
     });
   });
 
+  test("forwards attention snapshot, policy, answer and task operations with validation", async () => {
+    const snapshot = await call({ op: "attention_snapshot", thread: " thread-1 " });
+    expect(snapshot.status).toBe(200);
+    expect(requests.at(-1)).toEqual({ op: "attention_snapshot", thread: "thread-1" });
+
+    const all = await call({ op: "attention_snapshot" });
+    expect(all.status).toBe(200);
+    expect(requests.at(-1)).toEqual({ op: "attention_snapshot" });
+
+    const policy = await call({ op: "attention_policy", thread: "thread-1", policy: "quiet" });
+    expect(policy.status).toBe(200);
+    expect(requests.at(-1)).toEqual({
+      op: "attention_policy",
+      thread: "thread-1",
+      policy: "quiet",
+    });
+    for (const body of [
+      { op: "attention_policy", thread: "t", policy: "loud" },
+      { op: "attention_policy", policy: "watch" },
+      { op: "attention_policy", thread: "t", policy: "watch", extra: true },
+    ]) {
+      expect((await call(body)).status).toBe(400);
+    }
+
+    const answer = await call({ op: "attention_answer", request: "req-1", option: "allow-once" });
+    expect(answer.status).toBe(200);
+    expect(requests.at(-1)).toEqual({
+      op: "attention_answer",
+      request: "req-1",
+      option: "allow-once",
+    });
+    for (const body of [
+      { op: "attention_answer", request: "req-1" },
+      { op: "attention_answer", option: "allow-once" },
+      { op: "attention_answer", request: "req-1", option: "allow-once", consent: true },
+    ]) {
+      expect((await call(body)).status).toBe(400);
+    }
+
+    const createTask = await call({ op: "attention_task", title: "Fix CI" });
+    expect(createTask.status).toBe(200);
+    expect(requests.at(-1)).toEqual({ op: "attention_task", title: "Fix CI" });
+    const doneTask = await call({ op: "attention_task", id: "task-1", done: true });
+    expect(doneTask.status).toBe(200);
+    const linkTask = await call({
+      op: "attention_task",
+      id: "task-1",
+      thread: "thread-1",
+      unlink: true,
+    });
+    expect(linkTask.status).toBe(200);
+    expect(requests.at(-1)).toEqual({
+      op: "attention_task",
+      id: "task-1",
+      thread: "thread-1",
+      unlink: true,
+    });
+    for (const body of [
+      { op: "attention_task" },
+      { op: "attention_task", done: true },
+      { op: "attention_task", title: "x", done: "yes" },
+      { op: "attention_task", title: "x", unknown: 1 },
+    ]) {
+      expect((await call(body)).status).toBe(400);
+    }
+  });
+
+  test("forwards workspace-scoped Thread lists with archive filters", async () => {
+    const archived = await call({
+      op: "thread_list",
+      workspaces: [" demo ", "other"],
+      active: false,
+      archived: true,
+      include_archived: true,
+      offset: 0,
+      limit: 25,
+    });
+    expect(archived.status).toBe(200);
+    expect(requests.at(-1)).toEqual({
+      op: "thread_list",
+      workspaces: ["demo", "other"],
+      active: false,
+      archived: true,
+      include_archived: true,
+      offset: 0,
+      limit: 25,
+    });
+    for (const body of [
+      { op: "thread_list", workspaces: "demo" },
+      { op: "thread_list", workspaces: ["demo", 2] },
+      { op: "thread_list", workspaces: Array.from({ length: 257 }, (_, index) => `w${index}`) },
+      { op: "thread_list", workspaces: ["bad\u0007key"] },
+    ]) {
+      expect((await call(body)).status).toBe(400);
+    }
+  });
+
+  test("validates terminal execution consent, cwd and argv fields", async () => {
+    const start = await call({
+      op: "terminal_start",
+      thread: "thread-1",
+      cwd: "/repo",
+      command: ["git", "status"],
+      consent: true,
+    });
+    expect(start.status).toBe(200);
+    expect(requests.at(-1)).toEqual({
+      op: "terminal_start",
+      thread: "thread-1",
+      cwd: "/repo",
+      command: ["git", "status"],
+      consent: true,
+    });
+    for (const body of [
+      { op: "terminal_start", thread: "t", cwd: "/repo", command: ["git"] },
+      { op: "terminal_start", thread: "t", cwd: "/repo", command: ["git"], consent: false },
+      { op: "terminal_start", thread: "t", cwd: "repo", command: ["git"], consent: true },
+      { op: "terminal_start", thread: "t", cwd: "/repo", command: [], consent: true },
+      { op: "terminal_start", thread: "t", cwd: "/repo", command: [" "], consent: true },
+      { op: "terminal_start", thread: "t", cwd: "/repo", command: ["git"], consent: true, env: {} },
+      { op: "terminal_start", cwd: "/repo", command: ["git"], consent: true },
+    ]) {
+      expect((await call(body)).status).toBe(400);
+    }
+
+    const input = await call({
+      op: "terminal_input",
+      id: "term-1",
+      text: "ls\n",
+      consent: true,
+    });
+    expect(input.status).toBe(200);
+    expect(requests.at(-1)).toEqual({
+      op: "terminal_input",
+      id: "term-1",
+      text: "ls\n",
+      consent: true,
+    });
+    for (const body of [
+      { op: "terminal_input", id: "term-1", text: "ls" },
+      { op: "terminal_input", id: "term-1", text: "ls", consent: false },
+      { op: "terminal_input", id: "term-1", text: "", consent: true },
+      { op: "terminal_input", text: "ls", consent: true },
+      { op: "terminal_input", id: "term-1", text: "ls", consent: true, shell: true },
+    ]) {
+      expect((await call(body)).status).toBe(400);
+    }
+
+    const read = await call({ op: "terminal_read", id: "term-1" });
+    expect(read.status).toBe(200);
+    expect(requests.at(-1)).toEqual({ op: "terminal_read", id: "term-1" });
+    const stop = await call({ op: "terminal_stop", id: "term-1" });
+    expect(stop.status).toBe(200);
+    expect(requests.at(-1)).toEqual({ op: "terminal_stop", id: "term-1" });
+    for (const body of [
+      { op: "terminal_read" },
+      { op: "terminal_stop" },
+      { op: "terminal_stop", id: "term-1", force: true },
+    ]) {
+      expect((await call(body)).status).toBe(400);
+    }
+  });
+
+  test("validates streaming cancellation and participant/fresh continuation fields", async () => {
+    const cancel = await call({ op: "thread_continue_stream_cancel", job_id: "stream-1" });
+    expect(cancel.status).toBe(200);
+    expect(requests.at(-1)).toEqual({
+      op: "thread_continue_stream_cancel",
+      job_id: "stream-1",
+    });
+    expect((await call({ op: "thread_continue_stream_cancel" })).status).toBe(400);
+    expect(
+      (await call({ op: "thread_continue_stream_cancel", job_id: "stream-1", force: true })).status,
+    ).toBe(400);
+
+    const start = await call({
+      op: "thread_continue_stream_start",
+      thread: "t",
+      node: "local",
+      cwd: "/repo",
+      consent: true,
+      command: ["codex-acp", "--stdio"],
+      prompt: "go",
+      participant: "reviewer",
+      fresh: true,
+      turns: ["turn-1"],
+    });
+    expect(start.status).toBe(200);
+    expect(requests.at(-1)).toEqual({
+      op: "thread_continue_stream_start",
+      thread: "t",
+      node: "local",
+      cwd: "/repo",
+      consent: true,
+      command: ["codex-acp", "--stdio"],
+      prompt: "go",
+      participant: "reviewer",
+      fresh: true,
+      turns: ["turn-1"],
+    });
+    expect(
+      (
+        await call({
+          op: "thread_continue_stream_start",
+          thread: "t",
+          node: "local",
+          cwd: "/repo",
+          consent: true,
+          command: ["codex-acp"],
+          participant: "bad\u0007name",
+        })
+      ).status,
+    ).toBe(400);
+  });
+
   test("maps Thread error codes to HTTP statuses and rejects cross-origin mutations", async () => {
     responder = async () => {
       throw new Error("head_conflict: expected head differs (current head: abc)");
@@ -273,10 +488,32 @@ describe("Thread desktop API contract", () => {
     expect((await conflict.json()).code).toBe("head_conflict");
 
     responder = async () => {
+      throw new Error("run_conflict: run is still active");
+    };
+    expect((await call({ op: "thread_append", thread: "t", text: "x" })).status).toBe(409);
+
+    responder = async () => {
+      throw new Error("not_found: unknown thread `t`");
+    };
+    const missing = await call({ op: "thread_show", thread: "t" });
+    expect(missing.status).toBe(404);
+    expect((await missing.json()).code).toBe("not_found");
+
+    responder = async () => {
+      throw new Error("forbidden_scope: share is read-only");
+    };
+    expect((await call({ op: "thread_show", thread: "t" })).status).toBe(403);
+
+    responder = async () => {
       throw new Error("invalid_thread: unknown thread `t`");
     };
     const invalid = await call({ op: "thread_show", thread: "t" });
     expect(invalid.status).toBe(400);
+
+    responder = async () => {
+      throw new Error("execution_rejected: consent missing");
+    };
+    expect((await call({ op: "thread_show", thread: "t" })).status).toBe(400);
 
     const crossOrigin = await call(
       { op: "thread_list" },

@@ -210,6 +210,14 @@ impl RunStatus {
     }
 }
 
+/// Default participant name used when continuation requests omit `participant`.
+pub const DEFAULT_PARTICIPANT: &str = "main";
+
+/// Serde default for Runs serialized before named participants existed.
+pub fn default_participant() -> String {
+    DEFAULT_PARTICIPANT.to_string()
+}
+
 /// Node-local agent session lifecycle attached to a Thread Version.
 ///
 /// A Run is never synchronized and never owns Thread content. It records the
@@ -219,6 +227,9 @@ impl RunStatus {
 pub struct Run {
     pub id: String,
     pub thread_id: String,
+    /// Named participant owning this Run/session; `main` when unspecified.
+    #[serde(default = "default_participant")]
+    pub participant: String,
     /// Version the native session was created from.
     pub base_version: String,
     /// Latest Version produced by this Run (starts at `base_version`).

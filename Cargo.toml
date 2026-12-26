@@ -117,9 +117,10 @@ humantime = "2.4"
 tar = { version = "0.4.46", default-features = false }
 toml = "1"
 
+portable-pty = "0.9"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-portable-pty = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["consoleapi", "fileapi", "handleapi", "namedpipeapi", "processenv", "processthreadsapi", "synchapi", "winbase", "wincon", "winerror", "winnt", "winuser", "windef", "minwindef"] }

@@ -1,0 +1,94 @@
+name: Desktop
+
+# NSH desktop packaging: builds the native console on Windows, Linux and macOS
+# with nsh 0.11.0. The packaged runner links the sivtr-native Rust extension
+# and ships the sivtr CLI at bin/sivtr(.exe) beside the executable.
+#
+# `nsh package --target <os>` only packages the OS it runs on, so each matrix
+# leg packages its own target. There is no web target, no signing and no
+# publishing; each leg uploads its package as a workflow artifact.
+
+on:
+  pull_request:
+    paths:
+      - "desktop/**"
+      - "scripts/ci/package-desktop.ps1"
+      - ".github/workflows/desktop.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  NSH_VERSION: "0.11.0"
+
+jobs:
+  package:
+    name: Package ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            target: windows
+          - name: linux-x64
+            os: ubuntu-24.04
+            target: linux
+          - name: macos
+            os: macos-latest
+            target: macos
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup NSH
+        uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c # v1
+        with:
+          version: ${{ env.NSH_VERSION }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      # NSH's QuickJS bindings use bindgen, which needs libclang on Windows;
+      # the Windows runner image keeps LLVM outside PATH (as NSH's own CI does).
+      - name: Expose LLVM to bindgen (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $llvm = "C:\Program Files\LLVM\bin"
+          if (-not (Test-Path -LiteralPath (Join-Path $llvm "libclang.dll"))) {
+            throw "Expected libclang.dll in $llvm on the Windows runner image."
+          }
+          "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: nsh-${{ env.NSH_VERSION }}
+          cache-directories: desktop/target
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev
+
+      - name: Package desktop app
+        shell: pwsh
+        run: ./scripts/ci/package-desktop.ps1 -Target ${{ matrix.target }} -NshVersion $env:NSH_VERSION
+
+      - name: Upload package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sivtr-desktop-${{ matrix.name }}
+          path: desktop/.nsh/out/dist/**
+          if-no-files-found: error
+          include-hidden-files: true

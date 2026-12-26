@@ -1,6 +1,8 @@
 //! Contract and migration tests for the Thread model.
 
 use std::io::{BufReader, Cursor};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
@@ -15,6 +17,7 @@ use super::execute::execute;
 use super::model::*;
 use super::run::{
     continue_with_driver, continue_with_driver_streaming, create_live_with_driver, AcpClientDriver,
+    AcpDriver,
 };
 use super::store;
 
@@ -43,10 +46,38 @@ fn insert_test_run(
     status: RunStatus,
     lease_until: Option<&str>,
 ) -> Run {
+    insert_test_run_participant(
+        conn,
+        thread_id,
+        DEFAULT_PARTICIPANT,
+        base_version,
+        provider,
+        session_id,
+        node_id,
+        cwd,
+        status,
+        lease_until,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_test_run_participant(
+    conn: &Connection,
+    thread_id: &str,
+    participant: &str,
+    base_version: &str,
+    provider: &str,
+    session_id: &str,
+    node_id: &str,
+    cwd: &str,
+    status: RunStatus,
+    lease_until: Option<&str>,
+) -> Run {
     let now = store::now();
     let run = Run {
         id: store::new_id(),
         thread_id: thread_id.to_string(),
+        participant: participant.to_string(),
         base_version: base_version.to_string(),
         last_version: base_version.to_string(),
         provider: provider.to_string(),
@@ -76,6 +107,45 @@ fn append(conn: &Connection, thread_id: &str, text: &str) -> Value {
         }),
     )
     .expect("append")
+}
+
+fn create_seed_thread(conn: &Connection, title: &str) -> (String, String) {
+    let created = execute(
+        conn,
+        json!({
+            "op": "thread_create",
+            "title": title,
+            "text": "seed",
+            "provider": "codex",
+        }),
+    )
+    .expect("create");
+    (
+        created["thread"]["id"].as_str().expect("id").to_string(),
+        created["thread"]["head_version"]
+            .as_str()
+            .expect("head")
+            .to_string(),
+    )
+}
+
+fn acp_new_session_script(session_id: &str, answer: &str) -> Vec<Value> {
+    vec![
+        json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}),
+        json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": session_id}}),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": answer}
+                }
+            }
+        }),
+        json!({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}}),
+    ]
 }
 
 #[test]
@@ -1974,5 +2044,1032 @@ fn streaming_continue_forwards_acp_updates_before_committing() {
     assert_eq!(
         result["version"]["turns"].as_array().expect("turns").len(),
         2
+    );
+}
+
+struct PanicDriver;
+
+impl AcpDriver for PanicDriver {
+    fn initialize(&mut self) -> anyhow::Result<()> {
+        panic!("conflicting continuation must not start ACP");
+    }
+
+    fn new_session(&mut self, _cwd: &str) -> anyhow::Result<String> {
+        panic!("conflicting continuation must not start ACP");
+    }
+
+    fn load_session(&mut self, _session_id: &str, _cwd: &str) -> anyhow::Result<()> {
+        panic!("conflicting continuation must not start ACP");
+    }
+
+    fn prompt(&mut self, _session_id: &str, _text: &str) -> anyhow::Result<Vec<Value>> {
+        panic!("conflicting continuation must not start ACP");
+    }
+}
+
+struct GateDriver {
+    session_id: String,
+    response: String,
+    reached: mpsc::Sender<String>,
+    release: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl GateDriver {
+    fn wait_release(&self) {
+        let (lock, condvar) = &*self.release;
+        let mut released = lock.lock().expect("release lock");
+        while !*released {
+            let (next, timeout) = condvar
+                .wait_timeout(released, Duration::from_secs(15))
+                .expect("release wait");
+            released = next;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
+impl AcpDriver for GateDriver {
+    fn initialize(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn new_session(&mut self, _cwd: &str) -> anyhow::Result<String> {
+        Ok(self.session_id.clone())
+    }
+
+    fn load_session(&mut self, _session_id: &str, _cwd: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn prompt(&mut self, _session_id: &str, text: &str) -> anyhow::Result<Vec<Value>> {
+        self.reached
+            .send(text.to_string())
+            .map_err(|err| anyhow::anyhow!("reached send: {err}"))?;
+        self.wait_release();
+        Ok(vec![json!({
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": self.response}
+                }
+            }
+        })])
+    }
+}
+
+#[test]
+fn runs_are_isolated_per_participant_and_allow_parallel_active_runs() {
+    let root = tempfile::tempdir().expect("temp");
+    let repo_a = root.path().join("repo-a");
+    let repo_b = root.path().join("repo-b");
+    let repo_c = root.path().join("repo-c");
+    let repo_d = root.path().join("repo-d");
+    for dir in [&repo_a, &repo_b, &repo_c, &repo_d] {
+        std::fs::create_dir_all(dir).expect("cwd dir");
+    }
+    let conn = open();
+    let (thread_id, head) = create_seed_thread(&conn, "Participant runs");
+    let alice = insert_test_run_participant(
+        &conn,
+        &thread_id,
+        "alice",
+        &head,
+        "codex",
+        "sess-alice",
+        "local",
+        &repo_a.display().to_string(),
+        RunStatus::Running,
+        None,
+    );
+    let bob = insert_test_run_participant(
+        &conn,
+        &thread_id,
+        "bob",
+        &head,
+        "codex",
+        "sess-bob",
+        "local",
+        &repo_b.display().to_string(),
+        RunStatus::Running,
+        None,
+    );
+
+    // The active unique index is per Thread+participant.
+    let mut duplicate = alice.clone();
+    duplicate.id = store::new_id();
+    duplicate.cwd = repo_c.display().to_string();
+    let error = store::insert_run(&conn, &duplicate).expect_err("duplicate active participant");
+    assert_eq!(
+        code_of(&error),
+        Some(ThreadErrorCode::RunConflict),
+        "{error:#}"
+    );
+
+    let same_participant = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": thread_id,
+            "participant": "alice",
+            "node": "local",
+            "cwd": repo_a.display().to_string(),
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect_err("active participant run blocks another");
+    assert_eq!(
+        code_of(&same_participant),
+        Some(ThreadErrorCode::RunConflict),
+        "{same_participant:#}"
+    );
+
+    let other_participant = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": thread_id,
+            "participant": "carol",
+            "node": "local",
+            "cwd": repo_d.display().to_string(),
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect("distinct participant plan");
+    assert_eq!(other_participant["plan"]["participant"], json!("carol"));
+    assert_eq!(other_participant["plan"]["mode"], json!("replay"));
+
+    let shown =
+        execute(&conn, json!({"op": "thread_show", "thread": thread_id})).expect("show thread");
+    assert_eq!(shown["runs"].as_array().expect("runs").len(), 2);
+    assert_eq!(shown["active_runs"].as_array().expect("active").len(), 2);
+    let shown_participants: std::collections::BTreeSet<&str> = shown["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .map(|run| run["participant"].as_str().expect("participant"))
+        .collect();
+    assert_eq!(
+        shown_participants,
+        std::collections::BTreeSet::from(["alice", "bob"])
+    );
+
+    let listed =
+        execute(&conn, json!({"op": "thread_list", "active": true})).expect("list active threads");
+    assert_eq!(listed["total"], json!(1));
+    assert_eq!(
+        listed["threads"][0]["active_runs"]
+            .as_array()
+            .expect("active runs")
+            .len(),
+        2
+    );
+    let active_run = &listed["threads"][0]["active_run"];
+    assert!(active_run["participant"].is_string());
+    assert!(active_run["session_id"].is_string());
+
+    let _ = bob;
+}
+
+#[test]
+fn participant_continue_reuses_only_own_session_and_seeds_only_explicit_turns() {
+    let conn = open();
+    let cwd = std::env::current_dir().expect("cwd").display().to_string();
+    let mut live = acp_client(acp_new_session_script("acp-alice-1", "alice first answer"));
+    let created = create_live_with_driver(
+        &conn,
+        &json!({
+            "participant": "alice",
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "prompt": "alice first",
+            "command": ["codex-acp"],
+        })
+        .as_object()
+        .expect("fields")
+        .clone(),
+        &mut AcpClientDriver::new(&mut live),
+    )
+    .expect("live create");
+    let thread_id = created["thread"]["id"].as_str().expect("id").to_string();
+    let alice_run_id = created["run"]["id"].as_str().expect("run id").to_string();
+    assert_eq!(created["run"]["participant"], json!("alice"));
+    assert_eq!(created["participant"], json!("alice"));
+    let first_turn = turn_ids(&conn, &thread_id)[0].clone();
+
+    // A new participant gets a new session and no inherited history by default.
+    let bob_plan = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": thread_id,
+            "participant": "bob",
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect("bob plan");
+    assert_eq!(bob_plan["plan"]["mode"], json!("replay"));
+    assert_eq!(bob_plan["plan"]["participant"], json!("bob"));
+    assert_eq!(bob_plan["plan"]["run_id"], Value::Null);
+    assert_eq!(bob_plan["plan"]["session_id"], Value::Null);
+    assert_eq!(bob_plan["plan"]["seed_turn_ids"], json!([]));
+    assert_eq!(bob_plan["plan"]["seed_text"], json!(""));
+
+    let mut bob_client = acp_client(acp_new_session_script("acp-bob-1", "bob answer"));
+    let bob_result = continue_with_driver(
+        &conn,
+        &json!({
+            "thread": thread_id,
+            "participant": "bob",
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+            "prompt": "bob task",
+        })
+        .as_object()
+        .expect("fields")
+        .clone(),
+        &mut AcpClientDriver::new(&mut bob_client),
+    )
+    .expect("bob continue");
+    assert_eq!(bob_result["mode"], json!("replay"));
+    assert_eq!(bob_result["session_id"], json!("acp-bob-1"));
+    assert_eq!(bob_result["previous_session_id"], Value::Null);
+    assert_eq!(bob_result["participant"], json!("bob"));
+    assert_eq!(bob_result["run"]["participant"], json!("bob"));
+    assert_eq!(bob_result["run"]["session_id"], json!("acp-bob-1"));
+    let bob_run_id = bob_result["run"]["id"]
+        .as_str()
+        .expect("bob run")
+        .to_string();
+    let bob_requests = String::from_utf8(bob_client.writer().get_ref().clone()).expect("utf8");
+    assert!(bob_requests.contains("session/new"), "{bob_requests}");
+    assert!(!bob_requests.contains("session/load"), "{bob_requests}");
+    assert!(
+        !bob_requests.contains("Replay context from selected turns"),
+        "{bob_requests}"
+    );
+    assert!(
+        !bob_requests.contains("acp-alice-1"),
+        "bob must not reuse alice's session: {bob_requests}"
+    );
+
+    // Bob now resumes only his own session.
+    let bob_resume = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": thread_id,
+            "participant": "bob",
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect("bob resume plan");
+    assert_eq!(bob_resume["plan"]["mode"], json!("resume"));
+    assert_eq!(bob_resume["plan"]["run_id"], json!(bob_run_id));
+    assert_eq!(bob_resume["plan"]["session_id"], json!("acp-bob-1"));
+    assert_eq!(bob_resume["plan"]["participant"], json!("bob"));
+
+    // Alice keeps her own session; Bob's committed Version is an append-only delta.
+    let alice_resume = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": thread_id,
+            "participant": "alice",
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect("alice resume plan");
+    assert_eq!(alice_resume["plan"]["mode"], json!("resume_with_delta"));
+    assert_eq!(alice_resume["plan"]["run_id"], json!(alice_run_id));
+    assert_eq!(alice_resume["plan"]["session_id"], json!("acp-alice-1"));
+    assert_eq!(alice_resume["plan"]["participant"], json!("alice"));
+
+    // Omitting participant defaults to `main`, an independent new participant.
+    let main_plan = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": thread_id,
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect("main plan");
+    assert_eq!(main_plan["plan"]["participant"], json!("main"));
+    assert_eq!(main_plan["plan"]["mode"], json!("replay"));
+    assert_eq!(main_plan["plan"]["session_id"], Value::Null);
+    assert_eq!(main_plan["plan"]["seed_turn_ids"], json!([]));
+
+    // Explicit seed turns are honored; empty or absent seeds mean no history.
+    let seeded_plan = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": thread_id,
+            "participant": "carol",
+            "turns": [first_turn],
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect("seeded plan");
+    assert_eq!(seeded_plan["plan"]["participant"], json!("carol"));
+    assert_eq!(seeded_plan["plan"]["mode"], json!("replay"));
+    assert_eq!(seeded_plan["plan"]["seed_turn_ids"], json!([first_turn]));
+    assert!(!seeded_plan["plan"]["seed_text"]
+        .as_str()
+        .expect("seed text")
+        .is_empty());
+
+    let positional_plan = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": thread_id,
+            "participant": "carol",
+            "turns": [1],
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect("positional seed plan");
+    assert_eq!(
+        positional_plan["plan"]["seed_turn_ids"],
+        json!([first_turn])
+    );
+
+    let empty_seed_plan = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": thread_id,
+            "participant": "carol",
+            "turns": [],
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect("empty seed plan");
+    assert_eq!(empty_seed_plan["plan"]["seed_turn_ids"], json!([]));
+
+    let mut carol_client = acp_client(acp_new_session_script("acp-carol-1", "carol answer"));
+    let carol_result = continue_with_driver(
+        &conn,
+        &json!({
+            "thread": thread_id,
+            "participant": "carol",
+            "turns": [first_turn],
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+            "prompt": "carol task",
+        })
+        .as_object()
+        .expect("fields")
+        .clone(),
+        &mut AcpClientDriver::new(&mut carol_client),
+    )
+    .expect("carol continue");
+    assert_eq!(carol_result["mode"], json!("replay"));
+    assert_eq!(carol_result["session_id"], json!("acp-carol-1"));
+    assert_eq!(carol_result["run"]["participant"], json!("carol"));
+    assert_eq!(carol_result["seed_turn_ids"], json!([first_turn.clone()]));
+    let carol_requests = String::from_utf8(carol_client.writer().get_ref().clone()).expect("utf8");
+    assert!(carol_requests.contains("session/new"), "{carol_requests}");
+    assert!(!carol_requests.contains("session/load"), "{carol_requests}");
+    assert!(
+        carol_requests.contains("Replay context from selected turns"),
+        "{carol_requests}"
+    );
+    assert!(
+        carol_requests.contains("alice first"),
+        "explicit seed turn content must be replayed: {carol_requests}"
+    );
+
+    let invalid = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": thread_id,
+            "participant": "  ",
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect_err("empty participant rejected");
+    assert_eq!(
+        code_of(&invalid),
+        Some(ThreadErrorCode::InvalidRequest),
+        "{invalid:#}"
+    );
+}
+
+#[test]
+fn fresh_forces_new_session_and_honors_turns() {
+    let conn = open();
+    let cwd = std::env::current_dir().expect("cwd").display().to_string();
+    let mut live = acp_client(acp_new_session_script("acp-main-1", "main first answer"));
+    let created = create_live_with_driver(
+        &conn,
+        &json!({
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "prompt": "main first",
+            "command": ["codex-acp"],
+        })
+        .as_object()
+        .expect("fields")
+        .clone(),
+        &mut AcpClientDriver::new(&mut live),
+    )
+    .expect("live create");
+    let thread_id = created["thread"]["id"].as_str().expect("id").to_string();
+    let old_run_id = created["run"]["id"].as_str().expect("run id").to_string();
+    assert_eq!(created["run"]["participant"], json!("main"));
+    let first_turn = turn_ids(&conn, &thread_id)[0].clone();
+    append(&conn, &thread_id, "human note");
+
+    let normal_plan = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": thread_id,
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect("normal plan");
+    assert_eq!(normal_plan["plan"]["mode"], json!("resume_with_delta"));
+    assert_eq!(normal_plan["plan"]["run_id"], json!(old_run_id));
+    assert_eq!(normal_plan["plan"]["participant"], json!("main"));
+
+    let fresh_plan = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": thread_id,
+            "fresh": true,
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect("fresh plan");
+    assert_eq!(fresh_plan["plan"]["mode"], json!("replay"));
+    assert_eq!(fresh_plan["plan"]["reason"], json!("fresh"));
+    assert_eq!(fresh_plan["plan"]["participant"], json!("main"));
+    assert_eq!(fresh_plan["plan"]["run_id"], Value::Null);
+    assert_eq!(fresh_plan["plan"]["session_id"], Value::Null);
+    assert_eq!(fresh_plan["plan"]["seed_turn_ids"], json!([]));
+    assert_eq!(fresh_plan["plan"]["seed_text"], json!(""));
+
+    let fresh_seeded_plan = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": thread_id,
+            "fresh": true,
+            "turns": [first_turn],
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect("fresh seeded plan");
+    assert_eq!(fresh_seeded_plan["plan"]["mode"], json!("replay"));
+    assert_eq!(
+        fresh_seeded_plan["plan"]["seed_turn_ids"],
+        json!([first_turn])
+    );
+    assert!(!fresh_seeded_plan["plan"]["seed_text"]
+        .as_str()
+        .expect("seed text")
+        .is_empty());
+
+    let mut fresh_client = acp_client(acp_new_session_script("acp-main-2", "fresh answer"));
+    let fresh_result = continue_with_driver(
+        &conn,
+        &json!({
+            "thread": thread_id,
+            "fresh": true,
+            "turns": [first_turn],
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+            "prompt": "fresh task",
+        })
+        .as_object()
+        .expect("fields")
+        .clone(),
+        &mut AcpClientDriver::new(&mut fresh_client),
+    )
+    .expect("fresh continue");
+    assert_eq!(fresh_result["mode"], json!("replay"));
+    assert_eq!(fresh_result["session_id"], json!("acp-main-2"));
+    assert_eq!(fresh_result["previous_session_id"], Value::Null);
+    assert_eq!(fresh_result["run"]["participant"], json!("main"));
+    assert_eq!(fresh_result["run"]["session_id"], json!("acp-main-2"));
+    assert_ne!(fresh_result["run"]["id"], json!(old_run_id));
+    assert_eq!(
+        fresh_result["version"]["turns"]
+            .as_array()
+            .expect("turns")
+            .len(),
+        3
+    );
+    let fresh_requests = String::from_utf8(fresh_client.writer().get_ref().clone()).expect("utf8");
+    assert!(fresh_requests.contains("session/new"), "{fresh_requests}");
+    assert!(!fresh_requests.contains("session/load"), "{fresh_requests}");
+    assert!(
+        fresh_requests.contains("Replay context from selected turns"),
+        "{fresh_requests}"
+    );
+    assert!(
+        fresh_requests.contains("main first"),
+        "fresh must honor explicit turns: {fresh_requests}"
+    );
+    let runs = store::list_runs_for_thread(&conn, &thread_id).expect("runs");
+    assert_eq!(runs.len(), 2, "old Run history is retained");
+    let old_run = store::get_run(&conn, &old_run_id).expect("old run");
+    assert_eq!(old_run.session_id.as_deref(), Some("acp-main-1"));
+    assert_eq!(old_run.status, RunStatus::Idle);
+}
+
+#[test]
+fn overlapping_canonical_cwds_conflict_across_threads_and_participants() {
+    let root = tempfile::tempdir().expect("temp");
+    let parent = root.path().join("repo");
+    let child = parent.join("sub");
+    let sibling = root.path().join("repo-other");
+    std::fs::create_dir_all(&child).expect("child dir");
+    std::fs::create_dir_all(&sibling).expect("sibling dir");
+    let parent_s = parent.display().to_string();
+    let child_s = child.display().to_string();
+    let sibling_s = sibling.display().to_string();
+    let traversal_s = child.join("..").display().to_string();
+
+    let conn = open();
+    let (thread_id, head) = create_seed_thread(&conn, "Cwd parent");
+    insert_test_run_participant(
+        &conn,
+        &thread_id,
+        "alice",
+        &head,
+        "codex",
+        "sess-alice",
+        "local",
+        &parent_s,
+        RunStatus::Running,
+        None,
+    );
+    for cwd in [&parent_s, &child_s, &traversal_s] {
+        let error = execute(
+            &conn,
+            json!({
+                "op": "thread_continue_plan",
+                "thread": thread_id,
+                "participant": "bob",
+                "node": "local",
+                "cwd": cwd,
+                "consent": true,
+                "provider": "codex",
+                "command": ["codex-acp"],
+            }),
+        )
+        .expect_err("overlapping cwd conflict");
+        assert_eq!(
+            code_of(&error),
+            Some(ThreadErrorCode::RunConflict),
+            "cwd {cwd}: {error:#}"
+        );
+    }
+
+    // Another Thread writing the same canonical cwd also conflicts.
+    let (other_thread, other_head) = create_seed_thread(&conn, "Cwd other thread");
+    insert_test_run_participant(
+        &conn,
+        &other_thread,
+        "alice",
+        &other_head,
+        "codex",
+        "sess-other",
+        "local",
+        &parent_s,
+        RunStatus::Running,
+        None,
+    );
+    let cross_thread = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": other_thread,
+            "participant": "bob",
+            "node": "local",
+            "cwd": child_s,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect_err("cross-thread cwd conflict");
+    assert_eq!(
+        code_of(&cross_thread),
+        Some(ThreadErrorCode::RunConflict),
+        "{cross_thread:#}"
+    );
+
+    // An active Run in a child directory conflicts with an ancestor request.
+    let child_conn = open();
+    let (child_thread, child_head) = create_seed_thread(&child_conn, "Cwd child");
+    insert_test_run_participant(
+        &child_conn,
+        &child_thread,
+        "alice",
+        &child_head,
+        "codex",
+        "sess-child",
+        "local",
+        &child_s,
+        RunStatus::Running,
+        None,
+    );
+    let ancestor = execute(
+        &child_conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": child_thread,
+            "participant": "bob",
+            "node": "local",
+            "cwd": parent_s,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect_err("ancestor cwd conflict");
+    assert_eq!(
+        code_of(&ancestor),
+        Some(ThreadErrorCode::RunConflict),
+        "{ancestor:#}"
+    );
+
+    // Sibling directories do not overlap.
+    let sibling_plan = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": thread_id,
+            "participant": "bob",
+            "node": "local",
+            "cwd": sibling_s,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect("sibling plan");
+    assert_eq!(sibling_plan["plan"]["mode"], json!("replay"));
+    assert_eq!(sibling_plan["plan"]["participant"], json!("bob"));
+}
+
+#[test]
+fn overlapping_cwd_rejected_before_continue_driver_starts() {
+    let root = tempfile::tempdir().expect("temp");
+    let parent = root.path().join("repo");
+    let child = parent.join("sub");
+    std::fs::create_dir_all(&child).expect("child dir");
+    let conn = open();
+    let (thread_id, head) = create_seed_thread(&conn, "Cwd execution");
+    insert_test_run_participant(
+        &conn,
+        &thread_id,
+        "alice",
+        &head,
+        "codex",
+        "sess-alice",
+        "local",
+        &parent.display().to_string(),
+        RunStatus::Running,
+        None,
+    );
+    let fields = json!({
+        "thread": thread_id,
+        "participant": "bob",
+        "node": "local",
+        "cwd": child.display().to_string(),
+        "consent": true,
+        "provider": "codex",
+        "command": ["codex-acp"],
+        "prompt": "blocked",
+    });
+    let error = continue_with_driver(&conn, fields.as_object().expect("fields"), &mut PanicDriver)
+        .expect_err("cwd conflict must reject execution");
+    assert_eq!(
+        code_of(&error),
+        Some(ThreadErrorCode::RunConflict),
+        "{error:#}"
+    );
+    let runs = store::list_runs_for_thread(&conn, &thread_id).expect("runs");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].participant, "alice");
+    assert_eq!(runs[0].status, RunStatus::Running);
+}
+
+#[test]
+fn concurrent_participants_hold_independent_active_runs_and_preserve_forked_output() {
+    let root = tempfile::tempdir().expect("temp");
+    let db_path = root.path().join("archive.db");
+    let cwd_a = root.path().join("work-a");
+    let cwd_b = root.path().join("work-b");
+    std::fs::create_dir_all(&cwd_a).expect("cwd a");
+    std::fs::create_dir_all(&cwd_b).expect("cwd b");
+    let main_conn = Connection::open(&db_path).expect("main db");
+    crate::archive::schema::init_schema(&main_conn).expect("archive schema");
+    store::init(&main_conn).expect("thread schema");
+    let (thread_id, base_version) = create_seed_thread(&main_conn, "Parallel participants");
+
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let (reached_tx, reached_rx) = mpsc::channel::<String>();
+    let mut handles = Vec::new();
+    for (participant, cwd, session_id, response) in [
+        ("alice", cwd_a.clone(), "sess-alice", "alice answer"),
+        ("bob", cwd_b.clone(), "sess-bob", "bob answer"),
+    ] {
+        let db_path = db_path.clone();
+        let thread_id = thread_id.clone();
+        let base_version = base_version.clone();
+        let release = Arc::clone(&release);
+        let reached = reached_tx.clone();
+        let cwd = cwd.display().to_string();
+        handles.push(std::thread::spawn(move || -> anyhow::Result<Value> {
+            let conn = Connection::open(&db_path).expect("worker db");
+            conn.busy_timeout(Duration::from_secs(5))
+                .expect("busy timeout");
+            store::init(&conn)?;
+            let fields = json!({
+                "thread": thread_id,
+                "version": base_version,
+                "participant": participant,
+                "node": "local",
+                "cwd": cwd,
+                "consent": true,
+                "provider": "codex",
+                "command": ["codex-acp"],
+                "prompt": format!("{participant} request"),
+            });
+            let mut driver = GateDriver {
+                session_id: session_id.to_string(),
+                response: response.to_string(),
+                reached,
+                release,
+            };
+            continue_with_driver(&conn, fields.as_object().expect("fields"), &mut driver)
+        }));
+    }
+    drop(reached_tx);
+    let first = reached_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("first participant reached prompt");
+    let second = reached_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("second participant reached prompt");
+    assert_ne!(first, second);
+
+    // Both Runs are active simultaneously for the same Thread.
+    let shown = execute(
+        &main_conn,
+        json!({"op": "thread_show", "thread": thread_id}),
+    )
+    .expect("show concurrently active thread");
+    let active = shown["active_runs"].as_array().expect("active runs");
+    assert_eq!(active.len(), 2);
+    let active_participants: std::collections::BTreeSet<&str> = active
+        .iter()
+        .map(|run| run["participant"].as_str().expect("participant"))
+        .collect();
+    assert_eq!(
+        active_participants,
+        std::collections::BTreeSet::from(["alice", "bob"])
+    );
+    let listed = execute(&main_conn, json!({"op": "thread_list", "active": true}))
+        .expect("list concurrently active thread");
+    assert_eq!(listed["total"], json!(1));
+    assert_eq!(
+        listed["threads"][0]["active_runs"]
+            .as_array()
+            .expect("listed active runs")
+            .len(),
+        2
+    );
+
+    {
+        let (lock, condvar) = &*release;
+        *lock.lock().expect("release lock") = true;
+        condvar.notify_all();
+    }
+    let mut results = Vec::new();
+    for handle in handles {
+        results.push(
+            handle
+                .join()
+                .expect("worker join")
+                .expect("continue result"),
+        );
+    }
+    let mut branch_count = 0;
+    let mut head_version = None;
+    let mut version_ids = Vec::new();
+    for result in &results {
+        assert_eq!(result["mode"], json!("replay"));
+        assert!(result["run"]["participant"].is_string());
+        if result["branch"] == json!(true) {
+            branch_count += 1;
+        } else {
+            head_version = Some(
+                result["version"]["id"]
+                    .as_str()
+                    .expect("head version id")
+                    .to_string(),
+            );
+        }
+        version_ids.push(
+            result["version"]["id"]
+                .as_str()
+                .expect("version id")
+                .to_string(),
+        );
+    }
+    assert_eq!(
+        branch_count, 1,
+        "one concurrent commit must preserve its output as a branch Version"
+    );
+    let head = store::get_thread(&main_conn, &thread_id)
+        .expect("thread")
+        .head_version;
+    assert_eq!(Some(head), head_version);
+    let history = store::version_history(&main_conn, &thread_id).expect("history");
+    for version_id in &version_ids {
+        assert!(
+            history.iter().any(|version| &version.id == version_id),
+            "version {version_id} must stay reachable in history"
+        );
+    }
+    let runs = store::list_runs_for_thread(&main_conn, &thread_id).expect("runs");
+    assert_eq!(runs.len(), 2);
+    let participants: std::collections::BTreeSet<&str> =
+        runs.iter().map(|run| run.participant.as_str()).collect();
+    assert_eq!(
+        participants,
+        std::collections::BTreeSet::from(["alice", "bob"])
+    );
+    assert!(runs.iter().all(|run| run.status == RunStatus::Idle));
+    let mut sessions: Vec<&str> = runs
+        .iter()
+        .filter_map(|run| run.session_id.as_deref())
+        .collect();
+    sessions.sort_unstable();
+    assert_eq!(sessions, vec!["sess-alice", "sess-bob"]);
+    for run in &runs {
+        assert!(version_ids.contains(&run.last_version));
+    }
+}
+
+#[test]
+fn legacy_run_rows_migrate_to_main_participant_and_composite_active_index() {
+    let conn = open();
+    let (thread_id, head) = create_seed_thread(&conn, "Legacy run rows");
+    conn.execute_batch(
+        "DROP TABLE studio.thread_runs;
+         CREATE TABLE studio.thread_runs(
+            id                  TEXT PRIMARY KEY,
+            thread_id           TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+            base_version        TEXT NOT NULL,
+            last_version        TEXT NOT NULL,
+            provider            TEXT NOT NULL,
+            profile_fingerprint TEXT NOT NULL,
+            command             TEXT NOT NULL,
+            node_id             TEXT NOT NULL,
+            cwd                 TEXT NOT NULL,
+            session_id          TEXT,
+            status              TEXT NOT NULL CHECK(status IN ('running','idle','failed','cancelled')),
+            lease_until         TEXT,
+            error               TEXT,
+            created_at          TEXT NOT NULL,
+            updated_at          TEXT NOT NULL
+         );
+         CREATE INDEX studio.thread_runs_thread
+            ON thread_runs(thread_id, updated_at DESC);
+         CREATE UNIQUE INDEX studio.thread_runs_one_running
+            ON thread_runs(thread_id) WHERE status='running';",
+    )
+    .expect("legacy schema");
+    let now = store::now();
+    conn.execute(
+        "INSERT INTO studio.thread_runs(
+            id,thread_id,base_version,last_version,provider,profile_fingerprint,command,
+            node_id,cwd,session_id,status,lease_until,error,created_at,updated_at
+         ) VALUES (?1,?2,?3,?4,'codex','legacy-profile','[\"codex-acp\"]','local','C:/legacy','legacy-session','running',NULL,NULL,?5,?5)",
+        rusqlite::params!["legacy-run", thread_id, head, head, now],
+    )
+    .expect("insert legacy run");
+
+    store::init(&conn).expect("migrate legacy runs");
+    store::init(&conn).expect("repeat migration");
+    let legacy = store::get_run(&conn, "legacy-run").expect("legacy run");
+    assert_eq!(legacy.participant, DEFAULT_PARTICIPANT);
+    assert_eq!(legacy.session_id.as_deref(), Some("legacy-session"));
+    assert_eq!(legacy.status, RunStatus::Running);
+    assert_eq!(legacy.cwd, "C:/legacy");
+
+    let index_columns: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM pragma_index_info('thread_runs_one_running', 'studio') ORDER BY seqno",
+            )
+            .expect("index info statement");
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .expect("index info rows")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("collect index columns")
+    };
+    assert_eq!(
+        index_columns,
+        vec!["thread_id".to_string(), "participant".to_string()]
+    );
+
+    let mut duplicate_main = legacy.clone();
+    duplicate_main.id = store::new_id();
+    duplicate_main.session_id = Some("main-other".to_string());
+    let error = store::insert_run(&conn, &duplicate_main).expect_err("second main active run");
+    assert_eq!(
+        code_of(&error),
+        Some(ThreadErrorCode::RunConflict),
+        "{error:#}"
+    );
+
+    let mut alice = legacy.clone();
+    alice.id = store::new_id();
+    alice.participant = "alice".to_string();
+    alice.session_id = Some("alice-session".to_string());
+    alice.cwd = "C:/legacy-alice".to_string();
+    store::insert_run(&conn, &alice).expect("parallel participant after migration");
+    let mut duplicate_alice = alice.clone();
+    duplicate_alice.id = store::new_id();
+    let error = store::insert_run(&conn, &duplicate_alice).expect_err("second alice active run");
+    assert_eq!(
+        code_of(&error),
+        Some(ThreadErrorCode::RunConflict),
+        "{error:#}"
     );
 }

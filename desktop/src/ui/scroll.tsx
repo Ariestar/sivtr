@@ -1,4 +1,4 @@
-import type { JSX } from "nsh";
+import type { JSX, ScrollEvent, ScrollRef } from "nsh";
 import { Scroll } from "nsh";
 
 /** Vertical page scroller with the console's 12/16px page rhythm. */
@@ -26,13 +26,21 @@ export function ScrollArea(props: {
   class?: string;
   contentClass?: string;
   testID?: string;
+  ref?: ScrollRef | ((ref: ScrollRef) => void);
+  contentOffset?: { x?: number; y?: number };
+  onScroll?: (event: ScrollEvent) => void;
+  scrollEventThrottle?: number;
 }) {
   return (
     <Scroll
+      ref={props.ref}
       horizontal={props.horizontal}
       testID={props.testID}
       class={props.class}
       contentClass={props.contentClass}
+      contentOffset={props.contentOffset}
+      onScroll={props.onScroll}
+      scrollEventThrottle={props.scrollEventThrottle}
     >
       {props.children}
     </Scroll>

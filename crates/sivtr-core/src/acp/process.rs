@@ -7,14 +7,38 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use super::interaction::cancel_flag;
 use super::runtime::AcpClient;
+
+/// Owned agent child plus whether it has already been terminated and reaped.
+struct ChildProcess {
+    child: Child,
+    reaped: bool,
+}
+
+impl ChildProcess {
+    fn kill_and_reap(&mut self) {
+        if self.reaped {
+            return;
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.reaped = true;
+    }
+}
 
 /// One ACP agent child process and its JSON-RPC connection.
 pub struct AcpProcess {
-    child: Arc<Mutex<Child>>,
+    child: Arc<Mutex<ChildProcess>>,
     client: AcpClient<BufReader<ChildStdout>, ChildStdin>,
+}
+
+fn kill_and_reap(child: &Arc<Mutex<ChildProcess>>) {
+    if let Ok(mut child) = child.lock() {
+        child.kill_and_reap();
+    }
 }
 
 fn timeout_secs(env: &str, default_secs: u64) -> Duration {
@@ -58,7 +82,10 @@ impl AcpProcess {
             .take()
             .context("ACP agent stdout is unavailable")?;
         Ok(Self {
-            child: Arc::new(Mutex::new(child)),
+            child: Arc::new(Mutex::new(ChildProcess {
+                child,
+                reaped: false,
+            })),
             client: AcpClient::new(BufReader::new(stdout), stdin),
         })
     }
@@ -68,22 +95,65 @@ impl AcpProcess {
         timeout: Duration,
         operation: impl FnOnce(&mut AcpClient<BufReader<ChildStdout>, ChildStdin>) -> Result<T>,
     ) -> Result<T> {
+        let cancel = cancel_flag();
+        if cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            kill_and_reap(&self.child);
+            bail!("ACP request cancelled");
+        }
         let child = Arc::clone(&self.child);
         let timed_out = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&timed_out);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let timeout_flag = Arc::clone(&timed_out);
+        let cancel_flag_result = Arc::clone(&cancelled);
+        let cancel_watch = cancel.clone();
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let watchdog = std::thread::spawn(move || {
-            if done_rx.recv_timeout(timeout).is_err() {
-                flag.store(true, Ordering::SeqCst);
-                if let Ok(mut child) = child.lock() {
-                    let _ = child.kill();
+            let deadline = Instant::now() + timeout;
+            loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    kill_and_reap(&child);
+                    timeout_flag.store(true, Ordering::SeqCst);
+                    return;
+                }
+                let wait = if cancel_watch.is_some() {
+                    (deadline - now).min(Duration::from_millis(20))
+                } else {
+                    deadline - now
+                };
+                match done_rx.recv_timeout(wait) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                if cancel_watch
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst))
+                {
+                    kill_and_reap(&child);
+                    cancel_flag_result.store(true, Ordering::SeqCst);
+                    return;
                 }
             }
         });
         let result = operation(&mut self.client);
         let _ = done_tx.send(());
         let _ = watchdog.join();
-        if timed_out.load(Ordering::SeqCst) {
+        let watchdog_cancelled = cancelled.load(Ordering::SeqCst);
+        let watchdog_timed_out = timed_out.load(Ordering::SeqCst);
+        if watchdog_cancelled
+            || cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            if !watchdog_cancelled && !watchdog_timed_out {
+                kill_and_reap(&self.child);
+            }
+            bail!("ACP request cancelled");
+        }
+        if watchdog_timed_out {
             bail!("ACP request timed out after {}s", timeout.as_secs());
         }
         result
@@ -123,10 +193,7 @@ impl AcpProcess {
 
 impl Drop for AcpProcess {
     fn drop(&mut self) {
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        kill_and_reap(&self.child);
         let _ = self.client.writer().flush();
     }
 }
@@ -134,6 +201,24 @@ impl Drop for AcpProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::with_interaction;
+
+    #[cfg(unix)]
+    fn blocking_agent_argv() -> Vec<String> {
+        vec!["sleep".to_string(), "30".to_string()]
+    }
+
+    #[cfg(windows)]
+    fn blocking_agent_argv() -> Vec<String> {
+        vec![
+            "powershell.exe".to_string(),
+            "-NoLogo".to_string(),
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            "Start-Sleep -Seconds 30".to_string(),
+        ]
+    }
 
     #[test]
     fn empty_command_is_rejected() {
@@ -142,5 +227,39 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("empty"));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn cancel_interrupts_blocked_read_and_reaps_child() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut process =
+            AcpProcess::spawn(&blocking_agent_argv(), None).expect("spawn blocking agent");
+        let cancel_worker = Arc::clone(&cancel);
+        let worker = std::thread::spawn(move || {
+            with_interaction(
+                cancel_worker,
+                |_| Ok(None),
+                || {
+                    let result = process.initialize();
+                    (process, result)
+                },
+            )
+        });
+        std::thread::sleep(Duration::from_millis(250));
+        let cancelled_at = Instant::now();
+        cancel.store(true, Ordering::SeqCst);
+        let (process, result) = worker.join().expect("worker thread joins");
+        let error = result.expect_err("cancelled initialize must fail");
+        assert!(error.to_string().contains("cancelled"), "{error:#}");
+        assert!(
+            cancelled_at.elapsed() < Duration::from_secs(5),
+            "cancellation took {:?}",
+            cancelled_at.elapsed()
+        );
+        assert!(
+            process.child.lock().expect("child lock").reaped,
+            "cancelled child must be killed and reaped"
+        );
     }
 }

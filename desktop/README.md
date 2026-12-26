@@ -1,10 +1,8 @@
 # sivtr desktop console (Native Shell)
 
 Native NSH (TSX + Rust extension) desktop workspace for sivtr. It is a client
-for the Thread model: Home Shelf → All Threads / Archive → Thread Room
-(Timeline, Versions, Studio edit mode, Share) plus Replica and global Settings. The
-old Library / Studio / Cloud / Shares silos, session screens and compatibility
-routes are removed. Public hosted share pages remain a separate Cloudflare
+for the Thread model: Now, Inbox, Tasks, Threads, Archive, Replica and Settings.
+Public hosted share pages remain a separate Cloudflare
 Worker in `deploy/cloudflare-share`.
 
 The app uses the native desktop language: the system UI font for chrome, labels
@@ -15,11 +13,18 @@ in `nsh.json`) and can be switched from View → Appearance or the command palet
 
 ## Requirements
 
-- **NSH 0.10.1** (`nsh`): on Windows install it with Scoop (`scoop install nsh`);
-  other platforms install the matching NSH 0.10.1 release.
-- A Rust toolchain for `ext/sivtr-native` (the NSH `nshm` extension).
-- The `sivtr` CLI and local daemon (protocol version 8) for live data. See
-  **CLI lookup** below for where the app finds the binary.
+- **NSH 0.11.0** (`nsh`): on Windows install it with Scoop (`scoop install nsh`);
+  on Linux and macOS install the matching NSH 0.11.0 release (CI uses
+  `native-shell/setup-nsh`). `nsh package --target <os>` can only package the OS
+  it runs on.
+- A Rust toolchain for `ext/sivtr-native` (the NSH `nshm` extension) and the
+  packaged runner; native packaging also needs the platform build tools (Visual
+  Studio Build Tools and LLVM/libclang for bindgen on Windows; `libgtk-4-dev`,
+  `libwebkitgtk-6.0-dev`, `libclang-dev` and `clang` on Linux; Xcode Command
+  Line Tools on macOS).
+- The `sivtr` CLI and local daemon (protocol version 10) for live data. The
+  packaging script builds the CLI and ships it beside the packaged executable;
+  see **CLI lookup** below.
 
 ## Commands
 
@@ -30,12 +35,48 @@ nsh check          # TypeScript check + Rust extension cargo check
 nsh test           # Rust tests, TypeScript tests and headless App tests
 nsh build          # Bundle App.tsx into .nsh/out
 nsh run            # Development host with hot reload
-nsh package        # Package an installable app from the prebuilt runtime
+nsh package --target windows   # Windows app directory + .zip (and Inno Setup script)
+nsh package --target linux     # Linux app directory + .tar.gz
+nsh package --target macos     # macOS .app (unsigned without --sign)
 cargo test --manifest-path ext/sivtr-native/Cargo.toml
+```
+
+The raw `nsh package` targets leave the CLI out of the package. For a complete
+native package, run the CI wrapper from the repository root (it builds the
+`sivtr` CLI, runs `nsh check`, packages the host target, stages the CLI at
+`bin/sivtr(.exe)` inside the package, verifies the Rust extension and CLI, and
+writes archives under `desktop/.nsh/out/dist/`):
+
+```sh
+pwsh ./scripts/ci/package-desktop.ps1 -Target windows   # or linux / macos
 ```
 
 The first headless runner build can take several minutes. `.nsh/` and `target/`
 (including `ext/sivtr-native/target/`) are generated and ignored.
+
+## Packaging CI
+
+`.github/workflows/desktop.yml` packages the desktop console on GitHub-hosted
+Windows, Linux (Ubuntu 24.04, the GTK 4.14 / glibc 2.39 baseline) and macOS
+runners with NSH 0.11.0 (`native-shell/setup-nsh`) and Rust stable. It runs on
+desktop changes and `workflow_dispatch`, verifies `nsh check`, packages the
+native target for each leg (never `web`) and uploads the archives as workflow
+artifacts. It does not sign or publish anything.
+
+The packaged app links `ext/sivtr-native` into the NSH runner and stages the
+`sivtr` CLI where the extension resolves it:
+
+| Target | App package | Bundled CLI |
+|---|---|---|
+| Windows | `sivtr/` with `sivtr.exe`, `nsh/`, `.zip` | `sivtr/bin/sivtr.exe` |
+| Linux | `sivtr/` with `sivtr`, `nsh/`, `.desktop`, icon, `.tar.gz` | `sivtr/bin/sivtr` |
+| macOS | `sivtr.app` (unsigned `.app`, zipped) | `sivtr.app/Contents/MacOS/bin/sivtr` |
+
+Archive names are `sivtr-<version>-<target>-<arch>.zip` (Windows/macOS) and
+`sivtr-<version>-linux-<arch>.tar.gz`; an Inno Setup installer is also rebuilt
+with the bundled CLI when Inno Setup 6 is installed on the Windows runner. The
+script creates and removes its own temporary `SIVTR_HOME` and never touches the
+user profile.
 
 ## Layout
 
@@ -49,51 +90,23 @@ ext/sivtr-native/       Rust nshm: local daemon IPC bridge
 src/
   api/                  in-process /api/thread validation and contract tests
   ui/                   NSH primitives (buttons, icon, inputs, dialogs, tabs, toast, scroll, panels)
-  app/                  signal router (home/threads/archive/replica/settings), shell, Thread state, toolbar, command palette, commands
+  app/                  signal router (home/inbox/tasks/threads/archive/replica/settings), shell, Thread state, toolbar, command palette, commands
   console/              Thread and Settings presentation models/controls
-  screens/              threads.tsx (Home shelf, Thread list, Thread Room, Replica),
+  screens/              Now, Inbox, Tasks, Thread list, Thread Room and Replica,
                         settings.tsx (cloud, storage, credentials, capture, editor/hotkey, MCP, embedding, archive)
   lib/                  Thread client/types, daemon bridge, app config, local sivtr API helpers, utils
 ```
 
 ## Native shell behavior
 
-- **Home / Thread pool:** sidebar has `Home`, `All Threads`, `Archive`, and
-  footer `Replica` / `Settings`; there is no Space layer and no Workspace
-  navigation tree. Workspaces are Thread tags shown as filter chips/list groups.
-  Home shows the Live Shelf (pinned + running cards) and Recent Threads. All
-  Threads has Prev/Next offset pagination and two
-  sticky, same-level, full-width section headers: `Main` (pinned Threads and
-  Threads with a running agent Run, streaming first; non-collapsible) and
-  `Threads` (collapsible) containing collapsible workspace groups including
-  `No workspace`. Runs are node-local while Thread data syncs across devices.
-  Active rows use a muted symbol (spinner while a Run is running, Pin for
-  pinned Threads); there are no `bound`/`imported` badges. Collapse state is
-  remembered per device and the selected Thread stays visible in a collapsed
-  group. Workspace filtering is multi-select: All workspaces selects every
-  workspace; clearing individual entries narrows the list to the selected
-  subset. Thread detail has `Workline` and top-tab `Versions`; the Versions tab
-  draws a continuous Canvas lane graph with Head/relation badges and
-  View/Restore/Fork actions. Thread data is cached per Thread/page and
-  stale-revalidated so switching Threads keeps the previous view until fresh
-  data arrives instead of flashing a skeleton. Share and the Thread editor open
-  as focused modals; all other actions are flat in the header. Turn numbering
-  starts at 1; the Turn timeline also
-  uses Prev/Next pages. Each Turn has a selection checkbox (plus page select);
-  the global Selection bar composes, merges or snapshot-shares selected Turns
-  across Threads. The Run banner shows the latest node-local agent Run
-  (provider, session, base/last Version, node, cwd, status); there is no manual
-  Bind/Unbind UI. Continue plans `resume`, `resume_with_delta` (append-only
-  Version: same native session, only delta Turns) or `replay` (new native
-  session seeded from selected Turns); `Plan only` checks that decision,
-  while an explicit ACP argv command + `Start live` runs
-  `thread_continue_stream_start` and polls `thread_stream_poll`, streaming
-  `session/update` chunks into the Workline until the new Turn/Version commits.
-  Requests send target Version, node target, absolute cwd, provider, ACP
-  command, prompt and consent. Pin/Unpin updates Thread metadata; fork,
-  merge/cherry-pick, continue, restore, labels, archive/delete and Version
-  snapshot share call the Thread core through `POST /api/thread`.
-  - **Workline** rendering: message text renders Markdown (headings, lists, code
+- **Now:** return to a pinned or recent Thread, filter by workspace or open the next actionable request. Background activity never selects a different Thread.
+- **Tasks** are optional, device-local groups of Threads. Unlinking or finishing a task never changes its Threads.
+- **Inbox** lists live ACP permission requests, unresolved root failures, and results explicitly watched for review. Inspect the tool details before granting a permission. A response is sent only to the original waiting call; it cannot be replayed. Quiet Threads remain accessible here but do not contribute to the attention badge.
+- **Return:** use the Inbox shortcut (Mod+Shift+I), inspect an activity, then use Return to focus (Mod+Shift+Backspace) to unwind. Drafts, selected Turns, view and position stay on this device for the session.
+- **Thread Room:** Focus hides both rails. Glance shows the activity tree or live lanes. Inspect follows parent and child calls; Escape returns one level. Version history is independent of execution lanes. Subagent detail depends on the provider emitting structured identifiers, never on guessing from message text.
+- **Agent:** specify local node, provider, participant, absolute working directory and ACP argv. Plan before sending. Concurrent participants must use non-overlapping directories. An independent new session gets only explicitly selected Turns, never the entire transcript. Use separate worktrees for concurrent writes; directory checks are not a sandbox.
+- **Terminal:** an explicit command starts an owned PTY. Select its activity to inspect the output tail, send input or stop it. This is a local terminal, not a sandbox. Other agents' shell calls are inspection-only.
+- **Workline** rendering: message text renders Markdown (headings, lists, code
     blocks, blockquotes, tables, emphasis, inline code, links) and inline/block
     math; a built-in TeX-to-Unicode converter covers common LaTeX notation
     (Greek/operators/relations, fractions, roots, scripts, matrices, common
@@ -138,15 +151,22 @@ exits.
 
 ### CLI lookup
 
-The extension resolves the `sivtr` binary in this order:
+Packaged builds ship the `sivtr` CLI at `bin/sivtr(.exe)` beside the packaged
+executable:
+
+- Windows: `<app>/bin/sivtr.exe` next to `<app>/sivtr.exe`.
+- Linux: `<app>/bin/sivtr` next to `<app>/sivtr`.
+- macOS: `sivtr.app/Contents/MacOS/bin/sivtr` next to
+  `sivtr.app/Contents/MacOS/sivtr`.
+
+The extension resolves the CLI in this order:
 
 1. `SIVTR_BIN` environment variable.
-2. A sibling `sivtr-cli(.exe)`, then `bin/sivtr(.exe)`, then a sibling `sivtr(.exe)` unless
-   that path is the running app itself (the packaged app is also named `sivtr.exe`, so a
-   same-named sibling would recurse and is skipped).
-3. Walking ancestors of cwd and the executable for
-   `target/debug/sivtr(.exe)` / `target/release/sivtr(.exe)`.
-4. `PATH`.
+2. A sibling `sivtr-cli(.exe)`, then `bin/sivtr(.exe)` beside the running
+   executable (the packaged layout above), then a sibling `sivtr(.exe)` unless
+   that path is the running app itself.
+3. Development builds: ancestors of the executable and cwd for
+   `target/debug/sivtr(.exe)` / `target/release/sivtr(.exe)`, then `PATH`.
 
 ## Local API layer
 
@@ -173,9 +193,11 @@ Settings and Replica call the typed helpers in `src/lib/sivtr.ts` and
 
 `nsh test` runs Rust extension tests, TypeScript contract tests and the headless
 `App.test.tsx` shell/Thread workspace tests. Check exact current counts with
-`nsh test`. When exercising the real daemon/CLI manually, always use a temporary
-`SIVTR_HOME` under `%TEMP%` (see `scripts/safe-test-home.ps1`) plus provider env
-overrides and `SIVTR_DAEMON_OFFLINE=1`; never the real profile.
+`nsh test`. The packaging script always runs with its own temporary
+`SIVTR_HOME` under the system temp directory and removes it afterwards. When
+exercising the real daemon/CLI manually, always use a temporary `SIVTR_HOME`
+under `%TEMP%` (see `scripts/safe-test-home.ps1`) plus provider env overrides
+and `SIVTR_DAEMON_OFFLINE=1`; never the real profile.
 
 ## Public hosted share pages
 

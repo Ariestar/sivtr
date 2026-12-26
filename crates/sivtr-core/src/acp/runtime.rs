@@ -9,6 +9,8 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
+use super::interaction::{self, permission_result};
+
 /// One JSON-RPC response plus notifications observed while waiting for it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AcpResponse {
@@ -67,6 +69,7 @@ impl<R: BufRead, W: Write> AcpClient<R, W> {
         params: Value,
         on_notification: &mut dyn FnMut(&Value) -> Result<()>,
     ) -> Result<Value> {
+        ensure_not_cancelled()?;
         let id = self.next_id;
         self.next_id += 1;
         let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
@@ -76,13 +79,21 @@ impl<R: BufRead, W: Write> AcpClient<R, W> {
             .write_all(b"\n")
             .context("failed to write ACP request")?;
         self.writer.flush().context("failed to flush ACP request")?;
+        ensure_not_cancelled()?;
 
         loop {
+            ensure_not_cancelled()?;
             let mut line = String::new();
-            let read = self
-                .reader
-                .read_line(&mut line)
-                .context("failed to read ACP response")?;
+            let read = match self.reader.read_line(&mut line) {
+                Ok(read) => read,
+                Err(error) => {
+                    if interaction::is_cancelled() {
+                        bail!("ACP request cancelled");
+                    }
+                    return Err(error).context("failed to read ACP response");
+                }
+            };
+            ensure_not_cancelled()?;
             if read == 0 {
                 bail!("ACP closed before responding to {method}");
             }
@@ -111,12 +122,24 @@ impl<R: BufRead, W: Write> AcpClient<R, W> {
 
     fn answer_server_request(&mut self, request: &Value, method: &str) -> Result<()> {
         let id = request.get("id").cloned().unwrap_or(Value::Null);
-        let reply = if method == "session/request_permission" {
-            let params = request.get("params").unwrap_or(&Value::Null);
+        let reply = if matches!(
+            method,
+            "session/request_permission" | "_sivtr/request_decision"
+        ) {
+            let mut params = request.get("params").cloned().unwrap_or(Value::Null);
+            let fields = params
+                .as_object_mut()
+                .context("invalid ACP request parameters")?;
+            // Only the RPC method chooses the prompt type. Untrusted permission metadata
+            // must never disguise a grant as an ordinary product decision.
+            fields.insert(
+                "sivtrDecision".into(),
+                json!(method == "_sivtr/request_decision"),
+            );
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": permission_result(params),
+                "result": permission_result(&params).context("ACP interaction handler failed")?,
             })
         } else {
             json!({
@@ -189,34 +212,24 @@ impl<R: BufRead, W: Write> AcpClient<R, W> {
     }
 }
 
-fn permission_result(params: &Value) -> Value {
-    let reject = params
-        .get("options")
-        .and_then(Value::as_array)
-        .and_then(|options| {
-            options.iter().find(|option| {
-                option
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .is_some_and(|kind| kind.starts_with("reject"))
-            })
-        });
-    if let Some(option_id) = reject
-        .and_then(|option| option.get("optionId"))
-        .and_then(Value::as_str)
-    {
-        json!({"outcome": {"outcome": "selected", "optionId": option_id}})
-    } else {
-        json!({"outcome": {"outcome": "cancelled"}})
+fn ensure_not_cancelled() -> Result<()> {
+    if interaction::is_cancelled() {
+        bail!("ACP request cancelled");
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::with_interaction;
     use std::io::{BufReader, Cursor};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
 
-    fn client(responses: Vec<Value>) -> AcpClient<BufReader<Cursor<Vec<u8>>>, Cursor<Vec<u8>>> {
+    type TestClient = AcpClient<BufReader<Cursor<Vec<u8>>>, Cursor<Vec<u8>>>;
+
+    fn client(responses: Vec<Value>) -> TestClient {
         let input = responses
             .into_iter()
             .map(|value| value.to_string())
@@ -226,6 +239,30 @@ mod tests {
             BufReader::new(Cursor::new(input.into_bytes())),
             Cursor::new(Vec::new()),
         )
+    }
+
+    fn permission_request(id: &str) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s1",
+                "options": [
+                    { "optionId": "allow", "kind": "allow_once" },
+                    { "optionId": "deny", "kind": "reject_once" }
+                ]
+            }
+        })
+    }
+
+    fn permission_reply(client: &TestClient, id: &str) -> Value {
+        let written = String::from_utf8(client.writer().get_ref().clone()).expect("utf8");
+        written
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|value| value.get("id") == Some(&json!(id)))
+            .expect("permission reply")
     }
 
     #[test]
@@ -316,5 +353,211 @@ mod tests {
             .expect("permission reply");
         assert_eq!(reply["result"]["outcome"]["outcome"], json!("selected"));
         assert_eq!(reply["result"]["outcome"]["optionId"], json!("deny"));
+    }
+
+    #[test]
+    fn permission_hook_selects_valid_option_and_receives_params() {
+        let seen = Arc::new(Mutex::new(None));
+        let seen_by_hook = Arc::clone(&seen);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut client = client(vec![
+            permission_request("perm-1"),
+            json!({ "jsonrpc": "2.0", "id": 1, "result": { "stopReason": "end_turn" } }),
+        ]);
+        with_interaction(
+            cancel,
+            move |params| {
+                *seen_by_hook.lock().expect("seen lock") = Some(params.clone());
+                Ok(Some("allow".to_string()))
+            },
+            || {
+                client.prompt("s1", "hi").expect("prompt completes");
+            },
+        );
+        let params = seen
+            .lock()
+            .expect("seen lock")
+            .clone()
+            .expect("hook params");
+        assert_eq!(params["sessionId"], json!("s1"));
+        assert_eq!(params["options"].as_array().expect("options").len(), 2);
+        let reply = permission_reply(&client, "perm-1");
+        assert_eq!(reply["result"]["outcome"]["outcome"], json!("selected"));
+        assert_eq!(reply["result"]["outcome"]["optionId"], json!("allow"));
+    }
+
+    #[test]
+    fn decisions_return_to_the_requester_without_reclassifying_permissions() {
+        let mut spoofed = permission_request("permission");
+        spoofed["params"]["sivtrDecision"] = json!(true);
+        let mut client = client(vec![
+            spoofed,
+            json!({"jsonrpc":"2.0","id":"choice","method":"_sivtr/request_decision",
+                "params":{"question":"Include archives?","options":[{"optionId":"skip","kind":"choice","name":"Exclude"}]}}),
+            json!({"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}),
+        ]);
+        with_interaction(
+            Arc::new(AtomicBool::new(false)),
+            |params| {
+                Ok(Some(
+                    if params["sivtrDecision"] == true {
+                        "skip"
+                    } else {
+                        "deny"
+                    }
+                    .to_owned(),
+                ))
+            },
+            || client.prompt("s1", "test"),
+        )
+        .expect("answer both requests");
+        assert_eq!(
+            permission_reply(&client, "permission")["result"]["outcome"]["optionId"],
+            "deny"
+        );
+        assert_eq!(
+            permission_reply(&client, "choice")["result"]["outcome"]["optionId"],
+            "skip"
+        );
+    }
+
+    #[test]
+    fn permission_hook_invalid_option_falls_back_to_denial() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut client = client(vec![
+            permission_request("perm-1"),
+            json!({ "jsonrpc": "2.0", "id": 1, "result": { "stopReason": "end_turn" } }),
+        ]);
+        with_interaction(
+            cancel,
+            |_| Ok(Some("not-an-option".to_string())),
+            || {
+                client.prompt("s1", "hi").expect("prompt completes");
+            },
+        );
+        let reply = permission_reply(&client, "perm-1");
+        assert_eq!(reply["result"]["outcome"]["outcome"], json!("selected"));
+        assert_eq!(reply["result"]["outcome"]["optionId"], json!("deny"));
+    }
+
+    #[test]
+    fn permission_hook_none_answers_cancelled() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut client = client(vec![
+            permission_request("perm-1"),
+            json!({ "jsonrpc": "2.0", "id": 1, "result": { "stopReason": "end_turn" } }),
+        ]);
+        with_interaction(
+            cancel,
+            |_| Ok(None),
+            || {
+                client.prompt("s1", "hi").expect("prompt completes");
+            },
+        );
+        let reply = permission_reply(&client, "perm-1");
+        assert_eq!(reply["result"]["outcome"]["outcome"], json!("cancelled"));
+        assert!(reply["result"]["outcome"].get("optionId").is_none());
+    }
+
+    #[test]
+    fn cancelled_flag_aborts_request_before_hook() {
+        let cancel = Arc::new(AtomicBool::new(true));
+        let called = Arc::new(AtomicBool::new(false));
+        let called_by_hook = Arc::clone(&called);
+        let mut client = client(vec![
+            permission_request("perm-1"),
+            json!({ "jsonrpc": "2.0", "id": 1, "result": { "stopReason": "end_turn" } }),
+        ]);
+        let error = with_interaction(
+            cancel,
+            move |_| {
+                called_by_hook.store(true, Ordering::SeqCst);
+                Ok(Some("allow".to_string()))
+            },
+            || client.prompt("s1", "hi"),
+        )
+        .expect_err("cancelled request must fail");
+        assert!(error.to_string().contains("cancelled"), "{error:#}");
+        assert!(!called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn permission_hook_error_aborts_prompt() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut client = client(vec![
+            permission_request("perm-1"),
+            json!({ "jsonrpc": "2.0", "id": 1, "result": { "stopReason": "end_turn" } }),
+        ]);
+        let error = with_interaction(
+            cancel,
+            |_| anyhow::bail!("permission ui closed"),
+            || client.prompt("s1", "hi"),
+        )
+        .expect_err("hook error must fail prompt");
+        assert!(
+            format!("{error:#}").contains("permission ui closed"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn with_interaction_restores_previous_scope() {
+        let mut outer = client(vec![
+            permission_request("outer-1"),
+            json!({ "jsonrpc": "2.0", "id": 1, "result": { "stopReason": "end_turn" } }),
+        ]);
+        let mut inner = client(vec![
+            permission_request("inner-1"),
+            json!({ "jsonrpc": "2.0", "id": 1, "result": { "stopReason": "end_turn" } }),
+        ]);
+        let mut after_outer = client(vec![
+            permission_request("after-1"),
+            json!({ "jsonrpc": "2.0", "id": 1, "result": { "stopReason": "end_turn" } }),
+        ]);
+        let mut outer_again = client(vec![
+            permission_request("outer-2"),
+            json!({ "jsonrpc": "2.0", "id": 1, "result": { "stopReason": "end_turn" } }),
+        ]);
+        with_interaction(
+            Arc::new(AtomicBool::new(false)),
+            |_| Ok(Some("allow".to_string())),
+            || {
+                with_interaction(
+                    Arc::new(AtomicBool::new(false)),
+                    |_| Ok(Some("deny".to_string())),
+                    || {
+                        inner.prompt("s1", "hi").expect("inner prompt completes");
+                    },
+                );
+                outer
+                    .prompt("s1", "hi")
+                    .expect("outer prompt after inner completes");
+                outer_again
+                    .prompt("s1", "hi")
+                    .expect("outer prompt completes");
+            },
+        );
+        after_outer
+            .prompt("s1", "hi")
+            .expect("prompt after outer scope completes");
+
+        assert_eq!(
+            permission_reply(&inner, "inner-1")["result"]["outcome"]["optionId"],
+            json!("deny")
+        );
+        assert_eq!(
+            permission_reply(&outer, "outer-1")["result"]["outcome"]["optionId"],
+            json!("allow")
+        );
+        assert_eq!(
+            permission_reply(&outer_again, "outer-2")["result"]["outcome"]["optionId"],
+            json!("allow")
+        );
+        let after_reply = permission_reply(&after_outer, "after-1");
+        assert_eq!(
+            after_reply["result"]["outcome"]["outcome"],
+            json!("selected")
+        );
+        assert_eq!(after_reply["result"]["outcome"]["optionId"], json!("deny"));
     }
 }

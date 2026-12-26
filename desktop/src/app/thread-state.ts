@@ -30,109 +30,262 @@ export const workspaceSelection = signal<string[] | null>(null);
 export const workspaceFacets = signal<WorkspaceFacet[]>([]);
 export const threadPoolTotal = signal(0);
 
+export type ThreadStreamResult = {
+  mode?: string;
+  participant?: string;
+  version?: { id?: string; turns?: string[] } | null;
+  branch?: boolean;
+  run?: { id?: string; session_id?: string | null } | null;
+  thread?: { id?: string; head_version?: string } | null;
+  turn_ids?: string[];
+};
+
+export type ThreadStreamStatus = "running" | "done" | "error" | "cancelled";
+
 export type ThreadStreamState = {
   threadId: string;
   jobId: string;
   mode: string;
-  status: "running" | "done" | "error";
+  participant: string;
+  status: ThreadStreamStatus;
   text: string;
   error: string;
+  result: ThreadStreamResult | null;
+  cancelRequested: boolean;
+  background: boolean;
+  seq: number;
 };
 
-/** Active streaming continuations keyed by Thread id; survive navigation/remounts. */
-export const threadStreams = signal<Record<string, ThreadStreamState>>({});
-const threadStreamGenerations = new Map<string, number>();
+/** Active and recently finished streaming continuations, keyed by job id. */
+export const streamJobs = signal<Record<string, ThreadStreamState>>({});
+const streamGenerations = new Map<string, number>();
 let threadStreamSeq = 0;
 
-function nextStreamGeneration(threadId: string): number {
+/** Latest stream per Thread id, for list indicators. */
+export const threadStreams = computed<Record<string, ThreadStreamState>>(() => {
+  const latest: Record<string, ThreadStreamState> = {};
+  for (const job of Object.values(streamJobs())) {
+    const current = latest[job.threadId];
+    if (!current) {
+      latest[job.threadId] = job;
+      continue;
+    }
+    const jobRunning = job.status === "running";
+    const currentRunning = current.status === "running";
+    if (jobRunning !== currentRunning) {
+      if (jobRunning) latest[job.threadId] = job;
+    } else if (job.seq >= current.seq) {
+      latest[job.threadId] = job;
+    }
+  }
+  return latest;
+});
+
+function nextStreamGeneration(jobId: string): number {
   threadStreamSeq += 1;
-  threadStreamGenerations.set(threadId, threadStreamSeq);
+  streamGenerations.set(jobId, threadStreamSeq);
   return threadStreamSeq;
 }
 
-function currentStreamGeneration(threadId: string): number {
-  return threadStreamGenerations.get(threadId) ?? 0;
+function currentStreamGeneration(jobId: string): number {
+  return streamGenerations.get(jobId) ?? 0;
 }
 
-function setThreadStream(threadId: string, state: ThreadStreamState | null): void {
-  threadStreams.update((current) => {
-    const next = { ...current };
-    if (state === null) delete next[threadId];
-    else next[threadId] = state;
+function setStreamJob(
+  jobId: string,
+  update: (current: ThreadStreamState) => ThreadStreamState,
+): void {
+  streamJobs.update((jobs) => {
+    const current = jobs[jobId];
+    if (!current) return jobs;
+    const next = update(current);
+    if (next === current) return jobs;
+    return { ...jobs, [jobId]: next };
+  });
+}
+
+export function startThreadStream(
+  threadId: string,
+  jobId: string,
+  mode: string,
+  options: { participant?: string; background?: boolean } = {},
+): void {
+  const generation = nextStreamGeneration(jobId);
+  threadStreamSeq += 1;
+  streamJobs.update((jobs) => ({
+    ...jobs,
+    [jobId]: {
+      threadId,
+      jobId,
+      mode,
+      participant: options.participant?.trim() || "main",
+      status: "running",
+      text: "",
+      error: "",
+      result: null,
+      cancelRequested: false,
+      background: Boolean(options.background),
+      seq: threadStreamSeq,
+    },
+  }));
+  void pollThreadStream(jobId, 0, generation);
+}
+
+/**
+ * Cancel one streaming job. The poll loop settles the job as cancelled/error
+ * and updates the activity snapshot; no toast or focus change is raised.
+ */
+export async function cancelThreadStream(jobId: string): Promise<void> {
+  const current = streamJobs()[jobId];
+  if (current && current.status !== "running") return;
+  if (current) setStreamJob(jobId, (job) => ({ ...job, cancelRequested: true }));
+  try {
+    await threadCall({
+      op: "thread_continue_stream_cancel",
+      job_id: jobId,
+    });
+  } catch (error) {
+    if (current) {
+      const message = errorTextOr(error, "Could not cancel stream").replace(
+        /^Request failed \(\d+\):?\s*/,
+        "",
+      );
+      setStreamJob(jobId, (job) =>
+        job.status === "running"
+          ? { ...job, error: message, cancelRequested: false }
+          : job,
+      );
+    }
+  }
+}
+
+/** Hiding an activity never sends a cancellation to a running agent. */
+export function dismissStreamJob(jobId: string): void {
+  if (streamJobs()[jobId]?.status === "running") return;
+  streamGenerations.delete(jobId);
+  streamJobs.update((jobs) => {
+    const next = { ...jobs };
+    delete next[jobId];
     return next;
   });
 }
 
-export function startThreadStream(threadId: string, jobId: string, mode: string): void {
-  const generation = nextStreamGeneration(threadId);
-  setThreadStream(threadId, { threadId, jobId, mode, status: "running", text: "", error: "" });
-  void pollThreadStream(threadId, jobId, 0, generation);
-}
-
-export function dismissThreadStream(threadId: string): void {
-  const current = threadStreams()[threadId];
-  nextStreamGeneration(threadId);
-  setThreadStream(threadId, null);
-  if (current?.status === "running") {
-    void threadCall({
-      op: "thread_continue_stream_cancel",
-      job_id: current.jobId,
-    }).catch(() => undefined);
-  }
-}
-
 async function pollThreadStream(
-  threadId: string,
   jobId: string,
   cursor: number,
   generation: number,
 ): Promise<void> {
-  if (generation !== currentStreamGeneration(threadId)) return;
+  if (generation !== currentStreamGeneration(jobId)) return;
+  if (!streamJobs()[jobId]) return;
   try {
     const page = await threadCall<ThreadStreamPoll>({
       op: "thread_stream_poll",
       job_id: jobId,
       cursor,
     });
-    if (generation !== currentStreamGeneration(threadId)) return;
-    const current = threadStreams()[threadId];
-    if (!current || current.jobId !== jobId) return;
+    if (generation !== currentStreamGeneration(jobId)) return;
+    const current = streamJobs()[jobId];
+    if (!current) return;
     const updates = Array.isArray(page.updates) ? page.updates : [];
     let text = current.text;
     for (const update of updates) {
       const chunk = acpUpdateText(update);
       if (chunk) text += chunk;
     }
-    const next = typeof page.next_cursor === "number" ? page.next_cursor : cursor + updates.length;
+    const next =
+      typeof page.next_cursor === "number" ? page.next_cursor : cursor + updates.length;
     if (page.status === "done") {
-      setThreadStream(threadId, { ...current, status: "done", text, error: "" });
+      const result =
+        page.result && typeof page.result === "object"
+          ? (page.result as ThreadStreamResult)
+          : null;
+      setStreamJob(jobId, (job) => ({ ...job, status: "done", text, error: "", result }));
       requestThreadRefresh();
-      toast.success(
-        current.mode === "resume" || current.mode === "resume_with_delta"
-          ? "Resumed ACP session and committed Turn"
-          : "Started ACP session and committed Turn",
-      );
-    } else if (page.status === "error") {
-      const message = page.error ?? "ACP streaming failed";
-      setThreadStream(threadId, { ...current, status: "error", text, error: message });
-      toast.error(message);
-    } else {
-      setThreadStream(threadId, { ...current, text });
-      setTimeout(() => {
-        void pollThreadStream(threadId, jobId, next, generation);
-      }, 150);
+      return;
     }
+    if (page.status === "error") {
+      const raw = page.error ?? "ACP streaming failed";
+      const cancelled = current.cancelRequested || /cancel/i.test(raw);
+      setStreamJob(jobId, (job) => ({
+        ...job,
+        status: cancelled ? "cancelled" : "error",
+        text,
+        error: cancelled ? "" : raw,
+      }));
+      requestThreadRefresh();
+      return;
+    }
+    setStreamJob(jobId, (job) => ({ ...job, text, error: "" }));
+    setTimeout(() => {
+      void pollThreadStream(jobId, next, generation);
+    }, 150);
   } catch (error) {
-    if (generation !== currentStreamGeneration(threadId)) return;
-    const current = threadStreams()[threadId];
-    if (!current || current.jobId !== jobId) return;
+    if (generation !== currentStreamGeneration(jobId)) return;
+    const current = streamJobs()[jobId];
+    if (!current) return;
     const message = errorTextOr(error, "ACP streaming failed").replace(
       /^Request failed \(\d+\):?\s*/,
       "",
     );
-    setThreadStream(threadId, { ...current, status: "error", error: message });
-    toast.error(message);
+    const cancelled = current.cancelRequested && /cancel/i.test(message);
+    setStreamJob(jobId, (job) => ({
+      ...job,
+      status: cancelled ? "cancelled" : "error",
+      error: cancelled ? "" : message,
+    }));
+    requestThreadRefresh();
   }
+}
+
+/** Per-Thread Room composer draft, retained while the app is open. */
+export type RoomComposerMode = "agent" | "terminal";
+export type RoomDraft = {
+  mode: RoomComposerMode;
+  prompt: string;
+  participant: string;
+  node: string;
+  cwd: string;
+  provider: string;
+  command: string;
+  fresh: boolean;
+  consent: boolean;
+  terminalCommand: string;
+};
+
+export function emptyRoomDraft(): RoomDraft {
+  return {
+    mode: "agent",
+    prompt: "",
+    participant: "main",
+    node: "local",
+    cwd: "",
+    provider: "",
+    command: "",
+    fresh: false,
+    consent: false,
+    terminalCommand: "",
+  };
+}
+
+export const roomDrafts = signal<Record<string, RoomDraft>>({});
+
+export function updateRoomDraft(threadId: string, patch: Partial<RoomDraft>): void {
+  roomDrafts.update((current) => ({
+    ...current,
+    [threadId]: { ...emptyRoomDraft(), ...(current[threadId] ?? {}), ...patch },
+  }));
+}
+
+/** Per-Thread main timeline scroll offset (kept out of signals: no rerenders). */
+const roomScrollTops = new Map<string, number>();
+
+export function rememberRoomScroll(threadId: string, offsetY: number): void {
+  if (!threadId || !Number.isFinite(offsetY)) return;
+  roomScrollTops.set(threadId, Math.max(0, offsetY));
+}
+
+export function roomScrollTop(threadId: string): number {
+  return roomScrollTops.get(threadId) ?? 0;
 }
 
 export const syncBusy = signal(false);

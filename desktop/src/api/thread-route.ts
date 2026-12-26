@@ -17,6 +17,14 @@ import { threadRequest } from "../lib/daemon";
  * `thread_stream_poll`.
  */
 const THREAD_OPS = [
+  "attention_snapshot",
+  "attention_policy",
+  "attention_answer",
+  "attention_task",
+  "terminal_start",
+  "terminal_input",
+  "terminal_read",
+  "terminal_stop",
   "thread_list",
   "thread_show",
   "thread_versions",
@@ -149,6 +157,8 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
   ],
   thread_sync: ["direction"],
   thread_continue_plan: [
+    "participant",
+    "fresh",
     "thread",
     "ref",
     "version",
@@ -161,6 +171,8 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
     "command",
   ],
   thread_continue_stream_start: [
+    "participant",
+    "fresh",
     "thread",
     "ref",
     "version",
@@ -175,6 +187,14 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
   ],
   thread_continue_stream_cancel: ["job_id"],
   thread_stream_poll: ["job_id", "cursor"],
+  attention_snapshot: ["thread"],
+  attention_policy: ["thread", "policy"],
+  attention_answer: ["request", "option"],
+  attention_task: ["id", "thread", "title", "done", "unlink"],
+  terminal_start: ["thread", "cwd", "command", "consent"],
+  terminal_input: ["id", "text", "consent"],
+  terminal_read: ["id"],
+  terminal_stop: ["id"],
   thread_migrate: [],
 };
 
@@ -374,6 +394,46 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
   };
 
   switch (op) {
+    case "attention_snapshot":
+      putString("thread", 256);
+      break;
+    case "attention_policy":
+      out.thread = boundedString(body.thread, "thread", 256);
+      out.policy = enumField(body.policy, "policy", ["quiet", "background", "watch"]);
+      if (!out.policy) fail("missing policy");
+      break;
+    case "attention_answer":
+      out.request = boundedString(body.request, "request", 256);
+      out.option = boundedString(body.option, "option", 512);
+      break;
+    case "attention_task":
+      putString("id", 128);
+      putString("title", 512);
+      putString("thread", 256);
+      putBool("done");
+      putBool("unlink");
+      if (!out.id && !out.title) fail("task requires id or title");
+      break;
+    case "terminal_start":
+      out.thread = boundedString(body.thread, "thread", 256);
+      out.cwd = boundedString(body.cwd, "cwd", 1024);
+      if (!ABSOLUTE_PATH.test(String(out.cwd))) fail("cwd must be an absolute path");
+      if (body.consent !== true) fail("terminal requires explicit consent");
+      out.consent = true;
+      putArray("command", 128, 512);
+      if (!Array.isArray(out.command) || !out.command.length) fail("terminal requires argv");
+      break;
+    case "terminal_input":
+      out.id = boundedString(body.id, "id", 128);
+      if (body.consent !== true) fail("terminal input requires explicit consent");
+      out.consent = true;
+      putText("text");
+      if (!out.text) fail("terminal input requires text");
+      break;
+    case "terminal_read":
+    case "terminal_stop":
+      out.id = boundedString(body.id, "id", 128);
+      break;
     case "thread_list":
       putString("query", 512);
       if (body.workspaces !== undefined) {
@@ -428,7 +488,7 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       putText("response");
       putArray("labels", 100, 128);
       putArray("tags", 100, 128);
-      out.policy = enumField(body.policy, "policy", ["inherit", "cloud-backed", "local-only"]);
+      out.policy = enumField(body.policy, "policy", ["cloud-backed", "local-only"]);
       if (out.policy === undefined) delete out.policy;
       putString("cwd", 1_024);
       if (!out.source && !out.title && !out.text && !out.response) {
@@ -459,7 +519,7 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       putString("title", 512);
       putArray("labels", 100, 128);
       putArray("tags", 100, 128);
-      out.policy = enumField(body.policy, "policy", ["inherit", "cloud-backed", "local-only"]);
+      out.policy = enumField(body.policy, "policy", ["cloud-backed", "local-only"]);
       if (out.policy === undefined) delete out.policy;
       break;
     case "thread_merge":
@@ -483,7 +543,7 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       putString("message", 512);
       putArray("labels", 100, 128);
       putArray("tags", 100, 128);
-      out.policy = enumField(body.policy, "policy", ["inherit", "cloud-backed", "local-only"]);
+      out.policy = enumField(body.policy, "policy", ["cloud-backed", "local-only"]);
       if (out.policy === undefined) delete out.policy;
       break;
     case "thread_split":
@@ -574,7 +634,7 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       putArray("labels", 100, 128);
       putArray("tags", 100, 128);
       if (body.policy !== undefined) {
-        out.policy = enumField(body.policy, "policy", ["inherit", "cloud-backed", "local-only"]);
+        out.policy = enumField(body.policy, "policy", ["cloud-backed", "local-only"]);
       }
       putBool("pinned");
       break;
@@ -620,6 +680,8 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       ]) ?? "both";
       break;
     case "thread_continue_plan":
+      putString("participant", 128);
+      putBool("fresh");
       putString("thread", 256);
       putString("ref", 512);
       if (!out.thread && !out.ref) fail("thread_continue_plan requires thread or ref");
@@ -638,6 +700,8 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       }
       break;
     case "thread_continue_stream_start":
+      putString("participant", 128);
+      putBool("fresh");
       putString("thread", 256);
       putString("ref", 512);
       if (!out.thread && !out.ref) {
