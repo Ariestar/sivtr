@@ -7,6 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::panic::AssertUnwindSafe;
+use std::rc::Rc;
 use std::sync::Once;
 
 thread_local! {
@@ -21,8 +22,9 @@ thread_local! {
     static SUPPRESS_DEFAULT_REPORT: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Registered restore closures; see [`TERMINAL_RESTORE`].
-type RestoreSlots = RefCell<Vec<Option<Box<dyn FnOnce()>>>>;
+type Restore = Box<dyn FnMut() -> bool>;
+type RestoreSlot = Rc<Cell<Option<Restore>>>;
+type RestoreSlots = RefCell<Vec<Option<RestoreSlot>>>;
 
 static INSTALL: Once = Once::new();
 
@@ -62,9 +64,20 @@ impl Drop for SuppressDefaultReport {
 /// TUI sessions stack on their owning thread; drop the returned registration when the session
 /// ends so a later panic in an outer session still restores the outer state.
 pub fn register_restore(restore: Box<dyn FnOnce()>) -> RestoreRegistration {
+    let mut restore = Some(restore);
+    register_retryable_restore(Box::new(move || {
+        if let Some(restore) = restore.take() {
+            restore();
+        }
+        true
+    }))
+}
+
+/// Register a restore that returns false if it could not start and should be retried.
+pub(crate) fn register_retryable_restore(restore: Restore) -> RestoreRegistration {
     let index = TERMINAL_RESTORE.with(|slot| {
         let mut slot = slot.borrow_mut();
-        slot.push(Some(restore));
+        slot.push(Some(Rc::new(Cell::new(Some(restore)))));
         slot.len() - 1
     });
     RestoreRegistration { index }
@@ -75,11 +88,7 @@ impl Drop for RestoreRegistration {
         // Teardown-safe: the thread-local may be destroyed when this runs at
         // process exit; a panic here would abort the process.
         TERMINAL_RESTORE
-            .try_with(|slot| {
-                if let Some(entry) = slot.borrow_mut().get_mut(self.index) {
-                    *entry = None;
-                }
-            })
+            .try_with(|slot| slot.borrow_mut().get_mut(self.index).and_then(Option::take))
             .ok();
     }
 }
@@ -99,19 +108,24 @@ pub fn install() {
             // report of the original panic.
             let restore = TERMINAL_RESTORE
                 .try_with(|slot| {
-                    slot.try_borrow_mut()
-                        .ok()
-                        .and_then(|mut slot| slot.iter_mut().rev().find_map(|entry| entry.take()))
+                    slot.try_borrow().ok()?.iter().rev().find_map(|entry| {
+                        let entry = entry.as_ref()?;
+                        let restore = entry.take()?;
+                        Some((Rc::clone(entry), restore))
+                    })
                 })
                 .ok()
                 .flatten();
             // Only the terminal-owning thread holds a restore closure, so a
             // restored panic is exactly the one a guard may be recovering.
             let suppressed = restore.is_some() && SUPPRESS_DEFAULT_REPORT.with(Cell::get);
-            if let Some(restore) = restore {
+            if let Some((entry, mut restore)) = restore {
                 // A restore that panics (e.g. I/O against a dying console) must not abort the
                 // process before the panic is reported.
-                let _ = std::panic::catch_unwind(AssertUnwindSafe(restore));
+                if let Ok(false) = std::panic::catch_unwind(AssertUnwindSafe(&mut restore)) {
+                    // Dropping the registration detaches this entry from the stack.
+                    entry.set(Some(restore));
+                }
             }
             if !suppressed {
                 default_hook(info);
@@ -122,10 +136,14 @@ pub fn install() {
 
 #[cfg(test)]
 mod tests {
-    use super::{install, register_restore, SuppressDefaultReport};
+    use super::{install, register_restore, register_retryable_restore, SuppressDefaultReport};
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
+    };
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
     };
 
     #[test]
@@ -170,6 +188,37 @@ mod tests {
             outer.load(Ordering::Relaxed),
             "outer restore must still run"
         );
+    }
+
+    #[test]
+    fn busy_inner_restore_stays_registered_ahead_of_outer_restore() {
+        install();
+        let outer = Rc::new(Cell::new(false));
+        let outer_flag = Rc::clone(&outer);
+        let _outer_registration = register_restore(Box::new(move || outer_flag.set(true)));
+
+        let inner = Rc::new(RefCell::new(false));
+        let inner_state = Rc::clone(&inner);
+        let _inner_registration = register_retryable_restore(Box::new(move || {
+            let Ok(mut inner_state) = inner_state.try_borrow_mut() else {
+                return false;
+            };
+            *inner_state = true;
+            true
+        }));
+
+        let borrowed = inner.borrow_mut();
+        assert!(std::panic::catch_unwind(|| panic!("panic while borrowed")).is_err());
+        assert!(!*borrowed);
+        assert!(!outer.get());
+        drop(borrowed);
+
+        assert!(std::panic::catch_unwind(|| panic!("panic after release")).is_err());
+        assert!(*inner.borrow());
+        assert!(!outer.get());
+
+        assert!(std::panic::catch_unwind(|| panic!("panic after inner restore")).is_err());
+        assert!(outer.get());
     }
 
     #[test]
