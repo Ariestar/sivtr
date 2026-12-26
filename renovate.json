@@ -1,25 +1,63 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended", ":enableVulnerabilityAlerts"],
+  "extends": [
+    "config:recommended",
+    ":enableVulnerabilityAlerts",
+    ":semanticCommits"
+  ],
+  "timezone": "Asia/Shanghai",
   "dependencyDashboard": true,
   "dependencyDashboardApproval": false,
-  "platformAutomerge": true,
+  "platformAutomerge": false,
+  "prConcurrentLimit": 5,
+  "prHourlyLimit": 2,
+  "separateMajorMinor": true,
+  "separateMultipleMajor": false,
+  "rebaseWhen": "behind-base-branch",
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "automerge": true,
+    "automergeType": "pr",
+    "labels": ["dependencies", "security"]
+  },
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": ["* 0-4 1 * *"],
+    "automerge": false
+  },
   "packageRules": [
     {
+      "description": "Group routine dependency updates into one weekly window.",
+      "matchUpdateTypes": ["minor", "patch", "pin", "digest", "pinDigest"],
+      "schedule": ["* 22-23 * * 0"],
+      "groupName": "weekly dependency updates",
+      "groupSlug": "weekly-deps",
+      "automerge": false
+    },
+    {
+      "description": "Batch major upgrades into one weekly window.",
+      "matchUpdateTypes": ["major"],
+      "schedule": ["* 22-23 * * 0"],
+      "groupName": "major dependency updates",
+      "groupSlug": "major-deps",
+      "automerge": false
+    },
+    {
+      "description": "Group Cargo updates together.",
       "matchManagers": ["cargo"],
       "labels": ["dependencies", "rust"]
     },
     {
+      "description": "Group GitHub Actions updates together.",
       "matchManagers": ["github-actions"],
-      "labels": ["dependencies", "ci"]
+      "labels": ["dependencies", "ci"],
+      "pinDigests": true
     },
     {
+      "description": "Group docs and editor JS updates together.",
       "matchFileNames": ["docs-site/**", "editors/vscode/**"],
+      "groupName": "javascript dependency updates",
       "labels": ["dependencies", "js"]
-    },
-    {
-      "matchUpdateTypes": ["patch", "minor"],
-      "automerge": true
     }
   ]
 }

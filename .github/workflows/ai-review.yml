@@ -83,8 +83,22 @@ jobs:
             > /tmp/pr.diff
           echo "diff bytes: $(wc -c < /tmp/pr.diff)" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Check AI review configuration
+        id: config
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          AI_REVIEW_MODEL: ${{ vars.AI_REVIEW_MODEL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${LLM_API_KEY:-}" ] || [ -z "${AI_REVIEW_MODEL:-}" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::AI review is not configured (set LLM_API_KEY and AI_REVIEW_MODEL); skipping this review."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Run AI review
-        if: steps.pr.outputs.skip != 'true'
+        if: steps.pr.outputs.skip != 'true' && steps.config.outputs.skip != 'true'
         env:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           AI_REVIEW_MODEL: ${{ vars.AI_REVIEW_MODEL }}
@@ -167,7 +181,7 @@ jobs:
           PYEOF
 
       - name: Submit review
-        if: steps.pr.outputs.skip != 'true'
+        if: steps.pr.outputs.skip != 'true' && steps.config.outputs.skip != 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
           PR_NUMBER: ${{ steps.pr.outputs.number }}

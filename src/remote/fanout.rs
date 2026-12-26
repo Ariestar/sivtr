@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use tokio::task::JoinSet;
 
-use crate::commands::memory::filter::{self, Filter};
+use sivtr_core::search::Filter;
 
 use super::context::DaemonContext;
 use super::net;
@@ -143,17 +143,22 @@ pub(crate) async fn group_fan_out(
             continue;
         }
         let share = context.store.share(&target.share_id)?;
+        let selection = share.selection_refs()?;
+        let selection = if selection.is_empty() {
+            None
+        } else {
+            Some(selection)
+        };
         let query = tokio::task::spawn_blocking({
             let root = share.root.clone();
-            let redact = share.redact;
             let source = source.to_string();
             let filter = bounds.clone();
             move || {
-                let (records, anchors) = crate::commands::memory::workset::run_on_share(
+                let (records, anchors) = sivtr_core::query::run_on_share(
                     std::path::Path::new(&root),
                     &source,
                     filter,
-                    redact,
+                    selection.as_deref(),
                 )?;
                 Ok::<_, anyhow::Error>(QueryResponse { records, anchors })
             }
@@ -220,7 +225,7 @@ pub(crate) async fn group_fan_out(
     // `limit`. Re-running the pipeline here is idempotent for the bounds each
     // share already applied; the shared code also ranks the merged corpus as
     // a whole when the sort is relevance.
-    let merged = filter::apply(PathBuf::new(), records, anchors, full)?;
+    let merged = sivtr_core::workset::apply_filter(PathBuf::new(), records, anchors, full)?;
     let (m_records, m_anchors) = merged.into_parts();
     Ok(GroupQueryResponse {
         query: QueryResponse {

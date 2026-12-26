@@ -36,9 +36,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::agents::{
-    extract_content_text, list_sessions_matching, parse_jsonl_meta, parse_jsonl_session,
-    pretty_json_value, push_block, push_tool_block, AgentBlockKind, AgentProvider, AgentSession,
-    AgentSessionMeta, AgentSessionProvider, SessionInfo,
+    extract_content_text, list_sessions_matching_outcome, parse_jsonl_meta, parse_jsonl_session,
+    pretty_json_value, push_block, push_tool_block, AgentBlockKind, AgentDraft, AgentSessionMeta,
+    SessionListing,
 };
 
 const PROVIDER_NAME: &str = "Command Code";
@@ -49,27 +49,19 @@ const PROVIDER_NAME: &str = "Command Code";
 const META_MAX_LINES: usize = 200;
 
 /// Command Code session provider.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CmdcProvider;
+pub(crate) fn list(cwd: Option<&Path>) -> Result<SessionListing> {
+    list_sessions_matching_outcome(
+        PROVIDER_NAME,
+        &projects_root(),
+        cwd,
+        is_session_transcript,
+        |_| Vec::new(),
+        parse_session_meta,
+    )
+}
 
-impl AgentSessionProvider for CmdcProvider {
-    fn provider(&self) -> AgentProvider {
-        AgentProvider::CommandCode
-    }
-
-    fn list_recent_sessions(&self, cwd: Option<&Path>) -> Result<Vec<SessionInfo>> {
-        list_sessions_matching(
-            PROVIDER_NAME,
-            &projects_root(),
-            cwd,
-            is_session_transcript,
-            parse_session_meta,
-        )
-    }
-
-    fn parse_session_file(&self, path: &Path) -> Result<AgentSession> {
-        parse_transcript(path)
-    }
+pub(crate) fn decode_transcript(path: &Path) -> Result<AgentDraft> {
+    decode_transcript_inner(path)
 }
 
 /// Command Code home: `$COMMANDCODE_HOME`, else `~/.commandcode`.
@@ -227,7 +219,7 @@ fn parse_session_meta(path: &Path) -> Result<AgentSessionMeta> {
 }
 
 /// Full parse of one transcript into blocks.
-fn parse_transcript(path: &Path) -> Result<AgentSession> {
+fn decode_transcript_inner(path: &Path) -> Result<AgentDraft> {
     let mut head = Head::default();
     let mut tool_names: HashMap<String, String> = HashMap::new();
     let mut first_user = None;
@@ -252,7 +244,7 @@ fn parse_transcript(path: &Path) -> Result<AgentSession> {
 /// ignored rather than rejected, so a newer transcript schema degrades instead
 /// of failing to load.
 fn apply_entry(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     tool_names: &mut HashMap<String, String>,
     first_user: &mut Option<String>,
     value: &Value,
@@ -344,6 +336,7 @@ fn non_empty(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::AgentProvider;
     use crate::test_fixtures::make_repo;
 
     const SESSION_ID: &str = "7f3c1a2e-0d5b-4a91-9c88-2b6f4d1e5a30";
@@ -397,12 +390,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = write_transcript(dir.path(), "C:\\repo");
 
-        let session = CmdcProvider.parse_session_file(&path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::CommandCode, &path).unwrap();
 
         assert_eq!(session.id.as_deref(), Some(SESSION_ID));
         assert_eq!(session.cwd.as_deref(), Some("C:\\repo"));
         // The non-message entry adds nothing.
-        let kinds: Vec<_> = session.blocks.iter().map(|block| block.kind).collect();
+        let kinds: Vec<_> = crate::agents::test_session(session.clone())
+            .blocks
+            .iter()
+            .map(|block| block.kind)
+            .collect();
         assert_eq!(
             kinds,
             vec![
@@ -414,29 +411,51 @@ mod tests {
                 AgentBlockKind::Assistant,
             ]
         );
-        assert_eq!(session.blocks[0].text, "make sivtr support cmdc");
         assert_eq!(
-            session.blocks[0].timestamp.as_deref(),
+            crate::agents::test_session(session.clone()).blocks[0].text,
+            "make sivtr support cmdc"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0]
+                .timestamp
+                .as_deref(),
             Some("2026-09-16T02:58:10.867Z")
         );
         // The reasoning channel reads `thinking`, not `text`.
         assert_eq!(
-            session.blocks[1].text,
+            crate::agents::test_session(session.clone()).blocks[1].text,
             "I should read the provider registry first."
         );
-        assert_eq!(session.blocks[3].label.as_deref(), Some("read_file"));
         assert_eq!(
-            session.blocks[3].call_id.as_deref(),
+            crate::agents::test_session(session.clone()).blocks[3]
+                .label
+                .as_deref(),
+            Some("read_file")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3]
+                .call_id
+                .as_deref(),
             Some("call_00_jcJ08iy1tD0Scp2bR5vn5257")
         );
-        assert!(session.blocks[3]
+        assert!(crate::agents::test_session(session.clone()).blocks[3]
             .text
             .contains("\"file_path\": \"agents/mod.rs\""));
         // A tool result is plain text, labelled from the call that opened it.
-        assert_eq!(session.blocks[4].text, "Read 1/1 file, 620 lines");
-        assert_eq!(session.blocks[4].label.as_deref(), Some("read_file"));
         assert_eq!(
-            session.blocks[4].call_id.as_deref(),
+            crate::agents::test_session(session.clone()).blocks[4].text,
+            "Read 1/1 file, 620 lines"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4]
+                .label
+                .as_deref(),
+            Some("read_file")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4]
+                .call_id
+                .as_deref(),
             Some("call_00_jcJ08iy1tD0Scp2bR5vn5257")
         );
     }
@@ -452,8 +471,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            CmdcProvider
-                .parse_session_file(&path)
+            crate::agents::test_parse(AgentProvider::CommandCode, &path)
                 .unwrap()
                 .title
                 .as_deref(),
@@ -472,8 +490,7 @@ mod tests {
         let path = write_transcript(dir.path(), "C:\\repo");
 
         assert_eq!(
-            CmdcProvider
-                .parse_session_file(&path)
+            crate::agents::test_parse(AgentProvider::CommandCode, &path)
                 .unwrap()
                 .title
                 .as_deref(),
@@ -495,7 +512,7 @@ mod tests {
 
         for path in [&foreign, &empty] {
             for error in [
-                CmdcProvider.parse_session_file(path).unwrap_err(),
+                crate::agents::test_parse(AgentProvider::CommandCode, path).unwrap_err(),
                 parse_session_meta(path).unwrap_err(),
             ] {
                 assert!(format!("{error:#}").contains("missing session header"));
@@ -523,7 +540,7 @@ mod tests {
         .unwrap();
 
         for error in [
-            CmdcProvider.parse_session_file(&path).unwrap_err(),
+            crate::agents::test_parse(AgentProvider::CommandCode, &path).unwrap_err(),
             parse_session_meta(&path).unwrap_err(),
         ] {
             assert!(format!("{error:#}").contains("missing session header"));
@@ -548,7 +565,7 @@ mod tests {
             .unwrap();
             fs::write(project.join("config.json"), r#"{"tasteOnboarding":{}}"#).unwrap();
             fs::write(project.join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
-            CmdcProvider.list_recent_sessions(None).unwrap()
+            list(None).unwrap().0
         });
 
         assert_eq!(listed.len(), 1);
@@ -573,7 +590,7 @@ mod tests {
             let projects = dir.path().join("projects");
             write_transcript(&projects.join("repo"), &repo.to_string_lossy());
             write_transcript(&projects.join("elsewhere"), &elsewhere.to_string_lossy());
-            CmdcProvider.list_recent_sessions(Some(&repo)).unwrap()
+            list(Some(&repo)).unwrap().0
         });
 
         assert_eq!(listed.len(), 1);
@@ -591,7 +608,6 @@ mod tests {
             AgentProvider::from_command_name("cmdc"),
             Some(AgentProvider::CommandCode)
         );
-        assert_eq!(CmdcProvider.provider(), AgentProvider::CommandCode);
     }
 
     #[test]
@@ -619,9 +635,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = write_transcript(dir.path(), "C:\\repo");
 
-        let session = CmdcProvider.parse_session_file(&path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::CommandCode, &path).unwrap();
         let records = crate::record::WorkRecord::chat_turns(AgentProvider::CommandCode, &session);
         assert!(!records.is_empty());
-        assert_eq!(records[0].work_ref.to_string(), "cmdc/7f3c1a2e/1");
+        assert_eq!(
+            records[0].work_ref.to_string(),
+            crate::record::WorkRef::agent(
+                crate::agents::AgentProvider::parse("cmdc").unwrap(),
+                "7f3c1a2e-0d5b-4a91-9c88-2b6f4d1e5a30",
+                1
+            )
+            .to_string()
+        );
     }
 }

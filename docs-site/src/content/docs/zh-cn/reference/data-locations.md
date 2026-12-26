@@ -10,7 +10,6 @@ description: sivtr 存放配置、统一 archive、session log 和 provider 数�
   config.toml
   identity.key
   remote-state.db
-  publication-state.db
   sets/                      # 命名 WorkSet（@last、@name）
   workspaces/                # 终端 session log
   cache/
@@ -54,11 +53,11 @@ description: sivtr 存放配置、统一 archive、session log 和 provider 数�
 | --- | --- |
 | Codex | `~/.codex/sessions` rollout JSONL 文件 |
 | Claude Code | 当前 transcript/session 环境变量和本地 Claude transcripts |
-| Hermes | 主路径：`$HERMES_HOME/state.db`（Windows 默认 `%LOCALAPPDATA%\hermes`，其他平台 `~/.hermes`）。Residual：同目录下 `sessions/*.jsonl`。 |
+| Hermes | `$HERMES_HOME/state.db`（Windows 默认 `%LOCALAPPDATA%\hermes`，其他平台 `~/.hermes`）。 |
 | OpenCode | OpenCode 本地数据库 |
 | Cursor | `~/.cursor/projects/**/agent-transcripts/**/*.jsonl`（可用 `CURSOR_HOME` 覆盖） |
-| OpenClaw | `~/.openclaw/agents/<id>/agent/openclaw-agent.sqlite`（legacy JSONL 在 `sessions/`） |
-| Grok | `~/.grok/sessions/**`（`summary.json` + `chat_history.jsonl`；可用 `GROK_HOME` 覆盖） |
+| OpenClaw | `~/.openclaw/agents/<id>/agent/openclaw-agent.sqlite` |
+| Grok | `~/.grok/sessions/**`（`summary.json` + `updates.jsonl`；可用 `GROK_HOME` 覆盖） |
 | Pi | Pi agent session JSONL 文件 |
 
 各 provider 格式不同；`sivtr` 会把它们归一化为 session 和 dialogue unit，用于 copy、picker、search 和 show 工作流。
@@ -98,19 +97,19 @@ sivtr hotkey stop
 | 文件 | 用途 |
 | --- | --- |
 | `identity.key` | iroh 使用的稳定设备身份 |
-| `remote-state.db` | SQLite：peers、shares、grants、invites、mounts、audit |
-| `publication-state.db` | SQLite：本机公开快照的 id、期限、来源摘要、查看密钥和撤销凭据；不保存公开快照明文 |
-| `daemon.json` | 运行中 daemon 控制信息（port、token、node id） |
+| `remote-state.db` | SQLite：peers、shares、grants、invites、mounts、groups、audit |
+| `shares.json` | 本机分享登记：托管链接与设备 capability（scope、URL、过期时间、撤销令牌） |
+| `daemon.json` | 运行中 daemon 控制信息（transport、socket/pipe、token、node id） |
 | `daemon.lock` | 单实例锁 |
 | `daemon.log` | daemon 日志（`sivtr serve logs`） |
 
 ```bash
 sivtr serve status
 sivtr serve logs
-sivtr share list
+sivtr group list
 sivtr remote list
 sivtr peer list
 sivtr ws list
 ```
 
-远程访问是 opt-in。只有 `sivtr share`（或 `share add`）之后才会分享；邀请用 `share invite` 签发。remote 是用 `sivtr remote add` 登记的 workspace 本地名。功能指南见 [远程访问](/zh-cn/usage/remote-access/)。
+远程访问是 opt-in。只有 `sivtr share create` 或 `sivtr group`之后才会分享；邀请用 `sivtr group invite` 签发。remote 是用 `sivtr share accept --as` 登记的 workspace 本地名。功能指南见 [远程访问](/zh-cn/usage/remote-access/)。

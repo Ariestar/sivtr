@@ -1,24 +1,26 @@
+use crate::app::memory::args::{FilterArgs, SearchArgs, ShowArgs, WorkPartsArgs, ZoomArgs};
 use clap::{ArgGroup, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sivtr_core::agents::AgentProvider;
-use sivtr_core::record::WorkOutcome;
-use sivtr_core::search::{Field, PartKind, Sort};
+use sivtr_core::search::Sort;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
-use crate::commands::memory::show::WorkSetOutputFormat;
+use crate::app::memory::show::WorkSetOutputFormat;
 
+mod acp;
+mod cloud;
 mod mcp;
 mod pty;
-mod publish;
 mod remote;
+mod thread;
+pub use acp::*;
+pub use cloud::*;
 pub use mcp::*;
 pub use pty::*;
-pub use publish::*;
 pub use remote::*;
-
-pub(crate) const TIME_FILTER_HELP: &str = "Accepts RFC3339 timestamps, Unix seconds/milliseconds, relative durations like 30m, 2h, 7d, or aliases like today, yesterday, tomorrow, this morning, this afternoon, this evening, tonight, and now.";
+pub use thread::*;
 
 /// After-help for `copy`, generated once from the agent registry.
 static COPY_AFTER_HELP: LazyLock<String> = LazyLock::new(|| {
@@ -335,6 +337,9 @@ pub enum Commands {
     /// Benchmark retrieval quality against golden queries
     Eval(EvalArgs),
 
+    /// Build the embedding index used by semantic search
+    Embed(EmbedArgs),
+
     /// Filter a WorkSet stream or selector
     Filter(FilterArgs),
 
@@ -358,17 +363,11 @@ pub enum Commands {
     /// Show a captured terminal or AI workspace ref
     Show(ShowArgs),
 
-    /// Publish an encrypted, browser-readable conversation snapshot
-    Publish(PublishCommand),
-
     /// Manage the read-only MCP server for agent hosts
     Mcp(McpCommand),
 
     /// Manage the local sivtr remote-memory daemon
     Serve(ServeCommand),
-
-    /// Manage workspaces explicitly shared by this device
-    Share(ShareCommand),
 
     /// Manage device identities known to this daemon
     Peer(PeerCommand),
@@ -376,8 +375,10 @@ pub enum Commands {
     /// Manage remotes for the current workspace (like `git remote`)
     Remote(RemoteCommand),
 
+    /// Capture any ACP agent session through a recording proxy
+    Acp(AcpCommand),
+
     /// Manage groups: a named set of devices that share memory with each other
-    #[command(visible_alias = "g")]
     Group(GroupCommand),
 
     /// Manage source origins: one name for every addressable memory source
@@ -405,7 +406,7 @@ pub enum Commands {
 
     /// Print shell integration hook script to stdout
     Hook {
-        /// Target shell: bash, zsh, powershell (pwsh), nushell (nu)
+        /// Target shell: bash, zsh, fish, powershell (pwsh), nushell (nu)
         #[arg(value_name = "SHELL")]
         shell: String,
     },
@@ -413,18 +414,6 @@ pub enum Commands {
     /// Copy recent command blocks to clipboard
     #[command(visible_alias = "c")]
     Copy(Box<CopyCommand>),
-
-    /// Alias for `copy in`
-    #[command(name = "ci", hide = true)]
-    Ci(CopyInvocation),
-
-    /// Alias for `copy out`
-    #[command(name = "co", hide = true)]
-    Co(CopyInvocation),
-
-    /// Alias for `copy cmd`
-    #[command(name = "cc", hide = true)]
-    Cc(CopyInvocation),
 
     /// Compare two recent command blocks in the current session
     #[command(after_help = DIFF_AFTER_HELP)]
@@ -434,9 +423,6 @@ pub enum Commands {
     #[command(after_help = HOTKEY_AFTER_HELP)]
     Hotkey(HotkeyCommand),
 
-    /// Sync terminal and agent sessions into the unified archive
-    Sync(SyncArgs),
-
     /// Show token usage and estimated model costs
     #[command(after_help = USAGE_AFTER_HELP)]
     Usage(UsageCommand),
@@ -444,14 +430,29 @@ pub enum Commands {
     /// Show archive activity and usage analytics
     Stats(StatsArgs),
 
-    /// Manage archived session labels and listings
-    Session(SessionCommand),
+    /// Inspect and reclaim local storage
+    Storage(StorageCommand),
+
+    /// Configure the cloud remote, library key and Thread sync status
+    Sync(SyncCommand),
+
+    /// Manage peer workspace shares and capability shares
+    Share(ShareCommand),
+
+    /// Manage Threads, Versions, Turns, Runs, shares and cloud sync
+    #[command(
+        after_help = "Examples:\n  sivtr thread list --json\n  sivtr thread show thread/<id> --limit 20 --json\n  sivtr thread fork thread/<id> --title fork --json\n  sivtr thread versions thread/<id> --json\n  sivtr thread share thread/<id>@<version> --json"
+    )]
+    Thread(ThreadCommand),
 
     /// Export archived sessions as portable documents
     Export(ExportCommand),
 
     /// Inspect archive quality findings
     Quality(QualityCommand),
+
+    /// Show cloud and share audit events
+    Audit(AuditArgs),
 
     /// Show version and build diagnostics
     Version(VersionArgs),
@@ -598,110 +599,6 @@ pub struct DiffArgs {
     pub side_by_side: bool,
 }
 
-#[derive(Args, Debug, Clone)]
-pub struct SearchArgs {
-    /// Source selector, e.g. terminal, agent, pi, pi/<session>/<turn>, terminal/<session>/<record>, @last, or @ctx[1,3].
-    /// Prefix with `all:` (e.g. all:agent) to search every origin — all local workspaces plus the current workspace's remote mounts — as one corpus
-    #[arg(value_name = "SOURCE")]
-    pub source: String,
-
-    /// Plain-text search query: BM25 ranks the source by these terms (no
-    /// regex). With --match present, the regex still bounds the set and this
-    /// query ranks it.
-    #[arg(value_name = "QUERY")]
-    pub query: Option<String>,
-
-    /// Rank results with configured embeddings instead of BM25
-    #[arg(long, conflicts_with = "hybrid")]
-    pub semantic: bool,
-
-    /// Fuse BM25 and embedding ranks with reciprocal rank fusion
-    #[arg(long, conflicts_with = "semantic")]
-    pub hybrid: bool,
-
-    /// Case-insensitive regex content filter (optional refinement; bounds
-    /// the set before relevance ranking)
-    #[arg(short = 'm', long = "match", value_name = "REGEX")]
-    pub match_: Option<String>,
-
-    /// Case-insensitive regex exclusion filter
-    #[arg(short = 'v', long, value_name = "REGEX")]
-    pub exclude: Option<String>,
-
-    /// Field to match: content, title, session, input, output, command, or all
-    #[arg(short = 'i', long = "in", default_value_t = Field::default(), value_name = "FIELD")]
-    pub in_field: Field,
-
-    /// Part kind filter: prompt, command, user, assistant, tool, tool_call, tool_result, skill, thinking, output, or error
-    #[arg(long, value_name = "KIND")]
-    pub kind: Option<PartKind>,
-
-    /// Record status filter: success, failure, or unknown
-    #[arg(long, value_name = "STATUS")]
-    pub status: Option<WorkOutcome>,
-
-    /// Exact terminal process exit code filter
-    #[arg(long, value_name = "CODE")]
-    pub exit_code: Option<i32>,
-
-    /// Minimum command duration filter, e.g. 500ms, 2s, 1m
-    #[arg(long, value_name = "DURATION")]
-    pub min_duration: Option<String>,
-
-    /// Maximum command duration filter, e.g. 500ms, 2s, 1m
-    #[arg(long, value_name = "DURATION")]
-    pub max_duration: Option<String>,
-
-    /// Result sort: newest (default), relevance (default with a QUERY or --match), oldest, duration, duration-asc, exit-code, or exit-code-asc
-    #[arg(long, value_name = "SORT")]
-    pub sort: Option<Sort>,
-
-    /// Workspace directory used to resolve current AI sessions
-    #[arg(long, value_name = "PATH")]
-    pub cwd: Option<PathBuf>,
-
-    /// Only search content at or after this time.
-    #[arg(long, value_name = "TIME", help = TIME_FILTER_HELP)]
-    pub since: Option<String>,
-
-    /// Only search content at or before this time.
-    #[arg(long, value_name = "TIME", help = TIME_FILTER_HELP)]
-    pub until: Option<String>,
-
-    /// Only search content within this recent duration, e.g. 30m, 2h, 7d.
-    #[arg(long, value_name = "DURATION")]
-    pub last: Option<String>,
-
-    /// Return the latest N matching anchors. Defaults to 5 when neither --latest nor --limit is set.
-    #[arg(long, value_name = "N")]
-    pub latest: Option<usize>,
-
-    /// Maximum number of result anchors to print (hard ceiling after latest/sort)
-    #[arg(short = 'l', long, value_name = "N")]
-    pub limit: Option<usize>,
-
-    /// Exclude the current agent session from agent searches
-    #[arg(long = "exclude-current", alias = "other")]
-    pub exclude_current: bool,
-
-    /// WorkSet output format: full, timeline, compact, md, refs, or workset.
-    /// Defaults to full when stdout is a terminal and workset when piped.
-    #[arg(short = 'f', long, value_name = "FORMAT")]
-    pub format: Option<WorkSetOutputFormat>,
-
-    /// Alias for --format workset
-    #[arg(long, conflicts_with = "format")]
-    pub json: bool,
-
-    /// Alias for --format refs
-    #[arg(long, conflicts_with_all = ["format", "json"])]
-    pub refs: bool,
-
-    /// Save the result WorkSet as @name
-    #[arg(long, value_name = "NAME")]
-    pub save: Option<String>,
-}
-
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum EvalMethod {
     #[value(name = "bm25")]
@@ -718,6 +615,13 @@ impl std::fmt::Display for EvalMethod {
             Self::Hybrid => "hybrid",
         })
     }
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct EmbedArgs {
+    /// Workspace directory (defaults to the current directory)
+    #[arg(long, value_name = "PATH")]
+    pub cwd: Option<PathBuf>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -749,98 +653,6 @@ pub struct EvalArgs {
     /// Emit the report as JSON
     #[arg(long)]
     pub json: bool,
-}
-
-#[derive(Args, Debug, Clone)]
-pub struct FilterArgs {
-    /// Source selector, WorkSet reference, or `@` for WorkSet JSON from stdin.
-    #[arg(default_value = "@")]
-    pub source: String,
-
-    /// Select matching parts instead of preserving matching anchors
-    #[arg(long)]
-    pub parts: bool,
-
-    /// Case-insensitive regex content filter
-    #[arg(short = 'm', long = "match", value_name = "REGEX")]
-    pub match_: Option<String>,
-
-    /// Case-insensitive regex exclusion filter
-    #[arg(short = 'v', long, value_name = "REGEX")]
-    pub exclude: Option<String>,
-
-    /// Field to match: content, title, session, input, output, command, or all
-    #[arg(short = 'i', long = "in", default_value_t = Field::default(), value_name = "FIELD")]
-    pub in_field: Field,
-
-    /// Part kind filter: prompt, command, user, assistant, tool, tool_call, tool_result, skill, thinking, output, or error
-    #[arg(long, value_name = "KIND")]
-    pub kind: Option<PartKind>,
-
-    /// Record status filter: success, failure, or unknown
-    #[arg(long, value_name = "STATUS")]
-    pub status: Option<WorkOutcome>,
-
-    /// Exact terminal process exit code filter
-    #[arg(long, value_name = "CODE")]
-    pub exit_code: Option<i32>,
-
-    /// Minimum command duration filter, e.g. 500ms, 2s, 1m
-    #[arg(long, value_name = "DURATION")]
-    pub min_duration: Option<String>,
-
-    /// Maximum command duration filter, e.g. 500ms, 2s, 1m
-    #[arg(long, value_name = "DURATION")]
-    pub max_duration: Option<String>,
-
-    /// Result sort: newest, oldest, duration, duration-asc, exit-code, or exit-code-asc
-    #[arg(long, value_name = "SORT")]
-    pub sort: Option<Sort>,
-
-    /// Workspace directory used to resolve current AI sessions
-    #[arg(long, value_name = "PATH")]
-    pub cwd: Option<PathBuf>,
-
-    /// Only search content at or after this time.
-    #[arg(long, value_name = "TIME", help = TIME_FILTER_HELP)]
-    pub since: Option<String>,
-
-    /// Only search content at or before this time.
-    #[arg(long, value_name = "TIME", help = TIME_FILTER_HELP)]
-    pub until: Option<String>,
-
-    /// Only search content within this recent duration, e.g. 30m, 2h, 7d.
-    #[arg(long, value_name = "DURATION")]
-    pub last: Option<String>,
-
-    /// Return the latest N matching anchors before final sort
-    #[arg(long, value_name = "N")]
-    pub latest: Option<usize>,
-
-    /// Maximum number of result anchors to print
-    #[arg(short = 'l', long, value_name = "N")]
-    pub limit: Option<usize>,
-
-    /// Exclude the current agent session from agent searches
-    #[arg(long = "exclude-current", alias = "other")]
-    pub exclude_current: bool,
-
-    /// WorkSet output format: full, timeline, compact, md, refs, or workset.
-    /// Defaults to full when stdout is a terminal and workset when piped.
-    #[arg(short = 'f', long, value_name = "FORMAT")]
-    pub format: Option<WorkSetOutputFormat>,
-
-    /// Alias for --format workset
-    #[arg(long, conflicts_with = "format")]
-    pub json: bool,
-
-    /// Alias for --format refs
-    #[arg(long, conflicts_with_all = ["format", "json"])]
-    pub refs: bool,
-
-    /// Save the result WorkSet as @name
-    #[arg(long, value_name = "NAME")]
-    pub save: Option<String>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -921,73 +733,6 @@ pub struct NavArgs {
     pub refs: bool,
 }
 
-#[derive(Args, Debug, Clone)]
-pub struct ZoomArgs {
-    /// Source WorkSet reference or WorkRef. Defaults to @last.
-    #[arg(default_value = "@last")]
-    pub source: String,
-
-    /// Set both --before and --after.
-    #[arg(short = 'C', long, value_name = "N")]
-    pub context: Option<usize>,
-
-    /// Records before each target record.
-    #[arg(long, value_name = "N")]
-    pub before: Option<usize>,
-
-    /// Records after each target record.
-    #[arg(long, value_name = "N")]
-    pub after: Option<usize>,
-
-    /// Workspace directory used to resolve current AI sessions
-    #[arg(long, value_name = "PATH")]
-    pub cwd: Option<PathBuf>,
-
-    /// WorkSet output format: full, timeline, compact, md, refs, or workset.
-    /// Defaults to full when stdout is a terminal and workset when piped.
-    #[arg(short = 'f', long, value_name = "FORMAT")]
-    pub format: Option<WorkSetOutputFormat>,
-
-    /// Alias for --format workset
-    #[arg(long, conflicts_with = "format")]
-    pub json: bool,
-
-    /// Alias for --format refs
-    #[arg(long, conflicts_with_all = ["format", "json"])]
-    pub refs: bool,
-
-    /// Save the result WorkSet as @name
-    #[arg(long, value_name = "NAME")]
-    pub save: Option<String>,
-}
-
-#[derive(Args, Debug, Clone)]
-pub struct ShowArgs {
-    /// Source ref or WorkSet reference to show, for example `pi/019e4f40/3`, `terminal/current/12/p2`, `@last`, or `@ctx[1,3]`.
-    #[arg(value_name = "SOURCE")]
-    pub source: String,
-
-    /// Workspace directory used to resolve current AI sessions
-    #[arg(long, value_name = "PATH")]
-    pub cwd: Option<PathBuf>,
-
-    /// WorkSet output format: full, timeline, compact, md, refs, or workset
-    #[arg(short = 'f', long, value_name = "FORMAT")]
-    pub format: Option<WorkSetOutputFormat>,
-
-    /// Alias for --format full
-    #[arg(long, conflicts_with_all = ["format", "refs", "json"])]
-    pub full: bool,
-
-    /// Alias for --format refs
-    #[arg(long, conflicts_with_all = ["format", "full", "json"])]
-    pub refs: bool,
-
-    /// Alias for --format workset
-    #[arg(long, conflicts_with = "format")]
-    pub json: bool,
-}
-
 #[derive(Parser, Debug)]
 pub struct WorkCommand {
     #[command(subcommand)]
@@ -1031,40 +776,6 @@ pub struct WorkSessionsArgs {
 pub struct WorkRecordsArgs {
     /// Source selector, WorkSet reference, or session marker.
     pub source: String,
-
-    /// Workspace directory used to resolve current AI sessions
-    #[arg(long, value_name = "PATH")]
-    pub cwd: Option<PathBuf>,
-
-    /// WorkSet output format: full, timeline, compact, md, refs, or workset.
-    #[arg(short = 'f', long, value_name = "FORMAT")]
-    pub format: Option<WorkSetOutputFormat>,
-
-    /// Alias for --format workset
-    #[arg(long, conflicts_with = "format")]
-    pub json: bool,
-
-    /// Alias for --format refs
-    #[arg(long, conflicts_with_all = ["format", "json"])]
-    pub refs: bool,
-
-    /// Save the result WorkSet as @name
-    #[arg(long, value_name = "NAME")]
-    pub save: Option<String>,
-}
-
-#[derive(Args, Debug, Clone)]
-pub struct WorkPartsArgs {
-    /// Source selector, WorkSet reference, or record ref.
-    pub source: String,
-
-    /// Part kind filter: prompt, command, user, assistant, tool, tool_call, tool_result, skill, thinking, output, or error
-    #[arg(long, value_name = "KIND")]
-    pub kind: Option<PartKind>,
-
-    /// Case-insensitive regex part text filter
-    #[arg(short = 'm', long = "match", value_name = "REGEX")]
-    pub match_: Option<String>,
 
     /// Workspace directory used to resolve current AI sessions
     #[arg(long, value_name = "PATH")]
@@ -1164,7 +875,7 @@ pub struct HotkeyPickAgentArgs {
     pub all: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HotkeyProviderSelection(Option<AgentProvider>);
 
 impl HotkeyProviderSelection {
@@ -1172,22 +883,26 @@ impl HotkeyProviderSelection {
         Self(Some(provider))
     }
 
-    pub fn providers(self) -> Vec<AgentProvider> {
-        match self.0 {
-            Some(provider) => vec![provider],
+    pub fn providers(&self) -> Vec<AgentProvider> {
+        match &self.0 {
+            Some(provider) => vec![provider.clone()],
             None => AgentProvider::all()
                 .iter()
-                .map(|spec| spec.provider)
+                .map(|spec| spec.provider.clone())
                 .collect(),
         }
     }
 
-    pub fn as_str(self) -> &'static str {
-        self.0.map(AgentProvider::command_name).unwrap_or("all")
+    pub fn as_str(&self) -> &str {
+        self.0
+            .as_ref()
+            .map(AgentProvider::command_name)
+            .unwrap_or("all")
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> &str {
         self.0
+            .as_ref()
             .map(AgentProvider::name)
             .unwrap_or("all AI providers")
     }
@@ -1230,17 +945,6 @@ impl<'de> Deserialize<'de> for HotkeyProviderSelection {
         let value = String::deserialize(deserializer)?;
         Self::from_str(&value).map_err(serde::de::Error::custom)
     }
-}
-
-#[derive(Args, Debug)]
-pub struct SyncArgs {
-    /// Re-parse every session, ignoring cached fingerprints
-    #[arg(long, default_value_t = false)]
-    pub full: bool,
-
-    /// Output structured JSON for agent/skill consumption
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -1318,6 +1022,53 @@ pub struct StatsArgs {
 }
 
 #[derive(Parser, Debug)]
+pub struct StorageCommand {
+    #[command(subcommand)]
+    pub action: StorageAction,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum StorageAction {
+    /// Show local storage usage and reclaimable space
+    Status(StorageStatusArgs),
+
+    /// Compact the archive database and reclaim free pages
+    Vacuum(StorageVacuumArgs),
+
+    /// Report or delete listing caches and optional BM25 indexes
+    PruneCache(StoragePruneCacheArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct StorageStatusArgs {
+    /// Emit the complete machine-readable report
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct StorageVacuumArgs {
+    /// Show the reclaimable pages without compacting the archive
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct StoragePruneCacheArgs {
+    /// Delete the listed files (default: report only)
+    #[arg(long)]
+    pub apply: bool,
+
+    /// Also select BM25 index caches, which search rebuilds on demand
+    #[arg(long)]
+    pub include_bm25: bool,
+
+    /// Emit the complete machine-readable report
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Parser, Debug)]
 pub struct ImportCommand {
     #[command(subcommand)]
     pub action: ImportAction,
@@ -1327,6 +1078,48 @@ pub struct ImportCommand {
 pub enum ImportAction {
     /// Import a Claude.ai or ChatGPT export into archive.db
     Sessions(ImportSessionsArgs),
+    /// Import a JSON archive produced by `sivtr export sessions`
+    Archive(ImportArchiveArgs),
+    /// Import an existing shell history file as terminal memory
+    History(ImportHistoryArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ImportHistoryArgs {
+    /// Shell whose history file to import
+    #[arg(long, value_enum)]
+    pub shell: ImportHistoryShell,
+
+    /// History file; defaults to the shell's standard location
+    #[arg(long, value_name = "PATH")]
+    pub path: Option<PathBuf>,
+
+    /// Import only the most recent N commands
+    #[arg(long, default_value_t = 2000)]
+    pub limit: usize,
+
+    /// Emit JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum ImportHistoryShell {
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
+}
+
+#[derive(Args, Debug)]
+pub struct ImportArchiveArgs {
+    /// JSON file produced by `sivtr export sessions --format json`
+    #[arg(value_name = "PATH")]
+    pub path: PathBuf,
+
+    /// Emit the complete machine-readable report
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -1346,32 +1139,6 @@ pub enum ImportProvider {
     ClaudeAi,
     #[value(name = "chatgpt")]
     ChatGpt,
-}
-
-#[derive(Parser, Debug)]
-pub struct SessionCommand {
-    #[command(subcommand)]
-    pub action: SessionAction,
-}
-
-#[derive(Subcommand, Debug)]
-pub enum SessionAction {
-    /// Mark one archived session as starred
-    Star { source: String },
-
-    /// Remove the starred label from one archived session
-    Unstar { source: String },
-
-    /// List archived sessions
-    List {
-        /// Restrict the list to starred sessions
-        #[arg(long)]
-        starred: bool,
-
-        /// Emit JSON
-        #[arg(long)]
-        json: bool,
-    },
 }
 
 #[derive(Parser, Debug)]
@@ -1433,10 +1200,23 @@ pub enum QualityAction {
     },
 }
 
+#[derive(Args, Debug)]
+pub struct AuditArgs {
+    /// Number of newest events to show
+    #[arg(long, default_value_t = 50)]
+    pub limit: usize,
+
+    /// Emit JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::CommandFactory;
+    use sivtr_core::record::WorkOutcome;
+    use sivtr_core::search::{Field, PartKind};
 
     #[test]
     fn mcp_serve_parses() {
@@ -1508,39 +1288,6 @@ mod tests {
     }
 
     #[test]
-    fn copy_input_accepts_prompt_override() {
-        let cli = Cli::try_parse_from(["sivtr", "ci", "--prompt", ":"]).unwrap();
-
-        match cli.command {
-            Some(Commands::Ci(inv)) => assert_eq!(inv.flags.prompt.as_deref(), Some(":")),
-            _ => panic!("expected ci command"),
-        }
-    }
-
-    #[test]
-    fn copy_out_accepts_shared_flags() {
-        // Projection sugar shares CopyFlagArgs; --prompt is ignored for output projection.
-        let cli = Cli::try_parse_from(["sivtr", "co", "--print", "--ansi"]).unwrap();
-        match cli.command {
-            Some(Commands::Co(inv)) => {
-                assert!(inv.flags.print);
-                assert!(inv.flags.ansi);
-            }
-            _ => panic!("expected co command"),
-        }
-    }
-
-    #[test]
-    fn copy_aliases_accept_ansi_flag() {
-        let cli = Cli::try_parse_from(["sivtr", "co", "--ansi"]).unwrap();
-
-        match cli.command {
-            Some(Commands::Co(inv)) => assert!(inv.flags.ansi),
-            _ => panic!("expected co command"),
-        }
-    }
-
-    #[test]
     fn version_accepts_verbose() {
         let cli = Cli::try_parse_from(["sivtr", "version", "--verbose"]).unwrap();
 
@@ -1557,6 +1304,97 @@ mod tests {
         match cli.command {
             Some(Commands::Clear(args)) => assert!(args.all),
             _ => panic!("expected clear command"),
+        }
+    }
+
+    #[test]
+    fn storage_status_accepts_json() {
+        let cli = Cli::try_parse_from(["sivtr", "storage", "status", "--json"]).unwrap();
+
+        match cli.command {
+            Some(Commands::Storage(command)) => match command.action {
+                StorageAction::Status(args) => assert!(args.json),
+                _ => panic!("expected storage status"),
+            },
+            _ => panic!("expected storage command"),
+        }
+    }
+
+    #[test]
+    fn storage_vacuum_accepts_dry_run() {
+        let cli = Cli::try_parse_from(["sivtr", "storage", "vacuum", "--dry-run"]).unwrap();
+
+        match cli.command {
+            Some(Commands::Storage(command)) => match command.action {
+                StorageAction::Vacuum(args) => assert!(args.dry_run),
+                _ => panic!("expected storage vacuum"),
+            },
+            _ => panic!("expected storage command"),
+        }
+    }
+
+    #[test]
+    fn storage_prune_cache_accepts_apply() {
+        let cli = Cli::try_parse_from(["sivtr", "storage", "prune-cache", "--apply"]).unwrap();
+
+        match cli.command {
+            Some(Commands::Storage(command)) => match command.action {
+                StorageAction::PruneCache(args) => assert!(args.apply),
+                _ => panic!("expected storage prune-cache"),
+            },
+            _ => panic!("expected storage command"),
+        }
+    }
+
+    #[test]
+    fn storage_prune_cache_accepts_include_bm25() {
+        let cli =
+            Cli::try_parse_from(["sivtr", "storage", "prune-cache", "--include-bm25"]).unwrap();
+
+        match cli.command {
+            Some(Commands::Storage(command)) => match command.action {
+                StorageAction::PruneCache(args) => assert!(args.include_bm25),
+                _ => panic!("expected storage prune-cache"),
+            },
+            _ => panic!("expected storage command"),
+        }
+    }
+
+    #[test]
+    fn sync_init_parses_remote_and_key_file() {
+        let cli = Cli::try_parse_from([
+            "sivtr",
+            "sync",
+            "init",
+            "--remote",
+            "s3://bucket/prefix",
+            "--key-file",
+            "custom.key",
+        ])
+        .unwrap();
+
+        match cli.command {
+            Some(Commands::Sync(command)) => match command.action {
+                SyncAction::Init(args) => {
+                    assert_eq!(args.remote, "s3://bucket/prefix");
+                    assert_eq!(args.key_file, Some(PathBuf::from("custom.key")));
+                }
+                _ => panic!("expected sync init"),
+            },
+            _ => panic!("expected sync command"),
+        }
+    }
+
+    #[test]
+    fn share_attach_parses_capability_id() {
+        let cli = Cli::try_parse_from(["sivtr", "share", "attach", "cap-123"]).unwrap();
+
+        match cli.command {
+            Some(Commands::Share(command)) => match command.action {
+                ShareAction::Attach(args) => assert_eq!(args.capability_id, "cap-123"),
+                _ => panic!("expected share attach"),
+            },
+            _ => panic!("expected share command"),
         }
     }
 
@@ -1617,7 +1455,13 @@ mod tests {
         let cli = Cli::try_parse_from([
             "sivtr",
             "copy",
-            "codex/session/3/p1",
+            &sivtr_core::record::WorkRef::agent(
+                sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+                "session",
+                3,
+            )
+            .with_part(1)
+            .to_string(),
             "--print",
             "--regex",
             "error",
@@ -1627,7 +1471,14 @@ mod tests {
         assert_eq!(
             tokens,
             vec![
-                "codex/session/3/p1".to_string(),
+                sivtr_core::record::WorkRef::agent(
+                    sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+                    "session",
+                    3
+                )
+                .with_part(1)
+                .to_string()
+                .to_string(),
                 "--print".to_string(),
                 "--regex".to_string(),
                 "error".to_string(),
@@ -1828,11 +1679,30 @@ mod tests {
 
     #[test]
     fn show_accepts_full_for_any_target() {
-        let cli = Cli::try_parse_from(["sivtr", "show", "pi/019e6c57/17", "--full"]).unwrap();
+        let cli = Cli::try_parse_from([
+            "sivtr",
+            "show",
+            &sivtr_core::record::WorkRef::agent(
+                sivtr_core::agents::AgentProvider::parse("pi").unwrap(),
+                "019e6c57",
+                17,
+            )
+            .to_string(),
+            "--full",
+        ])
+        .unwrap();
 
         match cli.command {
             Some(Commands::Show(args)) => {
-                assert_eq!(args.source, "pi/019e6c57/17");
+                assert_eq!(
+                    args.source,
+                    sivtr_core::record::WorkRef::agent(
+                        sivtr_core::agents::AgentProvider::parse("pi").unwrap(),
+                        "019e6c57",
+                        17
+                    )
+                    .to_string()
+                );
                 assert!(args.full);
             }
             _ => panic!("expected show command"),
@@ -1841,11 +1711,31 @@ mod tests {
 
     #[test]
     fn show_accepts_full_format_for_any_target() {
-        let cli = Cli::try_parse_from(["sivtr", "show", "pi/019e6c57/17", "-f", "full"]).unwrap();
+        let cli = Cli::try_parse_from([
+            "sivtr",
+            "show",
+            &sivtr_core::record::WorkRef::agent(
+                sivtr_core::agents::AgentProvider::parse("pi").unwrap(),
+                "019e6c57",
+                17,
+            )
+            .to_string(),
+            "-f",
+            "full",
+        ])
+        .unwrap();
 
         match cli.command {
             Some(Commands::Show(args)) => {
-                assert_eq!(args.source, "pi/019e6c57/17");
+                assert_eq!(
+                    args.source,
+                    sivtr_core::record::WorkRef::agent(
+                        sivtr_core::agents::AgentProvider::parse("pi").unwrap(),
+                        "019e6c57",
+                        17
+                    )
+                    .to_string()
+                );
                 assert_eq!(args.format, Some(WorkSetOutputFormat::Full));
             }
             _ => panic!("expected show command"),
@@ -1869,77 +1759,6 @@ mod tests {
                 .is_err()
         );
         assert!(Cli::try_parse_from(["sivtr", "show", "@last", "--refs", "--json"]).is_err());
-    }
-
-    #[test]
-    fn publish_parses_preview_and_default_publish_flags() {
-        let cli = Cli::try_parse_from([
-            "sivtr",
-            "publish",
-            "preview",
-            "@share_ready",
-            "--expires",
-            "30d",
-            "--format",
-            "json",
-        ])
-        .expect("publish preview with a saved WorkSet should parse");
-        match cli.command {
-            Some(Commands::Publish(command)) => match command.action {
-                Some(PublishAction::Preview(args)) => {
-                    assert_eq!(args.source.as_deref(), Some("@share_ready"));
-                    assert_eq!(args.expires, "30d");
-                    assert_eq!(args.format, PublishFormat::Json);
-                }
-                _ => panic!("expected publish preview"),
-            },
-            _ => panic!("expected publish command"),
-        }
-
-        let cli = Cli::try_parse_from(["sivtr", "publish", "preview"])
-            .expect("publish preview without a source should parse");
-        match cli.command {
-            Some(Commands::Publish(command)) => match command.action {
-                Some(PublishAction::Preview(args)) => {
-                    assert!(args.source.is_none());
-                    assert_eq!(args.expires, "7d");
-                }
-                _ => panic!("expected publish preview"),
-            },
-            _ => panic!("expected publish command"),
-        }
-
-        let cli = Cli::try_parse_from(["sivtr", "publish", "@", "--yes", "--allow-warnings"])
-            .expect("default publish flags should parse");
-        match cli.command {
-            Some(Commands::Publish(command)) => {
-                assert!(command.action.is_none());
-                assert_eq!(command.source.as_deref(), Some("@"));
-                assert!(command.yes);
-                assert!(command.allow_warnings);
-            }
-            _ => panic!("expected publish command"),
-        }
-
-        let cli = Cli::try_parse_from(["sivtr", "publish", "review"])
-            .expect("a saved WorkSet name should parse as a publish source");
-        match cli.command {
-            Some(Commands::Publish(command)) => {
-                assert!(command.action.is_none());
-                assert_eq!(command.source.as_deref(), Some("review"));
-            }
-            _ => panic!("expected publish command"),
-        }
-
-        let cli = Cli::try_parse_from(["sivtr", "publish", "link"])
-            .expect("publish link without an id should parse");
-        match cli.command {
-            Some(Commands::Publish(command)) => match command.action {
-                Some(PublishAction::Link(args)) => assert!(args.publication_id.is_none()),
-                _ => panic!("expected publish link"),
-            },
-            _ => panic!("expected publish command"),
-        }
     }
 
     #[test]
@@ -2002,7 +1821,12 @@ mod tests {
             "sivtr",
             "work",
             "parts",
-            "codex/019df7fb/3",
+            &sivtr_core::record::WorkRef::agent(
+                sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+                "019df7fb",
+                3,
+            )
+            .to_string(),
             "--kind",
             "assistant",
             "--json",
@@ -2012,7 +1836,15 @@ mod tests {
         match cli.command {
             Some(Commands::Work(cmd)) => match cmd.action {
                 WorkSubcommand::Parts(args) => {
-                    assert_eq!(args.source, "codex/019df7fb/3");
+                    assert_eq!(
+                        args.source,
+                        sivtr_core::record::WorkRef::agent(
+                            sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+                            "019df7fb",
+                            3
+                        )
+                        .to_string()
+                    );
                     assert_eq!(args.kind, Some(PartKind::Assistant));
                     assert!(args.json);
                 }
@@ -2501,19 +2333,6 @@ mod tests {
     }
 
     #[test]
-    fn sync_accepts_full_and_json_flags() {
-        let cli = Cli::try_parse_from(["sivtr", "sync", "--full", "--json"]).unwrap();
-
-        match cli.command {
-            Some(Commands::Sync(args)) => {
-                assert!(args.full);
-                assert!(args.json);
-            }
-            _ => panic!("expected sync command"),
-        }
-    }
-
-    #[test]
     fn hotkey_provider_rejects_unknown_provider() {
         let result = Cli::try_parse_from(["sivtr", "hotkey", "start", "--provider", "unknown"]);
 
@@ -2740,4 +2559,80 @@ pub enum ConfigAction {
     Init,
     /// Open config file in editor
     Edit,
+}
+
+#[cfg(test)]
+mod lifecycle_cli_tests {
+    use super::*;
+
+    #[test]
+    fn thread_commands_parse_and_legacy_studio_session_removed() {
+        let cli =
+            Cli::try_parse_from(["sivtr", "thread", "list", "--json"]).expect("parse thread list");
+        match cli.command {
+            Some(Commands::Thread(command)) => {
+                assert!(matches!(command.action, ThreadAction::List(_)))
+            }
+            _ => panic!("expected thread command"),
+        }
+        assert!(Cli::try_parse_from(["sivtr", "studio", "views"]).is_err());
+        assert!(Cli::try_parse_from(["sivtr", "session", "list"]).is_err());
+    }
+
+    #[test]
+    fn audit_parses_as_a_top_level_command() {
+        let cli = Cli::try_parse_from(["sivtr", "audit", "--limit", "5"]).expect("parse audit");
+        match cli.command {
+            Some(Commands::Audit(args)) => assert_eq!(args.limit, 5),
+            _ => panic!("expected audit"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod share_cli_tests {
+    use super::*;
+
+    #[test]
+    fn peer_share_lifecycle_uses_the_main_share_commands() {
+        let cli = Cli::try_parse_from([
+            "sivtr",
+            "share",
+            "create",
+            "--to",
+            "peer",
+            "--refs",
+            "@review",
+            "--expires",
+            "2h",
+        ])
+        .expect("parse peer create");
+        match cli.command {
+            Some(Commands::Share(command)) => match command.action {
+                ShareAction::Create(args) => {
+                    assert_eq!(args.to, "peer");
+                    assert_eq!(args.refs, vec!["@review"]);
+                    assert_eq!(args.expires.as_deref(), Some("2h"));
+                }
+                _ => panic!("expected share create"),
+            },
+            _ => panic!("expected share"),
+        }
+
+        let cli = Cli::try_parse_from(["sivtr", "share", "revoke", "--peer", "alice"])
+            .expect("parse peer revoke");
+        match cli.command {
+            Some(Commands::Share(command)) => match command.action {
+                ShareAction::Revoke(args) => assert_eq!(args.peer.as_deref(), Some("alice")),
+                _ => panic!("expected share revoke"),
+            },
+            _ => panic!("expected share"),
+        }
+
+        let cli = Cli::try_parse_from(["sivtr", "share", "grants"]).expect("parse grants");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Share(command)) if matches!(command.action, ShareAction::Grants)
+        ));
+    }
 }

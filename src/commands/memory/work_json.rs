@@ -7,7 +7,6 @@ pub struct WorkJsonSessionMeta {
     pub ref_: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    pub display_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub canonical_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -20,7 +19,6 @@ pub fn session_meta(record: &WorkRecord) -> WorkJsonSessionMeta {
         provider: record
             .provider()
             .map(|provider| provider.command_name().to_string()),
-        display_id: record.session.id.clone(),
         canonical_id: record.session.canonical_id.clone(),
         path: record.session.path.clone(),
     }
@@ -37,9 +35,13 @@ mod tests {
         let record = test_record();
         let metadata = session_meta(&record);
 
-        assert_eq!(metadata.ref_, "codex/shortid");
+        assert_eq!(
+            metadata.ref_,
+            WorkRef::agent(AgentProvider::Codex, "shortid", 1)
+                .path
+                .stream_path()
+        );
         assert_eq!(metadata.provider.as_deref(), Some("codex"));
-        assert_eq!(metadata.display_id, "shortid");
         assert_eq!(
             metadata.canonical_id.as_deref(),
             Some("session-0123456789abcdef")
@@ -52,9 +54,9 @@ mod tests {
             schema_version: sivtr_core::record::RECORD_SCHEMA_VERSION,
             work_ref: WorkRef::agent(AgentProvider::Codex, "shortid", 3),
             session: WorkSessionRef {
-                id: "shortid".to_string(),
                 canonical_id: Some("session-0123456789abcdef".to_string()),
                 path: Some("/tmp/session.jsonl".to_string()),
+                provider: Some(AgentProvider::Codex),
             },
             cwd: None,
             time: WorkTime::default(),

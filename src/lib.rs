@@ -3,6 +3,7 @@
 #![allow(private_interfaces)]
 #![allow(private_bounds)]
 
+pub mod app;
 pub mod cli;
 pub mod commands;
 pub mod mcp;
@@ -11,6 +12,7 @@ pub mod output;
 pub mod pane;
 pub mod pty;
 pub mod remote;
+pub mod thread_api;
 pub mod tui;
 
 #[cfg(test)]
@@ -58,15 +60,20 @@ fn run() -> Result<()> {
         }
         Some(Commands::Import(command)) => match command.action {
             cli::ImportAction::Sessions(args) => commands::system::import::execute(&args)?,
+            cli::ImportAction::Archive(args) => commands::system::import::execute_archive(&args)?,
+            cli::ImportAction::History(args) => commands::system::import::execute_history(&args)?,
         },
         Some(Commands::Search(args)) => {
-            commands::memory::search::execute(&args)?;
+            app::memory::search::execute(&args)?;
         }
         Some(Commands::Eval(args)) => {
             commands::memory::eval::execute(&args)?;
         }
+        Some(Commands::Embed(args)) => {
+            app::memory::semantic::execute_embed(&args)?;
+        }
         Some(Commands::Filter(args)) => {
-            commands::memory::filter::execute(&args)?;
+            app::memory::filter::execute(&args)?;
         }
         Some(Commands::Var(command)) => {
             commands::memory::var::execute(&command)?;
@@ -75,7 +82,7 @@ fn run() -> Result<()> {
             commands::memory::nav::execute(&args)?;
         }
         Some(Commands::Zoom(args)) => {
-            commands::memory::zoom::execute(&args)?;
+            app::memory::zoom::execute(&args)?;
         }
         Some(Commands::Work(cmd)) => {
             commands::memory::work::execute(&cmd)?;
@@ -84,19 +91,13 @@ fn run() -> Result<()> {
             commands::remote::workspace::execute(cmd)?;
         }
         Some(Commands::Show(args)) => {
-            commands::memory::show::execute(&args)?;
-        }
-        Some(Commands::Publish(command)) => {
-            commands::publish::execute(command)?;
+            app::memory::show::execute(&args)?;
         }
         Some(Commands::Mcp(cmd)) => {
             commands::system::mcp::execute(cmd)?;
         }
         Some(Commands::Serve(args)) => {
             commands::remote::serve::execute(&args)?;
-        }
-        Some(Commands::Share(cmd)) => {
-            commands::remote::share::execute(cmd)?;
         }
         Some(Commands::Peer(cmd)) => {
             commands::remote::peer::execute(cmd)?;
@@ -107,14 +108,14 @@ fn run() -> Result<()> {
         Some(Commands::Group(cmd)) => {
             commands::remote::group::execute(cmd)?;
         }
+        Some(Commands::Acp(cmd)) => {
+            commands::system::acp::execute(cmd)?;
+        }
         Some(Commands::Origin(cmd)) => {
             commands::remote::origin::execute(cmd)?;
         }
         Some(Commands::Hotkey(cmd)) => {
             commands::system::hotkey::execute(cmd)?;
-        }
-        Some(Commands::Sync(args)) => {
-            commands::system::sync::execute(&args)?;
         }
         Some(Commands::Usage(command)) => {
             commands::system::usage::execute(&command)?;
@@ -122,14 +123,26 @@ fn run() -> Result<()> {
         Some(Commands::Stats(args)) => {
             commands::system::stats::execute(&args)?;
         }
-        Some(Commands::Session(command)) => {
-            commands::system::session::execute(&command)?;
+        Some(Commands::Storage(command)) => {
+            commands::system::storage::execute(&command)?;
+        }
+        Some(Commands::Sync(command)) => {
+            commands::system::cloud::execute_sync(&command)?;
+        }
+        Some(Commands::Share(command)) => {
+            commands::system::cloud::execute_share(&command)?;
+        }
+        Some(Commands::Thread(command)) => {
+            commands::system::thread::execute(command)?;
         }
         Some(Commands::Export(command)) => {
             commands::system::export::execute(&command)?;
         }
         Some(Commands::Quality(command)) => {
             commands::system::quality::execute(&command)?;
+        }
+        Some(Commands::Audit(args)) => {
+            commands::system::audit::execute(&args)?;
         }
         Some(Commands::Config(cfg_cmd)) => {
             commands::system::config::execute(cfg_cmd)?;
@@ -148,9 +161,6 @@ fn run() -> Result<()> {
             commands::terminal::init::print_hook(&shell)?;
         }
         Some(Commands::Copy(cmd)) => run_copy_command(*cmd)?,
-        Some(Commands::Ci(inv)) => run_copy_invocation(Projection::Input, &inv)?,
-        Some(Commands::Co(inv)) => run_copy_invocation(Projection::Output, &inv)?,
-        Some(Commands::Cc(inv)) => run_copy_invocation(Projection::Command, &inv)?,
         Some(Commands::Diff(args)) => {
             run_diff(&args)?;
         }
@@ -187,7 +197,7 @@ fn run() -> Result<()> {
 fn run_workspace(select_remotes: bool) -> Result<()> {
     let providers = AgentProvider::all()
         .iter()
-        .map(|spec| spec.provider)
+        .map(|spec| spec.provider.clone())
         .collect::<Vec<_>>();
     commands::finish_picker(
         commands::browse::run(&providers, select_remotes, WorkspaceFocus::Sessions)

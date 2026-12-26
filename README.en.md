@@ -63,8 +63,8 @@ With `sivtr`, you can:
 ## Features
 
 - **MCP-first agent memory**: install once with `sivtr mcp install`, then agents call search/show/zoom/filter/status/usage/stats tools instead of asking you to paste logs.
-- **Terminal capture that keeps the output**: capture commands from Bash, Zsh, PowerShell, and Nushell, including stdout, stderr, exit code, cwd, and timing; `pipe` and `run` write directly to the same archive.
-- **One local archive**: terminal and agent sessions sync into one `archive.db`; providers only discover and parse, while search, filters, exports, the TUI, MCP, and the Web API share the same record model.
+- **Terminal capture that keeps the output**: capture commands from Bash, Zsh, Fish, PowerShell, and Nushell, including stdout, stderr, exit code, cwd, and timing; `pipe` and `run` write directly to the same archive.
+- **One local archive**: terminal and agent sessions sync into one `archive.db`; providers only discover and parse, while search, filters, exports, the TUI, MCP, and the desktop console share the same record model.
 - **40+ agent providers**: Codex, Claude Code, Cursor, Dsh, Gemini, Goose, Hermes, OpenCode, OpenClaw, Grok, Pi, Qoder, Qoder-CN, Qwen, plus JSONL, SQLite, directory, and container formats through one registry and query surface.
 - **Exact evidence, not summaries**: every hit resolves to a stable ref you can show, zoom, filter, or hand to the next agent.
 - **Named memory variables**: save result sets as `@failures`, reuse `@last`, pipe with `@`, and slice with `@failures[1,3..5]`.
@@ -110,7 +110,7 @@ First-time setup (capture + MCP hosts):
 ```bash
 sivtr setup                  # capture + MCP hosts + sivtr-memory skill (if missing)
 # or step by step:
-sivtr init all              # or a single shell: bash, zsh, nushell, powershell
+sivtr init all              # or a single shell: bash, zsh, fish, nushell, powershell
 sivtr mcp install            # detect installed hosts; or -p claude,cursor,codex,opencode,openclaw,grok,hermes,pi,qoder,qodercn,gemini,qwen,goose
 npx skills add Ariestar/sivtr --skill sivtr-memory -g -y
 sivtr doctor
@@ -125,6 +125,7 @@ Sync and inspect the archive:
 sivtr sync
 sivtr usage daily
 sivtr stats
+sivtr storage status
 ```
 
 > [!NOTE]
@@ -143,6 +144,12 @@ This is the main path. After `sivtr mcp install`, agents get structured tools ov
 | `sivtr_status` | Workspace / remote / origin health |
 | `sivtr_usage` | Token usage and model costs |
 | `sivtr_stats` | Archive activity, quality, and usage statistics |
+| `sivtr_session_export` | Export a session to one provider's native store |
+| `sivtr_session_fork_at` | Copy a session prefix into a new session |
+| `sivtr_session_fork` | Replay a session into a new ACP agent session |
+| `sivtr_session_resume` | Resume an ACP session and send one prompt |
+| `sivtr_session_import` | Import a provider-native transcript |
+| `sivtr_session_delete` | Delete a session, optionally with its native files |
 
 Optional skill (teaches the agent when to call those tools):
 
@@ -227,14 +234,14 @@ sivtr usage daily --breakdown             # token and cost by day/provider/model
 sivtr usage session codex/<session-id>    # usage for one session
 sivtr export sessions --format markdown   # export archived sessions
 sivtr import sessions --provider chatgpt conversations.json
+sivtr import history --shell bash       # import an existing shell history file
 ```
 
 **Remote & collaboration**
 
 ```bash
-sivtr share                              # interactively create a read-only share of a workspace
-sivtr share invite <share> --expires 10m # mint a single-use invite (stdout = bare key)
-sivtr remote add desk <invite-key>       # mount a teammate's share as local remote `desk`
+sivtr share create --to peer --expires 10m        # share the current workspace + mint a single-use invite
+sivtr share accept --as desk <invite-key>       # mount a teammate's share as local remote `desk`
 sivtr group create <name>                  # create a group and contribute the current workspace
 sivtr group invite <name> --expires 1d --max-uses 10   # mint a multi-device join link
 sivtr group join <invite-key>            # join and contribute your own workspace
@@ -251,22 +258,21 @@ Refs use a single form: `origin:body`.
 ```text
 codex/4                 # local current workspace
 docs:codex/4            # another local workspace by name
-desk:terminal/...       # remote name from `remote add`
+desk:terminal/...       # remote name from `share accept --as`
 alice/sivtr:hermes/...  # device/workspace coordinate
 ```
 
 On the device that owns the workspace:
 
 ```bash
-sivtr share                   # pick workspace (Enter = current); create share only
-sivtr share invite <name>     # single-use invite (stdout = bare key)
+sivtr share create --to peer           # create/reuse the current workspace peer share; stdout = bare invite key
 sivtr ws list                 # see local workspace origin labels
 ```
 
 On the other device:
 
 ```bash
-sivtr remote add desk <invite>   # bare key from `sivtr share invite` stdout
+sivtr share accept --as desk <invite>   # bare key from `sivtr share create --to peer` stdout
 sivtr s desk:terminal --status failure --latest 5 --refs
 sivtr show desk:terminal/session_42/3
 sivtr zoom desk:terminal/session_42/3 -C 2
@@ -274,11 +280,11 @@ sivtr nav desk:terminal/session_42/3 +1 --refs
 sivtr copy desk:terminal/session_42/3 --print
 ```
 
-Sharing is opt-in and read-only. Secrets are redacted by default before data leaves the machine. Remote access uses encrypted iroh transport; the daemon auto-starts when needed. Unregistered origins error — register remotes with `sivtr remote add`, or list local workspaces with `sivtr ws`.
+Sharing is opt-in and read-only. Secrets are redacted by default before data leaves the machine. Remote access uses encrypted iroh transport; the daemon auto-starts when needed. Unregistered origins error — register remotes with `sivtr share accept --as`, or list local workspaces with `sivtr ws`.
 
 ## Groups
 
-When more than two devices want long-lived shared memory, instead of each `share` + `remote add`, form a group: every device contributes its own workspace and members sync automatically and read each other's memory.
+When more than two devices want long-lived shared memory, instead of each `share` + `share accept`, form a group: every device contributes its own workspace and members sync automatically and read each other's memory.
 
 ```bash
 # Owner on device A:
@@ -301,14 +307,14 @@ The owner manages the group: `rename` to rename, `remove <group> <peer>` to kick
 
 | Source | Support |
 | --- | --- |
-| Terminal | Bash, Zsh, PowerShell, Nushell shell hooks; pipe and run capture. |
+| Terminal | Bash, Zsh, Fish, PowerShell, Nushell shell hooks; pipe and run capture. |
 | Codex | Local rollout/session JSONL files. |
 | Claude Code | Local transcript/session files. |
 | Cursor | Local Cursor agent transcript JSONL. |
 | OpenCode | Local session database. |
-| OpenClaw | Local OpenClaw agent SQLite (+ legacy JSONL). |
-| Hermes | Local Hermes `state.db` (JSONL under `sessions/` as residual). |
-| Grok | Local Grok agent sessions under `~/.grok` (`GROK_HOME`). |
+| OpenClaw | Local OpenClaw agent SQLite. |
+| Hermes | Local Hermes `state.db`. |
+| Grok | Local Grok `updates.jsonl` under `~/.grok` (`GROK_HOME`). |
 | Dsh | Local Dsh agent sessions. |
 | Gemini | Local Gemini CLI sessions. |
 | Goose | Local Goose agent sessions. |
@@ -344,12 +350,27 @@ bun install --frozen-lockfile
 bun run build
 ```
 
+Desktop console (Native Shell / NSH 0.10.1; on Windows install with `scoop install nsh`):
+
+```bash
+cd desktop
+nsh check
+nsh test
+nsh build
+nsh run
+nsh package
+```
+
+The desktop console is a native NSH TSX app plus Rust extension (`desktop/ext/sivtr-native`) that talks to the local daemon over protocol 10. The packaged app currently resolves the `sivtr` CLI via `SIVTR_BIN`, a sibling binary, repo `target/debug|release` ancestors, then `PATH`. Public hosted share pages remain a separate Cloudflare Worker (`deploy/cloudflare-share`). See [`desktop/README.md`](desktop/README.md).
+
 Repository layout:
 
 ```text
-crates/sivtr-core/  core model, provider parsers, archive, usage, search, config
-src/                CLI commands, TUI, shell hooks, hotkey integration
-docs-site/          Astro/Starlight documentation site
-editors/vscode/     VS Code bridge for the AI session picker
-skills/             bundled agent skills
+crates/sivtr-core/       core model, provider parsers, archive, usage, search, config
+src/                     CLI commands, TUI, shell hooks, hotkey integration
+desktop/                 native NSH desktop console (TSX + Rust extension)
+deploy/cloudflare-share/ public hosted share Cloudflare Worker
+docs-site/               Astro/Starlight documentation site
+editors/vscode/          VS Code bridge for the AI session picker
+skills/                  bundled agent skills
 ```

@@ -21,6 +21,12 @@ pub fn execute() -> Result<()> {
         Ok(format!("created {}", path.display()))
     })?;
 
+    output::info("initializing cloud backup");
+    match ensure_cloud_backup() {
+        Ok(detail) => output::success(detail),
+        Err(error) => output::warning(format!("skipped: {error}")),
+    }
+
     run_step(
         &format!("installing shell integration for {}", shells.join(", ")),
         || {
@@ -85,6 +91,7 @@ fn pick_shells() -> Result<Vec<String>> {
         "powershell".to_string(),
         "bash".to_string(),
         "zsh".to_string(),
+        "fish".to_string(),
         "nushell".to_string(),
     ];
     let mut defaults = Vec::new();
@@ -148,6 +155,39 @@ fn want_skill_install() -> Result<bool> {
         &format!("Install the `{}` skill for agents?", skill::SKILL_NAME),
         true,
     )
+}
+
+fn ensure_cloud_backup() -> Result<String> {
+    if sivtr_core::cloud::load_settings()?.is_some() {
+        return Ok("already initialized".to_string());
+    }
+    let remote = std::env::var("SIVTR_CLOUD_REMOTE")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            let path = workspace::home_dir().join("cloud");
+            format!("file://{}", path.to_string_lossy().replace('\\', "/"))
+        });
+    let remote = sivtr_cloud::normalize_remote(&remote)?;
+    if !interactive::confirm(
+        &format!("Initialize encrypted cloud backup at {remote}?"),
+        true,
+    )? {
+        return Ok("skipped".to_string());
+    }
+    let status = sivtr_cloud::setup::apply(&sivtr_cloud::CloudSetupInput {
+        remote,
+        key_file: None,
+        credential_profile: None,
+        s3_region: None,
+        s3_endpoint: None,
+        include_attachments: false,
+        generate_key_if_missing: true,
+    })?;
+    Ok(format!(
+        "initialized at {}",
+        status.remote.as_deref().unwrap_or("-")
+    ))
 }
 
 fn run_step(msg: &str, action: impl FnOnce() -> Result<String>) -> Result<()> {

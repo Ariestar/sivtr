@@ -41,6 +41,19 @@ pub(crate) async fn exchange(
     address: EndpointAddr,
     request: RemoteRequest,
 ) -> Result<(RemoteResponse, EndpointAddr)> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        exchange_inner(endpoint, address, request),
+    )
+    .await
+    .context("peer request timed out")?
+}
+
+async fn exchange_inner(
+    endpoint: &Endpoint,
+    address: EndpointAddr,
+    request: RemoteRequest,
+) -> Result<(RemoteResponse, EndpointAddr)> {
     let connection = connect_default(endpoint, &address).await?;
     let observed = observed_endpoint(endpoint, &connection, &address).await;
     let (mut send, mut receive) = connection.open_bi().await?;

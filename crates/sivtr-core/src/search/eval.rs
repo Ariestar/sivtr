@@ -212,7 +212,10 @@ mod tests {
     #[test]
     fn snapshot_round_trips() {
         let snapshot = EvalSnapshot {
-            queries: vec![q("panic", &["terminal/dev/2"])],
+            queries: vec![q(
+                "panic",
+                &[&crate::record::WorkRef::terminal("dev", 2).to_string()],
+            )],
             corpus: Vec::new(),
         };
         let json = serde_json::to_string(&snapshot).expect("serialize");

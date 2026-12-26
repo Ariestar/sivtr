@@ -5,8 +5,9 @@
 //! # HTML: target/criterion/report/index.html
 //! ```
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use sivtr::commands::browse::perf::{run_ensure_growth, FatLayout, HotPane, HydratedStore};
+use std::hint::black_box;
 
 fn bench_materialize(c: &mut Criterion) {
     let mut group = c.benchmark_group("dialogue_materialize");

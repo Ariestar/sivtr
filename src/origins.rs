@@ -13,8 +13,8 @@ use std::path::Path;
 use sivtr_core::origin::{Entry, OriginRegistry, Reach};
 use sivtr_core::workspace;
 
-use crate::commands::remote::serve;
 use crate::remote::ipc;
+use crate::remote::launch;
 use crate::remote::protocol::{LocalRequest, LocalResponse};
 
 /// All origins addressable from `cwd`: every local workspace (the current one
@@ -74,7 +74,7 @@ pub fn collect(cwd: &Path) -> Result<OriginRegistry> {
 pub fn rename(cwd: &Path, name: &str, new_name: &str) -> Result<String> {
     // A rename may address a remote mount, which only enters the registry
     // while the daemon is running.
-    serve::ensure_running()?;
+    launch::ensure_running()?;
     let registry = collect(cwd)?;
     let entry = registry.resolve(name)?.with_context(|| {
         format!("no origin named `{name}`; use `sivtr ws list` / `sivtr remote list`")

@@ -23,6 +23,7 @@ description: Workspace picker、Content、搜索、行过滤和 Vim view 快捷�
 | `G` | Content 滚动到底部 |
 | `t` | 选择 terminal source（Source），或打开 Vim-style full view |
 | `R` | 在活动行下刷新下一级 |
+| `s` | 把当前会话，或已标记的对话/内容块，创建为 7 天有效的只读网页分享链接（自动复制链接） |
 | `v` | Range-select 行（列表）或块区间标记 span（Content） |
 | `Tab` | 切换 Content 的 Input / Output 半区 |
 | `r` | 切换 Content 的 read/raw mode |

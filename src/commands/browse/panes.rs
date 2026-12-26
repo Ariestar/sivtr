@@ -456,9 +456,9 @@ mod tests {
             schema_version: 2,
             work_ref: WorkRef::agent(AgentProvider::Codex, session, index),
             session: WorkSessionRef {
-                id: session.to_string(),
                 canonical_id: Some(session.to_string()),
                 path: None,
+                provider: None,
             },
             cwd: None,
             time: WorkTime::from_components(None, Some("2026-07-17T10:00:00Z".into()), None),

@@ -7,6 +7,189 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0](https://github.com/Ariestar/sivtr/compare/v0.12.0...v0.13.0) - 2026-12-04
+
+### Added
+
+- *(share)* hosted web links by default ([#641](https://github.com/Ariestar/sivtr/pull/641))
+- *(share)* add capability-backed read-only web view ([#640](https://github.com/Ariestar/sivtr/pull/640))
+- *(web)* redesign console surfaces and session navigation ([#638](https://github.com/Ariestar/sivtr/pull/638))
+- *(cloud)* offload archive, chunk incrementally ([#637](https://github.com/Ariestar/sivtr/pull/637))
+
+### Fixed
+
+- *(share)* scope hosted chunks and bound bundle decompression ([#644](https://github.com/Ariestar/sivtr/pull/644))
+- *(share)* forward owner token through the Pages API proxy ([#642](https://github.com/Ariestar/sivtr/pull/642))
+- *(archive)* retain unchanged sessions during incremental sync ([#636](https://github.com/Ariestar/sivtr/pull/636))
+
+### Other
+
+- *(share)* remove the duplicate local share view ([#643](https://github.com/Ariestar/sivtr/pull/643))
+
+## [0.12.0](https://github.com/Ariestar/sivtr/compare/v0.11.1...v0.12.0) - 2026-12-03
+
+### Added
+
+- *(daemon)* add local socket transport and lifecycle hardening ([#633](https://github.com/Ariestar/sivtr/pull/633))
+- *(daemon)* route CLI and MCP state through daemon ([#632](https://github.com/Ariestar/sivtr/pull/632))
+- *(daemon)* route CLI state commands through daemon ([#630](https://github.com/Ariestar/sivtr/pull/630))
+- *(daemon)* own web config cloud and share state ([#629](https://github.com/Ariestar/sivtr/pull/629))
+- *(daemon)* serve web library reads locally ([#628](https://github.com/Ariestar/sivtr/pull/628))
+
+### Fixed
+
+- *(daemon)* address stack review findings ([#634](https://github.com/Ariestar/sivtr/pull/634))
+
+## [0.11.1](https://github.com/Ariestar/sivtr/compare/v0.11.0...v0.11.1) - 2026-12-02
+
+### Fixed
+
+- *(cloud)* stabilize S3 writes against R2 resets ([#622](https://github.com/Ariestar/sivtr/pull/622))
+- *(renovate)* use cron schedules ([#619](https://github.com/Ariestar/sivtr/pull/619))
+- *(renovate)* correct schedule syntax ([#616](https://github.com/Ariestar/sivtr/pull/616))
+
+### Other
+
+- *(renovate)* batch major updates weekly ([#627](https://github.com/Ariestar/sivtr/pull/627))
+- run macOS checks for every pull request ([#625](https://github.com/Ariestar/sivtr/pull/625))
+
+## [0.11.0](https://github.com/Ariestar/sivtr/compare/v0.10.0...v0.11.0) - 2026-12-01
+
+### Added
+
+- *(cloud)* store S3 credentials in OS keychain ([#612](https://github.com/Ariestar/sivtr/pull/612))
+- *(web)* refine workspace and cloud console ([#611](https://github.com/Ariestar/sivtr/pull/611))
+- *(cloud)* garbage collect orphaned remote objects ([#607](https://github.com/Ariestar/sivtr/pull/607))
+- *(web)* add unified session history console ([#604](https://github.com/Ariestar/sivtr/pull/604))
+- *(cloud)* pin capability chunks for garbage collection ([#608](https://github.com/Ariestar/sivtr/pull/608))
+
+### Fixed
+
+- *(deps)* update rust crate rusqlite to 0.43 ([#597](https://github.com/Ariestar/sivtr/pull/597))
+- *(deps)* update rust crate notify to v9 ([#598](https://github.com/Ariestar/sivtr/pull/598))
+- *(renovate)* batch initial digest pins ([#601](https://github.com/Ariestar/sivtr/pull/601))
+- *(cloud)* retain all cloud-backed sessions ([#614](https://github.com/Ariestar/sivtr/pull/614))
+- *(cloud)* retain restored sessions across source sync ([#610](https://github.com/Ariestar/sivtr/pull/610))
+
+### Other
+
+- *(cloud)* cache session content hashes ([#606](https://github.com/Ariestar/sivtr/pull/606))
+- *(brand)* use shared logo ([#605](https://github.com/Ariestar/sivtr/pull/605))
+- reduce PR gate wall time ([#603](https://github.com/Ariestar/sivtr/pull/603))
+- *(deps)* update rust crate rmcp to v3.12.0 ([#596](https://github.com/Ariestar/sivtr/pull/596))
+- *(renovate)* batch routine dependency updates ([#599](https://github.com/Ariestar/sivtr/pull/599))
+
+## [0.10.0](https://github.com/Ariestar/sivtr/compare/v0.9.0...v0.10.0) - 2026-11-27
+
+### Added
+
+- *(cloud)* unify encrypted session sync and sharing ([#586](https://github.com/Ariestar/sivtr/pull/586))
+- *(storage)* report and reclaim local bytes ([#585](https://github.com/Ariestar/sivtr/pull/585))
+
+### Fixed
+
+- *(deps)* update rust crate notify to v9 ([#590](https://github.com/Ariestar/sivtr/pull/590))
+- *(deps)* update rust crate rusqlite to 0.43 ([#588](https://github.com/Ariestar/sivtr/pull/588))
+- *(deps)* update dependency @astrojs/starlight to v0.43.2 ([#591](https://github.com/Ariestar/sivtr/pull/591))
+
+### Other
+
+- *(deps)* update dependency @cloudflare/workers-types to v5.20261127.1 ([#595](https://github.com/Ariestar/sivtr/pull/595))
+- *(deps)* update rust crate rmcp to v3.12.0 ([#594](https://github.com/Ariestar/sivtr/pull/594))
+- *(deps)* update dependency vite to v8.4.0 ([#592](https://github.com/Ariestar/sivtr/pull/592))
+- *(deps)* update dependency @types/node to v26.6.11 ([#584](https://github.com/Ariestar/sivtr/pull/584))
+- *(deps)* update rust crate zip to v9.8.2 ([#587](https://github.com/Ariestar/sivtr/pull/587))
+- *(deps)* update dependency @types/node to v26.6.11 ([#583](https://github.com/Ariestar/sivtr/pull/583))
+- *(deps)* update dependency vitest to v5.1.2 ([#581](https://github.com/Ariestar/sivtr/pull/581))
+- *(deps)* update rust crate sha2 to v0.11.2 ([#582](https://github.com/Ariestar/sivtr/pull/582))
+
+## [0.9.0](https://github.com/Ariestar/sivtr/compare/v0.8.3...v0.9.0) - 2026-11-25
+
+### Added
+
+- *(agents)* read one current format per provider ([#568](https://github.com/Ariestar/sivtr/pull/568))
+
+### Fixed
+
+- *(search)* name the failed origin in all: warnings ([#182](https://github.com/Ariestar/sivtr/pull/182))
+- preserve live daemon control state ([#490](https://github.com/Ariestar/sivtr/pull/490))
+- *(deps)* update dependency @astrojs/starlight to v0.42.11 ([#560](https://github.com/Ariestar/sivtr/pull/560))
+- *(deps)* update astro monorepo ([#566](https://github.com/Ariestar/sivtr/pull/566))
+- *(deps)* update astro monorepo ([#557](https://github.com/Ariestar/sivtr/pull/557))
+- *(deps)* update rust crate rusqlite to 0.42 ([#555](https://github.com/Ariestar/sivtr/pull/555))
+- *(deps)* update astro monorepo ([#550](https://github.com/Ariestar/sivtr/pull/550))
+- *(deps)* update dependency astro to v7.4.8 ([#545](https://github.com/Ariestar/sivtr/pull/545))
+- *(deps)* update dependency @astrojs/starlight to v0.42.10 ([#534](https://github.com/Ariestar/sivtr/pull/534))
+- *(deps)* update astro monorepo ([#526](https://github.com/Ariestar/sivtr/pull/526))
+- *(deps)* update dependency @astrojs/starlight to v0.42.9 ([#523](https://github.com/Ariestar/sivtr/pull/523))
+- *(deps)* update dependency astro to v7.4.5 ([#511](https://github.com/Ariestar/sivtr/pull/511))
+- *(codex)* restore complete session reads ([#537](https://github.com/Ariestar/sivtr/pull/537))
+- *(grok)* refresh cached listing metadata ([#482](https://github.com/Ariestar/sivtr/pull/482))
+
+### Other
+
+- *(deps)* update rust crate iroh to v1.5.0 ([#580](https://github.com/Ariestar/sivtr/pull/580))
+- *(deps)* update dependency marked to v18.3.0 ([#579](https://github.com/Ariestar/sivtr/pull/579))
+- *(deps)* update rust crate uuid to v1.29.3 ([#578](https://github.com/Ariestar/sivtr/pull/578))
+- *(deps)* update rust crate toml to v1.2.3 ([#577](https://github.com/Ariestar/sivtr/pull/577))
+- *(deps)* update rust crate ureq to v3.5.2 ([#559](https://github.com/Ariestar/sivtr/pull/559))
+- *(deps)* update dependency @types/node to v26.6.10 ([#576](https://github.com/Ariestar/sivtr/pull/576))
+- *(deps)* update dependency @types/node to v26.6.10 ([#575](https://github.com/Ariestar/sivtr/pull/575))
+- *(deps)* update rust crate regex to v1.13.2 ([#574](https://github.com/Ariestar/sivtr/pull/574))
+- *(deps)* update rust crate clap to v4.6.10 ([#573](https://github.com/Ariestar/sivtr/pull/573))
+- *(deps)* update dependency wrangler to v4.161.0 ([#563](https://github.com/Ariestar/sivtr/pull/563))
+- *(deps)* update dependency dompurify to v3.4.18 ([#567](https://github.com/Ariestar/sivtr/pull/567))
+- *(deps)* update rust crate rmcp to v3.10.0 ([#564](https://github.com/Ariestar/sivtr/pull/564))
+- *(deps)* update rust crate anyhow to v1.0.105 ([#572](https://github.com/Ariestar/sivtr/pull/572))
+- *(deps)* update dependency vitest to v5.1.1 ([#571](https://github.com/Ariestar/sivtr/pull/571))
+- *(deps)* update dependency @types/node to v26.6.7 ([#569](https://github.com/Ariestar/sivtr/pull/569))
+- *(deps)* update dependency @types/node to v26.6.7 ([#570](https://github.com/Ariestar/sivtr/pull/570))
+- *(deps)* update dependency @cloudflare/workers-types to v5.20261113.1 ([#562](https://github.com/Ariestar/sivtr/pull/562))
+- *(deps)* update dependency @vscode/vsce to v4.1.1 ([#561](https://github.com/Ariestar/sivtr/pull/561))
+- *(deps)* update dependency @playwright/test to v1.65.1 ([#565](https://github.com/Ariestar/sivtr/pull/565))
+- *(deps)* update dependency @cloudflare/workers-types to v5.20261112.1 ([#558](https://github.com/Ariestar/sivtr/pull/558))
+- *(deps)* update dependency wrangler to v4.160.1 ([#556](https://github.com/Ariestar/sivtr/pull/556))
+- *(deps)* update dependency @types/vscode to v1.146.0 ([#554](https://github.com/Ariestar/sivtr/pull/554))
+- *(deps)* update rust crate rust-embed to v8.14.0 ([#553](https://github.com/Ariestar/sivtr/pull/553))
+- *(deps)* update dependency vite to v8.3.8 ([#552](https://github.com/Ariestar/sivtr/pull/552))
+- *(deps)* update rust crate zip to v9.5.1 ([#551](https://github.com/Ariestar/sivtr/pull/551))
+- *(deps)* update dependency wrangler to v4.160.0 ([#549](https://github.com/Ariestar/sivtr/pull/549))
+- *(deps)* update dependency wrangler to v4.159.0 ([#548](https://github.com/Ariestar/sivtr/pull/548))
+- *(deps)* update dependency @cloudflare/workers-types to v5.20261110.1 ([#546](https://github.com/Ariestar/sivtr/pull/546))
+- *(deps)* update dependency marked to v18.2.0 ([#547](https://github.com/Ariestar/sivtr/pull/547))
+- *(deps)* update dependency vite to v8.3.7 ([#544](https://github.com/Ariestar/sivtr/pull/544))
+- *(deps)* update dependency @cloudflare/workers-types to v5.20261109.1 ([#542](https://github.com/Ariestar/sivtr/pull/542))
+- *(deps)* update rust crate uuid to v1.29.2 ([#541](https://github.com/Ariestar/sivtr/pull/541))
+- *(deps)* update rust crate zip to v9.5.0 ([#543](https://github.com/Ariestar/sivtr/pull/543))
+- *(deps)* update rust crate notify to v8.2.2 ([#540](https://github.com/Ariestar/sivtr/pull/540))
+- *(deps)* update dependency @cloudflare/workers-types to v5.20261108.1 ([#539](https://github.com/Ariestar/sivtr/pull/539))
+- *(deps)* update rust crate zip to v9.4.2 ([#538](https://github.com/Ariestar/sivtr/pull/538))
+- *(deps)* update rust crate uuid to v1.29.1 ([#535](https://github.com/Ariestar/sivtr/pull/535))
+- *(deps)* update dependency @cloudflare/workers-types to v5.20261107.1 ([#536](https://github.com/Ariestar/sivtr/pull/536))
+- *(deps)* update rust crate toml to v1.2.1 ([#533](https://github.com/Ariestar/sivtr/pull/533))
+- *(deps)* update rust crate zip to v9.4.1 ([#532](https://github.com/Ariestar/sivtr/pull/532))
+- *(deps)* update rust crate rmcp to v3.9.0 ([#531](https://github.com/Ariestar/sivtr/pull/531))
+- *(deps)* update rust crate flate2 to v1.1.11 ([#530](https://github.com/Ariestar/sivtr/pull/530))
+- *(deps)* update dependency @playwright/test to v1.65.0 ([#529](https://github.com/Ariestar/sivtr/pull/529))
+- *(deps)* update dependency @cloudflare/workers-types to v5.20261106.1 ([#528](https://github.com/Ariestar/sivtr/pull/528))
+- *(deps)* update dependency wrangler to v4.158.0 ([#527](https://github.com/Ariestar/sivtr/pull/527))
+- *(deps)* update dependency vite to v8.3.6 ([#525](https://github.com/Ariestar/sivtr/pull/525))
+- *(deps)* update dependency @types/vscode to v1.145.0 ([#524](https://github.com/Ariestar/sivtr/pull/524))
+- *(deps)* update dependency @cloudflare/workers-types to v5.20261104.1 ([#520](https://github.com/Ariestar/sivtr/pull/520))
+- *(deps)* update rust crate toml to v1.2.0 ([#521](https://github.com/Ariestar/sivtr/pull/521))
+- *(deps)* update dependency wrangler to v4.157.0 ([#519](https://github.com/Ariestar/sivtr/pull/519))
+- *(deps)* update rust crate zip to v9.3.0 ([#518](https://github.com/Ariestar/sivtr/pull/518))
+- *(deps)* update dependency @cloudflare/workers-types to v5.20261103.1 ([#516](https://github.com/Ariestar/sivtr/pull/516))
+- *(deps)* update dependency vitest to v5.1.0 ([#517](https://github.com/Ariestar/sivtr/pull/517))
+- *(deps)* update rust crate zip to v9.2.3 ([#515](https://github.com/Ariestar/sivtr/pull/515))
+- *(deps)* update dependency marked to v18.1.3 ([#512](https://github.com/Ariestar/sivtr/pull/512))
+- *(deps)* update rust crate ureq to v3.5.1 ([#513](https://github.com/Ariestar/sivtr/pull/513))
+- *(deps)* update dependency wrangler to v4.156.2 ([#510](https://github.com/Ariestar/sivtr/pull/510))
+- *(deps)* update release-plz/action action to v0.5.148 ([#509](https://github.com/Ariestar/sivtr/pull/509))
+- *(deps)* update dependency @cloudflare/workers-types to v5.20261102.1 ([#506](https://github.com/Ariestar/sivtr/pull/506))
+- *(deps)* update rust crate zip to v9.2.2 ([#505](https://github.com/Ariestar/sivtr/pull/505))
+- *(deps)* update dependency wrangler to v4.156.1 ([#504](https://github.com/Ariestar/sivtr/pull/504))
+
 ## [0.8.3](https://github.com/Ariestar/sivtr/compare/v0.8.2...v0.8.3) - 2026-11-01
 
 ### Fixed

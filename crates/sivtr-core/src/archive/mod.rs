@@ -9,10 +9,20 @@
 //! stat-stamp comparison, so record refs and ordering stay stable across
 //! incremental re-syncs.
 
+pub mod ops;
+pub mod origin;
 pub mod schema;
 pub mod semantic;
+pub mod session_crud;
+pub mod session_import;
+pub mod session_log;
+pub mod session_native_link;
+pub mod session_store;
 pub mod stats;
 pub mod store;
 pub mod sync;
 
-pub use schema::{db_path, open};
+pub use origin::SessionOrigin;
+pub use schema::{
+    db_path, db_path_in, open, open_at, open_for_inspection, open_read_only, open_read_only_at,
+};

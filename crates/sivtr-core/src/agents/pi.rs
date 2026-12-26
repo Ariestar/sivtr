@@ -2,43 +2,53 @@ use anyhow::Result;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+use crate::agents::paths;
 use crate::agents::{
-    extract_content_text, list_recent_jsonl_sessions, parse_jsonl_meta, parse_jsonl_session,
-    pretty_json_value, push_block, AgentBlockKind, AgentProvider, AgentSession, AgentSessionMeta,
-    AgentSessionProvider, SessionInfo,
+    extract_content_text, list_recent_jsonl_sessions_outcome, parse_jsonl_meta,
+    parse_jsonl_session, pretty_json_value, push_block, AgentBlockKind, AgentDraft,
+    AgentSessionMeta, SessionListing,
 };
 
 const PROVIDER_NAME: &str = "Pi";
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PiProvider;
-
-impl AgentSessionProvider for PiProvider {
-    fn provider(&self) -> AgentProvider {
-        AgentProvider::Pi
-    }
-
-    fn list_recent_sessions(&self, cwd: Option<&Path>) -> Result<Vec<SessionInfo>> {
-        list_recent_jsonl_sessions(PROVIDER_NAME, &pi_sessions_dir(), cwd, parse_session_meta)
-    }
-
-    fn parse_session_file(&self, path: &Path) -> Result<AgentSession> {
-        parse_jsonl_session(path, PROVIDER_NAME, apply_event)
-    }
+pub(crate) fn list(cwd: Option<&Path>) -> Result<SessionListing> {
+    list_recent_jsonl_sessions_outcome(PROVIDER_NAME, &pi_sessions_dir(), cwd, parse_session_meta)
 }
 
+pub(crate) fn decode_transcript(path: &Path) -> Result<AgentDraft> {
+    parse_jsonl_session(path, PROVIDER_NAME, apply_event)
+}
+
+/// Pi's agent folder: `$PI_CODING_AGENT_DIR`, else `~/.pi/agent`.
 pub fn pi_home() -> PathBuf {
-    if let Ok(path) = std::env::var("PI_HOME") {
-        return PathBuf::from(path);
+    if let Some(path) = paths::env_path("PI_CODING_AGENT_DIR") {
+        return path;
     }
 
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".pi")
+        .join("agent")
 }
 
 pub fn pi_sessions_dir() -> PathBuf {
-    pi_home().join("agent").join("sessions")
+    if let Some(path) = paths::env_path("PI_CODING_AGENT_SESSION_DIR") {
+        return path;
+    }
+    if let Some(path) = session_dir_setting() {
+        return path;
+    }
+    pi_home().join("sessions")
+}
+
+fn session_dir_setting() -> Option<PathBuf> {
+    let text = std::fs::read_to_string(pi_home().join("settings.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let dir = value
+        .get("sessionDir")
+        .and_then(Value::as_str)
+        .filter(|dir| !dir.trim().is_empty())?;
+    Some(paths::expand_home_path(dir))
 }
 
 fn parse_session_meta(path: &Path) -> Result<AgentSessionMeta> {
@@ -56,7 +66,7 @@ fn update_meta(meta: &mut AgentSessionMeta, value: &Value) {
     }
 }
 
-fn apply_event(session: &mut AgentSession, value: &Value) {
+fn apply_event(session: &mut AgentDraft, value: &Value) {
     match value.get("type").and_then(Value::as_str) {
         Some("session") => update_session_meta(session, value),
         Some("message") => apply_message(session, value),
@@ -65,7 +75,7 @@ fn apply_event(session: &mut AgentSession, value: &Value) {
     }
 }
 
-fn update_session_meta(session: &mut AgentSession, value: &Value) {
+fn update_session_meta(session: &mut AgentDraft, value: &Value) {
     if session.id.is_none() {
         session.id = value.get("id").and_then(Value::as_str).map(str::to_string);
     }
@@ -74,7 +84,7 @@ fn update_session_meta(session: &mut AgentSession, value: &Value) {
     }
 }
 
-fn apply_message(session: &mut AgentSession, value: &Value) {
+fn apply_message(session: &mut AgentDraft, value: &Value) {
     let timestamp = value
         .get("timestamp")
         .and_then(Value::as_str)
@@ -103,7 +113,7 @@ fn apply_message(session: &mut AgentSession, value: &Value) {
     }
 }
 
-fn push_assistant_items(session: &mut AgentSession, timestamp: Option<String>, content: &Value) {
+fn push_assistant_items(session: &mut AgentDraft, timestamp: Option<String>, content: &Value) {
     match content {
         Value::Array(items) => {
             for item in items {
@@ -154,7 +164,7 @@ fn push_assistant_items(session: &mut AgentSession, timestamp: Option<String>, c
 }
 
 fn push_text_items(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     kind: AgentBlockKind,
     timestamp: Option<String>,
     content: &Value,
@@ -170,8 +180,7 @@ fn push_text_items(
 
 #[cfg(test)]
 mod tests {
-    use super::PiProvider;
-    use crate::agents::{AgentBlockKind, AgentSessionProvider};
+    use crate::agents::{AgentBlockKind, AgentProvider};
 
     #[test]
     fn parses_pi_messages_and_tools() {
@@ -189,21 +198,55 @@ mod tests {
         )
         .unwrap();
 
-        let session = PiProvider.parse_session_file(&path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Pi, &path).unwrap();
 
         assert_eq!(session.id.as_deref(), Some("pi-session"));
         assert_eq!(session.cwd.as_deref(), Some("D:\\sivtr"));
-        assert_eq!(session.blocks.len(), 5);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert_eq!(session.blocks[0].text, "hello");
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::Thinking);
-        assert_eq!(session.blocks[1].text, "hidden");
-        assert_eq!(session.blocks[2].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[2].label.as_deref(), Some("bash"));
-        assert!(session.blocks[2].text.contains("echo hi"));
-        assert_eq!(session.blocks[3].kind, AgentBlockKind::ToolOutput);
-        assert_eq!(session.blocks[3].text, "hi");
-        assert_eq!(session.blocks[4].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[4].text, "done");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 5);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].text,
+            "hello"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::Thinking
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].text,
+            "hidden"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].kind,
+            AgentBlockKind::ToolCall
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2]
+                .label
+                .as_deref(),
+            Some("bash")
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[2]
+            .text
+            .contains("echo hi"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3].kind,
+            AgentBlockKind::ToolOutput
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3].text,
+            "hi"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4].kind,
+            AgentBlockKind::Assistant
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4].text,
+            "done"
+        );
     }
 }

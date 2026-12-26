@@ -7,30 +7,22 @@ use crate::cli::StatsArgs;
 use crate::output;
 
 pub fn execute(args: &StatsArgs) -> Result<()> {
-    let query = StatsQuery {
+    let report = sivtr_core::archive::stats::report(&StatsQuery {
         provider: args.window.provider.clone(),
         since: args.window.since.clone(),
         until: args.window.until.clone(),
-    };
-    query.validate()?;
-    let conn = sivtr_core::archive::open()?;
-    let skipped = sivtr_core::archive::sync::ensure_fresh_with_conn(&conn)?;
-    let report = sivtr_core::archive::stats::compute(&conn, &query)?;
+    })?;
     if args.json {
-        let value = serde_json::json!({
-            "stats": report,
-            "warnings": sivtr_core::usage::warnings_from_sync(&skipped),
-        });
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
-    for warning in sivtr_core::usage::warnings_from_sync(&skipped) {
+    for warning in &report.warnings {
         output::warning(format!(
             "stats skipped {} {}: {}",
             warning.provider, warning.path, warning.error
         ));
     }
-    print_report(&report);
+    print_report(&report.stats);
     Ok(())
 }
 
@@ -96,15 +88,5 @@ fn print_report(report: &StatsSummary) {
 }
 
 fn format_duration(milliseconds: u64) -> String {
-    let seconds = milliseconds / 1_000;
-    let hours = seconds / 3_600;
-    let minutes = seconds % 3_600 / 60;
-    let seconds = seconds % 60;
-    if hours > 0 {
-        format!("{hours}h {minutes}m")
-    } else if minutes > 0 {
-        format!("{minutes}m {seconds}s")
-    } else {
-        format!("{seconds}s")
-    }
+    humantime::format_duration(std::time::Duration::from_millis(milliseconds)).to_string()
 }

@@ -60,7 +60,7 @@ sivtr show desk:terminal/session_42/3/p1 --full
 sivtr show docs:codex/4
 ```
 
-origin 来自 `sivtr remote add <alias> ...` 或 `sivtr ws list`。功能指南见 [远程访问](/zh-cn/usage/remote-access/)。
+origin 来自 `sivtr share accept --as <alias> ...` 或 `sivtr ws list`。功能指南见 [远程访问](/zh-cn/usage/remote-access/)。
 
 ## 相关性搜索
 

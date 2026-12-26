@@ -31,18 +31,18 @@ pub(crate) fn selected_indices(mask: &[bool]) -> Vec<usize> {
 pub(crate) type WorkspaceSourceKind = Option<AgentProvider>;
 
 /// Rendering metadata for the stream discriminator (badges, colors).
-pub(crate) trait SourceKindDisplay: Copy {
-    fn path(self) -> &'static str;
-    fn badge(self) -> String;
-    fn color(self) -> Color;
+pub(crate) trait SourceKindDisplay {
+    fn path(&self) -> &str;
+    fn badge(&self) -> String;
+    fn color(&self) -> Color;
 }
 
 impl SourceKindDisplay for WorkspaceSourceKind {
-    fn path(self) -> &'static str {
-        sivtr_core::record::WorkPath::namespace_for(self)
+    fn path(&self) -> &str {
+        sivtr_core::record::WorkPath::namespace_for(self.as_ref())
     }
 
-    fn badge(self) -> String {
+    fn badge(&self) -> String {
         const BADGES: &[(AgentProvider, &str)] = &[
             (AgentProvider::Codex, "cdx"),
             (AgentProvider::Claude, "cld"),
@@ -64,13 +64,13 @@ impl SourceKindDisplay for WorkspaceSourceKind {
             None => "term".to_string(),
             Some(provider) => BADGES
                 .iter()
-                .find(|(known, _)| *known == provider)
+                .find(|(known, _)| known == provider)
                 .map(|(_, badge)| badge.to_string())
                 .unwrap_or_else(|| provider.command_name().chars().take(3).collect()),
         }
     }
 
-    fn color(self) -> Color {
+    fn color(&self) -> Color {
         match self {
             None => theme::terminal_color(),
             Some(provider) => theme::provider_color(provider),
@@ -150,7 +150,7 @@ impl WorkspaceSource {
             scope: self.scope.as_deref().map_or(WorkScope::Local, |scope| {
                 WorkScope::Named(scope.to_string())
             }),
-            kind: self.kind,
+            kind: self.kind.clone(),
             session: session.map(str::to_string),
         }
     }
@@ -356,8 +356,6 @@ pub(crate) struct WorkspaceView<'a> {
     pub(crate) line_filter_error: Option<&'a str>,
     pub(crate) fullscreen: Option<WorkspaceFocus>,
     pub(crate) content_selection: Option<ContentSelection>,
-    pub(crate) publish: Option<WorkspacePublishView<'a>>,
-    pub(crate) publish_error: Option<&'a str>,
     /// Block under the keyboard/mouse cursor plus its half (derived from
     /// the dialogue-global id); highlighted like a list row in that half.
     pub(crate) content_block_cursor: Option<(ContentIoFocus, usize)>,
@@ -380,17 +378,6 @@ pub(crate) struct WorkspaceSearchView<'a> {
     pub(crate) match_count: usize,
     pub(crate) current_target: Option<String>,
     pub(crate) input_open: bool,
-}
-
-pub(crate) struct WorkspacePublishView<'a> {
-    pub(crate) name: &'a str,
-    pub(crate) name_input: bool,
-    pub(crate) preview: bool,
-    pub(crate) selected: usize,
-    pub(crate) redaction_count: usize,
-    pub(crate) warning_count: usize,
-    pub(crate) item_count: usize,
-    pub(crate) schema_version: u32,
 }
 
 pub(crate) struct WorkspaceFooterView<'a> {

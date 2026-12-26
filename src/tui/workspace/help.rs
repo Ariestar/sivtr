@@ -41,8 +41,12 @@ pub(crate) enum WorkspaceHelpAction {
     Cancel,
     /// Refresh next level under active rows (source→sessions, session→dialogues).
     Refresh,
-    /// Open the publication lifetime picker for the canonical selection.
-    Publish,
+    /// Open immutable Thread Versions in the picker.
+    OpenThreadVersions,
+    /// Drop marks before the focused turn in the shown session.
+    TrimSelectionBefore,
+    /// Drop marks after the focused turn in the shown session.
+    TrimSelectionAfter,
     /// Content half: jump scroll to top / bottom.
     ScrollContentTop,
     ScrollContentBottom,
@@ -153,6 +157,27 @@ pub(crate) fn workspace_help_entries() -> &'static [WorkspaceHelpEntry] {
             action: WorkspaceHelpAction::Refresh,
             footer_label: Some("refresh"),
             footer_panes: &[Source, Sessions, Dialogues],
+        },
+        WorkspaceHelpEntry {
+            key: "V",
+            description: "open Thread Versions, history and restore/fork",
+            action: WorkspaceHelpAction::OpenThreadVersions,
+            footer_label: Some("versions"),
+            footer_panes: NAV,
+        },
+        WorkspaceHelpEntry {
+            key: "[",
+            description: "trim selection before the focused turn",
+            action: WorkspaceHelpAction::TrimSelectionBefore,
+            footer_label: Some("trim<"),
+            footer_panes: DC,
+        },
+        WorkspaceHelpEntry {
+            key: "]",
+            description: "trim selection after the focused turn",
+            action: WorkspaceHelpAction::TrimSelectionAfter,
+            footer_label: Some("trim>"),
+            footer_panes: DC,
         },
         WorkspaceHelpEntry {
             key: "v",
@@ -309,13 +334,6 @@ pub(crate) fn workspace_help_entries() -> &'static [WorkspaceHelpEntry] {
             description: "search",
             action: WorkspaceHelpAction::OpenSearch,
             footer_label: Some("search"),
-            footer_panes: NAV,
-        },
-        WorkspaceHelpEntry {
-            key: "p",
-            description: "发布选择",
-            action: WorkspaceHelpAction::Publish,
-            footer_label: Some("发布"),
             footer_panes: NAV,
         },
         WorkspaceHelpEntry {

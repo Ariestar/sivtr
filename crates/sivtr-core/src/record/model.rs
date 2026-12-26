@@ -1,7 +1,6 @@
-use super::refs::{WorkAt, WorkRef};
+use super::refs::{WorkAt, WorkPath, WorkRef};
 use crate::agents::{
-    format_structured_block, select_blocks, AgentBlock, AgentBlockKind, AgentProvider,
-    AgentSelection, AgentSession,
+    format_structured_block, AgentBlock, AgentBlockKind, AgentProvider, AgentSession,
 };
 use crate::session::SessionEntry;
 use crate::time::{derive_ended_at, derive_started_at, duration_between_ms, normalize_timestamp};
@@ -20,14 +19,6 @@ pub enum RecordTextMode {
 pub struct RecordText {
     pub plain: String,
     pub ansi: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkRecordCopyParts {
-    pub input: RecordText,
-    pub output: RecordText,
-    pub block: RecordText,
-    pub command: RecordText,
 }
 
 impl Default for RecordText {
@@ -57,24 +48,7 @@ impl RecordText {
     }
 }
 
-impl Default for WorkRecordCopyParts {
-    fn default() -> Self {
-        Self::from_block(RecordText::default())
-    }
-}
-
-impl WorkRecordCopyParts {
-    pub fn from_block(block: RecordText) -> Self {
-        Self {
-            input: block.clone(),
-            output: block.clone(),
-            block,
-            command: RecordText::default(),
-        }
-    }
-}
-
-pub const RECORD_SCHEMA_VERSION: u32 = 6;
+pub const RECORD_SCHEMA_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -122,17 +96,14 @@ impl std::fmt::Display for WorkOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkSessionRef {
-    pub id: String,
+    /// The provider's own session id. The canonical archive id is the ref
+    /// path (`WorkRef::session()`); selectors accept both.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub canonical_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-}
-
-impl WorkSessionRef {
-    pub fn matches_id(&self, value: &str) -> bool {
-        self.id == value || self.canonical_id.as_deref() == Some(value)
-    }
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<AgentProvider>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -453,7 +424,7 @@ impl WorkRecord {
     /// the agent provider. The single source of truth — everything else
     /// (namespace, labels, cache keys) renders off this.
     pub fn provider(&self) -> Option<AgentProvider> {
-        self.work_ref.provider()
+        self.session.provider.clone()
     }
 
     pub fn is_terminal(&self) -> bool {
@@ -501,9 +472,9 @@ impl WorkRecord {
             schema_version: RECORD_SCHEMA_VERSION,
             work_ref,
             session: WorkSessionRef {
-                id: session_id.clone(),
                 canonical_id: Some(session_id.clone()),
                 path: Some(session_path.display().to_string()),
+                provider: None,
             },
             cwd: non_empty(entry.cwd.clone().unwrap_or_default()),
             time: WorkTime::from_components(None, entry.ended_at.clone(), entry.duration_ms),
@@ -517,17 +488,32 @@ impl WorkRecord {
     }
 
     pub fn chat_turns(provider: AgentProvider, session: &AgentSession) -> Vec<Self> {
+        Self::chat_turns_starting_at(provider, session, 0)
+    }
+
+    /// Chat turns with WorkRef indices starting at `start_index` (1-based).
+    /// Incremental decoders append new turns without renumbering old ones.
+    pub fn chat_turns_starting_at(
+        provider: AgentProvider,
+        session: &AgentSession,
+        start_index: usize,
+    ) -> Vec<Self> {
         chat_turn_ranges(&session.blocks)
             .into_iter()
             .enumerate()
-            .filter_map(|(index, (start, end))| {
-                Self::chat_turn(provider, session, index, &session.blocks[start..end])
+            .filter_map(|(offset, (start, end))| {
+                Self::chat_turn(
+                    &provider,
+                    session,
+                    start_index + offset,
+                    &session.blocks[start..end],
+                )
             })
             .collect()
     }
 
     fn chat_turn(
-        provider: AgentProvider,
+        provider: &AgentProvider,
         session: &AgentSession,
         index: usize,
         blocks: &[AgentBlock],
@@ -552,7 +538,7 @@ impl WorkRecord {
 
         let session_ref_id = agent_session_ref_id(session.id.as_deref(), &session.path);
         let canonical_id = agent_session_canonical_id(session.id.as_deref(), &session.path);
-        let work_ref = WorkRef::agent(provider, session_ref_id.clone(), index + 1);
+        let work_ref = WorkRef::agent(provider.clone(), session_ref_id.clone(), index + 1);
         let title = title_from_parts(&parts);
         let started_at =
             first_timestamp(blocks).and_then(|timestamp| normalize_timestamp(&timestamp));
@@ -562,9 +548,9 @@ impl WorkRecord {
             schema_version: RECORD_SCHEMA_VERSION,
             work_ref,
             session: WorkSessionRef {
-                id: session_ref_id,
                 canonical_id,
                 path: Some(session.path.display().to_string()),
+                provider: Some(provider.clone()),
             },
             cwd: non_empty(session.cwd.clone().unwrap_or_default()),
             time: WorkTime::from_components(started_at, ended_at, None),
@@ -572,22 +558,6 @@ impl WorkRecord {
             title,
             parts,
         })
-    }
-
-    pub fn selected_chat_records(
-        provider: AgentProvider,
-        session: &AgentSession,
-        selection: AgentSelection,
-    ) -> Vec<Self> {
-        match selection {
-            AgentSelection::LastTurn => Self::chat_turns(provider, session),
-            AgentSelection::LastAssistant => selected_block_records(provider, session, selection),
-            AgentSelection::LastUser => selected_block_records(provider, session, selection),
-            AgentSelection::LastTool => selected_block_records(provider, session, selection),
-            AgentSelection::LastBlocks(_) | AgentSelection::All => {
-                selected_group_record(provider, session, selection)
-            }
-        }
     }
 
     pub fn copy_text(
@@ -655,15 +625,6 @@ impl WorkRecord {
             } => Some(prompt.clone()),
             _ => None,
         })
-    }
-
-    pub fn copy_parts(&self, include_prompt: bool) -> WorkRecordCopyParts {
-        WorkRecordCopyParts {
-            input: self.copy_text(RecordTextMode::Input, include_prompt, None),
-            output: self.copy_text(RecordTextMode::Output, include_prompt, None),
-            block: self.copy_text(RecordTextMode::Combined, include_prompt, None),
-            command: self.copy_text(RecordTextMode::Command, false, None),
-        }
     }
 
     pub fn combined_text(&self) -> String {
@@ -794,92 +755,22 @@ fn render_prompt_override(prompt: &str, command: &str) -> String {
     }
 }
 
-fn selected_block_records(
-    provider: AgentProvider,
-    session: &AgentSession,
-    selection: AgentSelection,
-) -> Vec<WorkRecord> {
-    select_blocks(session, selection)
-        .into_iter()
-        .enumerate()
-        .filter(|(_, block)| !block.text.trim().is_empty())
-        .map(|(index, block)| selected_block_record(provider, session, index, block))
-        .collect()
-}
-
-fn selected_block_record(
-    provider: AgentProvider,
-    session: &AgentSession,
-    index: usize,
-    block: AgentBlock,
-) -> WorkRecord {
-    let parts = agent_parts(std::slice::from_ref(&block));
-    let title = title_from_parts(&parts);
-    let session_ref_id = agent_session_ref_id(session.id.as_deref(), &session.path);
-    let canonical_id = agent_session_canonical_id(session.id.as_deref(), &session.path);
-    let work_ref = WorkRef::agent(provider, session_ref_id.clone(), index + 1);
-    let block_timestamp = block.timestamp.as_deref().and_then(normalize_timestamp);
-    WorkRecord {
-        schema_version: RECORD_SCHEMA_VERSION,
-        work_ref,
-        session: WorkSessionRef {
-            id: session_ref_id,
-            canonical_id,
-            path: Some(session.path.display().to_string()),
-        },
-        cwd: non_empty(session.cwd.clone().unwrap_or_default()),
-        time: WorkTime::from_components(block_timestamp.clone(), None, None),
-        status: None,
-        title,
-        parts,
-    }
-}
-
-fn selected_group_record(
-    provider: AgentProvider,
-    session: &AgentSession,
-    selection: AgentSelection,
-) -> Vec<WorkRecord> {
-    let blocks = select_blocks(session, selection);
-    let parts = agent_parts(&blocks);
-    if parts.is_empty() {
-        return Vec::new();
-    }
-
-    let session_ref_id = agent_session_ref_id(session.id.as_deref(), &session.path);
-    let canonical_id = agent_session_canonical_id(session.id.as_deref(), &session.path);
-    let work_ref = WorkRef::agent(provider, session_ref_id.clone(), 1);
-    let started_at = first_timestamp(&blocks).and_then(|timestamp| normalize_timestamp(&timestamp));
-    let ended_at = last_timestamp(&blocks).and_then(|timestamp| normalize_timestamp(&timestamp));
-    vec![WorkRecord {
-        schema_version: RECORD_SCHEMA_VERSION,
-        work_ref,
-        session: WorkSessionRef {
-            id: session_ref_id,
-            canonical_id,
-            path: Some(session.path.display().to_string()),
-        },
-        cwd: non_empty(session.cwd.clone().unwrap_or_default()),
-        time: WorkTime::from_components(started_at, ended_at, None),
-        status: None,
-        title: title_from_parts(&parts),
-        parts,
-    }]
-}
-
+/// Group consecutive requests until an assistant responds, retaining pending user-only turns.
 pub fn chat_turn_ranges(blocks: &[AgentBlock]) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut start = None;
     let mut has_assistant = false;
 
     for (idx, block) in blocks.iter().enumerate() {
-        if block.kind == AgentBlockKind::User {
+        if matches!(block.kind, AgentBlockKind::User | AgentBlockKind::Image) {
             if let Some(start) = start {
                 if has_assistant {
                     ranges.push((start, idx));
                 }
             }
-            start = Some(idx);
+            if start.is_none() || has_assistant {
+                start = Some(idx);
+            }
             has_assistant = false;
         } else if start.is_some() && block.kind == AgentBlockKind::Assistant {
             has_assistant = true;
@@ -887,36 +778,22 @@ pub fn chat_turn_ranges(blocks: &[AgentBlock]) -> Vec<(usize, usize)> {
     }
 
     if let Some(start) = start {
-        if has_assistant {
-            ranges.push((start, blocks.len()));
-        } else if let Some(previous_user_only_turn) =
-            user_only_turn_before_trailing_tools(blocks, start)
-        {
-            ranges.push(previous_user_only_turn);
-        }
+        ranges.push((start, blocks.len()));
     }
 
     ranges
 }
 
-fn user_only_turn_before_trailing_tools(
-    blocks: &[AgentBlock],
-    start: usize,
-) -> Option<(usize, usize)> {
-    blocks
-        .get(start + 1..)?
-        .iter()
-        .all(|block| block.kind.is_structure())
-        .then_some((start, blocks.len()))
-}
-
 fn agent_session_ref_id(id: Option<&str>, path: &Path) -> String {
-    id.map(short_id)
+    // The full id, never a prefix: the archive derives the canonical id from
+    // exactly this value, so truncating here would give the ref a different
+    // hash than the session row it belongs to.
+    id.map(str::to_string)
         .filter(|id| !id.is_empty())
         .or_else(|| {
             path.file_stem()
                 .and_then(|name| name.to_str())
-                .map(short_id)
+                .map(str::to_string)
                 .filter(|id| !id.is_empty())
         })
         .unwrap_or_else(|| "unknown".to_string())
@@ -933,10 +810,6 @@ fn agent_session_canonical_id(id: Option<&str>, path: &Path) -> Option<String> {
         })
 }
 
-fn short_id(id: &str) -> String {
-    id.chars().take(8).collect()
-}
-
 fn first_timestamp(blocks: &[AgentBlock]) -> Option<String> {
     blocks.iter().find_map(|block| block.timestamp.clone())
 }
@@ -951,7 +824,7 @@ fn last_timestamp(blocks: &[AgentBlock]) -> Option<String> {
 fn last_user_is_followed_only_by_tools(blocks: &[AgentBlock]) -> bool {
     let Some(user_idx) = blocks
         .iter()
-        .rposition(|block| block.kind == AgentBlockKind::User)
+        .rposition(|block| matches!(block.kind, AgentBlockKind::User | AgentBlockKind::Image))
     else {
         return false;
     };
@@ -1102,7 +975,7 @@ pub fn agent_parts(blocks: &[AgentBlock]) -> Vec<WorkPart> {
                         },
                         TextSegmentKind::Assistant => WorkPartBody::Message {
                             role: MessageRole::Assistant,
-                            label: None,
+                            label: block.label.clone(),
                             content: WorkContent::Text {
                                 content: segment.text,
                                 ansi: None,
@@ -1220,6 +1093,31 @@ pub fn agent_parts(blocks: &[AgentBlock]) -> Vec<WorkPart> {
                     },
                 },
             ),
+            AgentBlockKind::Image => {
+                let media_type = block.label.as_deref().unwrap_or("image");
+                let marker = if text.starts_with("[image ") {
+                    text.to_string()
+                } else {
+                    // Parsed source blocks still carry base64; archived events
+                    // project an already-sized marker.
+                    format!(
+                        "[image {media_type}, {} bytes]",
+                        crate::agents::model::decoded_base64_len(text)
+                    )
+                };
+                push_agent_part(
+                    &mut parts,
+                    block.timestamp.clone(),
+                    WorkPartBody::Message {
+                        role: MessageRole::User,
+                        label: Some("image".to_string()),
+                        content: WorkContent::Text {
+                            content: marker,
+                            ansi: None,
+                        },
+                    },
+                );
+            }
         }
     }
     parts
@@ -1534,6 +1432,20 @@ pub fn format_shell_action(part: &WorkPart, slice: ProjectionSlice) -> String {
     rendered
 }
 
+/// Logical identity used to deduplicate copies of one record across sources.
+/// The global ref is not enough: two native session ids can describe the same
+/// canonical conversation, so canonical id plus record index is the key.
+pub fn record_identity(record: &WorkRecord) -> String {
+    match record.session.canonical_id.as_deref() {
+        Some(canonical_id) => format!(
+            "{}:{canonical_id}:{}",
+            WorkPath::namespace_for(record.provider().as_ref()),
+            record.work_ref.path.index()
+        ),
+        None => record.work_ref.whole().to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1625,7 +1537,10 @@ mod tests {
             ],
         };
 
-        let records = WorkRecord::chat_turns(AgentProvider::Pi, &session);
+        let records = WorkRecord::chat_turns(
+            AgentProvider::Pi,
+            &crate::agents::test_session(session.clone()),
+        );
 
         assert_eq!(records.len(), 1);
         let input = records[0].input_text().unwrap_or_default();
@@ -1689,7 +1604,10 @@ mod tests {
             ],
         };
 
-        let records = WorkRecord::chat_turns(AgentProvider::Pi, &session);
+        let records = WorkRecord::chat_turns(
+            AgentProvider::Pi,
+            &crate::agents::test_session(session.clone()),
+        );
         let output = records[0].output_text().unwrap_or_default();
         // The result carries the call's tool name instead of "unknown".
         assert!(output.contains("<:tool:read result:>"));
@@ -1733,7 +1651,10 @@ mod tests {
             ],
         };
 
-        let records = WorkRecord::chat_turns(AgentProvider::Pi, &session);
+        let records = WorkRecord::chat_turns(
+            AgentProvider::Pi,
+            &crate::agents::test_session(session.clone()),
+        );
         assert_eq!(records[0].parts.len(), 2, "call and result merge");
         let combined = records[0].combined_text();
         assert!(combined.contains("a.rs"), "call arguments kept");
@@ -1776,7 +1697,10 @@ mod tests {
             ],
         };
 
-        let records = WorkRecord::chat_turns(AgentProvider::Codex, &session);
+        let records = WorkRecord::chat_turns(
+            AgentProvider::Codex,
+            &crate::agents::test_session(session.clone()),
+        );
         assert_eq!(records.len(), 1);
         // The call and its result are one shell action with the full
         // lifecycle; the description is the context line.
@@ -1841,51 +1765,53 @@ mod tests {
             ],
         };
 
-        let records = WorkRecord::chat_turns(AgentProvider::Codex, &session);
+        let records = WorkRecord::chat_turns(
+            AgentProvider::Codex,
+            &crate::agents::test_session(session.clone()),
+        );
         assert_eq!(records[0].parts.len(), 3);
     }
 
     #[test]
     fn chat_turn_records_ignore_startup_user_blocks() {
-        let session = AgentSession {
+        let mut session = crate::agents::AgentDraft {
             path: PathBuf::from("pi-session.jsonl"),
             id: Some("abcdef123456".to_string()),
             cwd: Some("D:\\sivtr".to_string()),
             title: None,
-            blocks: vec![
-                AgentBlock {
-                    kind: AgentBlockKind::User,
-                    timestamp: Some("2026-05-23T12:00:00Z".to_string()),
-                    label: None,
-                    call_id: None,
-                    text: "<environment_context>".to_string(),
-                    start_line: None,
-                },
-                AgentBlock {
-                    kind: AgentBlockKind::User,
-                    timestamp: Some("2026-05-23T12:01:00Z".to_string()),
-                    label: None,
-                    call_id: None,
-                    text: "implement this".to_string(),
-                    start_line: None,
-                },
-                AgentBlock {
-                    kind: AgentBlockKind::Assistant,
-                    timestamp: Some("2026-05-23T12:02:00Z".to_string()),
-                    label: None,
-                    call_id: None,
-                    text: "done".to_string(),
-                    start_line: None,
-                },
-            ],
+            events: Vec::new(),
         };
+        for (kind, at, text) in [
+            (
+                AgentBlockKind::User,
+                "2026-05-23T12:00:00Z",
+                "<environment_context>",
+            ),
+            (
+                AgentBlockKind::User,
+                "2026-05-23T12:01:00Z",
+                "implement this",
+            ),
+            (AgentBlockKind::Assistant, "2026-05-23T12:02:00Z", "done"),
+        ] {
+            push_block(&mut session, kind, Some(at.to_string()), None, text);
+        }
 
-        let records = WorkRecord::chat_turns(AgentProvider::Pi, &session);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks.len(),
+            2,
+            "scaffolding is filtered at parse time"
+        );
+
+        let records = WorkRecord::chat_turns(
+            AgentProvider::Pi,
+            &crate::agents::test_session(session.clone()),
+        );
 
         assert_eq!(records.len(), 1);
         assert!(records[0].is_agent());
         assert_eq!(records[0].kind_label(), "ai");
-        assert_eq!(records[0].work_ref.provider(), Some(AgentProvider::Pi));
+        assert_eq!(records[0].provider(), Some(AgentProvider::Pi));
         assert_eq!(records[0].input_text().as_deref(), Some("implement this"));
         assert_eq!(records[0].output_text().as_deref(), Some("done"));
         assert_eq!(
@@ -1905,6 +1831,129 @@ mod tests {
             parse_timestamp("2026-05-23T12:02:00Z")
         );
         assert_eq!(records[0].time.duration_ms, Some(60_000));
+    }
+
+    /// Regenerated references must obey the same turn boundaries for every registered provider.
+    #[test]
+    fn chat_turn_records_preserve_consecutive_users_and_pending_followups() {
+        let blocks = [
+            (AgentBlockKind::User, "first request"),
+            (AgentBlockKind::User, "additional detail"),
+            (AgentBlockKind::Assistant, "answer"),
+            (AgentBlockKind::User, "question reply"),
+            (AgentBlockKind::User, "continue"),
+        ]
+        .into_iter()
+        .map(|(kind, text)| AgentBlock {
+            kind,
+            timestamp: None,
+            label: None,
+            call_id: None,
+            text: text.to_string(),
+            start_line: None,
+        })
+        .collect();
+        let session = AgentSession {
+            path: PathBuf::from("codex-session.jsonl"),
+            id: Some("consecutive-users".to_string()),
+            cwd: None,
+            title: None,
+            blocks,
+        };
+        assert_eq!(
+            chat_turn_ranges(&crate::agents::test_session(session.clone()).blocks),
+            [(0, 3), (3, 5)]
+        );
+        for provider in AgentProvider::all()
+            .iter()
+            .map(|spec| spec.provider.clone())
+        {
+            let records = WorkRecord::chat_turns(
+                provider.clone(),
+                &crate::agents::test_session(session.clone()),
+            );
+            assert_eq!(records.len(), 2, "{provider:?}");
+            assert_eq!(records[0].work_ref.index(), 1, "{provider:?}");
+            assert_eq!(records[1].work_ref.index(), 2, "{provider:?}");
+            assert_eq!(records[0].provider(), Some(provider.clone()));
+            assert_eq!(
+                records[0].input_text().as_deref(),
+                Some("first request\n\nadditional detail"),
+                "{provider:?}"
+            );
+            assert_eq!(
+                records[1].input_text().as_deref(),
+                Some("question reply\n\ncontinue"),
+                "{provider:?}"
+            );
+        }
+    }
+
+    /// Exercise native transcript formats as well as the shared typed-block boundary.
+    #[test]
+    fn provider_parsers_preserve_consecutive_and_pending_requests() {
+        let directory = tempfile::tempdir().unwrap();
+        for provider in [
+            AgentProvider::Codex,
+            AgentProvider::Claude,
+            AgentProvider::Pi,
+        ] {
+            let path = directory
+                .path()
+                .join(format!("{}.jsonl", provider.command_name()));
+            let mut events = match provider.command_name() {
+                "codex" => {
+                    vec![serde_json::json!({"type":"session_meta","payload":{"id":"turn-test"}})]
+                }
+                "pi" => {
+                    vec![serde_json::json!({"type":"session","version":3,"id":"turn-test"})]
+                }
+                _ => Vec::new(),
+            };
+            for (role, text) in [
+                ("user", "first request"),
+                ("user", "additional detail"),
+                ("assistant", "answer"),
+                ("user", "question reply"),
+                ("user", "continue"),
+            ] {
+                events.push(match provider.command_name() {
+                    "codex" => serde_json::json!({"type":"response_item","payload":{"type":"message","role":role,"content":[{"type":"text","text":text}]}}),
+                    "claude" => serde_json::json!({"type":role,"sessionId":"turn-test","message":{"role":role,"content":[{"type":"text","text":text}]}}),
+                    "pi" => serde_json::json!({"type":"message","message":{"role":role,"content":[{"type":"text","text":text}]}}),
+                    _ => unreachable!(),
+                });
+            }
+            let transcript = events
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(&path, transcript).unwrap();
+            let session = crate::agents::profile::parse(&provider, &path).unwrap();
+            let records = WorkRecord::chat_turns(
+                provider.clone(),
+                &crate::agents::test_session(session.clone()),
+            );
+            assert_eq!(records.len(), 2, "{provider:?}");
+            assert_eq!(
+                records[0].input_text().as_deref(),
+                Some("first request\n\nadditional detail"),
+                "{provider:?}"
+            );
+            assert_eq!(
+                records[1].input_text().as_deref(),
+                Some("question reply\n\ncontinue"),
+                "{provider:?}"
+            );
+            assert_eq!(
+                records[0].output_text().as_deref(),
+                Some("answer"),
+                "{provider:?}"
+            );
+            assert_eq!(records[1].work_ref.index(), 2, "{provider:?}");
+            assert_eq!(records[1].provider(), Some(provider));
+        }
     }
 
     #[test]
@@ -1934,7 +1983,10 @@ mod tests {
             ],
         };
 
-        let records = WorkRecord::chat_turns(AgentProvider::Pi, &session);
+        let records = WorkRecord::chat_turns(
+            AgentProvider::Pi,
+            &crate::agents::test_session(session.clone()),
+        );
 
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].title, "real task");
@@ -1960,12 +2012,12 @@ mod tests {
         // The interrupted-turn noise is dropped at parse time (push_block
         // filters scaffolding), so post-parse this is a plain two-turn
         // session: an empty-scaffold start and a normal continuation.
-        let mut session = AgentSession {
+        let mut session = crate::agents::AgentDraft {
             path: PathBuf::from("claude-session.jsonl"),
             id: Some("abcdef123456".to_string()),
             cwd: Some("D:\\sivtr".to_string()),
             title: None,
-            blocks: Vec::new(),
+            events: Vec::new(),
         };
         for (kind, at, text) in [
             (
@@ -1981,9 +2033,12 @@ mod tests {
         }
 
         // Scaffolding never reaches the block list.
-        assert_eq!(session.blocks.len(), 3);
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 3);
 
-        let records = WorkRecord::chat_turns(AgentProvider::Claude, &session);
+        let records = WorkRecord::chat_turns(
+            AgentProvider::Claude,
+            &crate::agents::test_session(session.clone()),
+        );
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].input_text().as_deref(), Some("continue"));
         assert_eq!(records[0].output_text().as_deref(), Some("done"));
@@ -1995,12 +2050,12 @@ mod tests {
 
     #[test]
     fn chat_turn_records_ignore_system_and_command_noise() {
-        let mut session = AgentSession {
+        let mut session = crate::agents::AgentDraft {
             path: PathBuf::from("claude-session.jsonl"),
             id: Some("abcdef123456".to_string()),
             cwd: Some("D:\\sivtr".to_string()),
             title: None,
-            blocks: Vec::new(),
+            events: Vec::new(),
         };
         for (kind, at, text) in [
             (
@@ -2029,9 +2084,12 @@ mod tests {
         }
 
         // Scaffolding never reaches the block list.
-        assert_eq!(session.blocks.len(), 2);
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 2);
 
-        let records = WorkRecord::chat_turns(AgentProvider::Claude, &session);
+        let records = WorkRecord::chat_turns(
+            AgentProvider::Claude,
+            &crate::agents::test_session(session.clone()),
+        );
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].input_text().as_deref(), Some("real question"));
         assert_eq!(records[0].parts[1].text(), "answer");

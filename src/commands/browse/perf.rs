@@ -20,9 +20,9 @@ fn fat_record(session: &str, index: usize, title: &str) -> WorkRecord {
         schema_version: RECORD_SCHEMA_VERSION,
         work_ref: WorkRef::agent(AgentProvider::Codex, session, index),
         session: WorkSessionRef {
-            id: session.to_string(),
             canonical_id: Some(session.to_string()),
             path: None,
+            provider: None,
         },
         cwd: None,
         time: WorkTime::from_components(None, Some("2026-07-17T10:00:00Z".into()), None),

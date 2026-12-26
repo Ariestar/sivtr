@@ -1,158 +1,118 @@
 ---
-title: Remote Access
-description: Share a workspace read-only and add another device's memory as a named remote (like git remote).
+title: Share session history
+description: Grant scoped read access to cloud sessions through capabilities and read-only web links.
 ---
 
-Cross-device memory lets two machines running `sivtr` read each other's workspace sessions like local sources. Sharing is explicit, read-only, and redacted by default.
+Sivtr shares cloud sessions through capabilities. A capability names a scope (`all`, one session, one provider, or a record-level selection), an expiry, and the recipient device allowed to read it. The desktop console and the CLI use the same capability model.
 
-A share returns only sessions whose recorded directory or repository identity matches the shared workspace. Sessions with unknown workspace membership are excluded, including when requested by an exact reference; they remain in the owner's unfiltered local session listings. Redaction applies after workspace filtering and does not grant access to unrelated sessions.
+## Create a hosted share
 
-If you want the teammate scenario first, see [Remote collaboration memory](/playbooks/remote-collaboration-memory/). This page is the feature guide.
+Hosted sharing reads the local archive and uploads an encrypted bundle to the sivtr share service. It does not need cloud sync, a recipient device, or a personal R2 bucket:
 
-## Model
+```bash
+sivtr share create --scope session:<session-id> --expires 7d
+```
 
-| Piece | Meaning |
-| --- | --- |
-| Device daemon | One per machine. Started by `sivtr serve`, auto-started by share/remote commands when needed. |
-| Share | An explicitly exposed local workspace (a remote “repo”). |
-| Invite | Single-use invitation key with a short TTL. Printed as a bare key on stdout (`share invite`). |
-| Grant | Peer permission after redeeming an invite. |
-| Remote | Workspace-local name for a peer+share pair — the left side of `name:path` refs (like `git remote`). |
-
-Refs use one form:
+`--scope` accepts `all`, `session:<id>`, or `provider:<name>`. For `session:<id>`, the short display id shown in the TUI is accepted when it matches exactly one archived session. `--expires` accepts `2h`, `1d`, `3d`, `7d`, or `30d`. On success the CLI prints the capability id and the read-only web link:
 
 ```text
-codex/4                 # local current workspace
-docs:codex/4            # another local workspace by name
-desk:terminal/...       # remote name from `remote add`
+capability created: cap-xxxxxxxxxxxx
+url: https://sivtr.pages.dev/s/cap-web-xxxxxxxxxxxx
 ```
 
-List local workspace labels with `sivtr ws list`. Unregistered scopes error.
+Set `SIVTR_SHARE_BASE_URL` to the public share host when running the CLI or daemon. The desktop console creates hosted links through the local daemon, which renders the share origin from the same setting.
 
-## Owner setup
+The desktop **Shares** page creates hosted links without a recipient device and lists every local share from `shares.json`, including hosted links created by the CLI or TUI. Revoking a hosted link deletes the remote object; device capabilities also disappear from the recipient on the next fetch.
 
-On the machine that owns the workspace:
+The link renders the scoped conversation with the same conversation grouping and light/dark tokens as the session page in the desktop console. Viewers install nothing and sign in nowhere. The share host decrypts the capability server-side with its managed key; do not put secrets in sessions you share.
+
+## Share selected dialogues
+
+In the TUI, mark dialogues or content blocks with `Space` (or mark a range with `v`) and press `s`. Marks can span several sessions; one link carries exactly those records, and unselected records from the same sessions stay out of the payload. Without marks, `s` shares the whole focused session. CLI scopes and TUI marks are normalized into the same record-level selection before upload, so equivalent selections produce the same conversation.
+
+The public page groups records into conversation cards, with part labels for user, assistant, thinking, skill, tool, result, shell, and error, and the same light/dark surface, rule, text, and mono tokens as the session page in the desktop console.
+
+Cloud sync writes zstd-compressed catalogs and chunks. All devices that share a remote must run the same release: a mixed-version device cannot read a remote after another device has published with the new format. Existing settings stay read-only for push until you run `sivtr sync upgrade --yes`; do that only after every device is upgraded.
+
+Rollout for an existing remote:
+
+1. On every device, set `[capture] cloud_push = false` and restart the daemon.
+2. Upgrade every device to this release.
+3. Run `sivtr sync upgrade --yes` on each device.
+4. Set `cloud_push = true` again and restart the daemon.
+
+## Live refresh
+
+A share created from `--scope` or `--refs` saves that selection. The daemon rebuilds it after each capture pass, and `sivtr share refresh [id]` rebuilds one share (or every live share) on demand. A refresh that produces the same selection is skipped.
+
+- Hosted links keep the same URL and revoke token; the browser shows the new bundle on reload.
+- Device capabilities keep the same id and bump their revision; recipient snapshots update on the next `share attach`.
+- An expired or revoked share is not refreshed.
+- Links created before live refresh have no saved selection and stay frozen.
+
+## Device sharing
+
+Cloud sync and a registered recipient remain available for device-to-device import:
 
 ```bash
-sivtr share                   # pick workspace (Enter = current); creates share only
-sivtr share invite <name>       # issue a single-use invite (stdout = bare key)
+sivtr sync init --remote s3://bucket/prefix
+sivtr sync now
+sivtr share register --device my-laptop
+sivtr share create --scope session:<session-id> --to my-laptop --expires 7d
 ```
 
-Non-interactive:
+A recipient device with the matching private key can hydrate the scoped sessions into its own archive:
 
 ```bash
-sivtr share add --name alice-desk
-sivtr share invite alice-desk --expires 10m
+sivtr share attach cap-xxxxxxxxxxxx
 ```
 
-Useful owner commands:
+Attached sessions are read-only copies. Later revocation by the owner stops the web link; previously attached local copies remain in the recipient archive.
+
+## Peer workspace sharing
+
+A peer share needs no bucket and no hosted service. The owner's daemon serves live, read-only queries from one workspace:
 
 ```bash
-sivtr share list
-sivtr share grants alice-desk
-sivtr share revoke alice-desk <peer>
-sivtr share disable alice-desk
-sivtr share remove alice-desk
-sivtr serve status
+sivtr share create --to peer --expires 1d       # stdout is the single-use invite key
+sivtr share accept --as desk <invite>         # on the peer, in the target workspace
+sivtr s desk:terminal --latest 5       # query through the mount
 ```
 
-## Peer setup
+`share create --to peer` creates or reuses the daemon share for the current workspace and prints the bare invite key on stdout. The owner must keep the daemon running while peers query; `sivtr share grants` lists peer access and `sivtr share revoke --peer <peer>` withdraws it. Peer shares are not uploaded anywhere and do not require cloud sync.
 
-In the git workspace where you want the remote:
+## Revoke
 
 ```bash
-sivtr remote add desk <invite>
-sivtr remote test desk
-sivtr remote list
+sivtr share revoke cap-xxxxxxxxxxxx
 ```
 
-Useful peer commands:
+Revocation deletes the capability object from the remote. Unknown, revoked, and expired capabilities return a rejection page with no session content.
 
-```bash
-sivtr remote rename desk bob-desk
-sivtr remote remove desk          # local name only; grant remains until owner revokes
-sivtr peer list
-sivtr peer forget <peer>
-```
+## Desktop console
 
-## Groups
-
-When more than two devices want long-lived shared memory, instead of each pair doing `share` + `remote add`, form a **group**: a named set of devices that share memory with each other. Every member contributes workspaces, and membership syncs automatically.
-
-```bash
-# Owner on device A:
-sivtr group create <name>        # create the group and contribute the current workspace
-sivtr group invite <name> --expires 1d --max-uses 10   # multi-device join link (stdout = bare key)
-
-# Member on device B:
-sivtr group join <invite>        # join and contribute your own workspace
-sivtr group list
-sivtr group members <name>
-sivtr group sync <name>          # force a roster pull from the owner
-```
-
-The owner manages the group: `rename` renames it, `remove <group> <peer>` kicks a member, and an owner `leave` disbands the group. Membership changes broadcast to every member automatically, so teammates' memory appears under their peer name without any further setup:
-
-```bash
-sivtr s <peer>:terminal --status failure --latest 5 --refs
-sivtr s <peer>:agent -m "decision" --latest 20 --refs
-```
-
-Group access is read-only and redacts secrets just like shares. Groups and one-off shares are independent: you can use both, or only one.
-
-## Use remote memory
-
-Remotes work with the same WorkSet surface as local sources:
-
-```bash
-sivtr s desk:terminal --status failure --latest 5 --refs
-sivtr s desk:agent -m "panic|failed|decision" --latest 20 --save remote_hits --refs
-sivtr show desk:terminal/session_42/3/p1 --full
-sivtr zoom desk:agent/<session>/3 -C 2 --save remote_ctx --refs
-sivtr filter @remote_hits -m "cargo test" --save remote_tests --refs
-sivtr nav @remote_tests[1] '<[-1..+1]' --refs
-sivtr copy desk:terminal/session_42/3 --print
-```
+The **Shares** page lists outgoing and incoming capabilities and lets you revoke them. The desktop session **Create share** dialog defaults to a hosted web link; choose **Device share** there to use the recipient flow. Hosted links can also be created with the TUI `s` shortcut or `sivtr share create`. The TUI shortcut fixes a seven-day expiry; `sivtr share create` accepts `--expires` or creates a link without an expiry. The desktop Shares page disables **Revoke** for expired records, while `sivtr share revoke` can still delete an expired hosted link.
 
 ## Safety defaults
 
-- Nothing is shared until `sivtr share` or `share add` runs.
-- Access is read-only. Peers cannot write sessions or run commands on the owner machine.
-- Secret redaction is on by default (`--no-redact` disables it for a share).
-- Invites are single-use and short-lived (default `10m`).
-- Transport between daemons is encrypted iroh.
-- Local-first remains default: unknown scopes fail instead of probing the network.
-
-## Daemon and data
-
-```bash
-sivtr serve start
-sivtr serve status
-sivtr serve logs
-sivtr serve stop
-```
-
-State lives under the single home (`SIVTR_HOME` override, else `~/.sivtr`):
-
-| File | Purpose |
-| --- | --- |
-| `identity.key` | Stable device identity |
-| `remote-state.db` | Peers, shares, grants, invites, remotes |
-| `daemon.json` / `daemon.lock` / `daemon.log` | Runtime control and logs |
-
-See [Data Locations](/reference/data-locations/) and [Local-first and Privacy](/explanation/local-first-privacy/).
+- Access is read-only.
+- Every capability has an explicit scope and optional expiry.
+- Revocation takes effect immediately for the public web link.
+- The share host uses a managed key and performs server-side decryption; treat share links as bearer credentials until they expire or are revoked.
+- Local archive copies received through `share attach` stay local and are not updated after revocation.
 
 ## Command map
 
 | Command | Purpose |
 | --- | --- |
-| `sivtr share` | Interactive share (no invite) |
-| `sivtr share add\|list\|invite\|grants\|revoke...` | Manage shares |
-| `sivtr remote add\|list\|remove\|rename\|test` | Manage remotes in the current workspace |
-| `sivtr group create\|invite\|join\|list\|members\|remove\|rename\|leave\|sync` | Manage shared-memory groups |
-| `sivtr origin rename` | Rename a local workspace alias or remote mount |
-| `sivtr peer list\|forget` | Manage known peer identities |
-| `sivtr serve ...` | Manage the device daemon |
-| `sivtr ws list` | List local workspace origin labels |
+| `sivtr share register --device <name>` | Register this device's public key on the remote |
+| `sivtr share create --scope <scope> [--to <device>] [--expires <ttl>]` | Hosted link by default; device capability with `--to` |
+| `sivtr share attach <capability-id>` | Import the scoped sessions into this archive |
+| `sivtr share accept <url\|capability-id\|invite>` | Accept any received share; use `--as <alias>` for a peer invite |
+| `sivtr share refresh [<capability-id>]` | Rebuild live shares from the local archive |
+| `sivtr share revoke <capability-id>` | Delete the capability and stop the link |
+| `sivtr share create --to peer` | Create/reuse this workspace's peer share and print an invite |
+| `sivtr share accept --as <alias> <invite>` | Mount a peer workspace share (no bucket or hosted service) |
+| `sivtr sync now` | Push local sessions and refresh the cloud catalog |
 
 Exact syntax: [CLI Reference](/reference/cli/).

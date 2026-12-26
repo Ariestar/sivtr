@@ -10,9 +10,9 @@ use iroh::endpoint::presets;
 use iroh::endpoint::Connection;
 use iroh::Endpoint;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
+use super::admin;
 use super::context::DaemonContext;
 use super::groups;
 use super::identity::Identity;
@@ -24,13 +24,18 @@ use super::protocol::{
     PROTOCOL_VERSION, REMOTE_ALPN,
 };
 use super::state::{MountInfo, StateStore};
+use super::transport::{LocalListener, LocalStream};
 
 pub fn run() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("Failed to start daemon runtime")?;
-    runtime.block_on(run_async())
+    let result = runtime.block_on(run_async());
+    // A stalled capture/cloud push must not keep the process alive after
+    // shutdown; fifteen seconds covers an in-flight local pass.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(15));
+    result
 }
 
 async fn run_async() -> Result<()> {
@@ -49,18 +54,25 @@ async fn run_async() -> Result<()> {
 
     let store = StateStore::open_default()?;
     let identity = Identity::load_or_create()?;
-    let endpoint = Endpoint::builder(presets::N0)
-        .secret_key(identity.secret_key.clone())
-        .alpns(vec![REMOTE_ALPN.to_vec()])
-        .bind()
-        .await
-        .context("Failed to bind iroh endpoint")?;
-    endpoint.online().await;
+    // Tests and offline verification start an isolated daemon without relay
+    // or discovery egress. Local control transport stays fully functional.
+    let offline = std::env::var_os("SIVTR_DAEMON_OFFLINE")
+        .is_some_and(|value| !value.is_empty() && value != "0");
+    let endpoint = if offline {
+        Endpoint::builder(presets::Minimal)
+    } else {
+        Endpoint::builder(presets::N0)
+    }
+    .secret_key(identity.secret_key.clone())
+    .alpns(vec![REMOTE_ALPN.to_vec()])
+    .bind()
+    .await
+    .context("Failed to bind iroh endpoint")?;
+    if !offline {
+        endpoint.online().await;
+    }
 
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .await
-        .context("Failed to bind daemon control listener")?;
-    let port = listener.local_addr()?.port();
+    let (listener, port, socket) = LocalListener::bind(&sivtr_core::workspace::home_dir()).await?;
     let token = random_token();
     let started_at = Utc::now().to_rfc3339();
     let info = DaemonInfo {
@@ -70,6 +82,19 @@ async fn run_async() -> Result<()> {
         node_id: identity.id(),
         endpoint: endpoint.addr(),
         started_at: started_at.clone(),
+        protocol_version: PROTOCOL_VERSION,
+        transport: if socket.is_some() {
+            if cfg!(windows) {
+                "pipe"
+            } else {
+                "unix"
+            }
+        } else {
+            "tcp"
+        }
+        .to_string(),
+        socket: socket.as_ref().map(|path| path.display().to_string()),
+        env_fingerprint: crate::remote::protocol::env_fingerprint(),
     };
     ipc::write_daemon_info(&info)?;
     let _guard = DaemonInfoGuard;
@@ -83,10 +108,27 @@ async fn run_async() -> Result<()> {
     });
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
+    match sivtr_core::archive::open()
+        .and_then(|conn| sivtr_core::thread::store::recover_interrupted_runs(&conn))
+    {
+        Ok(_) => {}
+        Err(error) => crate::output::warning(format!("thread run recovery failed: {error:#}")),
+    }
+
+    match sivtr_core::config::SivtrConfig::load() {
+        Ok(config) if config.capture.enabled => {
+            spawn_capture(shutdown_tx.subscribe());
+        }
+        Ok(_) => {}
+        Err(error) => {
+            crate::output::warning(format!("background capture disabled: {error:#}"));
+        }
+    }
+
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let (stream, _) = accepted.context("Failed to accept local control connection")?;
+                let stream = accepted.context("Failed to accept local control connection")?;
                 let context = context.clone();
                 let shutdown_tx = shutdown_tx.clone();
                 tokio::spawn(async move {
@@ -121,6 +163,7 @@ async fn run_async() -> Result<()> {
     }
 
     endpoint.close().await;
+    drop(_guard);
     FileExt::unlock(&lock)?;
     Ok(())
 }
@@ -137,12 +180,188 @@ impl Drop for DaemonInfoGuard {
     }
 }
 
+fn spawn_capture(mut shutdown: watch::Receiver<bool>) {
+    tokio::spawn(async move {
+        let interval_secs = sivtr_core::config::SivtrConfig::load()
+            .map(|config| config.capture.interval_secs.max(5))
+            .unwrap_or(60);
+        let interval = std::time::Duration::from_secs(interval_secs);
+        let max_retry = std::time::Duration::from_secs(15 * 60);
+        let mut delay = interval;
+        let mut reported: std::collections::HashSet<String> = std::collections::HashSet::new();
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {
+                    let outcome = tokio::task::spawn_blocking(capture_once).await;
+                    let (warnings, error, cloud_synced) = match outcome {
+                        Ok(Ok(outcome)) => (outcome.warnings, None, outcome.cloud_synced),
+                        Ok(Err(error)) => (Vec::new(), Some(format!("{error:#}")), true),
+                        Err(error) => (Vec::new(), Some(format!("capture task failed: {error}")), true),
+                    };
+                    for warning in warnings {
+                        if reported.insert(warning.clone()) {
+                            crate::output::warning(format!("capture: {warning}"));
+                        }
+                    }
+                    if let Some(error) = &error {
+                        crate::output::warning(format!("capture pass failed: {error}"));
+                    }
+                    let next_delay = if error.is_some() {
+                        (delay.saturating_mul(2)).min(max_retry)
+                    } else {
+                        interval
+                    };
+                    if cloud_synced || error.is_some() {
+                        let next_retry = error.as_ref().map(|_| {
+                            (Utc::now()
+                                + chrono::Duration::from_std(next_delay)
+                                    .unwrap_or_else(|_| chrono::Duration::zero()))
+                            .to_rfc3339()
+                        });
+                        let error = error.clone();
+                        tokio::task::spawn_blocking(move || {
+                            record_auto_sync_status(error.as_deref(), next_retry.as_deref())
+                        })
+                        .await
+                        .ok();
+                    }
+                    delay = next_delay;
+                }
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+struct CaptureOutcome {
+    warnings: Vec<String>,
+    cloud_synced: bool,
+}
+
+/// One background pass: ingest new provider sessions, then push and pull when
+/// cloud sync is configured. Runs on the blocking pool because both sides use
+/// SQLite.
+fn capture_once() -> Result<CaptureOutcome> {
+    let report = sivtr_core::archive::sync::sync_all(false)?;
+    // Retention works from archived activity timestamps. A source that failed
+    // to scan or parse may hold a session that resumed recently, so prune only
+    // after a fully clean pass.
+    let sync_failed = report
+        .sources
+        .iter()
+        .any(|source| source.error.is_some() || !source.failures.is_empty());
+    let mut warnings = Vec::new();
+    for source in report.sources {
+        if let Some(error) = source.error {
+            warnings.push(format!("{}: {error}", source.source));
+        }
+        for (path, reason) in source.failures {
+            warnings.push(format!("{}: {}: {reason}", source.source, path.display()));
+        }
+    }
+    let config = sivtr_core::config::SivtrConfig::load()?;
+    let mut cloud_synced = false;
+    if let Some(settings) = sivtr_core::cloud::load_settings()? {
+        match sivtr_cloud::backend_for_settings(&settings) {
+            Ok(opened) => {
+                let library_key = match sivtr_core::cloud::load_library_key(&settings.key_file) {
+                    Ok(library_key) => Some(library_key),
+                    Err(error) => {
+                        warnings.push(format!("cloud library key unavailable: {error:#}"));
+                        None
+                    }
+                };
+                if config.capture.cloud_push || config.capture.cloud_pull {
+                    if let Some(library_key) = &library_key {
+                        let conn = sivtr_core::archive::open()?;
+                        let env = sivtr_core::thread::sync::ThreadSyncEnv {
+                            backend: opened.as_ref(),
+                            key: *library_key,
+                            device_id: sivtr_core::cloud::device_id()?,
+                            remote: settings.remote.clone(),
+                        };
+                        let sync_result = (|| -> anyhow::Result<()> {
+                            if config.capture.cloud_pull {
+                                let pull = sivtr_core::thread::sync::pull(&conn, &env)?;
+                                if let Some(threads) = pull["threads"].as_array() {
+                                    for entry in threads {
+                                        if entry["status"] == serde_json::json!("diverged") {
+                                            warnings.push(format!(
+                                                "thread divergence forked {}",
+                                                entry["thread"].as_str().unwrap_or_default()
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            if config.capture.cloud_push {
+                                sivtr_core::thread::sync::push(&conn, &env)?;
+                            }
+                            Ok(())
+                        })();
+                        match sync_result {
+                            Ok(()) => {
+                                cloud_synced = true;
+                            }
+                            Err(error) => {
+                                warnings.push(format!("cloud sync failed: {error:#}"));
+                            }
+                        }
+                    } else {
+                        warnings.push("cloud sync skipped: library key unavailable".to_string());
+                    }
+                }
+            }
+            Err(error) => {
+                warnings.push(format!("cloud backend unavailable: {error:#}"));
+            }
+        }
+    }
+    // Retention runs last, only after a clean source-sync pass.
+    if config.retention.enabled {
+        if sync_failed {
+            warnings.push("retention skipped: source sync had failures".to_string());
+        } else {
+            let conn = sivtr_core::archive::open()?;
+            match sivtr_core::archive::ops::session_prune_with_conn(
+                &conn,
+                config.retention.days,
+                true,
+                config.retention.keep_starred,
+            ) {
+                Ok(report) if report.removed > 0 => crate::output::detail(
+                    "retention",
+                    format!("removed {} local sessions", report.removed),
+                ),
+                Ok(_) => {}
+                Err(error) => warnings.push(format!("retention failed: {error:#}")),
+            }
+        }
+    }
+    Ok(CaptureOutcome {
+        warnings,
+        cloud_synced,
+    })
+}
+
+fn record_auto_sync_status(error: Option<&str>, next_retry: Option<&str>) {
+    let result = sivtr_core::archive::open()
+        .and_then(|conn| sivtr_core::cloud::record_auto_sync(&conn, error, next_retry));
+    if let Err(error) = result {
+        crate::output::warning(format!("failed to record automatic sync state: {error:#}"));
+    }
+}
+
 async fn handle_local(
-    stream: TcpStream,
+    stream: LocalStream,
     context: Arc<DaemonContext>,
     shutdown_tx: watch::Sender<bool>,
 ) -> Result<()> {
-    let (reader, mut writer) = stream.into_split();
+    let (reader, mut writer) = tokio::io::split(stream);
     let mut line = String::new();
     BufReader::new(reader)
         .read_line(&mut line)
@@ -183,6 +402,16 @@ async fn handle_local(
     Ok(())
 }
 
+async fn blocking<T, F>(operation: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(operation)
+        .await
+        .context("Local data task failed")?
+}
+
 async fn process_local(
     context: &Arc<DaemonContext>,
     request: LocalRequest,
@@ -198,21 +427,110 @@ async fn process_local(
             protocol_version: PROTOCOL_VERSION,
         }),
         LocalRequest::Shutdown => return Ok((LocalResponse::Ok, true)),
+        LocalRequest::Thread { request } => LocalResponse::Json(
+            blocking(move || {
+                crate::thread_api::execute_request(&sivtr_core::archive::open()?, request)
+            })
+            .await?,
+        ),
+        LocalRequest::ConfigRead => LocalResponse::Json(blocking(admin::config_read).await?),
+        LocalRequest::ConfigWrite { text } => {
+            LocalResponse::Json(blocking(move || admin::config_write(&text)).await?)
+        }
+        LocalRequest::SystemInfo => LocalResponse::Json(blocking(admin::system_info).await?),
+        LocalRequest::StorageStatus => LocalResponse::Json(blocking(admin::storage_report).await?),
+        LocalRequest::StorageAction {
+            action,
+            dry_run,
+            include_bm25,
+            apply,
+        } => LocalResponse::Json(
+            blocking(move || admin::storage_action(&action, dry_run, include_bm25, apply)).await?,
+        ),
+        LocalRequest::CloudStatus { remote, key_file } => LocalResponse::Json(
+            blocking(move || admin::cloud_status(remote.as_deref(), key_file.as_deref())).await?,
+        ),
+        LocalRequest::CloudSetupStatus => {
+            LocalResponse::Json(blocking(admin::cloud_setup_status).await?)
+        }
+        LocalRequest::CloudSetupApply {
+            remote,
+            credential_profile,
+            s3_region,
+            s3_endpoint,
+            include_attachments,
+            generate_key_if_missing,
+        } => LocalResponse::Json(
+            blocking(move || {
+                admin::cloud_setup_apply(
+                    &remote,
+                    credential_profile.as_deref(),
+                    s3_region.as_deref(),
+                    s3_endpoint.as_deref(),
+                    include_attachments,
+                    generate_key_if_missing,
+                )
+            })
+            .await?,
+        ),
+        LocalRequest::CloudTest {
+            remote,
+            credential_profile,
+            s3_region,
+            s3_endpoint,
+        } => LocalResponse::Json(
+            blocking(move || {
+                admin::cloud_test(
+                    &remote,
+                    credential_profile.as_deref(),
+                    s3_region.as_deref(),
+                    s3_endpoint.as_deref(),
+                )
+            })
+            .await?,
+        ),
+        LocalRequest::CloudKeyGenerate => {
+            LocalResponse::Json(blocking(admin::cloud_key_generate).await?)
+        }
+        LocalRequest::CloudKeyImport { path } => {
+            LocalResponse::Json(blocking(move || admin::cloud_key_import(&path)).await?)
+        }
+        LocalRequest::CredentialsStatus { profile } => {
+            LocalResponse::Json(blocking(move || admin::credentials_status(&profile)).await?)
+        }
+        LocalRequest::CredentialsSet {
+            profile,
+            access_key_id,
+            secret_access_key,
+            session_token,
+        } => LocalResponse::Json(
+            blocking(move || {
+                admin::credentials_set(
+                    &profile,
+                    &access_key_id,
+                    &secret_access_key,
+                    session_token.as_deref(),
+                )
+            })
+            .await?,
+        ),
+        LocalRequest::CredentialsDelete { profile } => {
+            LocalResponse::Json(blocking(move || admin::credentials_delete(&profile)).await?)
+        }
         LocalRequest::ShareAdd {
             workspace_key,
             root,
             name,
             redact,
-        } => LocalResponse::Share(context.store.add_share(
+            selection,
+        } => LocalResponse::Share(context.store.add_share_with_selection(
             &workspace_key,
             &PathBuf::from(root),
             &name,
             redact,
+            selection.as_deref(),
         )?),
         LocalRequest::ShareList => LocalResponse::Shares(context.store.shares()?),
-        LocalRequest::ShareRemove { share } => {
-            LocalResponse::Share(context.store.remove_share(&share)?)
-        }
         LocalRequest::ShareSetEnabled { share, enabled } => {
             LocalResponse::Share(context.store.set_share_enabled(&share, enabled)?)
         }
@@ -472,12 +790,18 @@ async fn process_remote(
             filter,
         } => {
             let share = context.store.authorize(peer_id, &share_id, "query")?;
+            let selection = share.selection_refs()?;
+            let selection = if selection.is_empty() {
+                None
+            } else {
+                Some(selection)
+            };
             let response = tokio::task::spawn_blocking(move || {
-                let (records, anchors) = crate::commands::memory::workset::run_on_share(
+                let (records, anchors) = sivtr_core::query::run_on_share(
                     std::path::Path::new(&share.root),
                     &source,
                     filter,
-                    share.redact,
+                    selection.as_deref(),
                 )?;
                 Ok::<_, anyhow::Error>(QueryResponse { records, anchors })
             })

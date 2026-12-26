@@ -13,6 +13,7 @@ use crate::tui::workspace::{
 };
 use sivtr_core::record::WorkAt;
 
+use super::cancelled;
 use super::content::{
     dialogue_text_vim_view, workspace_picked_content_for_copy,
     workspace_picked_content_for_cursor_block, PickedContent, WorkspaceCopyShortcut,
@@ -20,20 +21,18 @@ use super::content::{
 use super::nav::{invalidate_panes_below, move_workspace_cursor, ContentBlockCursor};
 use super::panes::ContentPane;
 use super::selection::{
-    apply_selection_action, select_sources, SelectionAction, SelectionContext,
-    WorkspaceSourceSelection,
+    apply_selection_action, select_sources, trim_selection, SelectionAction, SelectionContext,
+    SelectionTrim, WorkspaceSourceSelection,
 };
 use super::vim::open_vim_view;
-use super::PICK_CANCELLED_MESSAGE;
 
 /// Result of dispatching a help-table action.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum HelpDispatch {
     Continue,
     Picked(PickedContent),
     /// Caller must refresh session/dialogue load (needs SessionColumn).
     Refresh,
-    /// Caller opens the publication lifetime overlay.
-    Publish,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -214,6 +213,14 @@ pub(super) fn apply_workspace_help_action(
                 }
             }
         }
+        WorkspaceHelpAction::TrimSelectionBefore => {
+            trim_selection(rows, dialogues, SelectionTrim::Before);
+        }
+        WorkspaceHelpAction::TrimSelectionAfter => {
+            trim_selection(rows, dialogues, SelectionTrim::After);
+        }
+        // Handled by the picker before dispatch: it owns the Version overlay state.
+        WorkspaceHelpAction::OpenThreadVersions => {}
         WorkspaceHelpAction::Copy => match *focus {
             WorkspaceFocus::Source => set_focus(focus, fullscreen, rows, WorkspaceFocus::Sessions),
             WorkspaceFocus::Sessions if dialogue_count > 0 => {
@@ -307,9 +314,7 @@ pub(super) fn apply_workspace_help_action(
             invalidate_panes_below(WorkspaceFocus::Source, rows, content_scrolls);
         }
         WorkspaceHelpAction::BackOrCancel => match *focus {
-            WorkspaceFocus::Source | WorkspaceFocus::Sessions => {
-                anyhow::bail!(PICK_CANCELLED_MESSAGE)
-            }
+            WorkspaceFocus::Source | WorkspaceFocus::Sessions => return cancelled(),
             WorkspaceFocus::Dialogues => {
                 set_focus(focus, fullscreen, rows, WorkspaceFocus::Sessions);
             }
@@ -317,9 +322,8 @@ pub(super) fn apply_workspace_help_action(
                 set_focus(focus, fullscreen, rows, WorkspaceFocus::Dialogues);
             }
         },
-        WorkspaceHelpAction::Cancel => anyhow::bail!(PICK_CANCELLED_MESSAGE),
+        WorkspaceHelpAction::Cancel => return cancelled(),
         WorkspaceHelpAction::Refresh => return Ok(HelpDispatch::Refresh),
-        WorkspaceHelpAction::Publish => return Ok(HelpDispatch::Publish),
         // Focus-gated arms that did not match: ignore.
         WorkspaceHelpAction::FocusDialogues
         | WorkspaceHelpAction::FocusContent
@@ -351,9 +355,8 @@ pub(super) fn toggle_fullscreen(
     }
 }
 
-/// Toggle the focused list row's selection mark — the single path shared by
-/// the Space key and a dot-gutter click. `true` when panes below need a
-/// refresh (a Source toggle reshapes the session/dialogue trees).
+/// Toggle the focused list row's selection mark. `true` when panes below
+/// need a refresh (a Source toggle reshapes the session/dialogue trees).
 pub(super) fn toggle_list_row(
     focus: WorkspaceFocus,
     idx: usize,

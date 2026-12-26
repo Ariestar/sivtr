@@ -135,7 +135,7 @@ impl UsageQuery {
 }
 
 /// Totals over a set of usage events.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct UsageTotals {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -148,7 +148,44 @@ pub struct UsageTotals {
     pub unpriced_output_tokens: u64,
     pub unpriced_cache_read_tokens: u64,
     pub unpriced_cache_creation_tokens: u64,
+    /// Serialized as a display string (`$3.25`) but accepted as either that
+    /// string or `{ "microdollars": ... }` on the way back in.
+    #[serde(deserialize_with = "deserialize_money")]
     pub cost: Money,
+}
+
+fn deserialize_money<'de, D>(deserializer: D) -> std::result::Result<Money, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+        Money { microdollars: i64 },
+        Text(String),
+    }
+    match Repr::deserialize(deserializer)? {
+        Repr::Money { microdollars } => Ok(Money { microdollars }),
+        Repr::Text(text) => parse_money(&text)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid money value `{text}`"))),
+    }
+}
+
+fn parse_money(text: &str) -> Option<Money> {
+    let value = text.trim().strip_prefix('$')?;
+    let (sign, value) = match value.strip_prefix('-') {
+        Some(value) => (-1_i64, value),
+        None => (1_i64, value),
+    };
+    let (dollars, cents) = value.split_once('.')?;
+    if cents.len() != 2 || !cents.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let dollars: i64 = dollars.parse().ok()?;
+    let cents: i64 = cents.parse().ok()?;
+    Some(Money {
+        microdollars: sign * (dollars.saturating_mul(1_000_000) + cents * 10_000),
+    })
 }
 
 impl Serialize for UsageTotals {
@@ -216,7 +253,7 @@ impl UsageTotals {
 }
 
 /// One deterministic daily/provider/model usage bucket.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageGroup {
     /// UTC day of the call (`YYYY-MM-DD`), or `unknown` when no valid
     /// timestamp was present in the source event.
@@ -235,7 +272,7 @@ pub struct UsageGroup {
 }
 
 /// Complete usage result returned by every interface.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageSummary {
     pub totals: UsageTotals,
     pub groups: Vec<UsageGroup>,
@@ -244,14 +281,14 @@ pub struct UsageSummary {
 /// A source that could not be refreshed before a usage query. Keeping this
 /// alongside the result prevents an apparently complete report from hiding
 /// missing transcript data.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageWarning {
     pub provider: String,
     pub path: String,
     pub error: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageResult {
     pub summary: UsageSummary,
     pub warnings: Vec<UsageWarning>,
@@ -266,6 +303,18 @@ pub fn warnings_from_sync(skipped: &[crate::query::SkippedSession]) -> Vec<Usage
             error: entry.error.clone(),
         })
         .collect()
+}
+
+/// Refresh the archive, then summarize one usage query with any sync
+/// warnings that explain missing source data.
+pub fn report(query: &UsageQuery) -> Result<UsageResult> {
+    query.validate()?;
+    let conn = crate::archive::open()?;
+    let skipped = crate::archive::sync::ensure_fresh_with_conn(&conn)?;
+    Ok(UsageResult {
+        summary: summarize(&conn, query)?,
+        warnings: warnings_from_sync(&skipped),
+    })
 }
 
 /// Load and price raw archive events. The archive remains the sole source of
@@ -369,6 +418,24 @@ mod tests {
         let mut total = Money::from_microdollars(i64::MAX - 1);
         total.add(Money::from_microdollars(10));
         assert_eq!(total.microdollars, i64::MAX);
+    }
+
+    #[test]
+    fn usage_totals_accepts_the_serialized_display_cost() {
+        let totals = UsageTotals {
+            cost: Money::from_microdollars(3_250_000),
+            ..UsageTotals::default()
+        };
+        let json = serde_json::to_string(&totals).unwrap();
+        assert!(json.contains("\"cost\":\"$3.25\""), "{json}");
+        let back: UsageTotals = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.cost, totals.cost);
+
+        let object: UsageTotals = serde_json::from_str(
+            r#"{"input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_creation_tokens":0,"requests":0,"priced_requests":0,"unpriced_requests":0,"unpriced_input_tokens":0,"unpriced_output_tokens":0,"unpriced_cache_read_tokens":0,"unpriced_cache_creation_tokens":0,"cost_microdollars":420000,"cost":{"microdollars":420000}}"#,
+        )
+        .unwrap();
+        assert_eq!(object.cost, Money::from_microdollars(420_000));
     }
 
     #[test]

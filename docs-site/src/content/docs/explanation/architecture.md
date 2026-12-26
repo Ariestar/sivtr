@@ -67,7 +67,7 @@ This layer can depend on terminal UI libraries, platform APIs, process spawning,
 | Module | Responsibility |
 | --- | --- |
 | `archive` | Unified SQLite archive (`archive.db`), schema, and the sync engine that fills it |
-| `agents` | `AgentProvider` registry plus per-provider discovery/parsing (Codex, Claude, Cursor, OpenCode, OpenClaw, Hermes, Grok, Pi, …) |
+| `agents` | `AgentProvider` registry plus per-provider discovery/parsing (Codex, Claude, Cursor, OpenCode, OpenClaw, Hermes, Grok, Pi, T3 Code, ACP proxy store, …) |
 | `record` | `WorkRecord`, `WorkPart`, `WorkRef` as `WorkScope` + `WorkPath` + `WorkAt` (`[scope:]path[/at]`) |
 | `query` | load workspace records and local-shaped sources for CLI and daemon |
 | `capture` | pipe and subprocess capture helpers |
@@ -132,8 +132,8 @@ terminal logs + provider sessions -> sync (stat-stamp compare) -> archive.db -> 
 ## Remote memory flow
 
 ```text
-owner:  sivtr share -> daemon Share + InviteTicket
-peer:   sivtr remote add alias invite -> Mount in current workspace
+owner:  sivtr share create --to peer -> daemon Share + InviteTicket
+peer:   sivtr share accept --as alias invite -> Mount in current workspace
 query:  desk:terminal/... -> resolve origin -> daemon IPC -> iroh -> authorize(share_id)
         -> load_workspace_source(root, body) -> SourceResponse -> WorkSet/show
 ```

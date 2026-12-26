@@ -47,10 +47,17 @@ cargo build 2>&1 | sivtr
 ```bash
 sivtr import sessions --provider claude-ai <PATH>
 sivtr import sessions --provider chatgpt <PATH>
+sivtr import archive <PATH>
+sivtr import history --shell bash [PATH]
 ```
 
 The `sessions` subcommand imports a Claude.ai or ChatGPT JSON/ZIP export into
-the unified archive.
+the unified archive. `history` imports an existing bash/zsh/fish/PowerShell
+history file as one unbound `history-<shell>` session of commands (no output);
+`--limit` keeps only the most recent commands, and re-importing replaces it. `archive` restores a JSON export produced by
+`sivtr export sessions --format json`, including session metadata, records,
+usage, and starred state; imported sessions use a protected synthetic source
+path so later provider sync does not delete them.
 
 ## init
 
@@ -66,6 +73,7 @@ Supported targets:
 | `pwsh` | Alias for PowerShell integration |
 | `bash` | Install Bash hook |
 | `zsh` | Install Zsh hook |
+| `fish` | Install Fish hook |
 | `nushell` / `nu` | Install Nushell hook |
 | `tmux` | Install tmux picker binding |
 | `linux-shortcut` | Generate Linux desktop/terminal picker launcher |
@@ -220,7 +228,7 @@ Targets:
 | `codex` / `claude` / `cursor` / `opencode` / `openclaw` / `grok` / `hermes` / `pi` / `qoder` `[/<session>[/<turn>[/p<part>]]]` | One provider's records |
 | `<origin>:<target>` | Named remote or other local workspace origin, for example `desk:terminal` or `docs:codex/4` |
 
-Use `*` for wildcard path segments, for example `terminal/*/3` or `pi/*/*`. Origins come from `sivtr remote add <alias> ...` or local workspace names listed by `sivtr ws list`.
+Use `*` for wildcard path segments, for example `terminal/*/3` or `pi/*/*`. Origins come from `sivtr share accept --as <alias> ...` or local workspace names listed by `sivtr ws list`.
 
 Options:
 
@@ -496,6 +504,8 @@ Manages the local remote-memory daemon. Share and remote commands auto-start it 
 | `start` | Start the daemon in the background |
 | `stop` | Stop the running daemon cleanly |
 | `restart` | Restart the daemon |
+| `enable` | Start the daemon automatically at login |
+| `disable` | Stop starting the daemon automatically at login |
 | `status` | Show daemon identity and runtime state |
 | `logs` | Print the daemon log path |
 | `foreground` | Run the daemon in the foreground |
@@ -503,80 +513,81 @@ Manages the local remote-memory daemon. Share and remote commands auto-start it 
 ```bash
 sivtr serve start
 sivtr serve status
+sivtr serve enable
 sivtr serve logs
 sivtr serve stop
 ```
 
-## publish
-
-`publish` projects a local WorkSet into an immutable, client-encrypted browser snapshot. It is not `share`: `share` is a live workspace mount that needs Sivtr/daemon; `publish` uploads the encrypted envelope with the publication ID and `X-Sivtr-Management-Token`/`X-Sivtr-Published-At` request metadata, while the viewer key stays in the URL fragment and viewers need no Sivtr install.
-
-```bash
-sivtr publish <SOURCE> [--title <TITLE>] [--expires 7d] [--yes] [--allow-warnings]
-sivtr publish preview [<SOURCE>] [--title <TITLE>] [--expires 7d] [--format human|json]
-sivtr publish list [--json]
-sivtr publish link [<PUBLICATION_ID>]
-sivtr publish revoke [<PUBLICATION_ID>] [--yes]
-```
-
-Whole-record WorkSets use v1: they accept consecutive local agent records from one provider and session, and publish only User/Assistant text. `publish preview` without a source opens the existing workspace picker; it returns a WorkSet and prints the final snapshot locally. v2 supports User, Assistant, Tool, Skill, and Thinking atoms plus non-contiguous parts; ToolCall and ToolResult remain inseparable.
-
-Both versions reject terminal records, remotes/groups, mixed sessions/providers, attachments, and cross-session evidence bundles. WorkRefs remain valid selection inputs, but public snapshots omit WorkSets, WorkRefs, `cwd`, session paths, and provider envelopes; whole and part anchors cannot be mixed. Search defaults to newest-first and `--latest 5`; v1 publish sorts by record index before the continuity check. `[publish].endpoint` defaults to `https://share.hnnulwh.cn` and can be changed in `config.toml`. Non-interactive publish requires `--yes`. Path/email/internal-URL warnings require `--allow-warnings` in every environment, including a TTY.
-
-Typical flow:
-
-```bash
-sivtr search codex/<session-id> --sort oldest --latest 50 --save share_ready --refs
-sivtr publish preview share_ready
-sivtr publish share_ready --expires 7d --yes
-```
-
-Interactive preview flow:
-
-```powershell
-sivtr publish preview
-sivtr publish preview share_ready --format human
-sivtr publish share_ready --expires 7d --yes
-```
-
-`publish <SOURCE>` also accepts an existing saved WorkSet name without `@`, which avoids PowerShell splatting syntax. Bare `terminal`, `agent`, provider names, and sources containing `/`, `:`, or `*` are selectors; other bare identifiers are saved WorkSet names and fail directly when missing. In the workspace picker, `p` opens the lifetime panel, `Tab` focuses an optional WorkSet name, and a non-empty name is saved once before the selected publish/preview action continues. In an interactive terminal, `list` includes clickable active links; `link` and `revoke` open a selection prompt when their ID is omitted.
-
 ## share
 
+Capability-based sharing of encrypted session history.
+
 ```bash
-sivtr share [OPTIONS]
-sivtr share <COMMAND>
+sivtr share register --device <NAME> [--remote <URL>] [--key-file <PATH>]
+sivtr share create --scope <SCOPE> [--to <DEVICE>] [--expires <TTL>] [--id <ID>]
+sivtr share create --refs <REF...|@workset> [--to <DEVICE>] [--expires <TTL>]
+sivtr share attach <CAPABILITY_ID> [--remote <URL>] [--key-file <PATH>]
+sivtr share accept <URL|CAPABILITY_ID|INVITE> [--as <ALIAS>] [--remote <URL>] [--key-file <PATH>]
+sivtr share refresh [CAPABILITY_ID] [--remote <URL>] [--key-file <PATH>] [--json]
+sivtr share revoke <CAPABILITY_ID> [--service <URL> --token <TOKEN>]
+sivtr share list [--json]
+sivtr share device list [--remote <URL>] [--json]
+sivtr share device revoke <DEVICE> [--remote <URL>] [--force] [--json]
+sivtr share prune-expired [--json]
+sivtr share create --to peer [--expires <TTL>] [--refs <REF...|@workset>]
+sivtr share grants
+sivtr share revoke --peer <PEER>
 ```
 
-Explicitly shares a local workspace for remote peers. Bare `sivtr share` is interactive: pick a workspace (Enter = current) and ensure the share exists (no invite). Create an invite with `sivtr share invite <name>`.
+Scopes are `all`, `session:<id>`, or `provider:<name>`. `--refs` accepts one or more WorkRefs or a saved `@workset`; hosted links keep the exact record/part selection, and device shares receive a synthetic `cap-*` excerpt containing only those records/parts. Use either `--scope` or `--refs`. The TUI `s` shortcut goes finer: a marked dialogue/block selection, including marks across sessions, is uploaded as a record-level bundle. Without `--to`, `share create` uploads an encrypted bundle to the share service and prints a browser-only `https://sivtr.pages.dev/s/cap-web-...` link; that link cannot be attached. With `--to`, it creates a device capability on the configured cloud remote, which the recipient attaches and fetches into its local cache. Revocation stops new fetches and removes hosted links; copies already downloaded remain local.
 
-Default interactive options:
+Hosted links and device capabilities are recorded in `shares.json`; the web **Shares** page lists and revokes both. `share accept` dispatches all three received forms: a hosted URL is printed for manual opening in a browser and is never imported, a capability id imports the device capability, and a peer invite with `--as <alias>` creates the workspace mount. Shares created from `--scope` or `--refs` are live: the daemon republishes them after each capture pass, and `share refresh` does it on demand. A refresh keeps the hosted URL and the device capability id, bumps the revision, and is skipped when the selection did not change. `share device list` shows recipient keys registered on the remote; `share device revoke` removes one and refuses live capabilities unless `--force` is passed. `share prune-expired` revokes locally expired hosted links and device capabilities. `share create --to peer`, `share grants`, and `share revoke --peer` own the P2P workspace share; `remote` only manages mounts.
 
-| Option | Meaning |
-| --- | --- |
-| `--path <PATH>` | Workspace path; skips the picker after confirm |
-| `--name <NAME>` | Stable share name; defaults to the workspace directory name |
-| `--no-redact` | Disable secret redaction for this share |
-
-Subcommands:
-
-| Command | Meaning |
-| --- | --- |
-| `add [PATH] [--name NAME] [--no-redact]` | Expose a workspace through the daemon |
-| `list` | List local shares |
-| `remove <SHARE>` | Remove a share and all grants and invitations attached to it |
-| `enable <SHARE>` / `disable <SHARE>` | Toggle a share without deleting it |
-| `invite <SHARE> [--expires DURATION]` | Create a single-use invite; prints the bare key on stdout |
-| `grants <SHARE>` | List active peer grants for a share |
-| `revoke <SHARE> <PEER>` | Revoke a peer's access to a share |
+## acp
 
 ```bash
-sivtr share
-sivtr share add --name alice-desk
-sivtr share invite alice-desk --expires 10m
-sivtr share list
-sivtr share grants alice-desk
-sivtr share revoke alice-desk <peer>
+sivtr acp proxy -- <agent-command> [args...]
+```
+
+Runs an ACP agent behind a recording proxy. The proxy forwards JSON-RPC
+between the client (stdin/stdout) and the agent unchanged, and writes every
+`session/update` notification to `<SIVTR_HOME>/acp/<session>/updates.jsonl`
+with a small `summary.json` (title, cwd). The `acp` provider then exposes
+those sessions as `acp/<session>/<record>` refs.
+
+To capture a client, replace its agent command with the proxy wrapper:
+
+```bash
+# before: my-agent --flag
+# after:
+sivtr acp proxy -- my-agent --flag
+```
+
+This works for any ACP client (Zed external agents, T3 ACP providers, or a
+custom client) and any ACP-speaking model, so there is one capture path
+instead of per-editor storage adapters. The proxy adds nothing to stdout;
+diagnostics go to stderr.
+
+## group
+
+A group is a named set of devices that share workspace memory with each other.
+
+```bash
+sivtr group create <NAME> [--workspace <PATH>] [--share-name <NAME>]
+sivtr group invite <GROUP> [--expires <TTL>] [--max-uses <N>]
+sivtr group join <INVITE> [--workspace <PATH>] [--share-name <NAME>] [--no-redact]
+sivtr group list
+sivtr group members <GROUP>
+sivtr group remove <GROUP> <PEER>
+sivtr group rename <GROUP> <NEW_NAME>
+sivtr group leave <GROUP>
+sivtr group sync <GROUP>
+```
+
+`create` shares the workspace from `--workspace` (default: the current workspace) and makes this device the roster owner. `invite` prints the invite key on stdout (status goes to stderr); pass that key to `join`. `join --workspace <PATH>` and non-interactive joins append that workspace to the group's contributions, so running join again in another workspace adds it. A bare interactive join opens a picker whose final selection replaces the contribution set, so unchecking an already-contributed workspace withdraws it. The group name is the ref segment (`team:terminal/...`), so members can query it like any other origin:
+
+```bash
+sivtr s team:terminal --latest 5
 ```
 
 ## remote
@@ -590,13 +601,12 @@ Names a peer share in the current git workspace (like `git remote`). The name is
 | Command | Meaning |
 | --- | --- |
 | `list` | List remotes in the current workspace |
-| `add <NAME> <INVITE>` | Redeem an invite and add the remote |
 | `remove <NAME>` | Remove a local remote name (grant remains until the owner revokes it) |
 | `rename <NAME> <NEW>` | Rename a remote in this workspace |
 | `test <NAME>` | Reachability + authorization probe |
 
 ```bash
-sivtr remote add desk <invite-key>
+sivtr share accept --as desk <invite-key>
 sivtr remote test desk
 sivtr remote list
 sivtr s desk:terminal --status failure --latest 5 --refs
@@ -620,37 +630,6 @@ sivtr peer <COMMAND>
 sivtr peer list
 sivtr peer forget <peer>
 ```
-
-## group
-
-```bash
-sivtr group <COMMAND>
-```
-
-Groups are a named set of devices that share memory with each other: every member contributes workspaces, and roster changes sync automatically.
-
-| Command | Meaning |
-| --- | --- |
-| `create <NAME> [--workspace PATH] [--share-name NAME]` | Create the group and contribute the current workspace in one transaction |
-| `invite <GROUP> [--expires DURATION] [--max-uses N]` | Owner-only; mint a multi-use join link (stdout = bare key) |
-| `join <INVITE> [--workspace PATH] [--share-name NAME] [--no-redact]` | Redeem an invite and contribute workspaces; re-run to adjust contributions |
-| `list` | List groups you belong to |
-| `members <GROUP>` | List members and their contributions |
-| `remove <GROUP> <PEER>` | Owner-only; remove a member |
-| `rename <GROUP> <NAME>` | Owner-only; rename the group |
-| `leave <GROUP>` | Leave the group (owner leaving disbands it) |
-| `sync <GROUP>` | Force a roster pull from the owner |
-
-```bash
-sivtr group create team
-sivtr group invite team --expires 1d --max-uses 10
-sivtr group join <invite-key>
-sivtr group list
-sivtr group members team
-sivtr group sync team
-```
-
-Membership changes broadcast to every member automatically (and re-pull on a 5-minute TTL). Group access to a member's contributions is read-only and redacts secrets like shares do.
 
 ## origin
 
@@ -716,7 +695,13 @@ Tools:
 | `sivtr_filter` | Narrow `@last` / `@name` / a source |
 | `sivtr_status` | Version, hooks, providers, daemon, `ws` local origins, remotes, vars |
 | `sivtr_usage` | Token usage, model pricing, and unpriced-event warnings |
-| `sivtr_stats` | Archive activity, projects, outcomes, privacy, and usage statistics |
+| `sivtr_stats` | Archive activity, quality, and usage statistics |
+| `sivtr_session_export` | Export a session to one provider's native store |
+| `sivtr_session_fork_at` | Copy a session prefix into a new session |
+| `sivtr_session_fork` | Replay a session into a new ACP agent session |
+| `sivtr_session_resume` | Resume an ACP session and send one prompt |
+| `sivtr_session_import` | Import a provider-native transcript |
+| `sivtr_session_delete` | Delete a session, optionally with its native files |
 
 ### install / uninstall
 
@@ -833,7 +818,7 @@ sivtr update
 sivtr setup
 ```
 
-One-command setup for a fresh install: detects the environment, installs shell hooks, registers the MCP server with detected agent hosts, installs the `sivtr-memory` skill when missing, and runs a smoke test. Equivalent to running `sivtr init`, `sivtr mcp install`, the skill install, and `sivtr doctor` step by step.
+One-command setup for a fresh install: detects the environment, installs shell hooks, registers the MCP server with detected agent hosts, installs the `sivtr-memory` skill when missing, initializes encrypted cloud backup, and runs a smoke test. The backup remote comes from `SIVTR_CLOUD_REMOTE`; otherwise setup offers a local `file://` remote under `<SIVTR_HOME>/cloud`. Equivalent to running `sivtr init`, `sivtr mcp install`, the skill install, `sivtr sync init --remote <URL>`, and `sivtr doctor` step by step.
 
 ```bash
 sivtr setup
@@ -881,31 +866,6 @@ sivtr hotkey status
 sivtr hotkey stop
 ```
 
-## sync
-
-```bash
-sivtr sync [--full] [--json]
-```
-
-Syncs every agent provider's sessions and every workspace's terminal logs into the unified local archive (`archive.db`). Queries (search, show, copy, TUI, MCP) read from this archive; when it is older than `[sync].max_age_secs` (default `15` seconds), a query first triggers an incremental re-sync.
-
-Options:
-
-| Option | Meaning |
-| --- | --- |
-| `--full` | Re-parse every session, ignoring cached stamps |
-| `--json` | Print a machine-readable report with per-source counts (added / updated / removed / unchanged / failed) |
-
-Sync is incremental by default: each source file is compared against the archive by its stat stamp, and only changed files are re-parsed. Failures are per-source and reported, so one broken provider never hides the rest.
-
-Examples:
-
-```bash
-sivtr sync
-sivtr sync --full
-sivtr sync --json
-```
-
 ## usage
 
 ```bash
@@ -927,15 +887,72 @@ sivtr stats [--provider <PROVIDER>] [--since <DATE>] [--until <DATE>] [--json]
 Reports session/record counts, activity days and hours, projects, outcomes,
 secret findings, starred sessions, and usage totals.
 
+## storage
+
+```bash
+sivtr storage status [--json]
+sivtr storage vacuum [--dry-run]
+sivtr storage prune-cache [--include-bm25] [--apply] [--json]
+```
+
+Reports the bytes under the sivtr home: the archive database and its WAL
+sidecars, derived caches, saved WorkSets, workspace session logs, and
+everything else. `vacuum` compacts `archive.db` and reclaims free pages;
+`prune-cache` removes legacy parsed-session caches that current builds no
+longer write. Add `--include-bm25` to select BM25 indexes, which search
+rebuilds on demand. `vacuum` runs by default and previews with `--dry-run`;
+`prune-cache` previews by default and deletes only with `--apply`. Session
+sources and saved WorkSets are never deleted.
+
+`status` also reports an archive copy left at the home root by older layouts;
+`sivtr doctor` detects it, and `doctor --fix` migrates it into `cache/` when
+that path is free.
+
+## sync
+
+```bash
+sivtr sync init --remote <URL> [--key-file <PATH>]
+sivtr sync now [--remote <URL>] [--key-file <PATH>] [--prune]
+sivtr sync status [--remote <URL>] [--key-file <PATH>]
+sivtr sync doctor [--remote <URL>] [--key-file <PATH>]
+sivtr sync retention --days <N> [--apply] [--json]
+sivtr sync key export <PATH> [--key-file <PATH>]
+sivtr sync key import <PATH> [--key-file <PATH>]
+sivtr sync rekey [--key-file <PATH>] --yes
+sivtr sync upgrade --yes
+```
+
+Synchronizes the local archive with an encrypted cloud library. The remote URL is `file://<path>` or `s3://<bucket>/<prefix>`. `init` creates the library key and registers this device key. `now` pushes changed sessions, refreshes missing sessions from the remote catalog, and optionally reclaims cached sessions that are absent from the remote. `status` compares local and remote session state and prints the last automatic sync outcome. `doctor` writes, reads, lists, and deletes a real probe object at `<remote-prefix>/_sivtr/probe-<16 hex digits>`; the bucket policy must allow list, get, put, and delete under the configured prefix. It reports backend reachability, object count, and stored bytes. `retention` lists or offloads local sessions older than `--days` after verifying their remote copy; without `--apply` it only reports candidates. `init` runs the same probe before saving settings. `sync key export` writes an offline backup of the 32-byte library key; `sync key import` installs one into a new home. Both refuse to overwrite an existing key file. `sync rekey` re-encrypts every remote session and chunk under a freshly generated library key, keeps the old key as `<key>.bak`, and rolls the catalog back if the new key cannot be installed. `sync upgrade` opts existing settings into zstd writes; run it only after every device sharing the remote runs this release.
+
+History is exported as canonical JSONL, chunked, compressed, encrypted with AES-256-GCM, and stored under content hashes. The encrypted catalog is written last, so an interrupted sync leaves the previous generation readable.
+
+To exercise a real S3-compatible bucket, set `SIVTR_TEST_S3_URL` (plus `SIVTR_TEST_S3_REGION`, `SIVTR_TEST_S3_ENDPOINT`, and standard AWS credential env vars when needed) and run `cargo test -p sivtr --test cloud_integration`. The test seeds two device homes, pushes both into one bucket, and verifies a third home restores both sessions.
+
 ## session
 
 ```bash
 sivtr session star <PROVIDER/SESSION>
 sivtr session unstar <PROVIDER/SESSION>
+sivtr session tag <PROVIDER/SESSION> <TAG> [--json]
+sivtr session untag <PROVIDER/SESSION> <TAG> [--json]
+sivtr session tags <PROVIDER/SESSION> [--json]
 sivtr session list [--starred] [--json]
+sivtr session list [--provider <NAME>] [--workspace <PATH>] [--project <NAME>]
+                    [--query <TEXT>] [--since <DATE>] [--tag <TAG>] [--limit <N>] [--json]
+sivtr session list --cloud [--query <TEXT>] [--limit <N>] [--json]
+sivtr session offload <PROVIDER/SESSION> [--json]
+sivtr session restore <PROVIDER/SESSION> [--json]
+sivtr session resolve <PROVIDER/SESSION> [--policy take-remote|keep-local]
+sivtr session delete <PROVIDER/SESSION> --yes
+sivtr session forget <PROVIDER/SESSION> --yes
+sivtr session prune --days <N> [--apply] [--keep-starred]
+sivtr session recall <PROVIDER/SESSION>
+sivtr session diff <LEFT> <RIGHT> [--json]
+sivtr session health [--fix] [--json]
+sivtr session offloaded [--json]
 ```
 
-Star labels are stored in the archive and survive subsequent source syncs.
+Star labels are stored in the archive and survive subsequent source syncs. Tags are lowercase local labels, restored by `import archive`, and the `--tag` filter is local-only. Local `session list` filters by provider, workspace, project, metadata query, tag, and activity date, and is bounded by `--limit` (default 50). `--cloud` browses the remote catalog without downloading bodies and marks each row `local`, `cloud`, or `offloaded`; provider/workspace/project/since filters are local-only. `restore` hydrates any catalog session on demand. `resolve` handles a conflict reported by pull: `take-remote` overwrites the local copy; `keep-local` leaves it. `delete` removes the session locally and from the catalog, records a tombstone, and prevents an unchanged local copy from resurrecting it. `forget` and `prune` only hide local archive rows: native source and cloud copy stay, and an ignored session is re-ingested after its source changes. `recall` clears that marker. `diff` aligns two sessions by record index and reports added, removed, and changed records. `health` reports zero-record sessions, record-count drift, stale cursors, orphan embeddings, and ignored markers; `--fix` removes only the derived rows (cursors, embeddings) and recomputes record counts, leaving sessions, records, and labels untouched. Cursors of offloaded sessions are kept, and the command refuses to run when the archive needs a destructive schema rebuild — run `sivtr sync` first.
 
 ## export
 
@@ -946,6 +963,14 @@ sivtr export sessions --jsonl --output sessions.jsonl
 
 Exports one session or the archive without including secret values outside the
 records already stored locally. HTML output escapes transcript text.
+
+## audit
+
+```bash
+sivtr audit [--limit <N>] [--json]
+```
+
+Shows the local cloud/share audit trail: share create/revoke/attach, device registration, sync passes, retention offloads, and expired-share pruning.
 
 ## quality
 

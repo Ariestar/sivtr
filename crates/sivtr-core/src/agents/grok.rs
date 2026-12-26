@@ -1,18 +1,12 @@
 use anyhow::{Context, Result};
 use serde_json::Value;
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::agents::{
-    extract_content_text, list_sessions_matching, parse_jsonl_session, pretty_json_string,
-    pretty_json_value, push_block, push_tool_block, AgentBlockKind, AgentProvider, AgentSession,
-    AgentSessionMeta, AgentSessionProvider, SessionInfo,
-};
+use crate::agents::{list_sessions_matching_outcome, AgentSessionMeta, SessionListing};
 
 const PROVIDER_NAME: &str = "Grok";
-const CHAT_HISTORY_FILE: &str = "chat_history.jsonl";
 const UPDATES_FILE: &str = "updates.jsonl";
 const SUMMARY_FILE: &str = "summary.json";
 
@@ -21,63 +15,33 @@ const SUMMARY_FILE: &str = "summary.json";
 /// Layout (`GROK_HOME`, default `~/.grok`):
 /// ```text
 /// sessions/<url-encoded-cwd>/<session-id>/
-///   summary.json
-///   chat_history.jsonl   ← conversation + tools (rebuilt on compaction)
-///   updates.jsonl        ← ACP stream, complete since session start
+///   summary.json    ← id, cwd, title
+///   updates.jsonl   ← ACP stream, the session record
 /// ```
-///
-/// `chat_history.jsonl` is rebuilt when the session is compacted, so it only
-/// covers the recent turns. `updates.jsonl` keeps every stream event (user
-/// chunks, thoughts, tool calls, results, turn boundaries) — it is the
-/// primary parse source; `chat_history.jsonl` is the fallback for sessions
-/// without a stream.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct GrokProvider;
+pub(crate) fn list(cwd: Option<&Path>) -> Result<SessionListing> {
+    list_sessions_matching_outcome(
+        PROVIDER_NAME,
+        &grok_sessions_dir(),
+        cwd,
+        |path, is_dir| is_dir && path.join(UPDATES_FILE).is_file(),
+        |path| vec![path.join(SUMMARY_FILE), path.join(UPDATES_FILE)],
+        session_dir_meta,
+    )
+}
 
-impl AgentSessionProvider for GrokProvider {
-    fn provider(&self) -> AgentProvider {
-        AgentProvider::Grok
+pub(crate) fn decode_transcript(path: &Path) -> Result<crate::agents::AgentDraft> {
+    let session_dir = resolve_session_dir(path)?;
+    let mut session = parse_updates_session(&session_dir)?;
+    // Prefer summary.json for stable id/cwd/title; keep path as the session directory.
+    session.path = session_dir.clone();
+    apply_summary_meta(&mut session, &session_dir)?;
+    if session.id.is_none() {
+        session.id = session_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_string);
     }
-
-    fn list_recent_sessions(&self, cwd: Option<&Path>) -> Result<Vec<SessionInfo>> {
-        list_sessions_matching(
-            PROVIDER_NAME,
-            &grok_sessions_dir(),
-            cwd,
-            |path, is_dir| {
-                is_dir
-                    && (path.join(SUMMARY_FILE).exists() || path.join(CHAT_HISTORY_FILE).exists())
-            },
-            session_dir_meta,
-        )
-    }
-
-    fn parse_session_file(&self, path: &Path) -> Result<AgentSession> {
-        let session_dir = resolve_session_dir(path)?;
-        let mut session = if session_dir.join(UPDATES_FILE).exists() {
-            let mut parsed = parse_updates_session(&session_dir)?;
-            if parsed.blocks.is_empty() {
-                // Noise-only stream (e.g. a session that was never used):
-                // fall back to the conversation log.
-                if let Ok(history) = parse_chat_history_session(&session_dir) {
-                    parsed = history;
-                }
-            }
-            parsed
-        } else {
-            parse_chat_history_session(&session_dir)?
-        };
-        // Prefer summary.json for stable id/cwd/title; keep path as the session directory.
-        session.path = session_dir.clone();
-        apply_summary_meta(&mut session, &session_dir)?;
-        if session.id.is_none() {
-            session.id = session_dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_string);
-        }
-        Ok(session)
-    }
+    Ok(session)
 }
 
 pub fn grok_home() -> PathBuf {
@@ -134,11 +98,8 @@ fn read_summary(path: &Path) -> Result<Option<SummaryMeta>> {
     }
     let text = fs::read_to_string(path)
         .with_context(|| format!("Failed to read Grok summary {}", path.display()))?;
-    // A corrupt summary is supplementary metadata: skip it (fall back to the
-    // directory name) rather than failing discovery of every other session.
-    let Ok(value) = serde_json::from_str::<Value>(&text) else {
-        return Ok(None);
-    };
+    let value: Value = serde_json::from_str(&text)
+        .with_context(|| format!("Failed to parse Grok summary {}", path.display()))?;
 
     let info = value.get("info").unwrap_or(&value);
     let id = info
@@ -159,22 +120,14 @@ fn read_summary(path: &Path) -> Result<Option<SummaryMeta>> {
         .map(str::to_string);
     let title = value
         .get("generated_title")
-        .or_else(|| value.get("session_summary"))
-        .or_else(|| value.get("title"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|title| !title.is_empty())
         .map(str::to_string);
 
-    let modified = parse_rfc3339(
-        value
-            .get("last_active_at")
-            .or_else(|| value.get("updated_at"))
-            .or_else(|| value.get("created_at"))
-            .and_then(Value::as_str),
-    )
-    .or_else(|| fs::metadata(path).and_then(|meta| meta.modified()).ok())
-    .unwrap_or(UNIX_EPOCH);
+    let modified = parse_rfc3339(value.get("last_active_at").and_then(Value::as_str))
+        .or_else(|| fs::metadata(path).and_then(|meta| meta.modified()).ok())
+        .unwrap_or(UNIX_EPOCH);
 
     Ok(Some(SummaryMeta {
         id,
@@ -191,130 +144,23 @@ fn resolve_session_dir(path: &Path) -> Result<PathBuf> {
     if path
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name == CHAT_HISTORY_FILE || name == SUMMARY_FILE)
+        .is_some_and(|name| name == UPDATES_FILE || name == SUMMARY_FILE)
     {
         return path
             .parent()
             .map(Path::to_path_buf)
             .with_context(|| format!("Grok session path `{}` has no parent dir", path.display()));
     }
-    // Bare session id under GROK_HOME/sessions/*/<id>
-    if let Some(found) = GrokProvider.find_session_by_id(
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default(),
-    )? {
-        return Ok(found);
-    }
     anyhow::bail!(
-        "Grok session path `{}` is not a session directory or {CHAT_HISTORY_FILE}",
+        "Grok session path `{}` is not a session directory or {UPDATES_FILE}",
         path.display()
     )
-}
-
-fn apply_event(session: &mut AgentSession, value: &Value) {
-    match value.get("type").and_then(Value::as_str) {
-        Some("system") => {}
-        Some("user") => apply_user(session, value),
-        Some("assistant") => apply_assistant(session, value),
-        Some("tool_result") => apply_tool_result(session, value),
-        Some("reasoning") => apply_reasoning(session, value),
-        _ => {}
-    }
-}
-
-fn apply_user(session: &mut AgentSession, value: &Value) {
-    // Injected scaffolding (system reminders, project instructions) is not a user turn.
-    if value.get("synthetic_reason").is_some() {
-        return;
-    }
-
-    let text = extract_user_text(value.get("content").unwrap_or(&Value::Null));
-    if text.trim().is_empty() {
-        return;
-    }
-    push_block(session, AgentBlockKind::User, None, None, text);
-}
-
-fn apply_assistant(session: &mut AgentSession, value: &Value) {
-    let content = value.get("content").unwrap_or(&Value::Null);
-    let text = extract_content_text(content);
-    if !text.trim().is_empty() {
-        push_block(session, AgentBlockKind::Assistant, None, None, text);
-    }
-
-    if let Some(tool_calls) = value.get("tool_calls") {
-        match tool_calls {
-            Value::Array(items) => {
-                for tool_call in items {
-                    push_one_tool_call(session, tool_call);
-                }
-            }
-            Value::String(raw) => {
-                if let Ok(Value::Array(items)) = serde_json::from_str(raw) {
-                    for tool_call in items {
-                        push_one_tool_call(session, &tool_call);
-                    }
-                } else {
-                    push_block(
-                        session,
-                        AgentBlockKind::ToolCall,
-                        None,
-                        None,
-                        pretty_json_string(raw),
-                    );
-                }
-            }
-            other => push_one_tool_call(session, other),
-        }
-    }
-}
-
-fn apply_tool_result(session: &mut AgentSession, value: &Value) {
-    let content = value.get("content").unwrap_or(&Value::Null);
-    let text = match content {
-        Value::String(text) => text.clone(),
-        other => extract_content_text(other),
-    };
-    push_tool_block(
-        session,
-        AgentBlockKind::ToolOutput,
-        None,
-        value
-            .get("tool_call_id")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        None,
-        text,
-        None,
-    );
-}
-
-fn apply_reasoning(session: &mut AgentSession, value: &Value) {
-    let summary = value.get("summary").unwrap_or(&Value::Null);
-    let text = match summary {
-        Value::Array(items) => items
-            .iter()
-            .filter_map(|item| {
-                item.get("text")
-                    .and_then(Value::as_str)
-                    .or_else(|| item.as_str())
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n"),
-        Value::String(text) => text.clone(),
-        other => extract_content_text(other),
-    };
-    if text.trim().is_empty() {
-        return;
-    }
-    push_block(session, AgentBlockKind::Thinking, None, None, text);
 }
 
 /// Fill id/cwd/title from summary.json and give timestamp-less blocks the
 /// session's last activity time so records sort by recency like other
 /// providers instead of sinking below timestamped records.
-fn apply_summary_meta(session: &mut AgentSession, session_dir: &Path) -> Result<()> {
+fn apply_summary_meta(session: &mut crate::agents::AgentDraft, session_dir: &Path) -> Result<()> {
     if let Some(meta) = read_summary(&session_dir.join(SUMMARY_FILE))? {
         if session.id.is_none() {
             session.id = meta.id;
@@ -325,386 +171,71 @@ fn apply_summary_meta(session: &mut AgentSession, session_dir: &Path) -> Result<
         if session.title.is_none() {
             session.title = meta.title;
         }
-        if session.blocks.iter().all(|block| block.timestamp.is_none()) {
+        let all_untimed = session
+            .events
+            .iter()
+            .all(|event| event_timestamp_of(event).is_none());
+        if all_untimed {
             let stamp = rfc3339_from_system_time(meta.modified);
-            for block in &mut session.blocks {
-                block.timestamp = Some(stamp.clone());
+            for event in &mut session.events {
+                set_event_timestamp(event, stamp.clone());
             }
         }
     }
     Ok(())
 }
 
-fn parse_chat_history_session(session_dir: &Path) -> Result<AgentSession> {
-    let history = session_dir.join(CHAT_HISTORY_FILE);
-    if !history.exists() {
-        anyhow::bail!(
-            "Grok session `{}` is missing {CHAT_HISTORY_FILE}",
-            session_dir.display()
-        );
-    }
-    parse_jsonl_session(&history, PROVIDER_NAME, apply_event)
-}
-
-/// Parse the ACP stream (`updates.jsonl`), the complete session record.
+/// Parse the ACP stream (`updates.jsonl`), the session record.
 ///
 /// Text chunks accumulate per kind and flush as blocks at tool events and
 /// turn boundaries; `tool_call` / `tool_call_update` events emit tool
 /// call/result blocks in stream order. Stream events that carry no record
 /// content (`hook_execution`, `plan`, `retry_state`, compaction markers, …)
 /// are ignored.
-fn parse_updates_session(session_dir: &Path) -> Result<AgentSession> {
+fn parse_updates_session(session_dir: &Path) -> Result<crate::agents::AgentDraft> {
     let updates = session_dir.join(UPDATES_FILE);
-    let mut session = AgentSession {
-        path: session_dir.to_path_buf(),
-        id: None,
-        cwd: None,
-        title: None,
-        blocks: Vec::new(),
-    };
-    let mut parser = UpdatesParser::default();
-    for line in fs::read_to_string(&updates)
-        .with_context(|| format!("Failed to read Grok updates {}", updates.display()))?
-        .lines()
-    {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        parser.apply(&mut session, &value);
+    let text = fs::read_to_string(&updates)
+        .with_context(|| format!("Failed to read Grok updates {}", updates.display()))?;
+    let mut decoder = crate::agents::acp::AcpDecoder::new(session_dir.to_path_buf());
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let value: Value = serde_json::from_str(line)
+            .with_context(|| format!("Failed to parse Grok updates {}", updates.display()))?;
+        decoder.apply(&value);
     }
-    parser.flush(&mut session);
-    Ok(session)
+    Ok(decoder.finish())
 }
 
-/// Assembler for the ACP stream: pending text segments (in stream order, so
-/// interleaved thinking/message stays ordered) plus the toolCallId → tool
-/// name map used to label results.
-#[derive(Default)]
-struct UpdatesParser {
-    segments: Vec<(AgentBlockKind, String, Option<String>)>,
-    tool_names: HashMap<String, String>,
-    timestamp: Option<String>,
+fn event_timestamp_of(event: &crate::agents::events::NormalizedEvent) -> Option<&Option<String>> {
+    use crate::agents::events::NormalizedEvent;
+    match event {
+        NormalizedEvent::UserText { timestamp, .. }
+        | NormalizedEvent::AssistantText { timestamp, .. }
+        | NormalizedEvent::Thinking { timestamp, .. }
+        | NormalizedEvent::Skill { timestamp, .. }
+        | NormalizedEvent::TextBlock { timestamp, .. }
+        | NormalizedEvent::ToolCall { timestamp, .. }
+        | NormalizedEvent::ToolResult { timestamp, .. }
+        | NormalizedEvent::TurnEnd { timestamp } => Some(timestamp),
+        NormalizedEvent::SessionMeta { .. } => None,
+    }
 }
 
-impl UpdatesParser {
-    fn apply(&mut self, session: &mut AgentSession, value: &Value) {
-        let Some(update) = value.get("params").and_then(|params| params.get("update")) else {
-            return;
-        };
-        self.timestamp = event_timestamp(value);
-        match update.get("sessionUpdate").and_then(Value::as_str) {
-            Some("user_message_chunk") => {
-                self.flush(session);
-                self.append(AgentBlockKind::User, update);
+fn set_event_timestamp(event: &mut crate::agents::events::NormalizedEvent, stamp: String) {
+    use crate::agents::events::NormalizedEvent;
+    match event {
+        NormalizedEvent::UserText { timestamp, .. }
+        | NormalizedEvent::AssistantText { timestamp, .. }
+        | NormalizedEvent::Thinking { timestamp, .. }
+        | NormalizedEvent::Skill { timestamp, .. }
+        | NormalizedEvent::TextBlock { timestamp, .. }
+        | NormalizedEvent::ToolCall { timestamp, .. }
+        | NormalizedEvent::ToolResult { timestamp, .. }
+        | NormalizedEvent::TurnEnd { timestamp } => {
+            if timestamp.is_none() {
+                *timestamp = Some(stamp);
             }
-            Some("agent_message_chunk") => {
-                self.flush_user(session);
-                self.append(AgentBlockKind::Assistant, update);
-            }
-            Some("agent_thought_chunk") => {
-                self.flush_user(session);
-                self.append(AgentBlockKind::Thinking, update);
-            }
-            Some("tool_call") => {
-                self.flush(session);
-                self.apply_tool_call(session, update);
-            }
-            Some("tool_call_update") => self.apply_tool_update(session, update),
-            Some("turn_completed") => self.flush(session),
-            _ => {}
         }
-    }
-
-    fn append(&mut self, kind: AgentBlockKind, update: &Value) {
-        let text = chunk_text(update);
-        let text = text.trim();
-        if text.is_empty() {
-            return;
-        }
-        match self.segments.last_mut() {
-            Some((last_kind, last_text, _)) if *last_kind == kind => {
-                last_text.push('\n');
-                last_text.push_str(text);
-            }
-            _ => self
-                .segments
-                .push((kind, text.to_string(), self.timestamp.clone())),
-        }
-    }
-
-    /// Flush the pending user segment at the start of the assistant turn.
-    fn flush_user(&mut self, session: &mut AgentSession) {
-        if self
-            .segments
-            .first()
-            .is_some_and(|(kind, _, _)| *kind == AgentBlockKind::User)
-        {
-            self.flush(session);
-        }
-    }
-
-    /// Emit all pending text segments as blocks, in stream order.
-    fn flush(&mut self, session: &mut AgentSession) {
-        for (kind, text, timestamp) in self.segments.drain(..) {
-            push_block(session, kind, timestamp, None, text);
-        }
-    }
-
-    fn apply_tool_call(&mut self, session: &mut AgentSession, update: &Value) {
-        let tool_call_id = update.get("toolCallId").and_then(Value::as_str);
-        let name = update
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| {
-                update
-                    .get("_meta")
-                    .and_then(|meta| meta.get("x.ai/tool"))
-                    .and_then(|tool| tool.get("name"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| "tool".to_string());
-        if let Some(id) = tool_call_id {
-            self.tool_names.insert(id.to_string(), name.clone());
-        }
-        let arguments = update
-            .get("rawInput")
-            .map(pretty_json_value)
-            .unwrap_or_else(|| pretty_json_value(update));
-        push_tool_block(
-            session,
-            AgentBlockKind::ToolCall,
-            self.timestamp.clone(),
-            tool_call_id.map(str::to_string),
-            Some(name),
-            arguments,
-            None,
-        );
-    }
-
-    fn apply_tool_update(&mut self, session: &mut AgentSession, update: &Value) {
-        if !matches!(
-            update.get("status").and_then(Value::as_str),
-            Some("completed" | "failed")
-        ) {
-            return;
-        }
-        let text = tool_result_text(update);
-        if text.trim().is_empty() {
-            return;
-        }
-        // The provider owns its output shapes: read results number every
-        // line (`775→ …`) and grep output rides in a `<workspace_result …>`
-        // envelope — both are stripped here so blocks carry clean text, with
-        // the read start line kept as explicit metadata.
-        let raw_type = update
-            .get("rawOutput")
-            .and_then(|raw| raw.get("type"))
-            .and_then(Value::as_str);
-        let (text, start_line) = match raw_type {
-            Some("ReadFile") => match strip_read_gutter(&text) {
-                Some((start, clean)) => (clean, Some(start)),
-                None => (text, None),
-            },
-            Some("GrepSearch") => (strip_workspace_envelope(&text), None),
-            _ => (text, None),
-        };
-        let tool_call_id = update.get("toolCallId").and_then(Value::as_str);
-        let name = tool_call_id.and_then(|id| self.tool_names.get(id)).cloned();
-        push_tool_block(
-            session,
-            AgentBlockKind::ToolOutput,
-            self.timestamp.clone(),
-            tool_call_id.map(str::to_string),
-            name,
-            text,
-            start_line,
-        );
-    }
-}
-
-/// Text of a message/thought chunk: `content.text` (or array of text items).
-fn chunk_text(update: &Value) -> String {
-    match update.get("content").unwrap_or(&Value::Null) {
-        Value::String(text) => text.clone(),
-        Value::Array(items) => items
-            .iter()
-            .filter_map(|item| item.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        other => other
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-    }
-}
-
-/// Text of a tool result: the raw output body per the tool's own shape
-/// (`rawOutput.type` dispatches to the field grok build wrote), byte arrays
-/// decoded as UTF-8, unknown shapes kept verbatim so the transcript is
-/// preserved. `content[].content.text` only backs up events without a
-/// `rawOutput` — on real events it carries the human description, not the
-/// result payload.
-fn tool_result_text(update: &Value) -> String {
-    if let Some(text) = update
-        .get("rawOutput")
-        .map(tool_raw_output_text)
-        .filter(|text| !text.trim().is_empty())
-    {
-        return text;
-    }
-    if let Some(items) = update.get("content").and_then(Value::as_array) {
-        return items
-            .iter()
-            .filter_map(|item| {
-                item.get("content")
-                    .and_then(|content| content.get("text"))
-                    .and_then(Value::as_str)
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
-    String::new()
-}
-
-/// Result body of a raw output event, per its declared `type`: known shapes
-/// are extracted from the field grok build writes them to, unknown shapes
-/// keep the whole event pretty-printed — no recursive guessing.
-fn tool_raw_output_text(raw: &Value) -> String {
-    let body = match raw.get("type").and_then(Value::as_str) {
-        Some("GrepSearch") => raw.get("stdout"),
-        Some("Bash") => raw.get("output"),
-        Some("ReadFile") => raw.get("FileContent").and_then(|v| v.get("content")),
-        Some("ListDir") => raw.get("Content").and_then(|v| v.get("content")),
-        Some("TaskOutput") => raw.get("Result").and_then(|v| v.get("output")),
-        _ => None,
-    };
-    if let Some(body) = body {
-        return match body {
-            Value::String(text) => text.trim().to_string(),
-            Value::Array(bytes) => String::from_utf8_lossy(
-                &bytes
-                    .iter()
-                    .filter_map(Value::as_u64)
-                    .map(|byte| byte as u8)
-                    .collect::<Vec<_>>(),
-            )
-            .trim()
-            .to_string(),
-            other => serde_json::to_string_pretty(other).unwrap_or_default(),
-        };
-    }
-    serde_json::to_string_pretty(raw).unwrap_or_default()
-}
-
-/// grok numbers read results every ten lines (`775→` on lines 1, 10, 20 …),
-/// not per line. When the *first* line carries the `N→` gutter, strip the
-/// gutter and keep its number as the start line; unmarked lines pass through
-/// untouched, so the body is exactly the file content.
-fn strip_read_gutter(text: &str) -> Option<(u64, String)> {
-    let mut lines = text.lines();
-    let first = lines.next()?;
-    let (num, rest) = first.split_once('→')?;
-    let start = num.trim().parse::<u64>().ok()?;
-    let mut out = vec![strip_gutter_space(rest)];
-    for line in lines {
-        match line.split_once('→') {
-            Some((num, rest)) if num.trim().parse::<u64>().is_ok() => {
-                out.push(strip_gutter_space(rest));
-            }
-            _ => out.push(line.to_string()),
-        }
-    }
-    Some((start, out.join("\n")))
-}
-
-/// One optional space after the arrow keeps the code's own indentation.
-fn strip_gutter_space(rest: &str) -> String {
-    rest.strip_prefix(' ').unwrap_or(rest).to_string()
-}
-
-/// grok wraps grep output in `<workspace_result …>` — tool plumbing, not a
-/// match. The provider owns its shape, so it drops out before the generic
-/// grep structure reaches the display layer.
-fn strip_workspace_envelope(text: &str) -> String {
-    text.lines()
-        .filter(|line| !line.trim_start().starts_with("<workspace_result"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Event time from the ACP envelope: precise `agentTimestampMs` when present,
-/// else the top-level unix-seconds `timestamp`.
-fn event_timestamp(value: &Value) -> Option<String> {
-    let millis = value
-        .get("params")
-        .and_then(|params| params.get("_meta"))
-        .and_then(|meta| meta.get("agentTimestampMs"))
-        .and_then(Value::as_i64)
-        .or_else(|| {
-            value
-                .get("timestamp")
-                .and_then(Value::as_i64)
-                .map(|secs| secs * 1000)
-        });
-    millis.map(rfc3339_from_millis)
-}
-
-fn rfc3339_from_millis(millis: i64) -> String {
-    let time = UNIX_EPOCH + Duration::from_millis(millis.max(0) as u64);
-    rfc3339_from_system_time(time)
-}
-
-fn push_one_tool_call(session: &mut AgentSession, tool_call: &Value) {
-    let function = tool_call.get("function").unwrap_or(tool_call);
-    let name = function
-        .get("name")
-        .or_else(|| tool_call.get("name"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let arguments = function
-        .get("arguments")
-        .or_else(|| tool_call.get("arguments"))
-        .or_else(|| tool_call.get("input"))
-        .map(|value| match value {
-            Value::String(text) => pretty_json_string(text),
-            other => pretty_json_value(other),
-        })
-        .unwrap_or_else(|| pretty_json_value(tool_call));
-    push_tool_block(
-        session,
-        AgentBlockKind::ToolCall,
-        None,
-        tool_call
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        name,
-        arguments,
-        None,
-    );
-}
-
-fn extract_user_text(content: &Value) -> String {
-    let raw = extract_content_text(content);
-    extract_user_query(&raw).unwrap_or(raw)
-}
-
-fn extract_user_query(text: &str) -> Option<String> {
-    let start_tag = "<user_query>";
-    let end_tag = "</user_query>";
-    let start = text.find(start_tag)? + start_tag.len();
-    let end = text[start..].find(end_tag)? + start;
-    let query = text[start..end].trim();
-    if query.is_empty() {
-        None
-    } else {
-        Some(query.to_string())
+        NormalizedEvent::SessionMeta { .. } => {}
     }
 }
 
@@ -727,70 +258,18 @@ fn rfc3339_from_system_time(time: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents::{AgentBlockKind, AgentSessionProvider};
+    use crate::agents::AgentBlockKind;
+    use crate::agents::AgentProvider;
 
-    fn write_session(
-        home: &Path,
-        cwd_bucket: &str,
-        session_id: &str,
-        history: &str,
-        summary: &str,
-    ) {
+    fn write_session(home: &Path, cwd_bucket: &str, session_id: &str, summary: &str) {
         let dir = home.join("sessions").join(cwd_bucket).join(session_id);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(CHAT_HISTORY_FILE), history).unwrap();
+        fs::write(
+            dir.join(UPDATES_FILE),
+            "{\"params\":{\"update\":{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"hi\"}}}}\n",
+        )
+        .unwrap();
         fs::write(dir.join(SUMMARY_FILE), summary).unwrap();
-    }
-
-    #[test]
-    fn parses_grok_messages_tools_and_reasoning() {
-        let home = tempfile::tempdir().unwrap();
-        let session_id = "019f6119-df57-7fe1-8e38-e2e41d5a506e";
-        write_session(
-            home.path(),
-            "D%3A%5CCoding%5Crepo",
-            session_id,
-            r#"{"type":"system","content":"You are Grok"}
-{"type":"user","content":[{"type":"text","text":"<user_info>\nWorkspace Path: D:\\repo\n</user_info>"}]}
-{"type":"user","content":[{"type":"text","text":"<system-reminder>\nskills\n</system-reminder>"}],"synthetic_reason":"system_reminder"}
-{"type":"user","content":[{"type":"text","text":"<user_query>\nfix the ghosting\n</user_query>"}],"prompt_index":0}
-{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Inspect gallery CSS"}],"status":"completed"}
-{"type":"assistant","content":"Looking at the gallery","tool_calls":[{"id":"call-1","name":"read_file","arguments":"{\"target_file\":\"a.tsx\"}"}],"model_id":"grok-4.5"}
-{"type":"tool_result","tool_call_id":"call-1","content":"file body"}
-{"type":"assistant","content":"done","model_id":"grok-4.5"}
-"#,
-            r#"{
-  "info": {"id": "019f6119-df57-7fe1-8e38-e2e41d5a506e", "cwd": "D:\\Coding\\repo"},
-  "generated_title": "fix gallery ghosting",
-  "last_active_at": "2026-07-14T15:19:44.953389100Z"
-}"#,
-        );
-
-        let _guard = EnvGuard::set("GROK_HOME", home.path());
-        let path = home
-            .path()
-            .join("sessions")
-            .join("D%3A%5CCoding%5Crepo")
-            .join(session_id);
-        let session = GrokProvider.parse_session_file(&path).unwrap();
-
-        assert_eq!(session.id.as_deref(), Some(session_id));
-        assert_eq!(session.cwd.as_deref(), Some("D:\\Coding\\repo"));
-        assert_eq!(session.title.as_deref(), Some("fix gallery ghosting"));
-        assert_eq!(session.blocks.len(), 6);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert_eq!(session.blocks[0].text, "fix the ghosting");
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::Thinking);
-        assert_eq!(session.blocks[1].text, "Inspect gallery CSS");
-        assert_eq!(session.blocks[2].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[2].text, "Looking at the gallery");
-        assert_eq!(session.blocks[3].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[3].label.as_deref(), Some("read_file"));
-        assert!(session.blocks[3].text.contains("a.tsx"));
-        assert_eq!(session.blocks[4].kind, AgentBlockKind::ToolOutput);
-        assert_eq!(session.blocks[4].text, "file body");
-        assert_eq!(session.blocks[5].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[5].text, "done");
     }
 
     #[test]
@@ -822,36 +301,105 @@ mod tests {
         .unwrap();
 
         let _guard = EnvGuard::set("GROK_HOME", home.path());
-        let session = GrokProvider.parse_session_file(&dir).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Grok, &dir).unwrap();
 
         assert_eq!(session.id.as_deref(), Some(session_id));
-        assert_eq!(session.blocks.len(), 8);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert_eq!(session.blocks[0].text, "fix it");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 8);
         assert_eq!(
-            session.blocks[0].timestamp.as_deref(),
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].text,
+            "fix it"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0]
+                .timestamp
+                .as_deref(),
             Some("1970-01-01T00:16:40+00:00")
         );
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::Thinking);
-        assert_eq!(session.blocks[1].text, "Plan: inspect a.rs");
-        assert_eq!(session.blocks[2].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[2].text, "Looking at the file");
-        assert_eq!(session.blocks[3].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[3].label.as_deref(), Some("read_file"));
-        assert!(session.blocks[3].text.contains("a.rs"));
-        assert_eq!(session.blocks[4].kind, AgentBlockKind::ToolOutput);
-        assert_eq!(session.blocks[4].label.as_deref(), Some("read_file"));
-        assert_eq!(session.blocks[4].text, "fn main() {}");
-        assert_eq!(session.blocks[5].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[5].label.as_deref(), Some("use_tool"));
-        assert!(session.blocks[5].text.contains("sivtr__sivtr_search"));
-        assert_eq!(session.blocks[6].kind, AgentBlockKind::ToolOutput);
-        assert_eq!(session.blocks[6].label.as_deref(), Some("use_tool"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::Thinking
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].text,
+            "Plan: inspect a.rs"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].kind,
+            AgentBlockKind::Assistant
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].text,
+            "Looking at the file"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3].kind,
+            AgentBlockKind::ToolCall
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3]
+                .label
+                .as_deref(),
+            Some("read_file")
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[3]
+            .text
+            .contains("a.rs"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4].kind,
+            AgentBlockKind::ToolOutput
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4]
+                .label
+                .as_deref(),
+            Some("read_file")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4].text,
+            "fn main() {}"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[5].kind,
+            AgentBlockKind::ToolCall
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[5]
+                .label
+                .as_deref(),
+            Some("use_tool")
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[5]
+            .text
+            .contains("sivtr__sivtr_search"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[6].kind,
+            AgentBlockKind::ToolOutput
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[6]
+                .label
+                .as_deref(),
+            Some("use_tool")
+        );
         // Unknown rawOutput shapes keep the whole event verbatim.
-        assert!(session.blocks[6].text.contains("summary_for_prompt"));
-        assert!(session.blocks[6].text.contains("count 3"));
-        assert_eq!(session.blocks[7].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[7].text, "done\nnow");
+        assert!(crate::agents::test_session(session.clone()).blocks[6]
+            .text
+            .contains("summary_for_prompt"));
+        assert!(crate::agents::test_session(session.clone()).blocks[6]
+            .text
+            .contains("count 3"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[7].kind,
+            AgentBlockKind::Assistant
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[7].text,
+            "done\nnow"
+        );
     }
 
     #[test]
@@ -870,95 +418,47 @@ mod tests {
         );
         let _guard = EnvGuard::set("GROK_HOME", home.path());
         let path = home.path().join("sessions").join("bucket").join(session_id);
-        let session = GrokProvider.parse_session_file(&path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Grok, &path).unwrap();
 
         // Read result: the `N→` gutter is stripped, the start line kept as
         // generic metadata for the display layer.
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::ToolOutput);
-        assert_eq!(session.blocks[1].text, "line one\nline two");
-        assert_eq!(session.blocks[1].start_line, Some(775));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::ToolOutput
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].text,
+            "line one\nline two"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].start_line,
+            Some(775)
+        );
 
         // Grep result: the `<workspace_result …>` envelope drops, matches stay.
-        assert_eq!(session.blocks[3].kind, AgentBlockKind::ToolOutput);
-        assert!(!session.blocks[3].text.contains("<workspace_result"));
-        assert!(session.blocks[3].text.contains("Found 1 matching lines"));
-        assert!(session.blocks[3].text.contains("7:fn main()"));
-    }
-
-    #[test]
-    fn read_gutter_strips_when_only_every_tenth_line_is_marked() {
-        // Real grok shape: the `N→` gutter appears on the first line and
-        // every tenth line, plain lines in between pass through untouched.
         assert_eq!(
-            strip_read_gutter("775→ line one\nplain line\n776→ line two"),
-            Some((775, "line one\nplain line\nline two".to_string()))
+            crate::agents::test_session(session.clone()).blocks[3].kind,
+            AgentBlockKind::ToolOutput
         );
-        // A leading `1→` on an empty first line keeps the blank line.
-        assert_eq!(
-            strip_read_gutter("1→\n--\nname: help\n10→\n\n# Title"),
-            Some((1, "\n--\nname: help\n\n\n# Title".to_string()))
-        );
-        // No gutter at all: verbatim (None keeps the transcript).
-        assert_eq!(strip_read_gutter("plain text\nmore"), None);
+        assert!(!crate::agents::test_session(session.clone()).blocks[3]
+            .text
+            .contains("<workspace_result"));
+        assert!(crate::agents::test_session(session.clone()).blocks[3]
+            .text
+            .contains("Found 1 matching lines"));
+        assert!(crate::agents::test_session(session.clone()).blocks[3]
+            .text
+            .contains("7:fn main()"));
     }
 
     #[test]
-    fn tool_raw_output_text_extracts_each_shape_verbatim() {
-        // GrepSearch: stdout is a UTF-8 byte array.
-        let grep = serde_json::json!({
-            "status": "completed",
-            "rawOutput": {
-                "type": "GrepSearch",
-                "stdout": [70, 111, 117, 110, 100, 32, 50, 32, 109, 97, 116, 99, 104, 101, 115],
-            },
-        });
-        assert_eq!(tool_result_text(&grep), "Found 2 matches");
-
-        // Bash: output byte array.
-        let bash = serde_json::json!({
-            "status": "completed",
-            "rawOutput": {
-                "type": "Bash",
-                "output": [111, 107, 10, 119, 97, 114, 110],
-            },
-        });
-        assert_eq!(tool_result_text(&bash), "ok\nwarn");
-
-        // ReadFile / ListDir: nested content strings.
-        let read = serde_json::json!({
-            "status": "completed",
-            "rawOutput": {
-                "type": "ReadFile",
-                "FileContent": {"content": "fn main() {}\n"},
-            },
-        });
-        assert_eq!(tool_result_text(&read), "fn main() {}");
-
-        // Unknown shape: the whole rawOutput survives, nothing is guessed.
-        let unknown = serde_json::json!({
-            "status": "completed",
-            "rawOutput": {
-                "type": "Todo",
-                "TodosUpdated": {"summary_for_prompt": "count 3"},
-            },
-        });
-        let text = tool_result_text(&unknown);
-        assert!(text.contains("summary_for_prompt"));
-        assert!(text.contains("count 3"));
-
-        // content text backs up events without rawOutput.
-        let described = serde_json::json!({
-            "status": "completed",
-            "content": [{"type": "content", "content": {"type": "text", "text": "fn main() {}"}}],
-        });
-        assert_eq!(tool_result_text(&described), "fn main() {}");
-    }
-
-    #[test]
-    fn noise_only_updates_stream_falls_back_to_chat_history() {
+    fn noise_only_updates_stream_has_no_blocks() {
         let home = tempfile::tempdir().unwrap();
-        let session_id = "sess-fallback";
-        let dir = home.path().join("sessions").join("bucket").join(session_id);
+        let dir = home
+            .path()
+            .join("sessions")
+            .join("bucket")
+            .join("sess-noise");
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join(UPDATES_FILE),
@@ -966,22 +466,21 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            dir.join(CHAT_HISTORY_FILE),
-            r#"{"type":"user","content":[{"type":"text","text":"<user_query>\nhello\n</user_query>"}]}"#,
+            dir.join("chat_history.jsonl"),
+            r#"{"type":"user","content":[{"type":"text","text":"hello"}]}"#,
         )
         .unwrap();
         fs::write(
             dir.join(SUMMARY_FILE),
-            r#"{"info":{"id":"sess-fallback","cwd":"/tmp"}}"#,
+            r#"{"info":{"id":"sess-noise","cwd":"/tmp"}}"#,
         )
         .unwrap();
 
         let _guard = EnvGuard::set("GROK_HOME", home.path());
-        let session = GrokProvider.parse_session_file(&dir).unwrap();
-
-        assert_eq!(session.blocks.len(), 1);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert_eq!(session.blocks[0].text, "hello");
+        let session = crate::agents::test_parse(AgentProvider::Grok, &dir).unwrap();
+        assert!(crate::agents::test_session(session.clone())
+            .blocks
+            .is_empty());
     }
 
     #[test]
@@ -993,7 +492,6 @@ mod tests {
             home.path(),
             "repo-bucket",
             "sess-match",
-            "{\"type\":\"user\",\"content\":\"hi\"}\n",
             &format!(
                 r#"{{"info":{{"id":"sess-match","cwd":{}}},"generated_title":"match","last_active_at":"2026-07-14T15:00:00Z"}}"#,
                 serde_json::to_string(&repo).unwrap()
@@ -1003,14 +501,11 @@ mod tests {
             home.path(),
             "other-bucket",
             "sess-other",
-            "{\"type\":\"user\",\"content\":\"yo\"}\n",
             r#"{"info":{"id":"sess-other","cwd":"/other"},"generated_title":"other","last_active_at":"2026-07-14T16:00:00Z"}"#,
         );
 
         let _guard = EnvGuard::set("GROK_HOME", home.path());
-        let listed = GrokProvider
-            .list_recent_sessions(Some(&repo))
-            .expect("list");
+        let listed = list(Some(&repo)).expect("list").0;
         let ids: Vec<_> = listed
             .iter()
             .filter_map(|session| session.id.clone())
@@ -1021,50 +516,31 @@ mod tests {
     }
 
     #[test]
-    fn parse_accepts_chat_history_path() {
+    fn listing_cache_refreshes_summary_metadata_after_same_length_in_place_update() {
         let home = tempfile::tempdir().unwrap();
         write_session(
             home.path(),
             "bucket",
-            "sess1",
-            r#"{"type":"user","content":[{"type":"text","text":"hello"}]}"#,
-            r#"{"info":{"id":"sess1","cwd":"/tmp"},"session_summary":"title"}"#,
+            "sess-same-len",
+            r#"{"info":{"id":"sess-same-len","cwd":"/tmp"},"generated_title":"title-A"}"#,
         );
         let _guard = EnvGuard::set("GROK_HOME", home.path());
-        let history = home
-            .path()
-            .join("sessions")
-            .join("bucket")
-            .join("sess1")
-            .join(CHAT_HISTORY_FILE);
-        let session = GrokProvider.parse_session_file(&history).unwrap();
-        assert_eq!(session.id.as_deref(), Some("sess1"));
-        assert_eq!(session.blocks[0].text, "hello");
-    }
+        let session_dir = home.path().join("sessions/bucket/sess-same-len");
 
-    #[test]
-    fn empty_assistant_with_tools_still_records_tool_calls() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(CHAT_HISTORY_FILE);
+        let first = list(None).unwrap().0;
+        assert_eq!(first[0].title.as_deref(), Some("title-A"));
+        let directory_stamp = crate::cache::file_stamp(&session_dir);
+
+        // Overwrite summary.json with an identical-length title ("title-B", 7 chars)
         fs::write(
-            &path,
-            r#"{"type":"assistant","content":"","tool_calls":[{"id":"c1","name":"bash","arguments":"{\"command\":\"ls\"}"}]}
-{"type":"tool_result","tool_call_id":"c1","content":"a.rs"}
-"#,
+            session_dir.join(SUMMARY_FILE),
+            r#"{"info":{"id":"sess-same-len","cwd":"/tmp"},"generated_title":"title-B"}"#,
         )
         .unwrap();
-        // minimal summary sibling so resolve works when given dir
-        fs::write(
-            dir.path().join(SUMMARY_FILE),
-            r#"{"info":{"id":"x","cwd":"/tmp"}}"#,
-        )
-        .unwrap();
+        assert_eq!(crate::cache::file_stamp(&session_dir), directory_stamp);
 
-        let session = GrokProvider.parse_session_file(dir.path()).unwrap();
-        assert_eq!(session.blocks.len(), 2);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[0].label.as_deref(), Some("bash"));
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::ToolOutput);
+        let second = list(None).unwrap().0;
+        assert_eq!(second[0].title.as_deref(), Some("title-B"));
     }
 
     struct EnvGuard {

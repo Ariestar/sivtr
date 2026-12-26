@@ -18,6 +18,8 @@ src/
 │   ├── mod.rs                 ← Top-level Clap definitions
 │   ├── remote.rs              ← Serve/Share/Peer/Remote/Workspace Clap types
 │   └── pty.rs / mcp.rs / publish.rs
+├── app/
+│   └── workset/               ← Shared WorkSet source resolution + store
 ├── commands/
 │   ├── terminal/              ← Write terminal memory
 │   │   ├── init.rs            ← Shell hook injection + show/uninstall
@@ -29,28 +31,30 @@ src/
 │   │   ├── diff.rs            ← Terminal-only dialogue compare (workset load)
 │   │   ├── search.rs / filter.rs / var.rs / nav.rs / zoom.rs
 │   │   ├── show.rs / work.rs / work_json.rs / records.rs
-│   │   ├── semantic.rs / eval.rs / time_filter.rs
-│   │   └── workset/           ← WorkSet source resolution + store
+│   │   └── semantic.rs / eval.rs / time_filter.rs
 │   ├── select.rs              ← Relative dialogue select (1 / A..B)
 │   ├── browse/                ← Product TUI (bare `sivtr` / hotkey / pick)
 │   │   ├── mod.rs / load.rs / picker.rs / selection.rs / content.rs / panes.rs
 │   │   └── help.rs / nav.rs / vim.rs / visual.rs / text.rs / publish_overlay.rs
-│   ├── publish/               ← Privacy-projected shared publications
 │   ├── remote/                ← Device daemon CLI surface
 │   │   └── serve.rs / share.rs / mounts.rs / peer.rs / group.rs / origin.rs / workspace.rs
-│   └── system/                ← config, doctor, export, hotkey, import, mcp, quality,
+│   └── system/                ← audit, config, doctor, export, hotkey, import, mcp, quality,
 │                                session, setup, skill, stats, sync, update, usage, version
 ├── mcp/                       ← MCP server (server.rs = tool handlers, types.rs)
 ├── pty/                       ← Capture proxy: owns the pty, records OSC 133 blocks
 ├── remote/                    ← Daemon runtime (not CLI handlers)
 │   ├── daemon.rs / identity.rs / protocol.rs / ipc.rs / net.rs
-│   └── fanout.rs / groups.rs / redact.rs / context.rs / state/
+│   └── fanout.rs / groups.rs / context.rs / state/
 └── tui/                       ← Terminal UI framework (not product entry)
     ├── terminal.rs / theme.rs / pane.rs / panic.rs / search.rs
     └── content/ / workspace/
 
+crates/sivtr-cloud/src/        ← S3-compatible transport + keychain credentials
+
 crates/sivtr-core/src/
 ├── lib.rs                     ← Core library root
+├── cloud/                     ← Encrypted catalog sync, capabilities, services
+├── share/                     ← Registry, hosted links, attached state, service
 ├── agents/                    ← AgentProvider registry + per-provider parsers
 ├── archive/                   ← Unified SQLite archive: schema, store, sync, stats
 ├── record/                    ← WorkRecord, WorkRef, index
@@ -70,7 +74,7 @@ crates/sivtr-core/src/
 
 **Read vs write:**
 - Write terminal memory → `commands/terminal`
-- Read any source (terminal + agents) → `memory/workset` + `sivtr-core::query`
+- Read any source (terminal + agents) → `app/workset` + `sivtr-core::query`
 - Interactive pick → `commands/browse`
 - Clipboard export → `commands/memory/copy`
 - Terminal dialogue diff → `commands/memory/diff` (terminal-only)

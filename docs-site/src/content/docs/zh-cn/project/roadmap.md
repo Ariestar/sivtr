@@ -131,19 +131,19 @@ TUI 应保持快速和键盘优先,但需要从单个输出浏览扩展到多 so
 核心模型已落地：**Device Daemon + Identity + Share + Grant + Mount**，传输走加密 iroh。ref 使用 `origin:body`（如 `desk:terminal/...`）。
 
 - [x] 设备级 daemon，可自动启动（`sivtr serve`）。
-- [x] 显式 workspace 分享（`sivtr share` / `share add` / `invite` / `grants` / `revoke`）。
-- [x] workspace 本地 mount（`sivtr remote add|list|remove|rename|test`）。
+- [x] 显式 workspace 分享（`sivtr share create --to peer` / `grants` / `revoke`）。
+- [x] workspace 本地 mount（`sivtr share accept --as`、`sivtr remote list|remove|rename|test`）。
 - [x] peer 身份 list/forget（`sivtr peer`）。
 - [x] WorkRef 支持 remote origin（`origin:body`），可用于 search / show / filter / nav / zoom / copy。
 - [x] 数据离开本机前默认脱敏。
 - [x] 本机 workspace origin 标签（`sivtr ws list`）。
 - [ ] Identity CLI（`identity show|rotate|export`）。
-- [ ] share audit log 与按 share 的 redact 开关 CLI。
+- [ ] 审计日志（`sivtr audit`）与按 share 的 redact 开关 CLI。
 - [ ] 登录时自动启动 daemon（`serve enable|disable`）。
 - [ ] peer rename / verify / disconnect 辅助命令。
-- [ ] 用 UDS 或 named-pipe 替换 localhost TCP 控制面。
+- [x] 用 UDS 或 named-pipe 替换 localhost TCP 控制面。
 - [ ] 旧服务端协议版本协商。
-- [x] 更细的 selective disclosure（`publish` 的 v1 支持连续整轮，`publish preview` 的 v2 支持单个本地 session 内任意原子和非连续片段；更广泛 evidence bundle 仍未完成）。
+- [x] 带明确范围和过期/撤销的 capability 只读共享。
 
 ## Privacy and lifecycle
 

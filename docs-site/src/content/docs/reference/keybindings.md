@@ -23,6 +23,7 @@ This page documents the workspace picker TUI (the default `sivtr` interface). Th
 | `G` | Scroll Content to bottom |
 | `t` | Select terminal source (Source), or open the Vim-style full view |
 | `R` | Refresh the next level under the active rows |
+| `s` | Share the focused session, or the marked dialogues/blocks, as a 7-day read-only web link (link is copied) |
 | `v` | Range-select rows (lists) or block-range mark a span (Content) |
 | `Tab` | Switch Content between Input and Output halves |
 | `r` | Toggle read/raw content mode in Content |

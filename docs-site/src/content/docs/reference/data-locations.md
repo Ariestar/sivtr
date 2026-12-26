@@ -10,7 +10,6 @@ description: Where sivtr stores configuration, the unified archive, session logs
   config.toml
   identity.key
   remote-state.db
-  publication-state.db
   sets/                      # named WorkSets (@last, @name)
   workspaces/                # terminal session logs
   cache/
@@ -59,11 +58,11 @@ session tree.
 | --- | --- |
 | Codex | `~/.codex/sessions` rollout JSONL files |
 | Claude Code | Current transcript/session environment and local Claude transcripts |
-| Hermes | Primary: `$HERMES_HOME/state.db` (Windows default `%LOCALAPPDATA%\hermes`, else `~/.hermes`). Residual: `sessions/*.jsonl` under the same home. |
+| Hermes | `$HERMES_HOME/state.db` (Windows default `%LOCALAPPDATA%\hermes`, else `~/.hermes`). |
 | OpenCode | OpenCode local database |
 | Cursor | `~/.cursor/projects/**/agent-transcripts/**/*.jsonl` (override home with `CURSOR_HOME`) |
-| OpenClaw | `~/.openclaw/agents/<id>/agent/openclaw-agent.sqlite` (legacy JSONL under `sessions/`) |
-| Grok | `~/.grok/sessions/**` (`summary.json` + `chat_history.jsonl`; override home with `GROK_HOME`) |
+| OpenClaw | `~/.openclaw/agents/<id>/agent/openclaw-agent.sqlite` |
+| Grok | `~/.grok/sessions/**` (`summary.json` + `updates.jsonl`; override home with `GROK_HOME`) |
 | Pi | Pi agent session JSONL files |
 
 Provider formats differ; `sivtr` normalizes them into sessions and dialogue units for copy, picker, search, and show workflows.
@@ -103,18 +102,19 @@ Cross-device remote memory uses a device-scoped daemon. Files live under the sin
 | File | Purpose |
 | --- | --- |
 | `identity.key` | Stable device identity for iroh |
-| `remote-state.db` | SQLite peers, shares, grants, invites, mounts, audit |
-| `daemon.json` | Running daemon control info (port, token, node id) |
+| `remote-state.db` | SQLite peers, shares, grants, invites, mounts, groups, audit |
+| `shares.json` | Local registry of hosted links and device capabilities (scope, URL, expiry, revoke token) |
+| `daemon.json` | Running daemon control info (transport, socket/pipe, token, node id) |
 | `daemon.lock` | Single-instance lock |
 | `daemon.log` | Daemon log file (`sivtr serve logs`) |
 
 ```bash
 sivtr serve status
 sivtr serve logs
-sivtr share list
+sivtr group list
 sivtr remote list
 sivtr peer list
 sivtr ws list
 ```
 
-Remote access is opt-in. Nothing is shared until `sivtr share` (or `share add`) runs. Mounts are workspace-local aliases registered with `sivtr remote add`. Feature guide: [Remote Access](/usage/remote-access/).
+Remote access is opt-in. Nothing is shared until `sivtr share create --to peer`, `sivtr share create`, or `sivtr group` runs. Mounts are workspace-local aliases registered with `sivtr share accept --as`. Feature guide: [Remote Access](/usage/remote-access/).

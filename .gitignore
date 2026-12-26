@@ -3,6 +3,11 @@
 /crates/*/target
 /target*
 
+# Native Shell desktop console build output (also covered by desktop/.gitignore)
+/desktop/.nsh/
+/desktop/target/
+/desktop/ext/sivtr-native/target/
+
 # Editor
 *.swp
 *.swo
@@ -33,6 +38,11 @@ session_*.log
 
 # CodeGraph (local code-intelligence index, not committed)
 .codegraph/
+
+# Cloudflare tooling state
+/.wrangler/
+/deploy/cloudflare-share/.wrangler/
+/deploy/cloudflare-share/node_modules/
 
 # Local Hermes dump from server (private transcripts; never commit)
 /hermes-from-server/

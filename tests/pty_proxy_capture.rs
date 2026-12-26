@@ -73,13 +73,18 @@ impl Sandbox {
 
     /// Install the shell block with default capture, as `sivtr setup` would.
     fn install_shell_integration(&self) {
+        self.install_shell_integration_for("bash");
+    }
+
+    fn install_shell_integration_for(&self, shell: &str) {
         let status = Command::new(sivtr())
-            .args(["init", "bash"])
+            .args(["init", shell])
             .env("HOME", self.home())
             .env("SIVTR_HOME", self.sivtr_home())
+            .env("XDG_CONFIG_HOME", self.home().join(".config"))
             .status()
-            .expect("run init bash");
-        assert!(status.success(), "`init bash` failed");
+            .expect("run init shell");
+        assert!(status.success(), "`init {shell}` failed");
     }
 
     /// Environment every shell in the sandbox must run with.
@@ -88,6 +93,7 @@ impl Sandbox {
         command.cwd(self.repo());
         command.env("HOME", self.home());
         command.env("SIVTR_HOME", self.sivtr_home());
+        command.env("XDG_CONFIG_HOME", self.home().join(".config"));
         command.env("TERM", "xterm-256color");
         command.env("PATH", shell_path());
         command
@@ -156,6 +162,15 @@ fn find_entry(logs: &[PathBuf], command: &str) -> Option<SessionEntry> {
 
 /// Run a shell to completion inside an outer pty and return what it printed.
 fn drive(command: CommandBuilder, input: &str) -> String {
+    drive_with(command, input, || {})
+}
+
+/// Like [`drive`], but runs `after_first_line` between the first and second
+/// input line. Interactive tests use it to wait for the first command's capture
+/// report before sending the next line: the terminal echoes typed-ahead input
+/// immediately, and an echo that lands before the report marker would be
+/// recorded as part of the previous command's output.
+fn drive_with(command: CommandBuilder, input: &str, mut after_first_line: impl FnMut()) -> String {
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 24,
@@ -183,8 +198,22 @@ fn drive(command: CommandBuilder, input: &str) -> String {
         out
     });
 
-    writer.write_all(input.as_bytes()).expect("send input");
-    writer.flush().expect("flush");
+    for (index, line) in input.split_inclusive('\n').enumerate() {
+        writer.write_all(line.as_bytes()).expect("send input");
+        writer.flush().expect("flush");
+        std::thread::sleep(Duration::from_millis(50));
+        if index == 0 {
+            // A panic here must not leave the child running: it would keep
+            // the pty open and the drain thread alive.
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut after_first_line))
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
     drop(writer);
 
     // Poll rather than hand the only child handle to a wait thread: on a
@@ -221,7 +250,11 @@ fn records_a_command_run_in_a_proxied_shell() {
 
     let mut command = sandbox.builder(sivtr());
     command.args(["pty-proxy", "run", "bash"]);
-    drive(command, "echo hello\nexit\n");
+    drive_with(command, "echo hello\nexit\n", || {
+        sandbox
+            .recorded("echo hello", DEADLINE)
+            .expect("the proxy must record `echo hello`");
+    });
 
     let entry = sandbox
         .recorded("echo hello", DEADLINE)
@@ -247,7 +280,11 @@ fn records_a_failing_command() {
 
     let mut command = sandbox.builder(sivtr());
     command.args(["pty-proxy", "run", "bash"]);
-    drive(command, "printf 'boom\\n'; false\nexit\n");
+    drive_with(command, "printf 'boom\\n'; false\nexit\n", || {
+        sandbox
+            .recorded("printf 'boom\\n'; false", DEADLINE)
+            .expect("the proxy must record the failing command");
+    });
 
     let entry = sandbox
         .recorded("printf 'boom\\n'; false", DEADLINE)
@@ -265,12 +302,42 @@ fn the_profile_block_proxies_the_shell_itself() {
     sandbox.install_shell_integration();
 
     let command = sandbox.builder("bash");
-    drive(command, "echo through-the-block\nexit\n");
+    drive_with(command, "echo through-the-block\nexit\n", || {
+        sandbox
+            .recorded("echo through-the-block", DEADLINE)
+            .expect("the profile block must start the proxy");
+    });
 
     let entry = sandbox
         .recorded("echo through-the-block", DEADLINE)
         .expect("the profile block must start the proxy");
     assert_eq!(entry.output, "through-the-block");
+}
+
+/// Fish reads XDG config; the profile block must catch a real fish session and
+/// the proxy must record it like any other shell.
+#[test]
+fn fish_profile_block_captures_the_shell() {
+    if Command::new("fish").arg("--version").output().is_err() {
+        return;
+    }
+    let sandbox = Sandbox::new("fish");
+    sandbox.install_shell_integration_for("fish");
+
+    let command = sandbox.builder("fish");
+    // Fish installs the block and re-execs the proxy while the first line is
+    // already in the pty buffer. Run a warm-up command first so the asserted
+    // command runs after the hook and proxy have settled.
+    drive_with(command, "true\necho fish-through\nexit\n", || {
+        sandbox
+            .recorded("true", DEADLINE)
+            .expect("the fish profile block must start the proxy");
+    });
+
+    let entry = sandbox
+        .recorded("echo fish-through", DEADLINE)
+        .expect("the fish profile block must start the proxy");
+    assert_eq!(entry.output, "fish-through");
 }
 
 /// With capture off the block stays inert: the shell still runs, nothing is
@@ -320,7 +387,11 @@ fn keeps_an_existing_debug_trap_running() {
     .expect("prepend the user's trap");
 
     let command = sandbox.builder("bash");
-    drive(command, "echo chained\nexit\n");
+    drive_with(command, "echo chained\nexit\n", || {
+        sandbox
+            .recorded("echo chained", DEADLINE)
+            .expect("capture must work with a user DEBUG trap installed");
+    });
 
     let entry = sandbox
         .recorded("echo chained", DEADLINE)

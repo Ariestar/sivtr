@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="title desc">
+  <title id="title">sivtr</title>
+  <desc id="desc">Two mirrored strokes form an S around a shared point.</desc>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="#000"/>
+  <g fill="none" stroke="#fff" stroke-width="9" stroke-linecap="round">
+    <path id="upper" d="M90 32H59c-13 0-22 7-22 17 0 7 4 12 10 15"/>
+    <path d="M38 96h31c13 0 22-7 22-17 0-7-4-12-10-15"/>
+  </g>
+  <circle cx="64" cy="64" r="6" fill="#fff"/>
+</svg>

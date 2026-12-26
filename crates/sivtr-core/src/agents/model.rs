@@ -1,59 +1,128 @@
-use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AgentProvider {
-    Amp,
-    Aider,
-    Antigravity,
-    AntigravityCli,
-    ChatGpt,
-    Claude,
-    ClaudeAi,
-    Codex,
-    CommandCode,
-    Copilot,
-    Cursor,
-    Dsh,
-    DeepSeekTui,
-    Forge,
-    Gemini,
-    GeminiApps,
-    Goose,
-    Gptme,
-    Grok,
-    Hermes,
-    Iflow,
-    Kilo,
-    Kimi,
-    KimiWork,
-    Kiro,
-    OpenClaw,
-    OpenCode,
-    OpenHands,
-    Pi,
-    Poolside,
-    PositAssistant,
-    Qoder,
-    QoderCn,
-    Qwen,
-    QwenPaw,
-    Reasonix,
-    RooCode,
-    Shelley,
-    Trae,
-    TraeX,
-    Vibe,
-    VSCodeCopilot,
-    Windsurf,
-    Zcode,
-    Zed,
-    Zencoder,
+/// Provider identity carried by work refs and the archive.
+///
+/// Known providers keep their registry metadata; any other token is accepted
+/// so third-party session formats can round-trip through `provider/session`
+/// refs without a new enum variant.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AgentProvider(Cow<'static, str>);
+
+#[allow(non_upper_case_globals)]
+impl AgentProvider {
+    pub const Acp: Self = Self(Cow::Borrowed("acp"));
+    pub const Amp: Self = Self(Cow::Borrowed("amp"));
+    pub const Aider: Self = Self(Cow::Borrowed("aider"));
+    pub const Antigravity: Self = Self(Cow::Borrowed("antigravity"));
+    pub const AntigravityCli: Self = Self(Cow::Borrowed("antigravity-cli"));
+    pub const ChatGpt: Self = Self(Cow::Borrowed("chatgpt"));
+    pub const Claude: Self = Self(Cow::Borrowed("claude"));
+    pub const ClaudeAi: Self = Self(Cow::Borrowed("claude-ai"));
+    pub const Codex: Self = Self(Cow::Borrowed("codex"));
+    pub const CommandCode: Self = Self(Cow::Borrowed("cmdc"));
+    pub const Copilot: Self = Self(Cow::Borrowed("copilot"));
+    pub const Cursor: Self = Self(Cow::Borrowed("cursor"));
+    pub const Dsh: Self = Self(Cow::Borrowed("dsh"));
+    pub const DeepSeekTui: Self = Self(Cow::Borrowed("deepseek-tui"));
+    pub const Forge: Self = Self(Cow::Borrowed("forge"));
+    pub const Gemini: Self = Self(Cow::Borrowed("gemini"));
+    pub const GeminiApps: Self = Self(Cow::Borrowed("gemini-apps"));
+    pub const Goose: Self = Self(Cow::Borrowed("goose"));
+    pub const Gptme: Self = Self(Cow::Borrowed("gptme"));
+    pub const Grok: Self = Self(Cow::Borrowed("grok"));
+    pub const Hermes: Self = Self(Cow::Borrowed("hermes"));
+    pub const Iflow: Self = Self(Cow::Borrowed("iflow"));
+    pub const Kilo: Self = Self(Cow::Borrowed("kilo"));
+    pub const Kimi: Self = Self(Cow::Borrowed("kimi"));
+    pub const KimiWork: Self = Self(Cow::Borrowed("kimi-work"));
+    pub const Kiro: Self = Self(Cow::Borrowed("kiro"));
+    pub const OpenClaw: Self = Self(Cow::Borrowed("openclaw"));
+    pub const OpenCode: Self = Self(Cow::Borrowed("opencode"));
+    pub const OpenHands: Self = Self(Cow::Borrowed("openhands"));
+    pub const Pi: Self = Self(Cow::Borrowed("pi"));
+    pub const Poolside: Self = Self(Cow::Borrowed("poolside"));
+    pub const PositAssistant: Self = Self(Cow::Borrowed("posit-assistant"));
+    pub const Qoder: Self = Self(Cow::Borrowed("qoder"));
+    pub const QoderCn: Self = Self(Cow::Borrowed("qoder-cn"));
+    pub const Qwen: Self = Self(Cow::Borrowed("qwen"));
+    pub const QwenPaw: Self = Self(Cow::Borrowed("qwenpaw"));
+    pub const Reasonix: Self = Self(Cow::Borrowed("reasonix"));
+    pub const RooCode: Self = Self(Cow::Borrowed("roocode"));
+    pub const Shelley: Self = Self(Cow::Borrowed("shelley"));
+    pub const Trae: Self = Self(Cow::Borrowed("trae"));
+    pub const TraeX: Self = Self(Cow::Borrowed("traex"));
+    pub const T3Code: Self = Self(Cow::Borrowed("t3code"));
+    pub const Vibe: Self = Self(Cow::Borrowed("vibe"));
+    pub const VSCodeCopilot: Self = Self(Cow::Borrowed("vscode-copilot"));
+    pub const Windsurf: Self = Self(Cow::Borrowed("windsurf"));
+    pub const Zcode: Self = Self(Cow::Borrowed("zcode"));
+    pub const Zed: Self = Self(Cow::Borrowed("zed"));
+    pub const Zencoder: Self = Self(Cow::Borrowed("zencoder"));
+}
+
+impl AgentProvider {
+    /// Parse a provider token from a ref or CLI value.
+    ///
+    /// Known command names canonicalize to their registry identity; any other
+    /// token is accepted lowercased when it contains no path or scope
+    /// separators and no whitespace.
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.is_empty()
+            || !value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return None;
+        }
+        let lower = value.to_ascii_lowercase();
+        // Selector keywords keep their grammar meaning in refs.
+        if matches!(lower.as_str(), "terminal" | "agent" | "all") {
+            return None;
+        }
+        if let Some(spec) = AgentProvider::all()
+            .iter()
+            .find(|spec| spec.command_name == lower)
+        {
+            return Some(spec.provider.clone());
+        }
+        Some(Self(Cow::Owned(lower)))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_ref()
+    }
+}
+
+impl std::fmt::Debug for AgentProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::fmt::Display for AgentProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for AgentProvider {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentProvider {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        AgentProvider::parse(&value)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid provider id `{value}`")))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +137,9 @@ pub enum AgentBlockKind {
     Skill,
     /// Model reasoning / thinking channel (not dialogue body).
     Thinking,
+    /// Inline image attachment. `label` carries the media type and `text`
+    /// carries the base64 payload; it never enters a search index.
+    Image,
 }
 
 impl AgentBlockKind {
@@ -89,6 +161,8 @@ impl AgentBlockKind {
             Self::ToolOutput => format!("<:tool:{name} result:>"),
             Self::Skill => format!("<:skill:{name}:>"),
             Self::Thinking => "<:thinking:>".to_string(),
+            // An image is not a text channel; it has no content-block marker.
+            Self::Image => return None,
         })
     }
 
@@ -146,6 +220,10 @@ pub struct AgentSession {
 }
 
 pub use crate::session_source::SessionInfo;
+
+/// A provider listing plus the `(path, reason)` failures it skipped. Failing
+/// files make a scan incomplete, so the sync engine keeps their archive rows.
+pub type SessionListing = (Vec<SessionInfo>, Vec<(PathBuf, String)>);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSessionMeta {
@@ -217,41 +295,57 @@ impl AgentSelection {
     }
 }
 
-pub trait AgentSessionProvider {
-    fn provider(&self) -> AgentProvider;
+use crate::agents::events::NormalizedEvent;
 
-    fn list_recent_sessions(&self, cwd: Option<&Path>) -> Result<Vec<SessionInfo>>;
+/// Decoder output before the shared assembler runs. Readers append events and
+/// metadata only; they never construct `AgentBlock`s.
+#[derive(Debug, Clone, Default)]
+pub struct AgentDraft {
+    pub path: PathBuf,
+    pub id: Option<String>,
+    pub cwd: Option<String>,
+    pub title: Option<String>,
+    pub events: Vec<NormalizedEvent>,
+}
 
-    fn parse_session_file(&self, path: &Path) -> Result<AgentSession>;
-
-    fn find_session_by_id(&self, id: &str) -> Result<Option<PathBuf>> {
-        for session in self.list_recent_sessions(None)? {
-            if session
-                .path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.contains(id))
-                || session.id.as_deref() == Some(id)
-            {
-                return Ok(Some(session.path));
-            }
+impl AgentDraft {
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            ..Self::default()
         }
-
-        Ok(None)
     }
 
-    /// Inferring a current session must not widen an empty workspace search.
-    fn find_current_session(&self, cwd: &Path) -> Result<Option<PathBuf>> {
-        Ok(self
-            .list_recent_sessions(Some(cwd))?
-            .into_iter()
-            .next()
-            .map(|session| session.path))
+    /// Run the shared assembler over this decoder output.
+    pub fn assemble(self) -> AgentSession {
+        let mut assembler = crate::agents::assemble::AgentAssembler::new(self.path);
+        assembler.apply(NormalizedEvent::SessionMeta {
+            id: self.id,
+            title: self.title,
+            cwd: self.cwd,
+        });
+        for event in self.events {
+            assembler.apply(event);
+        }
+        assembler.finish()
     }
 }
 
+/// Decoded byte length of a base64 payload without allocating the bytes.
+pub(crate) fn decoded_base64_len(encoded: &str) -> u64 {
+    let padding = encoded
+        .as_bytes()
+        .iter()
+        .rev()
+        .take_while(|byte| **byte == b'=')
+        .count();
+    u64::try_from(encoded.len() / 4 * 3)
+        .unwrap_or(u64::MAX)
+        .saturating_sub(padding as u64)
+}
+
 pub fn push_block(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     kind: AgentBlockKind,
     timestamp: Option<String>,
     label: Option<String>,
@@ -274,14 +368,41 @@ pub fn push_block(
             return;
         }
     }
-    session.blocks.push(AgentBlock {
-        kind,
-        timestamp,
-        label,
-        call_id: None,
-        start_line: None,
-        text,
-    });
+    let event = match kind {
+        AgentBlockKind::User | AgentBlockKind::Assistant | AgentBlockKind::Thinking => {
+            NormalizedEvent::TextBlock {
+                kind,
+                text,
+                label,
+                timestamp,
+            }
+        }
+        AgentBlockKind::Skill => NormalizedEvent::Skill {
+            text,
+            label,
+            timestamp,
+        },
+        AgentBlockKind::ToolCall => NormalizedEvent::ToolCall {
+            id: None,
+            label,
+            input: text,
+            timestamp,
+        },
+        AgentBlockKind::ToolOutput => NormalizedEvent::ToolResult {
+            id: None,
+            label,
+            output: text,
+            timestamp,
+            start_line: None,
+        },
+        AgentBlockKind::Image => NormalizedEvent::TextBlock {
+            kind,
+            text,
+            label,
+            timestamp,
+        },
+    };
+    session.events.push(event);
 }
 
 /// User-role text injected by the agent runtime rather than typed by a human:
@@ -350,7 +471,7 @@ fn bare_skill_wrapper(text: &str) -> Option<(String, String)> {
 }
 
 pub fn push_tool_block(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     kind: AgentBlockKind,
     timestamp: Option<String>,
     call_id: Option<String>,
@@ -359,16 +480,30 @@ pub fn push_tool_block(
     start_line: Option<u64>,
 ) {
     let text = text.into().trim().to_string();
-    if !text.is_empty() {
-        session.blocks.push(AgentBlock {
-            kind,
-            timestamp,
-            label,
-            call_id,
-            start_line,
-            text,
-        });
+    if text.is_empty() {
+        return;
     }
+    let event = match kind {
+        AgentBlockKind::ToolCall => NormalizedEvent::ToolCall {
+            id: call_id,
+            label,
+            input: text,
+            timestamp,
+        },
+        AgentBlockKind::ToolOutput => NormalizedEvent::ToolResult {
+            id: call_id,
+            label,
+            output: text,
+            timestamp,
+            start_line,
+        },
+        _ => NormalizedEvent::Skill {
+            text,
+            label,
+            timestamp,
+        },
+    };
+    session.events.push(event);
 }
 
 /// Push Gemini-API-style content parts as blocks: `text` parts become the
@@ -379,7 +514,7 @@ pub fn push_tool_block(
 /// store content as Gemini API `Part` objects. Plain string content is pushed
 /// as a single block of `kind`.
 pub fn push_parts_blocks(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     kind: AgentBlockKind,
     timestamp: Option<String>,
     content: &Value,
@@ -449,6 +584,7 @@ pub fn extract_content_text(content: &Value) -> String {
         Value::Object(object) => object
             .get("text")
             .and_then(Value::as_str)
+            .or_else(|| object.get("Text").and_then(Value::as_str))
             .or_else(|| object.get("input_text").and_then(Value::as_str))
             .or_else(|| object.get("output_text").and_then(Value::as_str))
             .or_else(|| object.get("content").and_then(Value::as_str))
@@ -459,6 +595,7 @@ pub fn extract_content_text(content: &Value) -> String {
             .filter_map(|item| {
                 item.get("text")
                     .and_then(Value::as_str)
+                    .or_else(|| item.get("Text").and_then(Value::as_str))
                     .or_else(|| item.get("input_text").and_then(Value::as_str))
                     .or_else(|| item.get("output_text").and_then(Value::as_str))
                     .or_else(|| item.as_str())
@@ -554,12 +691,21 @@ impl WorkspaceMatchTarget {
     }
 }
 
+/// Select visible evidence; the last assistant answer excludes commentary but full views retain it.
 pub fn select_blocks(session: &AgentSession, selection: AgentSelection) -> Vec<AgentBlock> {
     match selection {
         AgentSelection::LastTurn => select_last_turn(&session.blocks),
-        AgentSelection::LastAssistant => {
-            select_last_kind(&session.blocks, AgentBlockKind::Assistant)
-        }
+        AgentSelection::LastAssistant => session
+            .blocks
+            .iter()
+            .rev()
+            .find(|block| {
+                block.kind == AgentBlockKind::Assistant
+                    && block.label.as_deref() != Some("commentary")
+            })
+            .cloned()
+            .into_iter()
+            .collect(),
         AgentSelection::LastUser => select_last_kind(&session.blocks, AgentBlockKind::User),
         AgentSelection::LastTool => select_last_kind(&session.blocks, AgentBlockKind::ToolOutput),
         AgentSelection::LastBlocks(count) => {
@@ -761,5 +907,15 @@ mod tests {
             filter_sessions_by_workspace(worktree_session, Some(&main)).len(),
             1
         );
+    }
+
+    #[test]
+    fn extracts_pascal_case_text_content() {
+        let content = serde_json::json!([
+            { "Text": "hello" },
+            { "Mention": { "uri": "skill" } },
+            { "Text": "world" }
+        ]);
+        assert_eq!(extract_content_text(&content), "hello\n\nworld");
     }
 }

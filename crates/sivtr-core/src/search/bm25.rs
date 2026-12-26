@@ -40,11 +40,11 @@ use crate::record::{
 /// saturation lets a relevant turn that mentions the keyword many times (tf
 /// 30-90 in thinking/assistant parts) outscore an incidental mention in a
 /// short terminal-output passage (tf 2-3).
-const K1: f64 = 2.0;
-const B: f64 = 0.75;
+pub(crate) const K1: f64 = 2.0;
+pub(crate) const B: f64 = 0.75;
 
 /// BM25+ lower bound added to every matching query term (Lv & Zhai, CIKM 2011).
-const DELTA: f64 = 1.0;
+pub(crate) const DELTA: f64 = 1.0;
 
 /// Safety bound for a single passage: genuinely huge parts (rare) get a
 /// head+tail window within the part so their contribution stays bounded. Most
@@ -70,7 +70,7 @@ pub const TITLE_WEIGHT: f64 = 3.0;
 /// output down-weighted; thinking sits between. Error/output stay 1.0: they
 /// only occur in terminal records and error queries are known-sensitive there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum PassageKind {
+pub(crate) enum PassageKind {
     Title = 0,
     Command = 1,
     Output = 2,
@@ -82,7 +82,7 @@ enum PassageKind {
 }
 
 impl PassageKind {
-    fn weight(self) -> f64 {
+    pub(crate) fn weight(self) -> f64 {
         match self {
             Self::Title => 3.0,
             Self::Command => 3.0,
@@ -102,7 +102,7 @@ impl PassageKind {
     const COUNT: usize = 8;
 }
 
-fn passage_kind_by_index(index: usize) -> PassageKind {
+pub(crate) fn passage_kind_by_index(index: usize) -> PassageKind {
     match index {
         0 => PassageKind::Title,
         1 => PassageKind::Command,
@@ -231,6 +231,37 @@ fn window_tokens(tokens: Vec<String>) -> Vec<String> {
         .cloned()
         .chain(tokens[tokens.len() - MAX_PASSAGE_TOKENS..].iter().cloned())
         .collect()
+}
+
+/// One indexed passage ready for the SQLite postings projection.
+pub(crate) struct IndexedPassage {
+    pub kind: usize,
+    pub tf: Vec<(String, u32)>,
+    pub len: u32,
+}
+
+/// Extract passages exactly like [`Bm25Index::build`], so the persistent
+/// postings and the in-memory index stay score-compatible.
+pub(crate) fn record_passages(record: &WorkRecord) -> Vec<IndexedPassage> {
+    let mut passages = Vec::new();
+    let mut push = |kind: PassageKind, text: &str| {
+        let mut tf: HashMap<String, u32> = HashMap::new();
+        for token in window_tokens(SimpleTokenizer.tokenize(text)) {
+            *tf.entry(token).or_insert(0) += 1;
+        }
+        passages.push(IndexedPassage {
+            kind: kind.index(),
+            len: tf.values().sum(),
+            tf: tf.into_iter().collect(),
+        });
+    };
+    push(PassageKind::Title, &record.title);
+    for part in &record.parts {
+        for (kind, text) in part_passages(part) {
+            push(kind, &text);
+        }
+    }
+    passages
 }
 
 /// An in-memory passage-based BM25 index over a record corpus. Build once,
@@ -508,9 +539,9 @@ mod tests {
             schema_version: RECORD_SCHEMA_VERSION,
             work_ref: WorkRef::terminal(session, index),
             session: WorkSessionRef {
-                id: session.to_string(),
                 canonical_id: None,
                 path: None,
+                provider: None,
             },
             cwd: None,
             time: WorkTime::default(),
@@ -599,7 +630,10 @@ mod tests {
         ];
         let index = Bm25Index::build(&corpus);
         let ranked = rank_query(&index, "重构");
-        assert_eq!(ranked[0].0.to_string(), "terminal/dev/1");
+        assert_eq!(
+            ranked[0].0.to_string(),
+            crate::record::WorkRef::terminal("dev", 1).to_string()
+        );
     }
 
     #[test]
@@ -621,7 +655,10 @@ mod tests {
         ];
         let index = Bm25Index::build(&corpus);
         let ranked = rank_query(&index, "rollback");
-        assert_eq!(ranked[0].0.to_string(), "terminal/dev/2");
+        assert_eq!(
+            ranked[0].0.to_string(),
+            crate::record::WorkRef::terminal("dev", 2).to_string()
+        );
     }
 
     #[test]
@@ -643,7 +680,10 @@ mod tests {
         ];
         let index = Bm25Index::build(&corpus);
         let ranked = rank_query(&index, "command not found");
-        assert_eq!(ranked[0].0.to_string(), "terminal/dev/1");
+        assert_eq!(
+            ranked[0].0.to_string(),
+            crate::record::WorkRef::terminal("dev", 1).to_string()
+        );
     }
 
     #[test]
@@ -654,7 +694,10 @@ mod tests {
         ];
         let index = Bm25Index::build(&corpus);
         let ranked = rank_query(&index, "command not found");
-        assert_eq!(ranked[0].0.to_string(), "terminal/dev/1");
+        assert_eq!(
+            ranked[0].0.to_string(),
+            crate::record::WorkRef::terminal("dev", 1).to_string()
+        );
     }
 
     #[test]
@@ -670,7 +713,10 @@ mod tests {
         ];
         let index = Bm25Index::build(&corpus);
         let ranked = rank_query(&index, "panicked");
-        assert_eq!(ranked[0].0.to_string(), "terminal/dev/1");
+        assert_eq!(
+            ranked[0].0.to_string(),
+            crate::record::WorkRef::terminal("dev", 1).to_string()
+        );
     }
 
     #[test]
@@ -688,7 +734,10 @@ mod tests {
         ];
         let index = Bm25Index::build(&corpus);
         let ranked = rank_query(&index, "kubectl");
-        assert_eq!(ranked[0].0.to_string(), "terminal/dev/1");
+        assert_eq!(
+            ranked[0].0.to_string(),
+            crate::record::WorkRef::terminal("dev", 1).to_string()
+        );
         assert_eq!(ranked.len(), 1, "non-matching doc must not score");
     }
 
@@ -705,7 +754,10 @@ mod tests {
         ];
         let index = Bm25Index::build(&corpus);
         let ranked = rank_query(&index, "sivtr serve status");
-        assert_eq!(ranked[0].0.to_string(), "terminal/dev/1");
+        assert_eq!(
+            ranked[0].0.to_string(),
+            crate::record::WorkRef::terminal("dev", 1).to_string()
+        );
     }
 
     #[test]
@@ -717,7 +769,10 @@ mod tests {
         let index = Bm25Index::build(&corpus);
         let terms = vec![("cargo".to_string(), 1.0), ("panicked".to_string(), 1.0)];
         let ranked = index.rank_terms_with(&terms, TITLE_WEIGHT);
-        assert_eq!(ranked[0].0.to_string(), "terminal/dev/1");
+        assert_eq!(
+            ranked[0].0.to_string(),
+            crate::record::WorkRef::terminal("dev", 1).to_string()
+        );
     }
 
     #[test]
@@ -749,7 +804,7 @@ mod tests {
         let ranked = rank_query(&index, "kubectl");
         assert_eq!(
             ranked[0].0.to_string(),
-            "terminal/dev/2",
+            crate::record::WorkRef::terminal("dev", 2).to_string(),
             "mid-turn term in its own part must rank first"
         );
     }
@@ -786,7 +841,10 @@ mod tests {
         ];
         let index = Bm25Index::build(&corpus);
         let ranked = rank_query(&index, "sivtr serve status");
-        assert_eq!(ranked[0].0.to_string(), "terminal/dev/1");
+        assert_eq!(
+            ranked[0].0.to_string(),
+            crate::record::WorkRef::terminal("dev", 1).to_string()
+        );
     }
 
     #[test]
@@ -816,6 +874,9 @@ mod tests {
         ];
         let index = Bm25Index::build(&corpus);
         let ranked = rank_query(&index, "connection refused");
-        assert_eq!(ranked[0].0.to_string(), "terminal/dev/1");
+        assert_eq!(
+            ranked[0].0.to_string(),
+            crate::record::WorkRef::terminal("dev", 1).to_string()
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! Retrieval quality benchmark: runs labeled queries through the real search
 //! pipeline against a frozen snapshot of real records.
 //!
-//! Single-pipeline by design: [`filter::apply`] is the same search path
+//! Single-pipeline by design: `sivtr_core::workset::apply_filter` is the same search path
 //! `sivtr search` uses. Nothing here reimplements matching or ranking.
 
 use std::fs;
@@ -13,8 +13,9 @@ use sivtr_core::search::{
     evaluate_with_ranked, EvalReport, EvalSnapshot, Filter, GoldenQuery, Searcher, Sort,
 };
 
+use crate::app::memory::filter;
+use crate::app::workset;
 use crate::cli::{EvalArgs, EvalMethod};
-use crate::commands::memory::{filter, workset};
 
 pub fn execute(args: &EvalArgs) -> Result<()> {
     if let Some(path) = args.create_snapshot.as_deref() {
@@ -118,7 +119,7 @@ fn rank_all(
         EvalMethod::Semantic | EvalMethod::Hybrid => queries
             .iter()
             .map(|query| {
-                let mut ranked = crate::commands::memory::semantic::rank_records_for_eval(
+                let mut ranked = crate::app::memory::semantic::rank_records_for_eval(
                     corpus,
                     &query.query,
                     query.field,
@@ -227,20 +228,34 @@ mod tests {
             name: "panic".into(),
             query: "panic".into(),
             field: Field::Content,
-            relevant: vec!["terminal/dev/2".into(), "codex/abc123/1".into()],
+            relevant: vec![
+                sivtr_core::record::WorkRef::terminal("dev", 2).to_string(),
+                sivtr_core::record::WorkRef::agent(
+                    sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+                    "abc123",
+                    1,
+                )
+                .to_string(),
+            ],
         }];
         let ranked = vec![vec![
-            "terminal/dev/2".to_string(),
-            "terminal/dev/3".to_string(),
+            sivtr_core::record::WorkRef::terminal("dev", 2)
+                .to_string()
+                .to_string(),
+            sivtr_core::record::WorkRef::terminal("dev", 3)
+                .to_string()
+                .to_string(),
         ]];
         let dir = std::env::temp_dir().join(format!("sivtr-eval-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         export_trec(&dir, &queries, &ranked).expect("export");
         let qrels = fs::read_to_string(dir.join("qrels.txt")).expect("qrels");
         let results = fs::read_to_string(dir.join("results.txt")).expect("results");
-        assert!(qrels.contains("q0 0 terminal/dev/2 1\n"));
-        assert!(results.contains("q0 Q0 terminal/dev/2 1 2.000 sivtr\n"));
-        assert!(results.contains("q0 Q0 terminal/dev/3 2 1.000 sivtr\n"));
+        let dev2 = sivtr_core::record::WorkRef::terminal("dev", 2).to_string();
+        let dev3 = sivtr_core::record::WorkRef::terminal("dev", 3).to_string();
+        assert!(qrels.contains(&format!("q0 0 {dev2} 1\n")));
+        assert!(results.contains(&format!("q0 Q0 {dev2} 1 2.000 sivtr\n")));
+        assert!(results.contains(&format!("q0 Q0 {dev3} 2 1.000 sivtr\n")));
         let _ = fs::remove_dir_all(&dir);
     }
 }

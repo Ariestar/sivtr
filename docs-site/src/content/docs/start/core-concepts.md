@@ -153,7 +153,7 @@ sivtr show desk:terminal/session_42/3
 sivtr show docs:codex/4
 ```
 
-`search --format refs` / `--format workset` returns refs, so humans and agents can search first and then expand the same evidence. Origins come from remote names (`sivtr remote add`) or local workspace names (`sivtr ws list`).
+`search --format refs` / `--format workset` returns refs, so humans and agents can search first and then expand the same evidence. Origins come from remote names (`sivtr share accept --as`) or local workspace names (`sivtr ws list`).
 
 ## WorkSet: pipeable memory selections
 
@@ -200,7 +200,7 @@ Shared workspace memory can be opened, searched, copied, expanded, compared, or 
 | `sivtr var` | Save, list, merge, drop, or remove named WorkSet variables |
 | `sivtr nav` | Move anchors with deterministic parent/child/sibling/session motion |
 | `sivtr show` | Expand exact content by ref or WorkSet |
-| `sivtr share` / `remote` | Opt-in read-only cross-device memory remotes |
+| `sivtr remote` | Opt-in read-only cross-device memory remotes |
 | `sivtr diff` | Compare two recent terminal command blocks |
 | `sivtr run` / pipe | Temporarily capture and browse one command output |
 

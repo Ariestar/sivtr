@@ -2,11 +2,16 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use fs2::FileExt;
 use sivtr_core::workspace;
 
-use super::protocol::{DaemonInfo, LocalEnvelope, LocalRequest, LocalResponse, PROTOCOL_VERSION};
+use super::protocol::{
+    DaemonInfo, DaemonStatus, LocalEnvelope, LocalRequest, LocalResponse, PROTOCOL_VERSION,
+};
 
 pub fn daemon_info_path() -> PathBuf {
     workspace::home_dir().join("daemon.json")
@@ -68,14 +73,83 @@ pub fn call_with_read_timeout(
     read_timeout: Duration,
 ) -> Result<LocalResponse> {
     let info = read_daemon_info()?;
-    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info.port);
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))
-        .with_context(|| "sivtr daemon is not responding; run `sivtr serve restart`")?;
-    stream.set_read_timeout(Some(read_timeout))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    exchange(&info, request, PROTOCOL_VERSION, read_timeout)
+}
+
+/// Ask an older daemon to stop using the protocol it still speaks.
+pub fn shutdown_legacy(protocol_version: u32) -> Result<()> {
+    let info = read_daemon_info()?;
+    match exchange(
+        &info,
+        LocalRequest::Shutdown,
+        protocol_version,
+        DEFAULT_READ_TIMEOUT,
+    )? {
+        LocalResponse::Ok => Ok(()),
+        LocalResponse::Error { message } => bail!(message),
+        response => bail!("Unexpected daemon response: {response:?}"),
+    }
+}
+
+pub fn exchange(
+    info: &DaemonInfo,
+    request: LocalRequest,
+    protocol_version: u32,
+    read_timeout: Duration,
+) -> Result<LocalResponse> {
+    trait ReadWrite: std::io::Read + std::io::Write {}
+    impl<T: std::io::Read + std::io::Write> ReadWrite for T {}
+
+    let mut stream: Box<dyn ReadWrite> = if info.transport == "pipe" {
+        #[cfg(windows)]
+        {
+            let name = info
+                .socket
+                .as_deref()
+                .context("daemon pipe name is missing")?;
+            let stream = open_pipe(name, Duration::from_secs(2))?;
+            Box::new(stream)
+        }
+        #[cfg(not(windows))]
+        {
+            bail!("named pipe daemon transport is not supported on this platform");
+        }
+    } else if info.transport == "unix" {
+        #[cfg(unix)]
+        {
+            use std::os::unix::net::UnixStream;
+            let path = info
+                .socket
+                .as_deref()
+                .context("daemon socket path is missing")?
+                .to_string();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = sender.send(UnixStream::connect(path));
+            });
+            let stream = receiver
+                .recv_timeout(Duration::from_secs(2))
+                .context("sivtr daemon is not responding; run `sivtr serve restart`")?
+                .with_context(|| "sivtr daemon is not responding; run `sivtr serve restart`")?;
+            stream.set_read_timeout(Some(read_timeout))?;
+            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+            Box::new(stream)
+        }
+        #[cfg(not(unix))]
+        {
+            bail!("unix daemon transport is not supported on this platform");
+        }
+    } else {
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info.port);
+        let stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))
+            .with_context(|| "sivtr daemon is not responding; run `sivtr serve restart`")?;
+        stream.set_read_timeout(Some(read_timeout))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        Box::new(stream)
+    };
     let envelope = LocalEnvelope {
         token: info.token.clone(),
-        protocol_version: PROTOCOL_VERSION,
+        protocol_version,
         request,
     };
     serde_json::to_writer(&mut stream, &envelope)?;
@@ -91,6 +165,77 @@ pub fn call_with_read_timeout(
     match response {
         LocalResponse::Error { message } => Err(anyhow::anyhow!(message)),
         response => Ok(response),
+    }
+}
+
+/// Preserve control errors while the daemon still holds its lifetime lock.
+pub fn status() -> Result<Option<DaemonStatus>> {
+    match call(LocalRequest::Status) {
+        Ok(LocalResponse::Status(status)) => Ok(Some(status)),
+        Ok(response) => bail!("Unexpected daemon response: {response:?}"),
+        Err(error) if daemon_lock_held()? => Err(error).with_context(|| {
+            format!(
+                "Daemon is starting or unresponsive; inspect {}",
+                daemon_log_path().display()
+            )
+        }),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The daemon holds this lock from startup through shutdown.
+pub fn daemon_lock_held() -> Result<bool> {
+    let lock = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(daemon_lock_path())
+    {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("Failed to open daemon lock"),
+    };
+    match lock.try_lock_exclusive() {
+        Ok(()) => Ok(false),
+        Err(error) if lock_contended(&error) => Ok(true),
+        Err(error) => Err(error).context("Failed to check daemon lock"),
+    }
+}
+
+fn lock_contended(error: &std::io::Error) -> bool {
+    error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+}
+
+/// Exclusive guard for the daemon's lifetime lock. Dropping it releases the lock.
+pub struct DaemonLock(std::fs::File);
+
+impl DaemonLock {
+    /// Take the lifetime lock without waiting. `None` means another daemon owns it.
+    pub fn try_acquire() -> Result<Option<Self>> {
+        let path = daemon_lock_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to create {}", parent.display()))?;
+        }
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("Failed to open {}", path.display()))?;
+        match lock.try_lock_exclusive() {
+            Ok(()) => Ok(Some(Self(lock))),
+            Err(error) if lock_contended(&error) => Ok(None),
+            Err(error) => Err(error).context("Failed to lock daemon lifetime state"),
+        }
+    }
+}
+
+impl Drop for DaemonLock {
+    fn drop(&mut self) {
+        // Closing the handle releases the lock too; this keeps the release
+        // explicit at the guard boundary.
+        let _ = self.0.unlock();
     }
 }
 
@@ -111,4 +256,28 @@ fn restrict_file(path: &std::path::Path) -> Result<()> {
 #[cfg(not(unix))]
 fn restrict_file(_path: &std::path::Path) -> Result<()> {
     Ok(())
+}
+
+#[cfg(windows)]
+fn open_pipe(name: &str, timeout: Duration) -> Result<std::fs::File> {
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(name)
+        {
+            Ok(stream) => return Ok(stream),
+            Err(error)
+                if error.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| "sivtr daemon is not responding; run `sivtr serve restart`")
+            }
+        }
+    }
 }

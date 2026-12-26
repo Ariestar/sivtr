@@ -95,7 +95,7 @@ Skills make `sivtr` usable by agents as a shared memory entry point. They turn g
 - [x] Read-only MCP server and host install flow.
 - [x] Stabilize MCP tool contracts around WorkRef / WorkSet semantics and progressive disclosure.
 - [x] Add a local developer API for programmatic query, usage, stats, and export without shelling out.
-- [ ] Publish a thin SDK or client library only after CLI / MCP contracts stabilize.
+- [ ] Ship a thin SDK or client library only after CLI / MCP contracts stabilize.
 - [x] Keep every interface evidence-first: return refs, provenance, and selectable parts rather than opaque blobs.
 - [x] Prefer local, opt-in services over always-on cloud endpoints.
 
@@ -131,8 +131,8 @@ Remote collaboration extends the local memory model to permissioned teammate rec
 Core model landed: **Device Daemon + Identity + Share + Grant + Mount** over encrypted iroh transport. Refs use `origin:body` (`desk:terminal/...`).
 
 - [x] Device daemon with auto-start (`sivtr serve`).
-- [x] Explicit workspace sharing (`sivtr share` / `share add` / `invite` / `grants` / `revoke`).
-- [x] Workspace-local mounts (`sivtr remote add|list|remove|rename|test`).
+- [x] Explicit workspace sharing (`sivtr share create --to peer` / `grants` / `revoke`).
+- [x] Workspace-local mounts (`sivtr share accept --as`, `sivtr remote list|remove|rename|test`).
 - [x] Peer identity list/forget (`sivtr peer`).
 - [x] Remote origins in WorkRef (`origin:body`) for search, show, filter, nav, zoom, copy.
 - [x] Default secret redaction before data leaves the machine.
@@ -141,9 +141,9 @@ Core model landed: **Device Daemon + Identity + Share + Grant + Mount** over enc
 - [ ] Share audit log and per-share redact toggle CLI.
 - [ ] Daemon autostart on login (`serve enable|disable`).
 - [ ] Peer rename / verify / disconnect helpers.
-- [ ] UDS or named-pipe control plane instead of localhost TCP.
+- [x] UDS or named-pipe control plane instead of localhost TCP.
 - [ ] Protocol version negotiation for older servers.
-- [x] Richer selective disclosure (`publish` supports consecutive whole turns in v1 and arbitrary atoms/non-contiguous parts from one local agent session in v2).
+- [x] Capability-scoped read-only sharing with explicit expiry and revocation.
 
 ## Privacy and lifecycle
 
@@ -154,7 +154,7 @@ Permissioned sharing is not enough. Memory must also be safe to keep, safe to sh
 - [ ] Expand redaction rules for tokens, keys, cookies, env dumps, and other high-risk patterns.
 - [ ] Support private tags / exclude markers so sensitive spans never enter durable indexes.
 - [ ] Add retention and expiry policies for local archives and shared mounts.
-- [ ] Support forget / purge flows that remove records, indexes, and remote grants consistently.
+- [ ] Support forget / purge flows that remove records, indexes, and share grants consistently.
 - [ ] Make data-lifecycle actions auditable: what was shared, redacted, retained, or deleted.
 - [ ] Keep privacy controls local-first and explicit; no silent cloud offload.
 

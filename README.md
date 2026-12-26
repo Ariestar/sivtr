@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="editors/vscode/icon.png" alt="sivtr logo" width="96" height="96">
+  <img src="docs/logo.svg" alt="sivtr logo" width="96" height="96">
 </p>
 
 <h1 align="center">sivtr</h1>
@@ -54,8 +54,8 @@
 ## 特性
 
 - **MCP 优先的 Agent 记忆**：一次 `sivtr mcp install`，Agent 直接调用 search/show/zoom/filter/status/usage/stats 工具，不用你粘贴日志。
-- **保留输出的终端捕获**：记录 Bash、Zsh、PowerShell、Nushell 里的命令、stdout/stderr、退出码、目录和耗时；`pipe` 和 `run` 直接写入同一个 archive。
-- **统一本地 archive**：所有终端和 Agent session 先同步到一个 `archive.db`；provider 只负责发现和解析，搜索、筛选、导出、TUI、MCP、Web API 共用同一份记录模型。
+- **保留输出的终端捕获**：记录 Bash、Zsh、Fish、PowerShell、Nushell 里的命令、stdout/stderr、退出码、目录和耗时；`pipe` 和 `run` 直接写入同一个 archive。
+- **统一本地 archive**：所有终端和 Agent session 先同步到一个 `archive.db`；provider 只负责发现和解析，搜索、筛选、导出、TUI、MCP、桌面控制台共用同一份记录模型。
 - **40+ Agent provider**：Codex / Claude Code / Cursor / Dsh / Gemini / Goose / Hermes / OpenCode / OpenClaw / Grok / Pi / Qoder / Qoder-CN / Qwen，以及更多 JSONL、SQLite、目录和容器格式——同一个 registry 和查询面。
 - **精确证据，而不是摘要**：每个命中都落到稳定 ref，可 show / zoom / filter，或交给下一个 Agent。
 - **命名记忆变量**：把结果保存成 `@failures`，复用 `@last`，管道用 `@`，也可 `@failures[1,3..5]` 取子集。
@@ -101,7 +101,7 @@ sivtr update    # 下载最新 release，SHA256 校验后原地替换
 ```bash
 sivtr setup                  # 采集 + MCP 宿主 + sivtr-memory skill（缺失时安装）
 # 或分步：
-sivtr init all              # 或单个 shell：bash、zsh、nushell、powershell
+sivtr init all              # 或单个 shell：bash、zsh、fish、nushell、powershell
 sivtr mcp install            # 检测已装宿主；或 -p claude,cursor,codex,opencode,openclaw,grok,hermes,pi,qoder,qodercn,gemini,qwen,goose
 npx skills add Ariestar/sivtr --skill sivtr-memory -g -y
 sivtr doctor
@@ -116,6 +116,7 @@ sivtr doctor
 sivtr sync
 sivtr usage daily
 sivtr stats
+sivtr storage status
 ```
 
 > [!NOTE]
@@ -134,6 +135,12 @@ sivtr stats
 | `sivtr_status` | workspace / remote / origin 状态 |
 | `sivtr_usage` | token 用量与模型成本 |
 | `sivtr_stats` | archive 活动、质量与用量统计 |
+| `sivtr_session_export` | 把一个 session 导出到 provider 原生目录 |
+| `sivtr_session_fork_at` | 在指定事件处 fork 出新 session，原时间线不变 |
+| `sivtr_session_fork` | 把 session 回放到新的 ACP agent 会话 |
+| `sivtr_session_resume` | 恢复 ACP 会话并发送一条 prompt |
+| `sivtr_session_import` | 导入一个 provider 原生 transcript |
+| `sivtr_session_delete` | 删除 session（可选连原生文件） |
 
 可选 skill（教 Agent 何时调用这些工具）：
 
@@ -218,14 +225,14 @@ sivtr usage daily --breakdown             # 按天/provider/model 查看 token �
 sivtr usage session codex/<session-id>    # 查看单个 session 的用量
 sivtr export sessions --format markdown   # 导出 archive 中的 session
 sivtr import sessions --provider chatgpt conversations.json
+sivtr import history --shell bash       # 把已有 shell 历史导入为终端记忆
 ```
 
 **远程与协同**
 
 ```bash
-sivtr share                              # 交互选择 workspace 创建只读分享
-sivtr share invite <share> --expires 10m # 签发单次 invite（stdout = bare key）
-sivtr remote add desk <invite-key>       # 把队友的 share 挂成本机 remote `desk`
+sivtr share create --to peer --expires 10m        # 为当前 workspace 建 share 并签发单次 invite
+sivtr share accept --as desk <invite-key>       # 把队友的 share 挂成本机 remote `desk`
 sivtr group create <name>                  # 建组并贡献当前 workspace（如 create team）
 sivtr group invite <name> --expires 1d --max-uses 10   # 签发多设备 join 链接
 sivtr group join <invite-key>            # 加入并贡献自己的 workspace
@@ -242,22 +249,21 @@ ref 统一为 `origin:body`：
 ```text
 codex/4                 # 本机当前 workspace
 docs:codex/4            # 本机另一个 workspace（按目录名）
-desk:terminal/...       # remote add 得到的远端名
+desk:terminal/...       # share accept --as 得到的远端名
 alice/sivtr:hermes/...  # device/workspace 坐标
 ```
 
 在持有 workspace 的设备上：
 
 ```bash
-sivtr share                   # 交互选择 workspace（Enter = 当前）；只创建 share
-sivtr share invite <name>     # 签发单次 invite（stdout = bare key）
+sivtr share create --to peer           # 当前 workspace 建/复用 peer share；stdout = bare invite key
 sivtr ws list                 # 查看本机 workspace origin 标签
 ```
 
 在另一台设备上：
 
 ```bash
-sivtr remote add desk <invite>   # 粘贴 `sivtr share invite` 输出的 bare key
+sivtr share accept --as desk <invite>   # 粘贴 `sivtr share create --to peer` 输出的 bare key
 sivtr s desk:terminal --status failure --latest 5 --refs
 sivtr show desk:terminal/session_42/3
 sivtr zoom desk:terminal/session_42/3 -C 2
@@ -265,7 +271,7 @@ sivtr nav desk:terminal/session_42/3 +1 --refs
 sivtr copy desk:terminal/session_42/3 --print
 ```
 
-分享是 opt-in、只读，默认在数据离开本机前脱敏常见密钥。远程传输走加密 iroh；需要时会自动启动 daemon。未登记的 origin 会报错——用 `sivtr remote add` 登记 remote，或用 `sivtr ws` 查看本机 workspace。
+分享是 opt-in、只读，默认在数据离开本机前脱敏常见密钥。远程传输走加密 iroh；需要时会自动启动 daemon。未登记的 origin 会报错——用 `sivtr share accept --as` 登记 remote，或用 `sivtr ws` 查看本机 workspace。
 
 ## 群组（group）
 
@@ -292,14 +298,14 @@ sivtr s <peer>:terminal --status failure --latest 5 --refs
 
 | Source | 支持内容 |
 | --- | --- |
-| Terminal | Bash、Zsh、PowerShell、Nushell shell hooks；pipe 和 run capture。 |
+| Terminal | Bash、Zsh、Fish、PowerShell、Nushell shell hooks；pipe 和 run capture。 |
 | Codex | 本地 rollout/session JSONL files。 |
 | Claude Code | 本地 transcript/session files。 |
 | Cursor | 本地 Cursor agent transcript JSONL。 |
 | OpenCode | 本地 session 数据库。 |
-| OpenClaw | 本地 OpenClaw agent SQLite（+ legacy JSONL）。 |
-| Hermes | 本地 Hermes `state.db`（`sessions/` 下 JSONL 为 residual）。 |
-| Grok | 本地 Grok agent sessions（`~/.grok`，可用 `GROK_HOME`）。 |
+| OpenClaw | 本地 OpenClaw agent SQLite。 |
+| Hermes | 本地 Hermes `state.db`。 |
+| Grok | 本地 Grok `updates.jsonl`（`~/.grok`，可用 `GROK_HOME`）。 |
 | Dsh | 本地 Dsh agent sessions。 |
 | Gemini | 本地 Gemini CLI sessions。 |
 | Goose | 本地 Goose agent sessions。 |
@@ -335,12 +341,27 @@ bun install --frozen-lockfile
 bun run build
 ```
 
+桌面端控制台（Native Shell / NSH 0.10.1；Windows 用 `scoop install nsh` 安装）：
+
+```bash
+cd desktop
+nsh check
+nsh test
+nsh build
+nsh run
+nsh package
+```
+
+桌面端是 `desktop/` 下的原生 NSH TSX 应用 + Rust 扩展（`desktop/ext/sivtr-native`），通过本地 daemon 协议 8 读取数据；打包后的应用目前按 `SIVTR_BIN` → 可执行文件同目录 → 仓库 `target/debug|release` 祖先 → `PATH` 查找 `sivtr` CLI。公开托管分享页是独立的 Cloudflare Worker（`deploy/cloudflare-share`）。详见 [`desktop/README.md`](desktop/README.md)。
+
 仓库结构：
 
 ```text
-crates/sivtr-core/  core model、provider parsers、archive、usage、search、config
-src/                CLI commands、TUI、shell hooks、hotkey integration
-docs-site/          Astro/Starlight documentation site
-editors/vscode/     AI session picker 的 VS Code bridge
-skills/             bundled agent skills
+crates/sivtr-core/       core model、provider parsers、archive、usage、search、config
+src/                     CLI commands、TUI、shell hooks、hotkey integration
+desktop/                 原生 NSH 桌面控制台（TSX + Rust 扩展）
+deploy/cloudflare-share/ 公开托管分享 Cloudflare Worker
+docs-site/               Astro/Starlight documentation site
+editors/vscode/          AI session picker 的 VS Code bridge
+skills/                  bundled agent skills
 ```

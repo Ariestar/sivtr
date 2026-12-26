@@ -52,7 +52,7 @@ fn execute_pick(plan: &CopyPlan) -> Result<()> {
             // Full workspace browser (same product surface as bare `sivtr`).
             let providers = AgentProvider::all()
                 .iter()
-                .map(|spec| spec.provider)
+                .map(|spec| spec.provider.clone())
                 .collect::<Vec<_>>();
             browse::run(&providers, false, WorkspaceFocus::Sessions)
         }
@@ -95,7 +95,7 @@ fn execute_pick(plan: &CopyPlan) -> Result<()> {
 
 fn session_source_from_records(records: &[WorkRecord]) -> Option<WorkspaceSource> {
     let record = records.first()?;
-    let kind = record.work_ref.provider();
+    let kind = record.provider();
     let Some(scope) = record.work_ref.scope_name() else {
         return Some(WorkspaceSource::local(kind));
     };

@@ -11,8 +11,8 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::commands::memory::filter::Filter;
-use crate::commands::memory::workset::{self, QuerySource, QuerySourceResult};
+use crate::app::memory::filter::Filter;
+use crate::app::workset::{self, QuerySource, QuerySourceResult};
 use crate::pane::{
     keep_keys, MetaNeed, Pane, PaneInput, SlidingPane, StorePhase, Viewport, WindowRow,
     FETCH_CEILING, FETCH_FLOOR,
@@ -651,7 +651,7 @@ pub fn workspace_source_catalog(
     let mut sources = Vec::new();
     sources.push(WorkspaceSource::terminal());
     for provider in providers {
-        sources.push(WorkspaceSource::agent(*provider));
+        sources.push(WorkspaceSource::agent(provider.clone()));
     }
     // Mount aliases come from the same origin registry every query path uses;
     // it lists mounts only while the daemon is already running.
@@ -663,7 +663,10 @@ pub fn workspace_source_catalog(
         let origin = &entry.origin;
         sources.push(WorkspaceSource::remote(&origin.name, None));
         for provider in providers {
-            sources.push(WorkspaceSource::remote(&origin.name, Some(*provider)));
+            sources.push(WorkspaceSource::remote(
+                &origin.name,
+                Some(provider.clone()),
+            ));
         }
     }
     Ok(sources)
@@ -775,7 +778,10 @@ mod tests {
         assert_eq!(sessions.len(), 2);
         let s1 = sessions
             .iter()
-            .find(|s| s.session_id == "s1")
+            .find(|s| {
+                s.session_id
+                    == sivtr_core::record::global_session_id(Some(&AgentProvider::Codex), "s1")
+            })
             .expect("s1 session present");
         // Newest dialogue first: index 2 precedes index 1.
         assert_eq!(
@@ -1138,9 +1144,9 @@ mod tests {
             schema_version: 2,
             work_ref: WorkRef::agent(AgentProvider::Codex, session, index),
             session: WorkSessionRef {
-                id: session.to_string(),
                 canonical_id: Some(session.to_string()),
                 path: None,
+                provider: None,
             },
             cwd: None,
             time: WorkTime::from_components(None, Some(ended.to_string()), None),

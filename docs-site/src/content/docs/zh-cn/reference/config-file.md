@@ -20,6 +20,15 @@ command = "nvim"
 [sync]
 max_age_secs = 15
 
+[share]
+expires = "7d"
+
+[capture]
+enabled = true
+interval_secs = 60
+cloud_push = true
+cloud_pull = true
+
 [hotkey]
 chord = "alt+y"
 
@@ -69,6 +78,56 @@ max_age_secs = 15
 | Key | 类型 | 默认值 | 含义 |
 | --- | --- | --- | --- |
 | `max_age_secs` | integer | `15` | archive 距上次同步多少秒后，查询会触发一次增量重同步。`0` 表示每次查询都重新列目录。 |
+
+## share
+
+```toml
+[share]
+expires = "7d"
+```
+
+| Key | 类型 | 默认值 | 含义 |
+| --- | --- | --- | --- |
+| `expires` | string | `"7d"` | TUI `s` 快捷键创建链接的默认有效期。支持 `2h`、`1d`、`3d`、`7d`、`30d`。 |
+
+## capture
+
+```toml
+[capture]
+enabled = true
+interval_secs = 60
+cloud_push = true
+cloud_pull = true
+```
+
+daemon 按此间隔扫描所有 provider 存储，把新 session 写入 archive；配置了云端同步时，
+还会推送变化的 session，并拉取尚未 offload 的远端 session。小于 5 秒的值会提升到 5 秒。
+
+| Key | 类型 | 默认值 | 含义 |
+| --- | --- | --- | --- |
+| `enabled` | bool | `true` | daemon 运行时执行后台捕获。 |
+| `interval_secs` | integer | `60` | 两次捕获之间的秒数。 |
+| `cloud_push` | bool | `true` | 每次干净扫描后推送变化的 session。 |
+| `cloud_pull` | bool | `true` | 推送后拉取尚未 offload 的远端 session。 |
+
+## retention
+
+```toml
+[retention]
+enabled = false
+days = 30
+keep_starred = true
+```
+
+启用后，daemon 在每轮后台 capture 结束、该轮没有 source 失败、且配置的云端 push 已完成时，
+执行 `session prune --days <days> --apply`。只移除本地 archive 行：native source 和云端副本
+保留，source 变化后 session 会重新导入。
+
+| Key | 类型 | 默认值 | 含义 |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | 在后台 capture 时应用保留策略。 |
+| `days` | integer | `30` | 移除至少这么多天无活动的 session；必须为正数。 |
+| `keep_starred` | bool | `true` | 保留星标 session。 |
 
 ## embedding
 

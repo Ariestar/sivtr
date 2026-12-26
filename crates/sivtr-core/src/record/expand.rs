@@ -64,8 +64,24 @@ mod tests {
 
     #[test]
     fn bare_path_unchanged() {
-        let out = expand_source("codex/abc/5").unwrap();
-        assert_eq!(out, "codex/abc/5");
+        let out = expand_source(
+            &crate::record::WorkRef::agent(
+                crate::agents::AgentProvider::parse("codex").unwrap(),
+                "abc",
+                5,
+            )
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            crate::record::WorkRef::agent(
+                crate::agents::AgentProvider::parse("codex").unwrap(),
+                "abc",
+                5
+            )
+            .to_string()
+        );
     }
 
     #[test]

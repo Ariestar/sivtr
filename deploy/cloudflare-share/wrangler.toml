@@ -1,0 +1,20 @@
+name = "sivtr-share"
+main = "src/index.ts"
+compatibility_date = "2026-08-25"
+
+# Hosted read-only share service. The Worker stores encrypted share bundles in
+# R2, derives its recipient public key from SHARE_RECIPIENT_KEY, and renders
+# only redacted session content. The public host is `sivtr.pages.dev`; its
+# Pages Function proxies /s/* here.
+#
+# Deploy:
+#   wrangler deploy
+#   wrangler secret put SHARE_RECIPIENT_KEY   # 32-byte base64url secret
+[[r2_buckets]]
+binding = "SHARES"
+bucket_name = "sivtr-shares"
+
+# Delete expired bundles daily. Expired links already return 404; this frees
+# the R2 objects instead of leaving them indefinitely.
+[triggers]
+crons = ["17 3 * * *"]

@@ -1,19 +1,20 @@
 //! Workspace query orchestration.
 //!
 //! Aggregates terminal and agent records for a workspace, deduplicates them,
-//! and normalizes session display ids. This is the shared read surface used by
+//! and resolves global session ids. This is the shared read surface used by
 //! both the CLI (`show`/`search`/`copy`/`work`/`nav`/`zoom`) and the server
 //! transport (`sivtr serve`). Callers decide how to surface
 //! [`QueryResult::skipped`] parse failures — the core does no printing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
 use crate::agents::AgentProvider;
-use crate::record::{WorkRecord, WorkRecordIndex, WorkRef, WorkRefSelector};
-use crate::session_source::{workspace_sources, SessionSource};
+use crate::record::{WorkAt, WorkRecord, WorkRef, WorkRefSelector};
+#[cfg(test)]
+use crate::session_source::SessionSource;
 
 /// Prefix of the error [`load_workspace_source`] raises when a selector
 /// matches no records. An empty source is a normal browse outcome (a
@@ -32,10 +33,23 @@ pub struct SkippedSession {
     pub error: String,
 }
 
-/// The outcome of building a workspace record index.
+/// Report parse failures through the process diagnostics sink. Front-ends
+/// should not each reimplement the same warning text.
+pub fn warn_skipped(skipped: &[SkippedSession]) {
+    for skipped in skipped {
+        crate::diagnostics::warn(format!(
+            "failed to parse {} session {}: {:#}",
+            skipped.namespace,
+            skipped.path.display(),
+            skipped.error,
+        ));
+    }
+}
+
+/// The outcome of building a workspace record set.
 #[derive(Debug, Default)]
 pub struct QueryResult {
-    /// Records successfully loaded, ready for `WorkRecordIndex::new`.
+    /// Records successfully loaded.
     pub records: Vec<WorkRecord>,
     /// Session files that failed to parse, with the reason.
     pub skipped: Vec<SkippedSession>,
@@ -47,11 +61,15 @@ pub struct SourceQueryResult {
     pub records: Vec<WorkRecord>,
     pub anchors: Vec<WorkRef>,
     pub skipped: Vec<SkippedSession>,
+    /// Ranking evidence for ranked fast-path results.
+    pub matches: Vec<crate::workset::HitMeta>,
+    /// Whether the result limit cut the ranked fast path.
+    pub truncated: bool,
 }
 
 impl QueryResult {
-    pub fn into_index(self) -> WorkRecordIndex {
-        WorkRecordIndex::new(self.records)
+    pub fn into_records(self) -> Vec<WorkRecord> {
+        self.records
     }
 }
 
@@ -76,37 +94,117 @@ impl From<LoadMode> for crate::archive::store::BlobMode {
     }
 }
 
-/// Build the record index for a workspace: read every archived session of
-/// the given sources (terminal, agent providers, …), deduplicate records,
-/// and sort newest-first.
+/// Build the record index for a workspace: read every archived terminal
+/// session and the given agent providers, deduplicate records, and sort
+/// newest-first.
 ///
 /// The archive is the single read surface: a stamp-gated freshness pass
 /// brings it up to date first, then sessions are listed and decoded from
 /// `archive.db` — native session files are only parsed by the sync engine.
 ///
-/// `recent_sessions` truncates how many recent sessions each source
+/// `recent_sessions` truncates how many recent sessions each namespace
 /// contributes.
 pub fn load_workspace_records(
-    sources: &[Box<dyn SessionSource>],
+    providers: &[AgentProvider],
     cwd: &Path,
     recent_sessions: Option<usize>,
     mode: LoadMode,
 ) -> Result<QueryResult> {
-    let namespaces: Vec<&str> = sources.iter().map(|source| source.namespace()).collect();
+    load_workspace_records_window(providers, cwd, recent_sessions, mode, None)
+}
+
+/// [`load_workspace_records`] with an optional newest-record window that is
+/// applied inside SQLite. Browse and `--latest` queries decode only the head
+/// of the recency order instead of the whole corpus.
+pub fn load_workspace_records_window(
+    providers: &[AgentProvider],
+    cwd: &Path,
+    recent_sessions: Option<usize>,
+    mode: LoadMode,
+    window: Option<crate::search::RecordWindow>,
+) -> Result<QueryResult> {
+    load_workspace_records_window_scoped(providers, true, cwd, recent_sessions, mode, window)
+}
+
+/// [`load_workspace_records_window`] with an explicit terminal flag. A
+/// provider selector must not spend the SQL window on terminal records that
+/// the selector will discard.
+pub fn load_workspace_records_window_scoped(
+    providers: &[AgentProvider],
+    include_terminal: bool,
+    cwd: &Path,
+    recent_sessions: Option<usize>,
+    mode: LoadMode,
+    window: Option<crate::search::RecordWindow>,
+) -> Result<QueryResult> {
+    load_workspace_records_visibility(
+        providers,
+        include_terminal,
+        cwd,
+        recent_sessions,
+        mode,
+        window,
+        crate::archive::store::LibraryVisibility::Active,
+    )
+}
+
+/// [`load_workspace_records_window_scoped`] with an explicit library
+/// visibility. Default browse and search pass `Active`; resolving a concrete
+/// ref passes `All` so an archived target stays addressable.
+fn load_workspace_records_visibility(
+    providers: &[AgentProvider],
+    include_terminal: bool,
+    cwd: &Path,
+    recent_sessions: Option<usize>,
+    mode: LoadMode,
+    window: Option<crate::search::RecordWindow>,
+    visibility: crate::archive::store::LibraryVisibility,
+) -> Result<QueryResult> {
+    let mut namespaces = Vec::with_capacity(providers.len() + 1);
+    if include_terminal {
+        namespaces.push("terminal".to_string());
+    }
+    namespaces.extend(
+        providers
+            .iter()
+            .map(|provider| provider.command_name().to_string()),
+    );
     let conn = crate::archive::open()?;
     let sync_skipped = crate::archive::sync::ensure_fresh_with_conn(&conn)?;
-    let listed = crate::archive::store::list_workspace_sessions(
-        &conn,
-        &namespaces,
-        Some(cwd),
-        recent_sessions,
-    )?;
-
+    let blob_mode = crate::archive::store::BlobMode::from(mode);
     let mut result = QueryResult::default();
-    result.records = decode_archived_sessions(&conn, &listed, mode, &mut result.skipped)?;
+    if let Some(window) = window {
+        let namespace_refs: Vec<&str> = namespaces.iter().map(String::as_str).collect();
+        let (records, failed_rows) = crate::archive::store::list_recent_records_with_visibility(
+            &conn,
+            &namespace_refs,
+            Some(cwd),
+            &window,
+            blob_mode,
+            visibility,
+        )?;
+        result.records = records;
+        for (_, provider, source_path) in
+            crate::archive::store::session_identity_for_rows(&conn, &failed_rows)?
+        {
+            result.skipped.push(SkippedSession {
+                namespace: provider,
+                path: PathBuf::from(source_path),
+                error: "failed to decode archived records".to_string(),
+            });
+        }
+    } else {
+        let listed = crate::archive::store::list_workspace_sessions_with_visibility(
+            &conn,
+            &namespaces.iter().map(String::as_str).collect::<Vec<_>>(),
+            Some(cwd),
+            recent_sessions,
+            visibility,
+        )?;
+        result.records = decode_archived_sessions(&conn, &listed, mode, &mut result.skipped)?;
+    }
     result.skipped.extend(sync_skipped);
     dedup_records(&mut result.records);
-    normalize_session_display_ids(&mut result.records);
     result
         .records
         .sort_by(|a, b| b.time.primary_at().cmp(&a.time.primary_at()));
@@ -122,15 +220,22 @@ fn decode_archived_sessions(
     skipped: &mut Vec<SkippedSession>,
 ) -> Result<Vec<WorkRecord>> {
     let blob_mode = crate::archive::store::BlobMode::from(mode);
+    let rows: Vec<i64> = listed.iter().map(|session| session.row_id).collect();
+    let (groups, failed_rows) = crate::archive::store::load_records_batch(conn, &rows, blob_mode)?;
+    let failed: HashSet<i64> = failed_rows.into_iter().collect();
+    let mut by_row: HashMap<i64, Vec<WorkRecord>> = groups.into_iter().collect();
     let mut records = Vec::new();
     for session in listed {
-        match crate::archive::store::load_records_by_row(conn, session.row_id, blob_mode) {
-            Ok(session_records) => records.extend(session_records),
-            Err(error) => skipped.push(SkippedSession {
+        if failed.contains(&session.row_id) {
+            skipped.push(SkippedSession {
                 namespace: session.provider.clone(),
                 path: PathBuf::from(&session.source_path),
-                error: format!("{error:#}"),
-            }),
+                error: "failed to decode archived records".to_string(),
+            });
+            continue;
+        }
+        if let Some(session_records) = by_row.remove(&session.row_id) {
+            records.extend(session_records);
         }
     }
     Ok(records)
@@ -145,37 +250,454 @@ pub fn load_workspace_source(
     source: &str,
     mode: LoadMode,
 ) -> Result<SourceQueryResult> {
+    load_workspace_source_window(cwd, source, mode, None)
+}
+
+/// Rank a whole-source query from the postings projection and hydrate only
+/// the top-k records. Returns `None` when the index cannot answer it (for
+/// example an archive that predates the projection), so callers fall back to
+/// the corpus path.
+pub fn load_ranked_workspace(
+    cwd: &Path,
+    source: &str,
+    query: &str,
+    limit: usize,
+    mode: LoadMode,
+) -> Result<Option<SourceQueryResult>> {
+    let selector: WorkRefSelector = source.parse()?;
+    if !selector.unconstrained() {
+        return Ok(None);
+    }
+    let providers = selector.providers();
+    let mut namespaces = Vec::with_capacity(providers.len() + 1);
+    if selector.includes_terminal() {
+        namespaces.push("terminal".to_string());
+    }
+    namespaces.extend(
+        providers
+            .iter()
+            .map(|provider| provider.command_name().to_string()),
+    );
+    let namespace_refs: Vec<&str> = namespaces.iter().map(String::as_str).collect();
+    let conn = crate::archive::open()?;
+    // Refresh on the plain connection: sync upserts open their own write
+    // transactions, and a transaction started here would reject them.
+    let sync_skipped = crate::archive::sync::ensure_fresh_with_conn(&conn)?;
+    let tx = conn
+        .unchecked_transaction()
+        .context("Failed to start the ranked query")?;
+    let mut ranked = crate::search::indexed::rank(
+        &tx,
+        &namespace_refs,
+        Some(cwd),
+        query,
+        limit.saturating_add(1),
+    )?;
+    let mut seen = HashSet::new();
+    ranked.retain(|hit| seen.insert(hit.reference.to_string()));
+    let truncated = ranked.len() > limit;
+    ranked.truncate(limit);
+    if ranked.is_empty() {
+        let built: bool = conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM postings)", [], |row| {
+                row.get(0)
+            })
+            .context("Failed to check the postings projection")?;
+        if !built {
+            return Ok(None);
+        }
+    }
+    let ids: Vec<i64> = ranked.iter().map(|hit| hit.record_id).collect();
+    let ranked_ids: std::collections::HashSet<i64> = ids.iter().copied().collect();
+    let loaded = crate::archive::store::load_records_by_ids(&tx, &ids, mode.into())?;
+    let mut records = Vec::with_capacity(loaded.len());
+    let mut scores: Vec<Option<f32>> = Vec::with_capacity(loaded.len());
+    for hit in ranked {
+        if let Some(record) = loaded.get(&hit.record_id) {
+            records.push(record.clone());
+            scores.push(Some(hit.score as f32));
+        }
+    }
+    if records.len() < limit {
+        let filler = crate::archive::store::list_scope_record_ids(
+            &tx,
+            &namespace_refs,
+            Some(cwd),
+            limit - records.len(),
+            &ranked_ids,
+        )?;
+        let filler_records = crate::archive::store::load_records_by_ids(&tx, &filler, mode.into())?;
+        let fillers: Vec<WorkRecord> = filler
+            .iter()
+            .filter_map(|id| filler_records.get(id).cloned())
+            .collect();
+        scores.extend(std::iter::repeat_n(None, fillers.len()));
+        records.extend(fillers);
+    }
+    let matches = records
+        .iter()
+        .zip(scores)
+        .map(|(record, score)| crate::workset::HitMeta {
+            reference: record.work_ref.whole(),
+            score,
+            matched_part: score.and_then(|_| {
+                crate::search::best_matching_part(record, query, crate::search::Field::Content)
+            }),
+        })
+        .collect();
+    let anchors = records
+        .iter()
+        .map(|record| record.work_ref.whole())
+        .collect();
+    let skipped = sync_skipped;
+    tx.commit().context("Failed to finish the ranked query")?;
+    Ok(Some(SourceQueryResult {
+        records,
+        anchors,
+        skipped,
+        matches,
+        truncated,
+    }))
+}
+
+/// Answer a pattern/exclude filter from the part-text projection: scan text
+/// rows, keep the matching record ids, then hydrate just those records for the
+/// caller's final Searcher pass. `None` means the archive or filter is not
+/// eligible and the corpus path must run.
+pub fn load_workspace_source_projected(
+    cwd: &Path,
+    source: &str,
+    filter: &crate::search::Filter,
+) -> Result<Option<SourceQueryResult>> {
+    if !filter.projected_text_scan() {
+        return Ok(None);
+    }
+    let selector: WorkRefSelector = source.parse()?;
+    if !selector.unconstrained() {
+        return Ok(None);
+    }
+    let mut namespaces = Vec::new();
+    if selector.includes_terminal() {
+        namespaces.push("terminal".to_string());
+    }
+    namespaces.extend(
+        selector
+            .providers()
+            .iter()
+            .map(|provider| provider.command_name().to_string()),
+    );
+    let conn = crate::archive::open()?;
+    let sync_skipped = crate::archive::sync::ensure_fresh_with_conn(&conn)?;
+    let projected: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM archive_meta WHERE key = 'part_text_backfill')",
+            [],
+            |row| row.get(0),
+        )
+        .context("Failed to read the part text marker")?;
+    if !projected {
+        return Ok(None);
+    }
+    let pattern = compile_ci_line(filter.pattern.as_deref())?;
+    let exclude = compile_ci_line(filter.exclude_regex.as_deref())?;
+    let placeholders = (0..namespaces.len())
+        .map(|offset| format!("?{}", offset + 4))
+        .collect::<Vec<_>>()
+        .join(",");
+    let browsing_key = crate::workspace::repo_identity(cwd).unwrap_or_default();
+    let cwd_norm = crate::agents::normalize_path_for_match(cwd);
+    let sql = format!(
+        "SELECT pt.record_id, pt.role, pt.target, pt.text
+         FROM part_text pt
+         JOIN sessions_native s ON s.id = pt.session_row
+         WHERE s.provider IN ({placeholders})
+           AND (?1 = 1 OR s.cwd_norm = ?2 OR (?3 != '' AND s.workspace_key = ?3))
+           {}",
+        crate::archive::store::library_visibility_sql(
+            &conn,
+            "s",
+            crate::archive::store::LibraryVisibility::Active,
+        )?
+    );
+    let mut values = vec![
+        rusqlite::types::Value::Integer(0),
+        rusqlite::types::Value::Text(cwd_norm),
+        rusqlite::types::Value::Text(browsing_key),
+    ];
+    values.extend(
+        namespaces
+            .iter()
+            .map(|namespace| rusqlite::types::Value::Text(namespace.clone())),
+    );
+    let mut matched = HashSet::new();
+    let mut excluded = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare(&sql)
+            .context("Failed to prepare the part text scan")?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                ))
+            })
+            .context("Failed to read the part text scan")?;
+        for row in rows {
+            let (record_id, role, target, blob) =
+                row.context("Failed to read the part text scan")?;
+            let text = crate::archive::store::decompress_text(&blob)
+                .context("Failed to decompress part text")?;
+            if let Some(exclude) = &exclude {
+                if line_matches(&text, exclude) {
+                    excluded.insert(record_id);
+                }
+            }
+            let kind_matches = filter
+                .kind
+                .is_none_or(|kind| kind.matches_parts(&role, &target));
+            match &pattern {
+                Some(pattern) => {
+                    if kind_matches && line_matches(&text, pattern) {
+                        matched.insert(record_id);
+                    }
+                }
+                None => {
+                    if kind_matches {
+                        matched.insert(record_id);
+                    }
+                }
+            }
+        }
+    }
+    matched.retain(|id| !excluded.contains(id));
+    let ids: Vec<i64> = matched.into_iter().collect();
+    if ids.is_empty() {
+        return Ok(Some(SourceQueryResult {
+            skipped: sync_skipped,
+            ..SourceQueryResult::default()
+        }));
+    }
+    let loaded = crate::archive::store::load_records_by_ids(&conn, &ids, LoadMode::Full.into())?;
+    let records: Vec<WorkRecord> = ids
+        .iter()
+        .filter_map(|id| loaded.get(id).cloned())
+        .collect();
+    let anchors = records
+        .iter()
+        .map(|record| record.work_ref.whole())
+        .collect();
+    Ok(Some(SourceQueryResult {
+        records,
+        anchors,
+        skipped: sync_skipped,
+        matches: Vec::new(),
+        truncated: false,
+    }))
+}
+
+fn compile_ci_line(value: Option<&str>) -> Result<Option<regex::Regex>> {
+    value
+        .map(|pattern| regex::Regex::new(&format!("(?i){pattern}")))
+        .transpose()
+        .context("Invalid filter regex")
+}
+
+fn line_matches(text: &str, pattern: &regex::Regex) -> bool {
+    text.lines().any(|line| pattern.is_match(line))
+}
+
+/// [`load_workspace_source`] with an optional newest-record window. Only an
+/// unconstrained selector may use it: a session/record selector needs the
+/// archive's full index to resolve its target.
+pub fn load_workspace_source_window(
+    cwd: &Path,
+    source: &str,
+    mode: LoadMode,
+    window: Option<crate::search::RecordWindow>,
+) -> Result<SourceQueryResult> {
     if let Ok(reference) = source.parse::<WorkRef>() {
         if !reference.is_local() {
             anyhow::bail!("remote aliases are not valid inside a served source");
         }
-        let providers = reference
-            .provider()
-            .map(|provider| vec![provider])
-            .unwrap_or_else(all_agent_providers);
-        let sources = workspace_sources(&providers);
-        let result = load_workspace_records(&sources, cwd, None, mode)?;
-        let index = WorkRecordIndex::new(result.records);
-        let record = index
-            .resolve(&reference)
-            .cloned()
+        if reference.path.thread_parts().is_some() {
+            let conn = crate::archive::open()?;
+            let (records, anchors) = crate::thread::records_for_ref(&conn, &reference)?;
+            return Ok(SourceQueryResult {
+                records,
+                anchors,
+                skipped: Vec::new(),
+                matches: Vec::new(),
+                truncated: false,
+            });
+        }
+        let path = source.split_once(':').map_or(source, |(_, rest)| rest);
+        let raw_session = path.split('/').nth(1).unwrap_or_default();
+        let raw_provider = path.split('/').next().unwrap_or_default();
+        let (records, skipped) = if let Some(provider) = AgentProvider::parse(raw_provider) {
+            let records = load_exact_records(cwd, provider, raw_session, mode)?
+                .with_context(|| format!("No record found for ref `{source}`"))?;
+            (records, Vec::new())
+        } else {
+            // A concrete ref addresses one record: archive/trash must not make
+            // an already-known target unreadable.
+            let result = load_workspace_records_visibility(
+                &all_agent_providers(),
+                true,
+                cwd,
+                None,
+                mode,
+                None,
+                crate::archive::store::LibraryVisibility::All,
+            )?;
+            (result.records, result.skipped)
+        };
+        let record = records
+            .into_iter()
+            .find(|record| {
+                record.work_ref.whole() == reference.whole()
+                    || (record.session.canonical_id.as_deref() == Some(raw_session)
+                        && record.work_ref.index() == reference.index())
+            })
             .with_context(|| format!("No record found for ref `{source}`"))?;
         return Ok(SourceQueryResult {
             records: vec![record],
             anchors: vec![reference],
-            skipped: result.skipped,
+            skipped,
+            matches: Vec::new(),
+            truncated: false,
         });
     }
 
     let selector: WorkRefSelector = source.parse()?;
+    if let WorkRefSelector::Thread {
+        thread,
+        version,
+        turn,
+    } = &selector
+    {
+        let conn = crate::archive::open()?;
+        let (records, anchors) = match thread {
+            Some(thread_id) => {
+                let reference = crate::record::WorkRef::thread_turn(
+                    thread_id.clone(),
+                    version.clone(),
+                    turn.clone().unwrap_or_default(),
+                );
+                if turn.is_none() {
+                    let thread_obj = crate::thread::store::get_thread(&conn, thread_id)?;
+                    let reference = crate::record::WorkRef::thread_version(
+                        thread_id.clone(),
+                        version
+                            .clone()
+                            .unwrap_or_else(|| thread_obj.head_version.clone()),
+                    );
+                    crate::thread::records_for_ref(&conn, &reference)?
+                } else {
+                    crate::thread::records_for_ref(&conn, &reference)?
+                }
+            }
+            None => crate::thread::all_head_records(&conn)?,
+        };
+        return Ok(SourceQueryResult {
+            records,
+            anchors,
+            skipped: Vec::new(),
+            matches: Vec::new(),
+            truncated: false,
+        });
+    }
+    if let WorkRefSelector::Agent {
+        provider: Some(provider),
+        session: Some(session),
+        records: selected_indexes,
+    } = &selector
+    {
+        if let Some(mut records) = load_exact_records(cwd, provider.clone(), session, mode)? {
+            if let Some(indexes) = selected_indexes {
+                records.retain(|record| indexes.contains(&record.work_ref.index()));
+            }
+            anyhow::ensure!(!records.is_empty(), "{NO_RECORD_FOR_SELECTOR} `{source}`");
+            let anchors = records
+                .iter()
+                .map(|record| record.work_ref.whole())
+                .collect();
+            return Ok(SourceQueryResult {
+                records,
+                anchors,
+                skipped: Vec::new(),
+                matches: Vec::new(),
+                truncated: false,
+            });
+        }
+    }
     let providers = selector.providers();
-    let sources = workspace_sources(&providers);
-    let result = load_workspace_records(&sources, cwd, None, mode)?;
+    let effective_window = if selector.unconstrained() {
+        window
+    } else {
+        None
+    };
+    let result = load_workspace_records_window_scoped(
+        &providers,
+        selector.includes_terminal(),
+        cwd,
+        None,
+        mode,
+        effective_window,
+    )?;
+    let mut exact = match &selector {
+        WorkRefSelector::Terminal { session, .. }
+        | WorkRefSelector::Agent { session, .. }
+        | WorkRefSelector::Session { session, .. } => session.as_deref(),
+        WorkRefSelector::Thread { .. } | WorkRefSelector::Memory => None,
+    };
+    let mut loaded = result.records;
+    if let Some(exact_session) = exact.take() {
+        // Exact precedence applies per provider: a canonical match beats a
+        // canonical match, and providers without an exact match keep their
+        // prefix expansion.
+        let mut canonical_exact = HashSet::new();
+        let mut display_exact = HashSet::new();
+        for record in &loaded {
+            let namespace = record
+                .provider()
+                .map(|provider| provider.command_name().to_string())
+                .unwrap_or_else(|| "terminal".to_string());
+            if record.session.canonical_id.as_deref() == Some(exact_session) {
+                canonical_exact.insert(namespace);
+            } else if record.work_ref.path.session() == exact_session
+                || record.work_ref.path.session()
+                    == crate::record::global_session_id(record.provider().as_ref(), exact_session)
+            {
+                display_exact.insert(namespace);
+            }
+        }
+        loaded.retain(|record| {
+            let namespace = record
+                .provider()
+                .map(|provider| provider.command_name().to_string())
+                .unwrap_or_else(|| "terminal".to_string());
+            if canonical_exact.contains(&namespace) {
+                record.session.canonical_id.as_deref() == Some(exact_session)
+            } else if display_exact.contains(&namespace) {
+                record.work_ref.path.session() == exact_session
+                    || record.work_ref.path.session()
+                        == crate::record::global_session_id(
+                            record.provider().as_ref(),
+                            exact_session,
+                        )
+            } else {
+                true
+            }
+        });
+    }
     let mut records = Vec::new();
     let mut anchors = Vec::new();
 
-    for record in result.records {
-        if !selector.matches_work_ref(&record.work_ref) {
+    for record in loaded {
+        if !selector.matches_record(&record) {
             continue;
         }
         anchors.push(record.work_ref.whole());
@@ -190,13 +712,53 @@ pub fn load_workspace_source(
         records,
         anchors,
         skipped: result.skipped,
+        matches: Vec::new(),
+        truncated: false,
     })
+}
+
+/// Refresh the live session when present, then read the workspace's retained
+/// copy. `None` means the archive has no row for that exact id either, so the
+/// caller keeps its selector path; a row with no records returns `Some(empty)`.
+/// Refresh and decode failures propagate.
+fn load_exact_records(
+    cwd: &Path,
+    provider: AgentProvider,
+    session_id: &str,
+    mode: LoadMode,
+) -> Result<Option<Vec<WorkRecord>>> {
+    let connection = crate::archive::open()?;
+    crate::archive::sync::refresh_session(&connection, &provider, session_id, cwd)?;
+    let Some(meta) = crate::archive::store::session_meta_by_key(
+        &connection,
+        provider.command_name(),
+        session_id,
+    )?
+    else {
+        return Ok(None);
+    };
+    let target = crate::agents::model::WorkspaceMatchTarget::new(cwd);
+    if !meta
+        .cwd
+        .as_deref()
+        .is_some_and(|path| target.matches(Path::new(path)))
+    {
+        return Ok(Some(Vec::new()));
+    }
+    let records = crate::archive::store::load_records_by_key(
+        &connection,
+        provider.command_name(),
+        session_id,
+        mode.into(),
+    )?
+    .unwrap_or_default();
+    Ok(Some(records))
 }
 
 fn all_agent_providers() -> Vec<AgentProvider> {
     AgentProvider::all()
         .iter()
-        .map(|spec| spec.provider)
+        .map(|spec| spec.provider.clone())
         .collect()
 }
 
@@ -255,7 +817,7 @@ fn dedup_records(records: &mut Vec<WorkRecord>) {
     let mut deduped = Vec::with_capacity(records.len());
 
     for record in records.drain(..) {
-        let key = record_identity_key(&record);
+        let key = crate::record::record_identity(&record);
         if let Some(position) = positions.get(&key).copied() {
             if record_is_better(&record, &deduped[position]) {
                 deduped[position] = record;
@@ -268,17 +830,6 @@ fn dedup_records(records: &mut Vec<WorkRecord>) {
     }
 
     *records = deduped;
-}
-
-fn record_identity_key(record: &WorkRecord) -> String {
-    match &record.session.canonical_id {
-        Some(canonical_id) => format!(
-            "{}:{canonical_id}:{}",
-            record.work_ref.path.namespace(),
-            record.work_ref.path.index()
-        ),
-        None => record.work_ref.to_string(),
-    }
 }
 
 fn record_is_better(candidate: &WorkRecord, existing: &WorkRecord) -> bool {
@@ -296,66 +847,94 @@ fn record_is_better(candidate: &WorkRecord, existing: &WorkRecord) -> bool {
         .is_gt()
 }
 
-fn normalize_session_display_ids(records: &mut [WorkRecord]) {
-    let mut source_sessions: HashMap<String, Vec<String>> = HashMap::new();
-
-    for record in records.iter() {
-        let Some(canonical_id) = record.session.canonical_id.as_deref() else {
-            continue;
-        };
-        let source_key = session_source_key(&record.work_ref);
-        let sessions = source_sessions.entry(source_key).or_default();
-        if !sessions.iter().any(|existing| existing == canonical_id) {
-            sessions.push(canonical_id.to_string());
+/// Query one share root for the live peer transport. Records are always
+/// loaded in full because the peer renders the response; redaction is applied
+/// after filtering and before the records leave the owner.
+fn select_share_records(
+    records: Vec<WorkRecord>,
+    selection: &[WorkRef],
+) -> (Vec<WorkRecord>, Vec<WorkRef>) {
+    use std::collections::{HashMap, HashSet};
+    let mut whole = HashSet::new();
+    let mut parts: HashMap<String, HashSet<usize>> = HashMap::new();
+    for anchor in selection {
+        match anchor.at {
+            WorkAt::Whole => {
+                whole.insert(anchor.whole().to_string());
+            }
+            WorkAt::Part(seq) => {
+                parts
+                    .entry(anchor.whole().to_string())
+                    .or_default()
+                    .insert(seq);
+            }
         }
     }
-
-    for record in records.iter_mut() {
-        let Some(canonical_id) = record.session.canonical_id.as_deref() else {
+    let mut kept = Vec::new();
+    let mut kept_whole = HashSet::new();
+    let mut kept_parts: HashMap<String, HashSet<usize>> = HashMap::new();
+    for mut record in records {
+        let key = record.work_ref.whole().to_string();
+        if whole.contains(&key) {
+            kept_whole.insert(key);
+            kept.push(record);
             continue;
-        };
-        let source_key = session_source_key(&record.work_ref);
-        let Some(all_sessions) = source_sessions.get(&source_key) else {
-            continue;
-        };
-        let display_id = compact_unique_session_id(canonical_id, all_sessions);
-        if record.session.id != display_id {
-            rewrite_record_session_display_id(record, &display_id);
+        }
+        if let Some(seqs) = parts.get(&key) {
+            record.parts.retain(|part| seqs.contains(&part.seq));
+            if !record.parts.is_empty() {
+                kept_parts
+                    .entry(key)
+                    .or_default()
+                    .extend(record.parts.iter().map(|part| part.seq));
+                kept.push(record);
+            }
         }
     }
+    let anchors = selection
+        .iter()
+        .filter(|anchor| match anchor.at {
+            WorkAt::Whole => kept_whole.contains(&anchor.whole().to_string()),
+            WorkAt::Part(seq) => kept_parts
+                .get(&anchor.whole().to_string())
+                .is_some_and(|seqs| seqs.contains(&seq)),
+        })
+        .cloned()
+        .collect();
+    (kept, anchors)
 }
 
-fn session_source_key(reference: &WorkRef) -> String {
-    reference.path.namespace().to_string()
-}
-
-fn compact_unique_session_id(canonical_id: &str, all_sessions: &[String]) -> String {
-    let canonical_len = canonical_id.chars().count();
-    if canonical_len <= 8 {
-        return canonical_id.to_string();
-    }
-
-    for prefix_len in 8..=canonical_len {
-        let candidate = prefix_chars(canonical_id, prefix_len);
-        let unique = all_sessions
-            .iter()
-            .all(|other| other == canonical_id || prefix_chars(other, prefix_len) != candidate);
-        if unique {
-            return candidate;
+pub fn run_on_share(
+    root: &Path,
+    source: &str,
+    filter: crate::search::Filter,
+    selection: Option<&[WorkRef]>,
+) -> Result<(Vec<WorkRecord>, Vec<WorkRef>)> {
+    let result = match load_workspace_source(root, source, LoadMode::Full) {
+        Ok(result) => result,
+        // An empty workspace has no sessions and reports an empty result
+        // instead of erroring, so one empty contribution cannot abort a
+        // group fan-out.
+        Err(error) if error.to_string().starts_with(NO_RECORD_FOR_SELECTOR) => {
+            return Ok((Vec::new(), Vec::new()));
         }
+        Err(error) => return Err(error),
+    };
+    let (records, anchors) = match selection {
+        Some(selection) => select_share_records(result.records, selection),
+        None => (result.records, result.anchors),
+    };
+    let set = crate::workset::apply_filter(
+        root.to_path_buf(),
+        records,
+        anchors,
+        filter.for_remote_peer(),
+    )?;
+    let (mut records, anchors) = set.into_parts();
+    for record in &mut records {
+        *record = crate::privacy::redact_record(record)?;
     }
-
-    canonical_id.to_string()
-}
-
-fn prefix_chars(value: &str, len: usize) -> String {
-    value.chars().take(len).collect()
-}
-
-fn rewrite_record_session_display_id(record: &mut WorkRecord, display_id: &str) {
-    record.session.id = display_id.to_string();
-    // Preserve scope; only the session id in the path changes.
-    record.work_ref = record.work_ref.with_session(display_id);
+    Ok((records, anchors))
 }
 
 #[cfg(test)]
@@ -377,62 +956,240 @@ mod tests {
         message_part(seq, role, content)
     }
 
+    /// Browse callers classify this exact error as an empty selection in either load mode.
     #[test]
-    fn keeps_short_session_ids_when_already_unique() {
-        let mut records = vec![test_record(
-            WorkRef::agent(AgentProvider::Codex, "abcdef12", 1),
-            "abcdef12",
-            Some("abcdef1234567890"),
-        )];
-
-        normalize_session_display_ids(&mut records);
-
-        assert_eq!(records[0].session.id, "abcdef12");
-        assert_eq!(records[0].work_ref.to_string(), "codex/abcdef12/1");
+    fn exact_codex_missing_and_empty_sessions_use_selector_not_found() {
+        let _environment = crate::test_fixtures::EnvGuard::capture(&["CODEX_HOME", "SIVTR_HOME"]);
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("codex");
+        let sessions = home.join("sessions");
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::env::set_var("CODEX_HOME", &home);
+        std::env::set_var("SIVTR_HOME", directory.path().join("archive"));
+        let empty = "01234567-1234-5678-9012-345678901234";
+        let missing = "01234567-1234-5678-9012-345678901235";
+        std::fs::write(
+            sessions.join("empty.jsonl"),
+            serde_json::json!({"type":"session_meta","payload":{"id":empty,"cwd":workspace}})
+                .to_string()
+                + "\n",
+        )
+        .unwrap();
+        for id in [missing, empty] {
+            for mode in [LoadMode::Full, LoadMode::Light] {
+                let source = format!("codex/{id}");
+                let error = load_workspace_source(&workspace, &source, mode).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!("{NO_RECORD_FOR_SELECTOR} `{source}`")
+                );
+            }
+        }
     }
 
     #[test]
-    fn extends_display_ids_to_break_canonical_prefix_collisions() {
-        let mut records = vec![
-            test_record(
-                WorkRef::agent(AgentProvider::Codex, "abcdef12", 1),
-                "abcdef12",
-                Some("abcdef1234567890"),
-            ),
-            test_record(
-                WorkRef::agent(AgentProvider::Codex, "abcdef12", 2),
-                "abcdef12",
-                Some("abcdef1299999999"),
-            ),
-        ];
-
-        normalize_session_display_ids(&mut records);
-
-        assert_eq!(records[0].session.id, "abcdef123");
-        assert_eq!(records[0].work_ref.to_string(), "codex/abcdef123/1");
-        assert_eq!(records[1].session.id, "abcdef129");
-        assert_eq!(records[1].work_ref.to_string(), "codex/abcdef129/2");
+    fn exact_codex_parse_errors_are_not_selector_not_found() {
+        let _environment = crate::test_fixtures::EnvGuard::capture(&["CODEX_HOME", "SIVTR_HOME"]);
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("codex");
+        let sessions = home.join("sessions");
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::env::set_var("CODEX_HOME", &home);
+        std::env::set_var("SIVTR_HOME", directory.path().join("archive"));
+        let id = "01234567-1234-5678-9012-345678901234";
+        let path = sessions.join("broken.jsonl");
+        let metadata =
+            serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":workspace}});
+        std::fs::write(&path, format!("{metadata}\n{{broken json\n")).unwrap();
+        let error =
+            load_workspace_source(&workspace, &format!("codex/{id}"), LoadMode::Full).unwrap_err();
+        assert!(!error.to_string().starts_with(NO_RECORD_FOR_SELECTOR));
+        assert!(format!("{error:#}").contains("Failed to parse Codex session line 2"));
+        assert!(format!("{error:#}").contains(&path.display().to_string()));
     }
 
+    /// A warm global freshness stamp must not hide appends from any exact-UUID selector.
     #[test]
-    fn keeps_provider_namespaces_independent_for_compaction() {
-        let mut records = vec![
-            test_record(
-                WorkRef::agent(AgentProvider::Codex, "abcdef12", 1),
-                "abcdef12",
-                Some("abcdef1234567890"),
-            ),
-            test_record(
-                WorkRef::agent(AgentProvider::Claude, "abcdef12", 1),
-                "abcdef12",
-                Some("abcdef1299999999"),
-            ),
-        ];
+    fn exact_codex_session_refreshes_all_segments_without_global_sync() {
+        let _environment = crate::test_fixtures::EnvGuard::capture(&["CODEX_HOME", "SIVTR_HOME"]);
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("codex");
+        let archive = directory.path().join("sivtr");
+        let workspace = directory.path().join("workspace");
+        let sessions = home.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::env::set_var("CODEX_HOME", &home);
+        std::env::set_var("SIVTR_HOME", &archive);
+        std::fs::write(archive.join("config.toml"), "[sync]\nmax_age_secs = 3600\n").unwrap();
+        let canonical = "01234567-1234-5678-9012-345678901234";
+        for (filename, question, answer, minute) in [
+            ("first", "first question", "first answer", "01"),
+            ("resumed", "second question", "latest answer", "02"),
+        ] {
+            let events = [
+                serde_json::json!({"type":"session_meta","payload":{"id":canonical,"cwd":workspace}}),
+                serde_json::json!({"timestamp":format!("2026-11-07T00:{minute}:01Z"),"type":"response_item","payload":{"type":"message","role":"user","content":[{"text":question}]}}),
+                serde_json::json!({"timestamp":format!("2026-11-07T00:{minute}:02Z"),"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":answer}]}}),
+            ];
+            let text = events
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            std::fs::write(
+                sessions.join(format!("rollout-{canonical}-{filename}.jsonl")),
+                text,
+            )
+            .unwrap();
+        }
+        let connection = crate::archive::open().unwrap();
+        crate::archive::store::mark_all_sources_synced(&connection, 3600).unwrap();
+        let result =
+            load_workspace_source(&workspace, &format!("codex/{canonical}"), LoadMode::Full)
+                .unwrap();
+        assert_eq!(result.records.len(), 2);
+        assert!(result
+            .records
+            .iter()
+            .flat_map(|record| &record.parts)
+            .any(|part| part.text() == "first answer"));
+        assert!(result
+            .records
+            .iter()
+            .flat_map(|record| &record.parts)
+            .any(|part| part.text() == "latest answer"));
 
-        normalize_session_display_ids(&mut records);
+        let resumed = sessions.join(format!("rollout-{canonical}-resumed.jsonl"));
+        use std::io::Write;
+        let mut transcript = std::fs::OpenOptions::new()
+            .append(true)
+            .open(resumed)
+            .unwrap();
+        for event in [
+            serde_json::json!({"timestamp":"2026-11-07T00:03:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"text":"new question"}]}}),
+            serde_json::json!({"timestamp":"2026-11-07T00:03:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":"just appended"}]}}),
+        ] {
+            writeln!(transcript, "{event}").unwrap();
+        }
+        drop(transcript);
+        for suffix in ["/3", "/3/p1", "/1,3", "/2-3"] {
+            let selected = load_workspace_source(
+                &workspace,
+                &format!("codex/{canonical}{suffix}"),
+                LoadMode::Full,
+            )
+            .unwrap();
+            assert_eq!(
+                selected.records.len(),
+                if suffix.contains(',') || suffix.contains('-') {
+                    2
+                } else {
+                    1
+                }
+            );
+            assert!(selected
+                .records
+                .iter()
+                .any(|record| record.work_ref.index() == 3));
+            assert!(selected
+                .records
+                .iter()
+                .flat_map(|record| &record.parts)
+                .any(|part| part.text() == "just appended"));
+            if suffix == "/3/p1" {
+                assert_eq!(
+                    selected.anchors[0].at,
+                    format!("codex/{canonical}{suffix}")
+                        .parse::<WorkRef>()
+                        .unwrap()
+                        .at
+                );
+            }
+        }
+        let updated =
+            load_workspace_source(&workspace, &format!("codex/{canonical}"), LoadMode::Full)
+                .unwrap();
+        assert_eq!(updated.records.len(), 3);
+        assert!(updated
+            .records
+            .iter()
+            .flat_map(|record| &record.parts)
+            .any(|part| part.text() == "just appended"));
+        assert!(updated.skipped.is_empty());
 
-        assert_eq!(records[0].session.id, "abcdef12");
-        assert_eq!(records[1].session.id, "abcdef12");
+        for entry in std::fs::read_dir(&sessions).unwrap() {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        let archived =
+            load_workspace_source(&workspace, &format!("codex/{canonical}"), LoadMode::Full)
+                .unwrap();
+        assert_eq!(
+            archived.records, updated.records,
+            "deleted live segments retain their archived records"
+        );
+        let other_workspace = directory.path().join("other-workspace");
+        std::fs::create_dir_all(&other_workspace).unwrap();
+        let error = load_workspace_source(
+            &other_workspace,
+            &format!("codex/{canonical}"),
+            LoadMode::Full,
+        )
+        .unwrap_err();
+        assert!(error.to_string().starts_with(NO_RECORD_FOR_SELECTOR));
+    }
+
+    /// A short prefix remains a multi-session selector rather than an exact-ID refresh.
+    #[test]
+    fn codex_session_prefix_keeps_matching_multiple_sessions() {
+        let _environment = crate::test_fixtures::EnvGuard::capture(&["CODEX_HOME", "SIVTR_HOME"]);
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("codex");
+        let archive = directory.path().join("sivtr");
+        let workspace = directory.path().join("workspace");
+        let sessions = home.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::env::set_var("CODEX_HOME", &home);
+        std::env::set_var("SIVTR_HOME", &archive);
+        std::fs::write(archive.join("config.toml"), "[sync]\nmax_age_secs = 3600\n").unwrap();
+        for canonical in [
+            "01234567-1234-5678-9012-345678901234",
+            "01234567-1234-5678-9012-345678901235",
+        ] {
+            let events = [
+                serde_json::json!({"type":"session_meta","payload":{"id":canonical,"cwd":workspace}}),
+                serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"text":"question"}]}}),
+                serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":"answer"}]}}),
+            ];
+            let text = events
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            std::fs::write(sessions.join(format!("rollout-{canonical}.jsonl")), text).unwrap();
+            load_workspace_source(&workspace, &format!("codex/{canonical}"), LoadMode::Full)
+                .unwrap();
+        }
+        let connection = crate::archive::open().unwrap();
+        crate::archive::store::mark_all_sources_synced(&connection, 3600).unwrap();
+        // Both canonical ids share the prefix, so prefix expansion selects both.
+        let exact = load_workspace_source(&workspace, "codex/01234567", LoadMode::Full).unwrap();
+        assert_eq!(exact.records.len(), 2);
+        let result = load_workspace_source(&workspace, "codex/0123456", LoadMode::Full).unwrap();
+        assert_eq!(result.records.len(), 2);
+        assert_ne!(
+            result.records[0].session.canonical_id,
+            result.records[1].session.canonical_id
+        );
     }
 
     #[test]
@@ -440,12 +1197,10 @@ mod tests {
         let mut records = vec![
             test_record(
                 WorkRef::agent(AgentProvider::Codex, "abcdef12", 1),
-                "abcdef12",
                 Some("session-0123456789abcdef"),
             ),
             test_record(
                 WorkRef::agent(AgentProvider::Codex, "session-01234567", 1),
-                "session-01234567",
                 Some("session-0123456789abcdef"),
             ),
         ];
@@ -462,7 +1217,10 @@ mod tests {
             .parts
             .iter()
             .any(|part| part.text() == "assistant with more detail"));
-        assert_eq!(records[0].session.id, "session-01234567");
+        assert_eq!(
+            records[0].work_ref.path.session(),
+            crate::record::global_session_id(Some(&AgentProvider::Codex), "session-01234567")
+        );
     }
 
     #[test]
@@ -493,7 +1251,10 @@ mod tests {
             records_from_source(&source, &cwd, Some(10), &mut skipped).expect("load records");
 
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].session.id, "good");
+        assert_eq!(
+            records[0].work_ref.path.session(),
+            crate::record::global_session_id(Some(&AgentProvider::Claude), "good")
+        );
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0].path, PathBuf::from("broken.jsonl"));
         assert_eq!(skipped[0].namespace, "claude");
@@ -545,14 +1306,14 @@ mod tests {
         }
     }
 
-    fn test_record(work_ref: WorkRef, display_id: &str, canonical_id: Option<&str>) -> WorkRecord {
+    fn test_record(work_ref: WorkRef, canonical_id: Option<&str>) -> WorkRecord {
         WorkRecord {
             schema_version: 1,
             work_ref: work_ref.clone(),
             session: WorkSessionRef {
-                id: display_id.to_string(),
                 canonical_id: canonical_id.map(str::to_string),
                 path: None,
+                provider: Some(AgentProvider::Codex),
             },
             cwd: None,
             time: WorkTime::default(),
@@ -569,7 +1330,6 @@ mod tests {
     fn cache_record_round_trips_through_bincode() {
         let mut record = test_record(
             WorkRef::agent(AgentProvider::Codex, "abcdef12", 1),
-            "abcdef12",
             Some("abcdef1234567890"),
         );
         record.parts.extend([
@@ -701,5 +1461,318 @@ mod tests {
         );
         assert_eq!(record.project(Projection::Input).len(), 3);
         assert_eq!(record.project(Projection::Commands).len(), 1);
+    }
+
+    /// A due source must be ingested before the ranked read snapshot starts:
+    /// sync opens its own write transactions, so running it inside the read
+    /// transaction made every new session fail to upsert and stay invisible.
+    #[test]
+    fn ranked_query_ingests_due_sources_before_snapshot() {
+        let _environment =
+            crate::test_fixtures::EnvGuard::capture(&["SIVTR_HOME", "CLAUDE_CONFIG_DIR"]);
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("claude");
+        let archive = directory.path().join("archive");
+        let workspace = directory.path().join("workspace");
+        let projects = home.join("projects").join("workspace");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::env::set_var("CLAUDE_CONFIG_DIR", &home);
+        std::env::set_var("SIVTR_HOME", &archive);
+
+        let write_session = |name: &str, marker: &str| {
+            let events = [
+                serde_json::json!({"type":"user","sessionId":name,"cwd":workspace,"message":{"role":"user","content":format!("{marker} question")}}),
+                serde_json::json!({"type":"assistant","sessionId":name,"cwd":workspace,"message":{"role":"assistant","content":[{"type":"text","text":format!("{marker} answer")}]}}),
+            ];
+            let text = events
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            std::fs::write(projects.join(format!("{name}.jsonl")), text).unwrap();
+        };
+        let make_claude_due = || {
+            let conn = crate::archive::open().unwrap();
+            crate::archive::store::mark_all_sources_synced(&conn, 3600).unwrap();
+            conn.execute(
+                "INSERT INTO source_sync (source, synced_at, next_sync_at, failures)
+                 VALUES ('claude', '2000-01-01T00:00:00Z', '2000-01-01T00:00:00Z', 0)
+                 ON CONFLICT(source) DO UPDATE SET synced_at = excluded.synced_at,
+                     next_sync_at = excluded.next_sync_at, failures = 0",
+                [],
+            )
+            .unwrap();
+        };
+
+        write_session("first", "onemarker");
+        make_claude_due();
+        let first = load_ranked_workspace(&workspace, "claude", "onemarker", 5, LoadMode::Full)
+            .unwrap()
+            .expect("postings path");
+        assert!(first
+            .records
+            .iter()
+            .any(|record| record.combined_text().contains("onemarker")));
+
+        write_session("second", "secondmarker");
+        make_claude_due();
+        let second = load_ranked_workspace(&workspace, "claude", "secondmarker", 5, LoadMode::Full)
+            .unwrap()
+            .expect("postings path");
+        assert!(
+            second
+                .records
+                .iter()
+                .any(|record| record.combined_text().contains("secondmarker")),
+            "a due source must be ingested before the read snapshot"
+        );
+    }
+
+    #[test]
+    fn projected_text_scan_matches_the_corpus_filter() {
+        let _environment = crate::test_fixtures::EnvGuard::capture(&["SIVTR_HOME"]);
+        let directory = tempfile::tempdir().unwrap();
+        std::env::set_var("SIVTR_HOME", directory.path().join("archive"));
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let conn = crate::archive::open().unwrap();
+        crate::archive::store::mark_all_sources_synced(&conn, 3600).unwrap();
+
+        let mut shell = crate::test_fixtures::terminal_record("s1", 1, "one", "alpha one");
+        shell.cwd = Some(workspace.display().to_string());
+        let mut chat = crate::test_fixtures::terminal_record("s1", 2, "two", "beta needle");
+        chat.cwd = Some(workspace.display().to_string());
+        chat.parts = vec![crate::test_fixtures::message_part(
+            1,
+            crate::record::MessageRole::Assistant,
+            "beta needle dialogue",
+        )];
+        let mut clean = crate::test_fixtures::terminal_record("s1", 3, "three", "clean only");
+        clean.cwd = Some(workspace.display().to_string());
+        clean.parts = vec![crate::test_fixtures::shell_part(
+            1,
+            Some("echo clean"),
+            Some("clean output"),
+        )];
+        let records = vec![shell, chat, clean];
+        let cwd_text = workspace.display().to_string();
+        let up = crate::archive::store::SessionUpsert {
+            provider: "terminal",
+            session_id: "s1",
+            source_path: Path::new("/repo/s1.jsonl"),
+            cwd: Some(cwd_text.as_str()),
+            workspace_key: "repo-key",
+            title: None,
+            stamp: (1, 0, 0),
+            fingerprint: 0,
+            records: &records,
+            usage_events: &[],
+        };
+        crate::archive::store::upsert_session(&conn, &up).unwrap();
+
+        let filtered = |records: Vec<WorkRecord>, filter: &crate::search::Filter| {
+            let anchors = records
+                .iter()
+                .map(|record| record.work_ref.whole())
+                .collect();
+            let set =
+                crate::workset::apply_filter(workspace.clone(), records, anchors, filter.clone())
+                    .unwrap();
+            let mut refs: Vec<String> = set.anchors().iter().map(ToString::to_string).collect();
+            refs.sort();
+            refs
+        };
+        let corpus = || {
+            load_workspace_source_window(&workspace, "terminal", LoadMode::Full, None)
+                .unwrap()
+                .records
+        };
+        let filters = [
+            crate::search::Filter {
+                pattern: Some("needle".into()),
+                limit: Some(5),
+                ..crate::search::Filter::default()
+            },
+            crate::search::Filter {
+                exclude_regex: Some("clean".into()),
+                limit: Some(5),
+                ..crate::search::Filter::default()
+            },
+            crate::search::Filter {
+                pattern: Some("needle".into()),
+                kind: Some(crate::search::PartKind::Assistant),
+                ..crate::search::Filter::default()
+            },
+            crate::search::Filter {
+                pattern: Some("needle".into()),
+                kind: Some(crate::search::PartKind::Shell),
+                ..crate::search::Filter::default()
+            },
+        ];
+        for filter in filters {
+            let projected = load_workspace_source_projected(&workspace, "terminal", &filter)
+                .unwrap()
+                .expect("projection path");
+            assert_eq!(
+                filtered(projected.records, &filter),
+                filtered(corpus(), &filter),
+                "projected scan must match the corpus filter"
+            );
+        }
+    }
+
+    /// Default reads (corpus, newest window, regex projection, ranked search,
+    /// relevance filler) hide a library-archived session, while the same
+    /// session stays readable through its explicit ref and raw record key.
+    #[test]
+    fn default_reads_hide_library_states_but_exact_refs_stay_readable() {
+        let _environment = crate::test_fixtures::EnvGuard::capture(&["SIVTR_HOME"]);
+        let directory = tempfile::tempdir().unwrap();
+        let archive = directory.path().join("archive");
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::env::set_var("SIVTR_HOME", &archive);
+        let conn = crate::archive::open().unwrap();
+        let cwd_text = workspace.display().to_string();
+        for (session, text) in [("alpha", "needle alpha"), ("beta", "needle beta")] {
+            let records = vec![crate::test_fixtures::terminal_record(
+                session, 1, "cmd", text,
+            )];
+            let source_path = format!("/repo/{session}.jsonl");
+            crate::archive::store::upsert_session(
+                &conn,
+                &crate::archive::store::SessionUpsert {
+                    provider: "terminal",
+                    session_id: session,
+                    source_path: Path::new(&source_path),
+                    cwd: Some(cwd_text.as_str()),
+                    workspace_key: "repo-key",
+                    title: Some(session),
+                    stamp: (1, 0, 0),
+                    fingerprint: 0,
+                    records: &records,
+                    usage_events: &[],
+                },
+            )
+            .unwrap();
+        }
+        crate::archive::store::mark_all_sources_synced(&conn, 3600).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE studio_library_state (
+                 session_id TEXT PRIMARY KEY,
+                 state TEXT NOT NULL,
+                 updated_at TEXT NOT NULL DEFAULT ''
+             )",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO studio_library_state(session_id, state) VALUES (?1, 'archived')",
+            [crate::record::global_session_id_for("terminal", "alpha")],
+        )
+        .unwrap();
+
+        let alpha = crate::record::WorkRef::terminal("alpha", 1);
+        let beta = crate::record::WorkRef::terminal("beta", 1);
+        let sessions = |records: &[WorkRecord]| {
+            records
+                .iter()
+                .map(|record| record.work_ref.session().to_string())
+                .collect::<Vec<_>>()
+        };
+        let only_beta = vec![beta.session().to_string()];
+
+        let corpus = load_workspace_source(&workspace, "terminal", LoadMode::Full).unwrap();
+        assert_eq!(sessions(&corpus.records), only_beta);
+        let windowed = load_workspace_source_window(
+            &workspace,
+            "terminal",
+            LoadMode::Full,
+            Some(crate::search::RecordWindow::new(10)),
+        )
+        .unwrap();
+        assert_eq!(sessions(&windowed.records), only_beta);
+        let filter = crate::search::Filter {
+            pattern: Some("needle".into()),
+            ..crate::search::Filter::default()
+        };
+        let projected = load_workspace_source_projected(&workspace, "terminal", &filter)
+            .unwrap()
+            .expect("projection path");
+        assert_eq!(sessions(&projected.records), only_beta);
+        let ranked = load_ranked_workspace(&workspace, "terminal", "needle", 10, LoadMode::Full)
+            .unwrap()
+            .expect("postings path");
+        assert_eq!(sessions(&ranked.records), only_beta);
+        let filler =
+            load_ranked_workspace(&workspace, "terminal", "absentterm", 10, LoadMode::Full)
+                .unwrap()
+                .expect("postings path");
+        assert_eq!(
+            sessions(&filler.records),
+            only_beta,
+            "the relevance filler is a paged read and must follow visibility"
+        );
+
+        let exact = load_workspace_source(&workspace, "terminal/alpha/1", LoadMode::Full).unwrap();
+        assert_eq!(
+            sessions(&exact.records),
+            vec![alpha.session().to_string()],
+            "an explicit ref still addresses the archived session"
+        );
+        let raw = crate::archive::store::load_records_by_key(
+            &conn,
+            "terminal",
+            "alpha",
+            crate::archive::store::BlobMode::Full,
+        )
+        .unwrap()
+        .expect("a library state never removes raw records");
+        assert_eq!(sessions(&raw), vec![alpha.session().to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod share_selection_tests {
+    use super::select_share_records;
+    use crate::record::{MessageRole, WorkRef};
+    use crate::test_fixtures::{message_part, terminal_record};
+
+    #[test]
+    fn part_selection_keeps_only_selected_parts() {
+        let mut record = terminal_record("sel", 1, "sel", "payload");
+        record
+            .parts
+            .push(message_part(2, MessageRole::Assistant, "second part"));
+        let part: WorkRef = crate::record::WorkRef::terminal("sel", 1)
+            .with_part(2)
+            .to_string()
+            .parse()
+            .expect("part ref");
+        let (records, anchors) = select_share_records(vec![record], &[part]);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].parts.len(), 1);
+        assert_eq!(records[0].parts[0].seq, 2);
+        assert_eq!(anchors.len(), 1);
+        assert_eq!(
+            anchors[0].to_string(),
+            crate::record::WorkRef::terminal("sel", 1)
+                .with_part(2)
+                .to_string()
+        );
+    }
+
+    #[test]
+    fn whole_selection_keeps_every_part() {
+        let record = terminal_record("sel", 1, "sel", "payload");
+        let whole: WorkRef = crate::record::WorkRef::terminal("sel", 1)
+            .to_string()
+            .parse()
+            .expect("whole ref");
+        let (records, _) = select_share_records(vec![record], &[whole]);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].parts.len(), 1);
     }
 }

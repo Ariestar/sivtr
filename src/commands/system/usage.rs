@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use sivtr_core::usage::{UsageGroup, UsageQuery, UsageResult, UsageSummary};
+use sivtr_core::usage::{UsageGroup, UsageResult, UsageSummary};
 
 use crate::cli::{
     UsageAction, UsageCommand, UsageDailyArgs, UsageSessionArgs, UsageStatuslineArgs,
@@ -78,19 +78,11 @@ fn session(args: &UsageSessionArgs) -> Result<()> {
 }
 
 fn read(window: &UsageWindowArgs, session_id: Option<String>) -> Result<UsageResult> {
-    let query = UsageQuery {
+    sivtr_core::usage::report(&sivtr_core::usage::UsageQuery {
         provider: window.provider.clone(),
         session_id,
         since: window.since.clone(),
         until: window.until.clone(),
-    };
-    query.validate()?;
-    let conn = sivtr_core::archive::open()?;
-    let skipped = sivtr_core::archive::sync::ensure_fresh_with_conn(&conn)?;
-    let summary = sivtr_core::usage::summarize(&conn, &query)?;
-    Ok(UsageResult {
-        summary,
-        warnings: sivtr_core::usage::warnings_from_sync(&skipped),
     })
 }
 

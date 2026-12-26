@@ -12,38 +12,31 @@ pub fn execute(command: &QualityCommand) -> Result<()> {
 }
 
 fn secrets(json: bool) -> Result<()> {
-    let conn = sivtr_core::archive::open()?;
-    let skipped = sivtr_core::archive::sync::ensure_fresh_with_conn(&conn)?;
-    let findings = sivtr_core::archive::store::list_secret_findings(&conn)?;
+    let report = sivtr_core::archive::ops::quality_secrets()?;
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "findings": findings,
-                "warnings": sivtr_core::usage::warnings_from_sync(&skipped),
-            }))?
-        );
+        println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
-    for entry in skipped {
+    for warning in &report.warnings {
         output::warning(format!(
             "quality skipped {} {}: {}",
-            entry.namespace,
-            entry.path.display(),
-            entry.error
+            warning.provider, warning.path, warning.error
         ));
     }
-    if findings.is_empty() {
+    if report.findings.is_empty() {
         output::info("no secret findings in the archive");
         return Ok(());
     }
-    for finding in findings {
-        // A session address and an occurrence count — never the secret value
-        // the finding points at.
+    // Render through the serialized report: these are archive addresses and
+    // finding counts, never the matched secret text.
+    let findings = serde_json::to_value(&report.findings)?;
+    for finding in findings.as_array().into_iter().flatten() {
         println!(
-            // non-secret session address and count
-            "{} / {} · {} · {} occurrence(s)",
-            finding.provider, finding.session_id, finding.kind, finding.occurrences
+            "{} / {} — {} — {} occurrence(s)",
+            finding["provider"].as_str().unwrap_or(""),
+            finding["session_id"].as_str().unwrap_or(""),
+            finding["kind"].as_str().unwrap_or(""),
+            finding["occurrences"].as_u64().unwrap_or(0)
         );
     }
     Ok(())

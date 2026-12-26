@@ -1,22 +1,14 @@
 //! Portable exports from the unified archive.
 
-use anyhow::{bail, Context, Result};
-use serde::Serialize;
-use sivtr_core::archive::store::{self, BlobMode, SessionMeta};
-use sivtr_core::record::WorkRecord;
+use anyhow::{Context, Result};
+use sivtr_core::archive::ops::{self, ExportSession};
 
-use crate::cli::{ExportCommand, ExportFormat, ExportSessionsArgs};
+use crate::cli::{ExportAction, ExportCommand, ExportFormat, ExportSessionsArgs};
 
 pub fn execute(command: &ExportCommand) -> Result<()> {
     match &command.action {
-        crate::cli::ExportAction::Sessions(args) => sessions(args),
+        ExportAction::Sessions(args) => sessions(args),
     }
-}
-
-#[derive(Debug, Serialize)]
-struct ExportSession {
-    session: SessionMeta,
-    records: Vec<WorkRecord>,
 }
 
 fn sessions(args: &ExportSessionsArgs) -> Result<()> {
@@ -27,34 +19,7 @@ fn sessions(args: &ExportSessionsArgs) -> Result<()> {
         }
         None => (None, None),
     };
-    let conn = sivtr_core::archive::open()?;
-    sivtr_core::archive::sync::ensure_fresh_with_conn(&conn)?;
-    let rows = store::list_session_rows(
-        &conn,
-        provider.as_deref(),
-        session_id.as_deref(),
-        args.starred.then_some(true),
-    )?;
-    if args.source.is_some() && rows.is_empty() {
-        bail!(
-            "no archived session matched `{}`",
-            args.source.as_deref().unwrap_or_default()
-        );
-    }
-
-    let mut sessions = Vec::with_capacity(rows.len());
-    for row in rows {
-        let session = store::session_meta_by_key(&conn, &row.provider, &row.session_id)?
-            .with_context(|| {
-                format!(
-                    "archived session `{}/{}` disappeared",
-                    row.provider, row.session_id
-                )
-            })?;
-        let records = store::load_records_by_row(&conn, row.row_id, BlobMode::Full)?;
-        sessions.push(ExportSession { session, records });
-    }
-
+    let sessions = ops::export_sessions(provider.as_deref(), session_id.as_deref(), args.starred)?;
     let format = if args.jsonl {
         ExportFormat::Jsonl
     } else {

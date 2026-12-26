@@ -10,9 +10,9 @@
     "check": "astro check"
   },
   "dependencies": {
-    "@astrojs/mdx": "8.1.2",
-    "@astrojs/starlight": "0.42.8",
-    "astro": "7.4.4",
+    "@astrojs/mdx": "8.1.6",
+    "@astrojs/starlight": "0.43.2",
+    "astro": "7.4.14",
     "astro-mermaid": "^2.1.0",
     "mermaid": "^12.0.0"
   },

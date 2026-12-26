@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::record::{WorkPart, WorkPartBody, WorkPartKind, WorkTarget};
+use crate::record::{WorkPart, WorkPartBody, WorkTarget};
 
 /// Whether search results address whole records or individual parts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -129,31 +129,47 @@ pub enum PartKind {
 
 impl PartKind {
     pub fn matches(self, part: &WorkPart) -> bool {
-        use crate::record::MessageRole;
+        self.matches_parts(role_label(part), target_label(part))
+    }
+
+    /// Match against the labels stored in the part-text projection, so the
+    /// projection query and the corpus filter cannot drift apart.
+    pub fn matches_parts(self, role: &str, target: &str) -> bool {
         match self {
-            Self::Message => part.kind() == WorkPartKind::Message,
-            Self::Action => part.kind() == WorkPartKind::Action,
-            Self::User => part.message_role() == Some(MessageRole::User),
-            Self::Assistant => part.message_role() == Some(MessageRole::Assistant),
-            Self::Reasoning => part.message_role() == Some(MessageRole::Reasoning),
-            Self::System => part.message_role() == Some(MessageRole::System),
-            Self::Shell => matches!(
-                &part.body,
-                WorkPartBody::Action {
-                    target: WorkTarget::Shell,
-                    ..
-                }
-            ),
-            Self::Tool => matches!(
-                &part.body,
-                WorkPartBody::Action {
-                    target: WorkTarget::Tool { .. }
-                        | WorkTarget::Mcp { .. }
-                        | WorkTarget::Agent { .. },
-                    ..
-                }
-            ),
+            Self::Message => !role.is_empty(),
+            Self::Action => !target.is_empty(),
+            Self::User => role == "user",
+            Self::Assistant => role == "assistant",
+            Self::Reasoning => role == "reasoning",
+            Self::System => role == "system",
+            Self::Shell => target == "shell",
+            Self::Tool => matches!(target, "tool" | "mcp" | "agent"),
         }
+    }
+}
+
+/// Message role label stored in `part_text.role` ("" for action parts).
+pub fn role_label(part: &WorkPart) -> &'static str {
+    use crate::record::MessageRole;
+    match part.message_role() {
+        Some(MessageRole::User) => "user",
+        Some(MessageRole::Assistant) => "assistant",
+        Some(MessageRole::Reasoning) => "reasoning",
+        Some(MessageRole::System) => "system",
+        None => "",
+    }
+}
+
+/// Action target label stored in `part_text.target` ("" for messages).
+pub fn target_label(part: &WorkPart) -> &'static str {
+    match &part.body {
+        WorkPartBody::Action { target, .. } => match target {
+            WorkTarget::Shell => "shell",
+            WorkTarget::Tool { .. } => "tool",
+            WorkTarget::Mcp { .. } => "mcp",
+            WorkTarget::Agent { .. } => "agent",
+        },
+        WorkPartBody::Message { .. } => "",
     }
 }
 

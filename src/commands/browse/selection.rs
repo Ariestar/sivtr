@@ -8,6 +8,7 @@ use crate::tui::content::block::BlockText;
 use crate::tui::workspace::{
     Rows, WorkspaceDialogue, WorkspaceFocus, WorkspaceSession, WorkspaceSource,
 };
+use sivtr_core::record::WorkRef;
 use sivtr_core::workset::{WorkSelectionAction, WorkSelectionTarget};
 
 use super::load::SessionColumn;
@@ -136,6 +137,51 @@ pub(super) enum SelectionAction {
     Toggle,
     ToggleAll,
     Range,
+}
+
+/// Which side of the focused turn a selection trim drops.
+#[derive(Clone, Copy)]
+pub(super) enum SelectionTrim {
+    Before,
+    After,
+}
+
+/// Trim the WorkSet selection at the focused dialogue.
+///
+/// Marks before (or after) the focused turn in the shown scope and session
+/// are dropped; the focused turn and marks from other sessions stay. This is
+/// the branch-prefix edit: select the turns, focus the boundary, trim one
+/// side, then save or branch the remaining selection. Returns whether the
+/// selection changed.
+pub(super) fn trim_selection(
+    rows: &mut Rows,
+    dialogues: &[WorkspaceDialogue],
+    trim: SelectionTrim,
+) -> bool {
+    let Some(boundary) = dialogues
+        .get(rows.dialogues.cursor())
+        .and_then(|dialogue| dialogue.work_ref.as_ref())
+    else {
+        return false;
+    };
+    let dropped: Vec<WorkRef> = rows
+        .selection
+        .anchors()
+        .iter()
+        .filter(|anchor| anchor.scope == boundary.scope && anchor.session() == boundary.session())
+        .filter(|anchor| match trim {
+            SelectionTrim::Before => anchor.index() < boundary.index(),
+            SelectionTrim::After => anchor.index() > boundary.index(),
+        })
+        .map(WorkRef::whole)
+        .collect();
+    if dropped.is_empty() {
+        return false;
+    }
+    for record in dropped {
+        rows.selection.exclude(&record);
+    }
+    true
 }
 
 pub(super) struct SelectionContext<'a> {
@@ -334,5 +380,126 @@ pub(super) fn apply_selection_action(
             }
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sivtr_core::record::model::{MessageRole, WorkRecord, WorkSessionRef, WorkTime};
+    use sivtr_core::record::refs::WorkRef;
+
+    fn terminal_record(session: &str, index: usize, marker: &str) -> WorkRecord {
+        WorkRecord {
+            schema_version: sivtr_core::record::RECORD_SCHEMA_VERSION,
+            work_ref: WorkRef::terminal(session, index),
+            session: WorkSessionRef {
+                canonical_id: None,
+                path: None,
+                provider: None,
+            },
+            cwd: None,
+            time: WorkTime::default(),
+            status: None,
+            title: format!("{session} {index}"),
+            parts: vec![crate::test_fixtures::message_part(
+                1,
+                MessageRole::User,
+                marker,
+            )],
+        }
+    }
+
+    fn dialogue(source: &WorkspaceSource, record: &WorkRecord) -> WorkspaceDialogue {
+        WorkspaceDialogue {
+            source: source.clone(),
+            work_ref: Some(record.work_ref.clone()),
+            record: Some(record.clone()),
+        }
+    }
+
+    fn selected_work_set(records: Vec<WorkRecord>) -> sivtr_core::workset::WorkSet {
+        let anchors = records
+            .iter()
+            .map(|record| record.work_ref.whole())
+            .collect();
+        sivtr_core::workset::WorkSet::from_parts(".", records, anchors)
+    }
+
+    fn selected_refs(rows: &Rows) -> Vec<String> {
+        rows.selection
+            .anchors()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn trim_selection_drops_marks_before_the_focused_turn() {
+        let alpha: Vec<WorkRecord> = (1..=4)
+            .map(|index| terminal_record("alpha", index, &format!("alpha marker {index}")))
+            .collect();
+        let beta = [terminal_record("beta", 1, "beta marker")];
+        let source = WorkspaceSource::terminal();
+        let dialogues: Vec<WorkspaceDialogue> = alpha
+            .iter()
+            .map(|record| dialogue(&source, record))
+            .collect();
+        let mut records = alpha.clone();
+        records.extend(beta.iter().cloned());
+        let mut rows = Rows::default();
+        rows.selection = selected_work_set(records);
+        rows.dialogues.reset(dialogues.len());
+        rows.dialogues.select(1);
+
+        assert!(trim_selection(&mut rows, &dialogues, SelectionTrim::Before));
+        assert_eq!(
+            selected_refs(&rows),
+            vec![
+                alpha[1].work_ref.to_string(),
+                alpha[2].work_ref.to_string(),
+                alpha[3].work_ref.to_string(),
+                beta[0].work_ref.to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn trim_selection_drops_marks_after_the_focused_turn() {
+        let alpha: Vec<WorkRecord> = (1..=4)
+            .map(|index| terminal_record("alpha", index, &format!("alpha marker {index}")))
+            .collect();
+        let beta = [terminal_record("beta", 1, "beta marker")];
+        let source = WorkspaceSource::terminal();
+        let dialogues: Vec<WorkspaceDialogue> = alpha
+            .iter()
+            .map(|record| dialogue(&source, record))
+            .collect();
+        let mut records = alpha.clone();
+        records.extend(beta.iter().cloned());
+        let mut rows = Rows::default();
+        rows.selection = selected_work_set(records);
+        rows.dialogues.reset(dialogues.len());
+        rows.dialogues.select(1);
+
+        assert!(trim_selection(&mut rows, &dialogues, SelectionTrim::After));
+        assert_eq!(
+            selected_refs(&rows),
+            vec![
+                alpha[0].work_ref.to_string(),
+                alpha[1].work_ref.to_string(),
+                beta[0].work_ref.to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn trim_selection_without_a_focused_turn_is_a_no_op() {
+        let record = terminal_record("alpha", 1, "alpha marker");
+        let mut rows = Rows::default();
+        rows.selection = selected_work_set(vec![record]);
+        assert!(!trim_selection(&mut rows, &[], SelectionTrim::Before));
+        assert!(!trim_selection(&mut rows, &[], SelectionTrim::After));
+        assert_eq!(rows.selection.anchors().len(), 1);
     }
 }

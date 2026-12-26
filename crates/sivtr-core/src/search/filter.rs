@@ -11,10 +11,10 @@ use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::agents::{AgentProvider, AgentSessionProvider};
+use crate::agents::AgentProvider;
 use crate::record::{
-    output_blocks_text, WorkAt, WorkOutcome, WorkPart, WorkPartBody, WorkRecord, WorkRef,
-    WorkTarget,
+    output_blocks_text, RecordIndex, WorkAt, WorkOutcome, WorkPart, WorkPartBody, WorkRecord,
+    WorkRef, WorkTarget,
 };
 use crate::time::parse_timestamp;
 
@@ -26,14 +26,15 @@ use super::types::{Field, FilterMode, PartKind, Sort};
 /// gate suppresses it for common-word queries). RRF fusion was tried, measured
 /// ndcg@5 0.830 -> 0.813 on the frozen eval, and dropped (see
 /// docs/retrieval-literature.md).
-const PRF_ENABLED: bool = true;
+pub(crate) const PRF_ENABLED: bool = true;
 
 /// One search hit: the anchor plus its BM25 relevance score when ranking by
-/// relevance (None otherwise).
+/// relevance (None otherwise) and the part that best explains the match.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScoredHit {
     pub anchor: WorkRef,
     pub score: Option<f32>,
+    pub matched_part: Option<usize>,
 }
 
 /// A single per-line regex match inside one record (TUI search results).
@@ -42,6 +43,30 @@ pub struct LineMatch {
     pub part_seq: usize,
     pub line: usize,
     pub text: String,
+}
+
+/// A newest-first window whose metadata bounds the SQL layer can apply before
+/// choosing the candidate rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordWindow {
+    pub limit: usize,
+    pub status: Option<WorkOutcome>,
+    pub exit_code: Option<i32>,
+    pub min_duration_ms: Option<u64>,
+    pub max_duration_ms: Option<u64>,
+}
+
+impl RecordWindow {
+    /// A plain recency window with no metadata bounds.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            status: None,
+            exit_code: None,
+            min_duration_ms: None,
+            max_duration_ms: None,
+        }
+    }
 }
 
 /// Unified filter for local and remote query. One type for CLI, wire, eval.
@@ -76,6 +101,9 @@ pub struct Filter {
     /// Client-only; forced false when applied on a remote peer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exclude_current: bool,
+    /// Agent session id to exclude (client-only; cleared for remote peers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_session: Option<String>,
     #[serde(default)]
     pub sort: Sort,
     /// Newest-first window applied before the final sort.
@@ -104,6 +132,70 @@ impl Filter {
             || self.mode == FilterMode::Parts
             || self.kind.is_some()
             || matches!(self.in_field, Field::Input | Field::Output | Field::Command)
+    }
+
+    /// Query and limit for a pure relevance query that can be answered from
+    /// the postings projection, or `None` when any body-dependent filter or
+    /// window remains.
+    pub fn ranked_window(&self) -> Option<(&str, usize)> {
+        if self.sort != Sort::Relevance
+            || self.mode != FilterMode::Anchors
+            || self.pattern.is_some()
+            || self.exclude_regex.is_some()
+            || self.kind.is_some()
+            || self.status.is_some()
+            || self.exit_code.is_some()
+            || self.min_duration_ms.is_some()
+            || self.max_duration_ms.is_some()
+            || self.since.is_some()
+            || self.until.is_some()
+            || self.exclude_current
+            || self.latest.is_some()
+            || !matches!(self.in_field, Field::Content)
+        {
+            return None;
+        }
+        let query = self.rank.as_deref()?;
+        let limit = self.limit?;
+        Some((query, limit.max(1)))
+    }
+
+    /// Records a newest window needs before any body-dependent filter. The
+    /// metadata bounds (status, exit code, duration) belong in the window's SQL
+    /// so they narrow the candidate set instead of riding along after it.
+    /// `None` means the caller must load the corpus (patterns, ranking, part
+    /// filters, time bounds, or a non-recency sort).
+    pub fn newest_window(&self) -> Option<RecordWindow> {
+        if self.needs_parts()
+            || self.exclude_current
+            || self.mode == FilterMode::Parts
+            || self.sort != Sort::Newest
+            || self.since.is_some()
+            || self.until.is_some()
+        {
+            return None;
+        }
+        let limit = self.latest.or(self.limit)?.max(1);
+        Some(RecordWindow {
+            limit,
+            status: self.status,
+            exit_code: self.exit_code,
+            min_duration_ms: self.min_duration_ms,
+            max_duration_ms: self.max_duration_ms,
+        })
+    }
+
+    /// Whether this filter can be answered by scanning the persisted part-text
+    /// projection instead of decoding every record. Relevance ranking needs the
+    /// whole-corpus statistics, and title/session fields need metadata matching,
+    /// so those stay on the corpus path.
+    pub fn projected_text_scan(&self) -> bool {
+        self.mode == FilterMode::Anchors
+            && self.rank.is_none()
+            && !self.exclude_current
+            && self.exclude_session.is_none()
+            && self.in_field == Field::Content
+            && (self.pattern.is_some() || self.exclude_regex.is_some())
     }
 
     /// Browse session list: newest-first, bounded by `latest` records.
@@ -136,6 +228,7 @@ impl Filter {
     pub fn for_remote_peer(&self) -> Self {
         let mut filter = self.clone();
         filter.exclude_current = false;
+        filter.exclude_session = None;
         filter
     }
 
@@ -225,6 +318,17 @@ impl<'a> Searcher<'a> {
         anchors: &[WorkRef],
         cwd: &Path,
     ) -> Result<Vec<ScoredHit>> {
+        Ok(self.search_page(filter, anchors, cwd)?.0)
+    }
+
+    /// [`Searcher::search`] plus whether the limit cut the result, so callers
+    /// can expose pagination without guessing.
+    pub fn search_page(
+        &self,
+        filter: &Filter,
+        anchors: &[WorkRef],
+        cwd: &Path,
+    ) -> Result<(Vec<ScoredHit>, bool)> {
         let pattern = compile_regex(filter.pattern.as_deref())?;
         let exclude = compile_regex(filter.exclude_regex.as_deref())?;
         let time_range = filter.time_range()?;
@@ -233,6 +337,7 @@ impl<'a> Searcher<'a> {
         } else {
             HashSet::new()
         };
+        let excluded_ids: HashSet<String> = filter.exclude_session.iter().cloned().collect();
 
         let index = RecordIndex::new(self.records);
         let mut hits = Vec::new();
@@ -240,7 +345,13 @@ impl<'a> Searcher<'a> {
             let Some(record) = index.resolve(anchor) else {
                 continue;
             };
-            if !record_matches_metadata(record, filter, time_range.as_ref(), &excluded_sessions) {
+            if !record_matches_metadata(
+                record,
+                filter,
+                time_range.as_ref(),
+                &excluded_sessions,
+                &excluded_ids,
+            ) {
                 continue;
             }
             for hit in matching_hits(record, anchor, filter, pattern.as_ref()) {
@@ -271,15 +382,12 @@ impl<'a> Searcher<'a> {
         }
         sort_hits(&mut hits, &index, filter.sort, scores.as_ref());
 
+        let truncated = filter.limit.is_some_and(|limit| hits.len() > limit);
         if let Some(limit) = filter.limit {
             hits.truncate(limit);
         }
-        Ok(hits)
-    }
-
-    /// Per-line regex matches across every part of `record` (TUI search view).
-    pub fn content_line_matches(&self, record: &WorkRecord, regex: &Regex) -> Vec<LineMatch> {
-        content_line_matches(record, regex)
+        annotate_matched_parts(&mut hits, &index, filter, pattern.as_ref());
+        Ok((hits, truncated))
     }
 
     fn relevance_scores(&self, query: &str) -> HashMap<WorkRef, f32> {
@@ -358,6 +466,24 @@ pub fn content_line_matches(record: &WorkRecord, regex: &Regex) -> Vec<LineMatch
         .collect()
 }
 
+/// The part that best explains a relevance match: the part sharing the most
+/// query tokens in `field`. `None` when only metadata matched.
+pub fn best_matching_part(record: &WorkRecord, query: &str, field: Field) -> Option<usize> {
+    let tokens = SimpleTokenizer.tokenize(query);
+    if tokens.is_empty() {
+        return None;
+    }
+    best_part(
+        record,
+        &Filter {
+            in_field: field,
+            ..Filter::none()
+        },
+        None,
+        Some(&tokens),
+    )
+}
+
 fn compile_regex(value: Option<&str>) -> Result<Option<Regex>> {
     value
         .map(|query| Regex::new(&format!("(?i){query}")))
@@ -370,37 +496,10 @@ fn compile_regex(value: Option<&str>) -> Result<Option<Regex>> {
 /// The previous implementation linear-scanned `records` for every anchor,
 /// making the pipeline O(anchors × records); with thousands of records that
 /// dominated the whole search cost.
-struct RecordIndex<'a> {
-    records: &'a [WorkRecord],
-    by_ref: HashMap<WorkRef, usize>,
-}
-
-impl<'a> RecordIndex<'a> {
-    fn new(records: &'a [WorkRecord]) -> Self {
-        let mut by_ref = HashMap::with_capacity(records.len());
-        for (index, record) in records.iter().enumerate() {
-            // First occurrence wins, matching the previous linear `find`.
-            by_ref.entry(record.work_ref.clone()).or_insert(index);
-        }
-        Self { records, by_ref }
-    }
-
-    fn resolve(&self, anchor: &WorkRef) -> Option<&'a WorkRecord> {
-        let key = if anchor.at == WorkAt::Whole {
-            anchor
-        } else {
-            // Part anchors resolve through their whole form (same as the old
-            // `anchor.whole()` lookup); avoid the clone for the common case.
-            &anchor.whole()
-        };
-        self.by_ref.get(key).map(|&index| &self.records[index])
-    }
-}
-
 fn providers_for_records(records: &[WorkRecord]) -> Vec<AgentProvider> {
     let mut providers = Vec::new();
     for record in records {
-        if let Some(provider) = record.work_ref.provider() {
+        if let Some(provider) = record.provider() {
             if !providers.contains(&provider) {
                 providers.push(provider);
             }
@@ -414,8 +513,9 @@ fn record_matches_metadata(
     filter: &Filter,
     time_range: Option<&TimeRange>,
     excluded_sessions: &HashSet<PathBuf>,
+    excluded_ids: &HashSet<String>,
 ) -> bool {
-    !excluded_session_matches(record, excluded_sessions)
+    !excluded_session_matches(record, excluded_sessions, excluded_ids)
         && status_matches(
             filter.status,
             record
@@ -534,7 +634,64 @@ fn hit(anchor: WorkRef) -> ScoredHit {
     ScoredHit {
         anchor,
         score: None,
+        matched_part: None,
     }
+}
+
+/// Fill in which part explains each returned hit: the first pattern match, or
+/// the part sharing the most query tokens. Only the limited page is annotated
+/// (k small), so the scan stays cheap.
+fn annotate_matched_parts(
+    hits: &mut [ScoredHit],
+    index: &RecordIndex,
+    filter: &Filter,
+    pattern: Option<&Regex>,
+) {
+    let query_tokens = filter
+        .rank
+        .as_deref()
+        .map(|query| SimpleTokenizer.tokenize(query))
+        .filter(|tokens| !tokens.is_empty());
+    for hit in hits {
+        if hit.anchor.at != WorkAt::Whole {
+            hit.matched_part = Some(hit.anchor.part().unwrap_or(0));
+            continue;
+        }
+        let Some(record) = index.resolve(&hit.anchor) else {
+            continue;
+        };
+        hit.matched_part = best_part(record, filter, pattern, query_tokens.as_deref());
+    }
+}
+
+fn best_part(
+    record: &WorkRecord,
+    filter: &Filter,
+    pattern: Option<&Regex>,
+    query_tokens: Option<&[String]>,
+) -> Option<usize> {
+    if let Some(pattern) = pattern {
+        if let Some(part) = record
+            .parts
+            .iter()
+            .find(|part| text_has_matching_line(&part_field_text(part, filter.in_field), pattern))
+        {
+            return Some(part.seq);
+        }
+    }
+    let query_tokens = query_tokens?;
+    let mut best: Option<(usize, usize)> = None;
+    for part in &record.parts {
+        let part_tokens = SimpleTokenizer.tokenize(&part_field_text(part, filter.in_field));
+        let count = part_tokens
+            .iter()
+            .filter(|token| query_tokens.contains(token))
+            .count();
+        if count > 0 && best.is_none_or(|(_, best_count)| count > best_count) {
+            best = Some((part.seq, count));
+        }
+    }
+    best.map(|(seq, _)| seq)
 }
 
 fn part_matches_filters(part: &WorkPart, filter: &Filter, pattern: Option<&Regex>) -> bool {
@@ -706,31 +863,26 @@ fn current_agent_session_paths(
 ) -> Result<HashSet<PathBuf>> {
     let mut paths = HashSet::new();
     for provider in providers {
-        let source = provider.session_provider();
-        if let Some(path) = current_agent_session_path(source.as_ref(), *provider, cwd)? {
+        if let Some(path) = current_agent_session_path(provider, cwd)? {
             paths.insert(comparable_path(&path));
         }
     }
     Ok(paths)
 }
 
-fn current_agent_session_path(
-    source: &dyn AgentSessionProvider,
-    provider: AgentProvider,
-    cwd: &Path,
-) -> Result<Option<PathBuf>> {
+fn current_agent_session_path(provider: &AgentProvider, cwd: &Path) -> Result<Option<PathBuf>> {
     if let Some(path) = current_agent_transcript_path(provider) {
         return Ok(Some(path));
     }
     if let Some(session_id) = current_agent_session_id(provider) {
-        if let Some(path) = source.find_session_by_id(&session_id)? {
+        if let Some(path) = crate::agents::profile::find_session_by_id(provider, &session_id)? {
             return Ok(Some(path));
         }
     }
-    source.find_current_session(cwd)
+    crate::agents::profile::find_current_session(provider, cwd)
 }
 
-fn current_agent_transcript_path(provider: AgentProvider) -> Option<PathBuf> {
+fn current_agent_transcript_path(provider: &AgentProvider) -> Option<PathBuf> {
     let env_name = provider.current_transcript_env()?;
     std::env::var(env_name)
         .ok()
@@ -739,7 +891,7 @@ fn current_agent_transcript_path(provider: AgentProvider) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn current_agent_session_id(provider: AgentProvider) -> Option<String> {
+fn current_agent_session_id(provider: &AgentProvider) -> Option<String> {
     let env_name = provider.current_session_id_env()?;
     std::env::var(env_name)
         .ok()
@@ -747,8 +899,25 @@ fn current_agent_session_id(provider: AgentProvider) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn excluded_session_matches(record: &WorkRecord, excluded_sessions: &HashSet<PathBuf>) -> bool {
-    if excluded_sessions.is_empty() || record.is_terminal() {
+fn excluded_session_matches(
+    record: &WorkRecord,
+    excluded_sessions: &HashSet<PathBuf>,
+    excluded_ids: &HashSet<String>,
+) -> bool {
+    if record.is_terminal() {
+        return false;
+    }
+    if !excluded_ids.is_empty()
+        && (excluded_ids.contains(record.work_ref.path.session())
+            || record
+                .session
+                .canonical_id
+                .as_deref()
+                .is_some_and(|id| excluded_ids.contains(id)))
+    {
+        return true;
+    }
+    if excluded_sessions.is_empty() {
         return false;
     }
     record
@@ -784,6 +953,41 @@ mod tests {
     }
 
     #[test]
+    fn newest_window_only_covers_metadata_only_recency_queries() {
+        let mut windowed = Filter {
+            sort: Sort::Newest,
+            latest: Some(5),
+            ..Filter::default()
+        };
+        assert_eq!(windowed.newest_window(), Some(RecordWindow::new(5)));
+        windowed.limit = Some(3);
+        assert_eq!(
+            windowed.newest_window(),
+            Some(RecordWindow::new(5)),
+            "latest wins before limit"
+        );
+        windowed.status = Some(WorkOutcome::Failure);
+        assert_eq!(
+            windowed.newest_window().map(|window| window.status),
+            Some(Some(WorkOutcome::Failure)),
+            "metadata bounds ride in the SQL window"
+        );
+        windowed.limit = None;
+        windowed.status = None;
+        windowed.pattern = Some("error".into());
+        assert_eq!(windowed.newest_window(), None);
+        windowed.pattern = None;
+        windowed.rank = Some("error".into());
+        assert_eq!(windowed.newest_window(), None);
+        windowed.rank = None;
+        windowed.sort = Sort::Oldest;
+        assert_eq!(windowed.newest_window(), None);
+        windowed.sort = Sort::Newest;
+        windowed.until = Some("2026-01-01".into());
+        assert_eq!(windowed.newest_window(), None);
+    }
+
+    #[test]
     fn none_keeps_every_anchor() {
         let records = vec![record("s1", 1, "a", "x"), record("s1", 2, "b", "y")];
         let searcher = Searcher::new(&records);
@@ -806,7 +1010,10 @@ mod tests {
         let hits = Searcher::new(&records)
             .search(&filter, &anchors(&records), Path::new("."))
             .expect("search");
-        assert_eq!(hits[0].anchor.to_string(), "terminal/s1/2");
+        assert_eq!(
+            hits[0].anchor.to_string(),
+            crate::record::WorkRef::terminal("s1", 2).to_string()
+        );
     }
 
     #[test]
@@ -829,7 +1036,10 @@ mod tests {
         let hits = Searcher::new(&records)
             .search(&filter, &anchors(&records), Path::new("."))
             .expect("search");
-        assert_eq!(hits[0].anchor.to_string(), "terminal/s1/2");
+        assert_eq!(
+            hits[0].anchor.to_string(),
+            crate::record::WorkRef::terminal("s1", 2).to_string()
+        );
         assert_eq!(hits.len(), 1);
     }
 
@@ -849,7 +1059,10 @@ mod tests {
             )
             .expect("search");
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].anchor.to_string(), "terminal/s1/1");
+        assert_eq!(
+            hits[0].anchor.to_string(),
+            crate::record::WorkRef::terminal("s1", 1).to_string()
+        );
 
         // A pattern still never matches an empty-part record.
         let filter = Filter {
@@ -871,15 +1084,19 @@ mod tests {
         ];
         let filter = Filter {
             sort: Sort::Relevance,
-            rank: Some("rollback".into()),
+            rank: Some("kubectl".into()),
             limit: Some(2),
             ..Filter::none()
         };
         let hits = Searcher::new(&records)
             .search(&filter, &anchors(&records), Path::new("."))
             .expect("search");
-        assert_eq!(hits[0].anchor.to_string(), "terminal/s1/2");
+        assert_eq!(
+            hits[0].anchor.to_string(),
+            crate::record::WorkRef::terminal("s1", 2).to_string()
+        );
         assert!(hits[0].score.is_some());
+        assert_eq!(hits[0].matched_part, Some(1));
     }
 
     #[test]
@@ -896,7 +1113,10 @@ mod tests {
         let hits = Searcher::new(&records)
             .search(&filter, &anchors(&records), Path::new("."))
             .expect("search");
-        assert_eq!(hits[0].anchor.to_string(), "terminal/s1/2");
+        assert_eq!(
+            hits[0].anchor.to_string(),
+            crate::record::WorkRef::terminal("s1", 2).to_string()
+        );
     }
 
     #[test]
@@ -913,7 +1133,10 @@ mod tests {
             .search(&filter, &anchors(&records), Path::new("."))
             .expect("search");
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].anchor.to_string(), "terminal/s1/1");
+        assert_eq!(
+            hits[0].anchor.to_string(),
+            crate::record::WorkRef::terminal("s1", 1).to_string()
+        );
     }
 
     #[test]
@@ -931,7 +1154,12 @@ mod tests {
             .search(&filter, &anchors(&records), Path::new("."))
             .expect("search");
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].anchor.to_string(), "terminal/s1/1/p1");
+        assert_eq!(
+            hits[0].anchor.to_string(),
+            crate::record::WorkRef::terminal("s1", 1)
+                .with_part(1)
+                .to_string()
+        );
     }
 
     #[test]
@@ -967,7 +1195,12 @@ mod tests {
             .search(&output_hit, &anchors(&records), Path::new("."))
             .expect("output search");
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].anchor.to_string(), "terminal/s1/1/p1");
+        assert_eq!(
+            hits[0].anchor.to_string(),
+            crate::record::WorkRef::terminal("s1", 1)
+                .with_part(1)
+                .to_string()
+        );
     }
 
     #[test]
@@ -985,16 +1218,39 @@ mod tests {
     }
 
     #[test]
-    fn for_remote_peer_only_clears_exclude_current() {
+    fn for_remote_peer_only_clears_client_only_flags() {
         let filter = Filter {
             exclude_current: true,
+            exclude_session: Some("session-x".into()),
             rank: Some("rollback".into()),
             sort: Sort::Relevance,
             ..Filter::none()
         };
         let peer = filter.for_remote_peer();
         assert!(!peer.exclude_current);
+        assert!(peer.exclude_session.is_none());
         assert_eq!(peer.rank.as_deref(), Some("rollback"));
         assert_eq!(peer.sort, Sort::Relevance);
+    }
+
+    #[test]
+    fn exclude_session_drops_matching_agent_records() {
+        let mut agent = record("s1", 1, "a", "needle");
+        agent.work_ref = WorkRef::agent(AgentProvider::Claude, "session-x", 1);
+        agent.session.canonical_id = Some("session-x".into());
+        agent.session.provider = Some(AgentProvider::Claude);
+        let records = vec![agent, record("s2", 1, "b", "needle")];
+        let filter = Filter {
+            exclude_session: Some("session-x".into()),
+            ..Filter::none()
+        };
+        let hits = Searcher::new(&records)
+            .search(&filter, &anchors(&records), Path::new("."))
+            .expect("search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].anchor.to_string(),
+            crate::record::WorkRef::terminal("s2", 1).to_string()
+        );
     }
 }

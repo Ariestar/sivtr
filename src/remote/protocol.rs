@@ -4,7 +4,7 @@ use iroh::EndpointAddr;
 use serde::{Deserialize, Serialize};
 use sivtr_core::record::{WorkRecord, WorkRef};
 
-use crate::commands::memory::filter::Filter;
+use sivtr_core::search::Filter;
 
 pub use super::state::ShareInfo;
 pub use super::state::{
@@ -16,7 +16,26 @@ pub const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 /// Wire protocol version. Every request and response travels inside a
 /// [`RemoteEnvelope`] carrying this version; a daemon rejects any envelope
 /// whose version it does not speak instead of failing on an unknown variant.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 10;
+
+pub fn env_fingerprint() -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    for key in [
+        "SIVTR_DEVICE_NAME",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_REGION",
+        "SIVTR_S3_REGION",
+        "SIVTR_S3_ENDPOINT",
+    ] {
+        key.hash(&mut hasher);
+        std::env::var_os(key).hash(&mut hasher);
+    }
+    format!("{:x}", hasher.finish())
+}
 
 /// Wire envelope for remote requests and responses: the payload plus the
 /// protocol version, so a mixed fleet fails loudly and explicitly.
@@ -210,6 +229,18 @@ pub struct DaemonInfo {
     pub node_id: String,
     pub endpoint: EndpointAddr,
     pub started_at: String,
+    #[serde(default)]
+    pub protocol_version: u32,
+    #[serde(default = "default_transport")]
+    pub transport: String,
+    #[serde(default)]
+    pub socket: Option<String>,
+    #[serde(default)]
+    pub env_fingerprint: String,
+}
+
+fn default_transport() -> String {
+    "tcp".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,16 +270,66 @@ pub struct LocalEnvelope {
 pub enum LocalRequest {
     Status,
     Shutdown,
+    /// Thread model operations (Spaces, Threads, Versions, Turns, Runs,
+    /// shares and sync). Local control listener and trusted adapters only.
+    Thread {
+        request: serde_json::Value,
+    },
+    ConfigRead,
+    ConfigWrite {
+        text: String,
+    },
+    SystemInfo,
+    StorageStatus,
+    StorageAction {
+        action: String,
+        dry_run: bool,
+        include_bm25: bool,
+        apply: bool,
+    },
+    CloudStatus {
+        remote: Option<String>,
+        key_file: Option<String>,
+    },
+    CloudSetupStatus,
+    CloudSetupApply {
+        remote: String,
+        credential_profile: Option<String>,
+        s3_region: Option<String>,
+        s3_endpoint: Option<String>,
+        include_attachments: bool,
+        generate_key_if_missing: bool,
+    },
+    CloudTest {
+        remote: String,
+        credential_profile: Option<String>,
+        s3_region: Option<String>,
+        s3_endpoint: Option<String>,
+    },
+    CloudKeyGenerate,
+    CloudKeyImport {
+        path: String,
+    },
+    CredentialsStatus {
+        profile: String,
+    },
+    CredentialsSet {
+        profile: String,
+        access_key_id: String,
+        secret_access_key: String,
+        session_token: Option<String>,
+    },
+    CredentialsDelete {
+        profile: String,
+    },
     ShareAdd {
         workspace_key: String,
         root: String,
         name: String,
         redact: bool,
+        selection: Option<String>,
     },
     ShareList,
-    ShareRemove {
-        share: String,
-    },
     ShareSetEnabled {
         share: String,
         enabled: bool,
@@ -355,6 +436,7 @@ pub enum LocalRequest {
 pub enum LocalResponse {
     Ok,
     Status(DaemonStatus),
+    Json(serde_json::Value),
     Share(ShareInfo),
     Shares(Vec<ShareInfo>),
     Invitation {

@@ -168,7 +168,7 @@ sivtr s desk:terminal --status failure --latest 5 --refs
 
 Origins come from:
 
-- remote names created with `sivtr remote add <name> <invite>`;
+- remote names created with `sivtr share accept --as <name> <invite>`;
 - local workspace directory names listed by `sivtr ws list`.
 
 Dialogue and record indices are 1-based; part refs are `p` followed by a 1-based part index.

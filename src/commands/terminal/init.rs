@@ -26,14 +26,22 @@ if (-not $Global:_sivtr_prompt_wrapped) {
             "PS $($executionContext.SessionState.Path.CurrentLocation)> "
         }
         if ($env:SIVTR_PTY_PROXY) {
-            $last = Get-History -Count 1 -ErrorAction SilentlyContinue
-            if ($last) {
-                $code = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 0 }
-                sivtr pty-proxy report --command-id "$($last.Id)" --command "$($last.CommandLine)" --prompt "$rendered" --cwd "$($PWD.Path)" --exit $code --echoed-input
+            # Only close a block this hook actually opened: the first prompt has
+            # no start marker yet, so a stale history entry must not emit a D.
+            if ($Global:_sivtr_block_open) {
+                $last = Get-History -Count 1 -ErrorAction SilentlyContinue
+                if ($last) {
+                    $code = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 0 }
+                    sivtr pty-proxy report --command-id "$($last.Id)" --command "$($last.CommandLine)" --prompt "$rendered" --cwd "$($PWD.Path)" --exit $code --echoed-input
+                    $Global:_sivtr_block_open = $false
+                }
             }
-            # PowerShell has no pre-exec hook, so the block can only open here;
-            # `--echoed-input` tells the proxy the echoed input comes first.
-            [Console]::Write([char]27 + "]133;C" + [char]27 + "\")
+            if (-not $Global:_sivtr_block_open) {
+                # PowerShell has no pre-exec hook, so the block can only open here;
+                # `--echoed-input` tells the proxy the echoed input comes first.
+                [Console]::Write([char]27 + "]133;C" + [char]27 + "\")
+                $Global:_sivtr_block_open = $true
+            }
         }
         $rendered
     }
@@ -63,7 +71,13 @@ const BASH_HOOK: &str = r#"# >>> sivtr shell integration >>>
 export SIVTR_TERMINAL_ID="${SIVTR_TERMINAL_ID:-$$}"
 __sivtr_precmd() {
   local exit_status=$?
-  if [[ -n "${SIVTR_PTY_PROXY:-}" ]]; then
+  # Disarm first: on an empty line PROMPT_COMMAND runs again before bash has
+  # displayed a prompt, and the DEBUG trap would otherwise see our own helpers.
+  __sivtr_armed=0
+  # A prompt without a preceding preexec has no open block (first prompt,
+  # empty input), so it must not report a D that would close an outer block.
+  if [[ -n "${SIVTR_PTY_PROXY:-}" && "${__sivtr_block_open:-0}" == 1 ]]; then
+    __sivtr_block_open=0
     local hist_entry command_id="" command=""
     hist_entry="$(HISTTIMEFORMAT= history 1)"
     if [[ $hist_entry =~ ^[[:space:]]*([0-9]+)[[:space:]]+(.*)$ ]]; then
@@ -86,14 +100,37 @@ __sivtr_precmd() {
 # cleared by the first command it sees, which is the user's own line.
 __sivtr_preexec() {
   [[ -n "${COMP_LINE:-}" ]] && return
-  [[ "${__sivtr_armed:-0}" == 1 ]] || return
+  case "${BASH_COMMAND:-}" in
+    __sivtr_precmd|__sivtr_prompt_ready|__sivtr_exit_cleanup) return 0 ;;
+  esac
+  # Return success so `set -e` does not exit while running this DEBUG trap.
+  [[ "${__sivtr_armed:-0}" == 1 ]] || return 0
   __sivtr_armed=0
+  __sivtr_block_open=1
   printf '\033]133;C\033\\'
   # Whatever pre-exec handler was already installed still runs.
   [[ -n "${__sivtr_previous_debug_action:-}" ]] && eval "$__sivtr_previous_debug_action"
   return 0
 }
 __sivtr_prompt_ready() { __sivtr_armed=1; }
+# The DEBUG trap also fires for `exit`, which skips PROMPT_COMMAND. Close that
+# block on shell exit so an outer nested shell's D still lands on its own block.
+__sivtr_exit_cleanup() {
+  local exit_status=$?
+  if [[ -n "${SIVTR_PTY_PROXY:-}" && "${__sivtr_block_open:-0}" == 1 ]]; then
+    __sivtr_block_open=0
+    sivtr pty-proxy report --command "" --prompt "" --cwd "$PWD" --exit "$exit_status" || true
+  fi
+  local previous_exit="${__sivtr_previous_exit_action:-}"
+  __sivtr_previous_exit_action=""
+  if [[ -n "$previous_exit" ]]; then
+    # `(exit ...)` restores `$?` for the previous handler, but under `set -e`
+    # its non-zero status would abort this trap before that handler runs.
+    set +e
+    (exit "$exit_status")
+    eval "$previous_exit"
+  fi
+}
 if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
   if [[ " ${PROMPT_COMMAND[*]} " != *" __sivtr_precmd "* ]]; then
     PROMPT_COMMAND=(__sivtr_precmd "${PROMPT_COMMAND[@]}")
@@ -126,6 +163,13 @@ if [[ -n "${SIVTR_PTY_PROXY:-}" ]]; then
     eval "__sivtr_previous_debug_action=${__sivtr_previous_debug}"
   fi
   trap '__sivtr_preexec' DEBUG
+  __sivtr_previous_exit="$(trap -p EXIT)"
+  if [[ -n "$__sivtr_previous_exit" ]]; then
+    __sivtr_previous_exit="${__sivtr_previous_exit#trap -- }"
+    __sivtr_previous_exit="${__sivtr_previous_exit% EXIT}"
+    eval "__sivtr_previous_exit_action=${__sivtr_previous_exit}"
+  fi
+  trap '__sivtr_exit_cleanup' EXIT
 fi
 # Hand the terminal to the capture proxy; the profile is sourced again inside
 # it and installs the hooks above. Everything below the guard is skipped there.
@@ -145,22 +189,37 @@ const ZSH_MARKER_END: &str = "# <<< sivtr shell integration <<<";
 const ZSH_HOOK: &str = r#"# >>> sivtr shell integration >>>
 export SIVTR_TERMINAL_ID="${SIVTR_TERMINAL_ID:-$$}"
 _sivtr_preexec() {
+  __sivtr_block_open=1
   printf '\033]133;C\033\\'
 }
 _sivtr_precmd() {
   local exit_status=$?
-  if [[ -n "${SIVTR_PTY_PROXY:-}" ]]; then
+  # First prompt and empty input have no matching C; do not report a D.
+  if [[ -n "${SIVTR_PTY_PROXY:-}" && "${__sivtr_block_open:-0}" == 1 ]]; then
+    __sivtr_block_open=0
     sivtr pty-proxy report --command-id "$HISTCMD" --command "$(fc -ln -1)" --prompt "$(print -P "$PROMPT")" --cwd "$PWD" --exit "$exit_status"
   fi
   return $exit_status
 }
+_sivtr_exit_cleanup() {
+  local exit_status=$?
+  if [[ -n "${SIVTR_PTY_PROXY:-}" && "${__sivtr_block_open:-0}" == 1 ]]; then
+    __sivtr_block_open=0
+    sivtr pty-proxy report --command "" --prompt "" --cwd "$PWD" --exit "$exit_status" || true
+  fi
+}
 if [[ -n "${SIVTR_PTY_PROXY:-}" ]]; then
-  typeset -ga preexec_functions precmd_functions
+  typeset -ga preexec_functions precmd_functions zshexit_functions
   if [[ " ${preexec_functions[*]:-} " != *" _sivtr_preexec "* ]]; then
     preexec_functions=(_sivtr_preexec $preexec_functions)
   fi
   if [[ " ${precmd_functions[*]:-} " != *" _sivtr_precmd "* ]]; then
     precmd_functions=(_sivtr_precmd $precmd_functions)
+  fi
+  # zsh runs zshexit_functions alongside any user EXIT trap, so an existing
+  # `trap 'cleanup' EXIT` keeps its action.
+  if [[ " ${zshexit_functions[*]:-} " != *" _sivtr_exit_cleanup "* ]]; then
+    zshexit_functions=(_sivtr_exit_cleanup $zshexit_functions)
   fi
 fi
 if [[ -z "${SIVTR_PTY_PROXIED:-}" ]] && [[ $- == *i* ]] && [[ -z "${SIVTR_NO_PTY_PROXY:-}" ]] && (( $+commands[sivtr] )); then
@@ -230,6 +289,45 @@ const ZSH_SPEC: HookSpec = HookSpec {
     marker_end: ZSH_MARKER_END,
 };
 
+const FISH_MARKER_START: &str = "# >>> sivtr shell integration >>>";
+const FISH_MARKER_END: &str = "# <<< sivtr shell integration <<<";
+const FISH_HOOK: &str = r#"# >>> sivtr shell integration >>>
+set -gx SIVTR_TERMINAL_ID (set -q SIVTR_TERMINAL_ID; and echo $SIVTR_TERMINAL_ID; or echo $fish_pid)
+set -g __sivtr_native_marks 0
+# Fish suppresses its native OSC 133 markers on a dumb terminal even with
+# mark-prompt enabled, so the hook writes explicit C/D markers there.
+if status test-feature mark-prompt 1>/dev/null 2>/dev/null; and test "$TERM" != dumb
+    set __sivtr_native_marks 1
+end
+function __sivtr_preexec --on-event fish_preexec
+    if set -q SIVTR_PTY_PROXY
+        if test $__sivtr_native_marks -eq 1
+            # Fish 4+ emits OSC 133 C/D itself (C before this event, D before
+            # fish_postexec), so only prepare the pending metadata here.
+            sivtr pty-proxy report --no-marker --command-id (random) --command "$argv[1]" --prompt "" --cwd "$PWD"
+        else
+            printf '\033]133;C\033\\\\'
+        end
+    end
+end
+function __sivtr_postexec --on-event fish_postexec
+    set -l __sivtr_status $status
+    if set -q SIVTR_PTY_PROXY; and test $__sivtr_native_marks -ne 1
+        sivtr pty-proxy report --command-id (random) --command "$argv[1]" --prompt "" --cwd "$PWD" --exit $__sivtr_status
+    end
+end
+if not set -q SIVTR_PTY_PROXIED; and status is-interactive; and not set -q SIVTR_NO_PTY_PROXY; and type -q sivtr
+    exec sivtr pty-proxy run fish
+end
+# <<< sivtr shell integration <<<
+"#;
+
+const FISH_SPEC: HookSpec = HookSpec {
+    hook: FISH_HOOK,
+    marker_start: FISH_MARKER_START,
+    marker_end: FISH_MARKER_END,
+};
+
 const NUSHELL_SPEC: HookSpec = HookSpec {
     hook: NUSHELL_HOOK,
     marker_start: NUSHELL_MARKER_START,
@@ -271,17 +369,25 @@ fn hook_state(content: &str, spec: &HookSpec) -> HookState {
     }
 }
 
+/// Resolve an `init` shell name or alias to its hook spec.
+fn spec_for_shell(shell: &str) -> Option<&'static HookSpec> {
+    match shell {
+        "powershell" | "pwsh" => Some(&POWERSHELL_SPEC),
+        "bash" => Some(&BASH_SPEC),
+        "zsh" => Some(&ZSH_SPEC),
+        "fish" => Some(&FISH_SPEC),
+        "nu" | "nushell" => Some(&NUSHELL_SPEC),
+        _ => None,
+    }
+}
+
 /// [`HookState`] of `shell`'s block inside a profile's `content`. `shell` is
 /// a name `sivtr init` accepts; unknown names report `Missing`.
 pub(crate) fn shell_hook_state(shell: &str, content: &str) -> HookState {
-    let spec = match shell {
-        "powershell" | "pwsh" => &POWERSHELL_SPEC,
-        "bash" => &BASH_SPEC,
-        "zsh" => &ZSH_SPEC,
-        "nu" | "nushell" => &NUSHELL_SPEC,
-        _ => return HookState::Missing,
-    };
-    hook_state(content, spec)
+    match spec_for_shell(shell) {
+        Some(spec) => hook_state(content, spec),
+        None => HookState::Missing,
+    }
 }
 
 fn print_hook_status(name: &str, target: &str, state: HookState, location: &str) -> bool {
@@ -304,6 +410,7 @@ pub fn execute(shell: &str) -> Result<()> {
         "powershell" | "pwsh" => install_powershell_hook(),
         "bash" => install_single_shell_hook(&bash_profile_path()?, &BASH_SPEC),
         "zsh" => install_single_shell_hook(&zsh_profile_path()?, &ZSH_SPEC),
+        "fish" => install_single_shell_hook(&fish_config_path()?, &FISH_SPEC),
         "nu" | "nushell" => install_single_shell_hook(&nushell_config_path()?, &NUSHELL_SPEC),
         "all" | "-all" | "--all" => install_all_shell_hooks(),
         "tmux" => install_tmux_shortcut(),
@@ -319,10 +426,10 @@ pub fn execute(shell: &str) -> Result<()> {
         }
         _ => {
             eprintln!(
-                "sivtr: supported targets are powershell, bash, zsh, nushell, all, tmux, linux-shortcut, macos-shortcut, show, uninstall"
+                "sivtr: supported targets are powershell, bash, zsh, fish, nushell, all, tmux, linux-shortcut, macos-shortcut, show, uninstall"
             );
             eprintln!(
-                "  usage: sivtr init <powershell|bash|zsh|nushell|all|tmux|linux-shortcut|macos-shortcut|show|uninstall>"
+                "  usage: sivtr init <powershell|bash|zsh|fish|nushell|all|tmux|linux-shortcut|macos-shortcut|show|uninstall>"
             );
             std::process::exit(1);
         }
@@ -339,13 +446,10 @@ pub fn print_hook(shell: &str) -> Result<()> {
 /// Retrieve the raw hook script for the specified shell.
 pub(crate) fn get_hook(shell: &str) -> Result<&'static str> {
     let target = shell.to_lowercase();
-    match target.as_str() {
-        "powershell" | "pwsh" => Ok(POWERSHELL_HOOK),
-        "bash" => Ok(BASH_HOOK),
-        "zsh" => Ok(ZSH_HOOK),
-        "nu" | "nushell" => Ok(NUSHELL_HOOK),
-        _ => anyhow::bail!(
-            "unsupported shell: '{shell}'. Supported: bash, zsh, powershell (pwsh), nushell (nu)"
+    match spec_for_shell(&target) {
+        Some(spec) => Ok(spec.hook),
+        None => anyhow::bail!(
+            "unsupported shell: '{shell}'. Supported: bash, zsh, fish, powershell (pwsh), nushell (nu)"
         ),
     }
 }
@@ -378,6 +482,7 @@ fn install_all_shell_hooks() -> Result<()> {
     install_powershell_hook()?;
     install_single_shell_hook(&bash_profile_path()?, &BASH_SPEC)?;
     install_single_shell_hook(&zsh_profile_path()?, &ZSH_SPEC)?;
+    install_single_shell_hook(&fish_config_path()?, &FISH_SPEC)?;
     install_single_shell_hook(&nushell_config_path()?, &NUSHELL_SPEC)?;
     Ok(())
 }
@@ -588,7 +693,7 @@ fn show_status() -> Result<()> {
         eprintln!("  session log dir: {}", session_log_dir().display());
     } else {
         eprintln!("  no shell hooks installed");
-        eprintln!("  run `sivtr init bash` (or zsh/pwsh/nushell) to install");
+        eprintln!("  run `sivtr init bash` (or zsh/fish/pwsh/nushell) to install");
     }
 
     Ok(())
@@ -673,6 +778,11 @@ fn shell_specs() -> Vec<ShellSpecRef<'static>> {
             path_fn: zsh_profile_path,
         },
         ShellSpecRef {
+            name: "fish",
+            spec: &FISH_SPEC,
+            path_fn: fish_config_path,
+        },
+        ShellSpecRef {
             name: "nushell",
             spec: &NUSHELL_SPEC,
             path_fn: nushell_config_path,
@@ -730,6 +840,25 @@ fn bash_profile_path() -> Result<PathBuf> {
 fn zsh_profile_path() -> Result<PathBuf> {
     let home = dirs::home_dir().context("Failed to resolve home directory")?;
     Ok(home.join(".zshrc"))
+}
+
+fn fish_config_path() -> Result<PathBuf> {
+    let home = dirs::home_dir().context("Failed to resolve home directory")?;
+    Ok(fish_config_in(
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .as_deref(),
+        &home,
+    ))
+}
+
+/// Fish follows the XDG layout on every platform; `dirs::config_dir()` would
+/// put the file under ~/Library on macOS, where fish never reads it.
+fn fish_config_in(xdg_config_home: Option<&Path>, home: &Path) -> PathBuf {
+    match xdg_config_home.filter(|path| !path.as_os_str().is_empty()) {
+        Some(xdg) => xdg.join("fish").join("config.fish"),
+        None => home.join(".config").join("fish").join("config.fish"),
+    }
 }
 
 fn nushell_config_path() -> Result<PathBuf> {
@@ -972,10 +1101,10 @@ mod tests {
         shell_single_quote, TMUX_HOOK, TMUX_SPEC,
     };
     use super::{
-        desktop_exec_quote, render_macos_shortcut_plist, render_macos_shortcut_script,
-        shell_hook_state, shell_printed_path, update_existing_hook, xml_escape, HookState,
-        BASH_HOOK, BASH_SPEC, MACOS_SHORTCUT_LABEL, NUSHELL_HOOK, NUSHELL_SPEC, POWERSHELL_HOOK,
-        POWERSHELL_SPEC, ZSH_HOOK, ZSH_SPEC,
+        desktop_exec_quote, fish_config_in, render_macos_shortcut_plist,
+        render_macos_shortcut_script, shell_hook_state, shell_printed_path, update_existing_hook,
+        xml_escape, HookState, BASH_HOOK, BASH_SPEC, FISH_HOOK, FISH_SPEC, MACOS_SHORTCUT_LABEL,
+        NUSHELL_HOOK, NUSHELL_SPEC, POWERSHELL_HOOK, POWERSHELL_SPEC, ZSH_HOOK, ZSH_SPEC,
     };
     use std::path::Path;
 
@@ -985,6 +1114,9 @@ mod tests {
             .unwrap()
             .contains("SIVTR_TERMINAL_ID"));
         assert!(super::get_hook("zsh")
+            .unwrap()
+            .contains("SIVTR_TERMINAL_ID"));
+        assert!(super::get_hook("fish")
             .unwrap()
             .contains("SIVTR_TERMINAL_ID"));
         assert!(super::get_hook("pwsh")
@@ -1151,7 +1283,13 @@ mod tests {
 
     #[test]
     fn every_hook_proxies_the_terminal_and_gates_capture() {
-        for hook in [POWERSHELL_HOOK, BASH_HOOK, ZSH_HOOK, NUSHELL_HOOK] {
+        for hook in [
+            POWERSHELL_HOOK,
+            BASH_HOOK,
+            ZSH_HOOK,
+            FISH_HOOK,
+            NUSHELL_HOOK,
+        ] {
             // One re-exec entry, and it must be guarded or the shell loops.
             assert!(hook.contains("sivtr pty-proxy run"), "{hook}");
             assert!(hook.contains("SIVTR_PTY_PROXIED"), "{hook}");
@@ -1164,18 +1302,365 @@ mod tests {
         }
 
         // Every hook opens the block itself and lets `report` close it.
-        for hook in [POWERSHELL_HOOK, BASH_HOOK, ZSH_HOOK, NUSHELL_HOOK] {
+        for hook in [
+            POWERSHELL_HOOK,
+            BASH_HOOK,
+            ZSH_HOOK,
+            FISH_HOOK,
+            NUSHELL_HOOK,
+        ] {
             assert!(hook.contains("133;C"), "{hook}");
         }
     }
 
     #[test]
     fn shell_hooks_do_not_run_workspace_resolution() {
-        for hook in [POWERSHELL_HOOK, BASH_HOOK, ZSH_HOOK, NUSHELL_HOOK] {
+        for hook in [
+            POWERSHELL_HOOK,
+            BASH_HOOK,
+            ZSH_HOOK,
+            FISH_HOOK,
+            NUSHELL_HOOK,
+        ] {
             assert!(!hook.contains("git rev-parse"));
             assert!(!hook.contains("terminal-log"));
             assert!(!hook.contains("SIVTR_SESSION_LOG"));
         }
+    }
+
+    #[test]
+    fn hooks_only_report_with_a_matching_start_and_close_open_blocks_on_exit() {
+        for hook in [BASH_HOOK, ZSH_HOOK] {
+            assert!(hook.contains("__sivtr_block_open=1"), "{hook}");
+            assert!(hook.contains("__sivtr_block_open:-0"), "{hook}");
+        }
+        assert!(POWERSHELL_HOOK.contains("$Global:_sivtr_block_open"));
+        assert!(BASH_HOOK.contains("__sivtr_exit_cleanup"));
+        assert!(ZSH_HOOK.contains("_sivtr_exit_cleanup"));
+        assert!(ZSH_HOOK.contains("zshexit_functions"));
+    }
+
+    #[cfg(unix)]
+    fn run_interactive_hook_shell(
+        shell: &str,
+        profile: &str,
+        input: &str,
+        hook: &str,
+    ) -> (Option<i32>, String) {
+        let (code, log, _) = run_interactive_hook_shell_env(shell, profile, input, hook, "dumb");
+        (code, log)
+    }
+
+    #[cfg(unix)]
+    fn run_interactive_hook_shell_env(
+        shell: &str,
+        profile: &str,
+        input: &str,
+        hook: &str,
+        term: &str,
+    ) -> (Option<i32>, String, String) {
+        if shell == "fish" {
+            return run_interactive_fish_shell_env(profile, input, hook, term);
+        }
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hook_path = dir.path().join("hook.sh");
+        let log_path = dir.path().join("reports.log");
+        let history_path = dir.path().join("history");
+        let config_dir = dir.path().join("config");
+        std::fs::write(&hook_path, hook).expect("write hook");
+        std::fs::write(&history_path, "stale-history-command\n").expect("write history");
+        let rc = profile
+            .replace("@LOG@", &log_path.display().to_string())
+            .replace("@HOOK@", &hook_path.display().to_string())
+            .replace("@HISTORY@", &history_path.display().to_string());
+
+        let mut command = Command::new(shell);
+        match shell {
+            "bash" => {
+                let rc_path = dir.path().join("rc");
+                std::fs::write(&rc_path, rc).expect("write bash rc");
+                command
+                    .args(["--noprofile", "--rcfile"])
+                    .arg(&rc_path)
+                    .arg("-i");
+            }
+            "zsh" => {
+                std::fs::write(dir.path().join(".zshrc"), rc).expect("write zshrc");
+                command.env("ZDOTDIR", dir.path()).arg("-i");
+            }
+            other => panic!("unsupported hook shell: {other}"),
+        }
+        let mut child = command
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .env("XDG_CONFIG_HOME", &config_dir)
+            .env("XDG_DATA_HOME", dir.path().join("data"))
+            .env("XDG_CACHE_HOME", dir.path().join("cache"))
+            .env("XDG_STATE_HOME", dir.path().join("state"))
+            .env("SIVTR_HOME", dir.path().join("sivtr"))
+            .env("TERM", term)
+            .env("HOOK_LOG", &log_path)
+            .env("HOOK_FILE", &hook_path)
+            .env("HOOK_HISTORY", &history_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn hook shell");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(input.as_bytes())
+            .expect("write input");
+        let output = child.wait_with_output().expect("wait hook shell");
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        (output.status.code(), log, stdout)
+    }
+
+    /// Fish only runs its interactive reader (and fires `fish_preexec` /
+    /// `fish_postexec`) when stdin is a terminal, so hook tests need a pty
+    /// instead of pipes.
+    #[cfg(unix)]
+    fn run_interactive_fish_shell_env(
+        profile: &str,
+        input: &str,
+        hook: &str,
+        term: &str,
+    ) -> (Option<i32>, String, String) {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hook_path = dir.path().join("hook.sh");
+        let log_path = dir.path().join("reports.log");
+        let history_path = dir.path().join("history");
+        let config_dir = dir.path().join("config");
+        let fish_config_dir = config_dir.join("fish");
+        std::fs::write(&hook_path, hook).expect("write hook");
+        std::fs::write(&history_path, "stale-history-command\n").expect("write history");
+        let rc = profile
+            .replace("@LOG@", &log_path.display().to_string())
+            .replace("@HOOK@", &hook_path.display().to_string())
+            .replace("@HISTORY@", &history_path.display().to_string());
+        std::fs::create_dir_all(&fish_config_dir).expect("fish config dir");
+        std::fs::write(fish_config_dir.join("config.fish"), rc).expect("write fish config");
+
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open hook pty");
+        let mut command = CommandBuilder::new("fish");
+        command.arg("-i");
+        command.env("HOME", dir.path());
+        command.env("USERPROFILE", dir.path());
+        command.env("XDG_CONFIG_HOME", &config_dir);
+        command.env("XDG_DATA_HOME", dir.path().join("data"));
+        command.env("XDG_CACHE_HOME", dir.path().join("cache"));
+        command.env("XDG_STATE_HOME", dir.path().join("state"));
+        command.env("SIVTR_HOME", dir.path().join("sivtr"));
+        command.env("TERM", term);
+        command.env("HOOK_LOG", &log_path);
+        command.env("HOOK_FILE", &hook_path);
+        command.env("HOOK_HISTORY", &history_path);
+        let mut child = pair.slave.spawn_command(command).expect("spawn hook shell");
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().expect("pty reader");
+        let mut writer = pair.master.take_writer().expect("pty writer");
+        let drain = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => out.extend_from_slice(&buffer[..read]),
+                }
+            }
+            out
+        });
+        writer.write_all(input.as_bytes()).expect("write input");
+        writer.flush().expect("flush");
+        drop(writer);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut exit_code = None;
+        let mut reaped = false;
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exit_code = i32::try_from(status.exit_code()).ok();
+                    reaped = true;
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) => break,
+            }
+        }
+        if !reaped {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let stdout = String::from_utf8_lossy(&drain.join().unwrap_or_default()).into_owned();
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        (exit_code, log, stdout)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_hook_reports_only_blocks_with_a_start_and_closes_on_exit() {
+        let rc = r#": > "@LOG@"
+sivtr() { printf 'REPORT %s\n' "$*" >> "$HOOK_LOG"; }
+export SIVTR_PTY_PROXY=1
+export SIVTR_PTY_PROXIED=1
+PS1='$ '
+HISTFILE="@HISTORY@"
+source "@HOOK@"
+"#;
+        let (code, log) =
+            run_interactive_hook_shell("bash", rc, "echo hook-body\n\nexit 0\n", BASH_HOOK);
+        assert_eq!(code, Some(0));
+        assert!(
+            !log.contains("stale-history-command"),
+            "first prompt must not report seeded history: {log}"
+        );
+        assert!(
+            log.lines()
+                .any(|line| line.contains("--command echo hook-body")),
+            "{log}"
+        );
+        assert!(
+            !log.contains("--command exit"),
+            "exit must not be reported as a user command: {log}"
+        );
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.starts_with("REPORT"))
+                .count(),
+            2,
+            "only echo and the exit cleanup report: {log}"
+        );
+
+        let (code, log) = run_interactive_hook_shell("bash", rc, "exit 7\n", BASH_HOOK);
+        assert_eq!(code, Some(7));
+        assert!(log.contains("--exit 7"), "{log}");
+        assert!(!log.contains("stale-history-command"), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_hook_preserves_previous_exit_trap_under_errexit() {
+        let rc = r#": > "@LOG@"
+sivtr() { printf 'REPORT %s\n' "$*" >> "$HOOK_LOG"; }
+trap 'printf "PREVIOUS_EXIT %s\n" "$?" >> "$HOOK_LOG"' EXIT
+export SIVTR_PTY_PROXY=1
+export SIVTR_PTY_PROXIED=1
+PS1='$ '
+HISTFILE="@HISTORY@"
+source "@HOOK@"
+set -e
+"#;
+        let (code, log) = run_interactive_hook_shell("bash", rc, "exit 7\n", BASH_HOOK);
+        assert_eq!(
+            code,
+            Some(7),
+            "the original exit code must be preserved: {log}"
+        );
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.starts_with("PREVIOUS_EXIT 7"))
+                .count(),
+            1,
+            "the previous EXIT trap must run once with the exit status: {log}"
+        );
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.starts_with("REPORT"))
+                .count(),
+            1,
+            "only the exit cleanup report runs once: {log}"
+        );
+        assert!(log.contains("--exit 7"), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zsh_hook_reports_only_blocks_with_a_start() {
+        if std::process::Command::new("zsh")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let rc = r#": > "@LOG@"
+sivtr() { printf 'REPORT %s\n' "$*" >> "$HOOK_LOG"; }
+export SIVTR_PTY_PROXY=1
+export SIVTR_PTY_PROXIED=1
+PS1='$ '
+HISTFILE="@HISTORY@"
+source "@HOOK@"
+"#;
+        let (code, log) =
+            run_interactive_hook_shell("zsh", rc, "echo hook-body\n\nexit 0\n", ZSH_HOOK);
+        assert_eq!(code, Some(0));
+        assert!(
+            !log.contains("stale-history-command"),
+            "first prompt must not report seeded history: {log}"
+        );
+        assert!(
+            log.lines()
+                .any(|line| line.contains("--command echo hook-body")),
+            "{log}"
+        );
+        assert!(!log.contains("--command exit"), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zsh_hook_keeps_existing_exit_trap_and_closes_once() {
+        if std::process::Command::new("zsh")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let rc = r#": > "@LOG@"
+sivtr() { printf 'REPORT %s\n' "$*" >> "$HOOK_LOG"; }
+trap 'printf "PREVIOUS_EXIT %s\n" "$?" >> "$HOOK_LOG"' EXIT
+export SIVTR_PTY_PROXY=1
+export SIVTR_PTY_PROXIED=1
+PS1='$ '
+HISTFILE="@HISTORY@"
+source "@HOOK@"
+"#;
+        let (code, log) = run_interactive_hook_shell("zsh", rc, "exit 7\n", ZSH_HOOK);
+        assert_eq!(code, Some(7));
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.starts_with("PREVIOUS_EXIT 7"))
+                .count(),
+            1,
+            "the existing EXIT trap must still run once with status: {log}"
+        );
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.starts_with("REPORT"))
+                .count(),
+            1,
+            "sivtr cleanup must close the block once: {log}"
+        );
+        assert!(log.contains("--exit 7"), "{log}");
+        assert!(!log.contains("--command exit"), "{log}");
     }
 
     #[test]
@@ -1229,6 +1714,137 @@ mod tests {
         assert!(ZSH_HOOK.contains(r#"export SIVTR_TERMINAL_ID="${SIVTR_TERMINAL_ID:-$$}""#));
         assert!(ZSH_HOOK.contains("preexec_functions=(_sivtr_preexec"));
         assert!(ZSH_HOOK.contains("precmd_functions=(_sivtr_precmd"));
+        // Existing EXIT traps stay installed; cleanup joins zsh's hook array.
+        assert!(ZSH_HOOK.contains("zshexit_functions=(_sivtr_exit_cleanup"));
+        assert!(!ZSH_HOOK.contains("trap '_sivtr_exit_cleanup' EXIT"));
+    }
+
+    #[test]
+    fn replaces_existing_fish_block() {
+        let profile = format!("before\n{FISH_HOOK}\nafter\n");
+        let updated =
+            update_existing_hook(&profile, &FISH_SPEC).expect("fish hook should be detected");
+
+        assert_eq!(updated, profile);
+    }
+
+    #[test]
+    fn fish_config_follows_xdg() {
+        let home = Path::new("/home/user");
+        assert_eq!(
+            fish_config_in(Some(Path::new("/xdg")), home),
+            Path::new("/xdg/fish/config.fish")
+        );
+        assert_eq!(
+            fish_config_in(None, home),
+            Path::new("/home/user/.config/fish/config.fish")
+        );
+    }
+
+    #[test]
+    fn fish_hook_uses_fish_events() {
+        assert!(FISH_HOOK.contains(r"printf '\033]133;C\033\\\\'"));
+        assert!(FISH_HOOK.contains("--on-event fish_preexec"));
+        assert!(FISH_HOOK.contains("--on-event fish_postexec"));
+        assert!(FISH_HOOK.contains("exec sivtr pty-proxy run fish"));
+        assert!(FISH_HOOK.contains("status is-interactive"));
+        assert!(FISH_HOOK.contains("status test-feature mark-prompt"));
+        assert!(FISH_HOOK.contains(r#"test "$TERM" != dumb"#));
+        assert!(FISH_HOOK.contains("pty-proxy report --no-marker"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fish_hook_keeps_explicit_markers_on_dumb_terminals() {
+        if std::process::Command::new("fish")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let native_marks = std::process::Command::new("fish")
+            .args(["--no-config", "-c", "status test-feature mark-prompt"])
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        let rc = r#": > "$HOOK_LOG"
+function sivtr
+    printf 'REPORT %s\n' (string join ' ' -- $argv) >> "$HOOK_LOG"
+end
+set -gx SIVTR_PTY_PROXY 1
+set -gx SIVTR_PTY_PROXIED 1
+source "$HOOK_FILE"
+"#;
+        let (code, log, stdout) = run_interactive_hook_shell_env(
+            "fish",
+            rc,
+            "echo hook-body\nexit 0\n",
+            FISH_HOOK,
+            "dumb",
+        );
+        assert_eq!(code, Some(0), "{log}");
+        let reports: Vec<&str> = log
+            .lines()
+            .filter(|line| line.starts_with("REPORT"))
+            .collect();
+        assert!(
+            reports
+                .iter()
+                .any(|line| line.contains("--command echo hook-body")),
+            "{log}"
+        );
+        assert!(
+            reports.iter().all(|line| !line.contains("--no-marker")),
+            "dumb terminal reports must write their own D marker: {log}"
+        );
+        assert!(
+            stdout.contains("\x1b]133;C\x1b\\"),
+            "dumb terminal must get explicit C: {stdout:?}"
+        );
+        // Fish before the mark-prompt feature query still emits its own
+        // markers; newer fish suppress them on dumb terminals.
+        if native_marks {
+            assert!(
+                !stdout.contains("\x1b]133;D"),
+                "dumb fish must not emit native D: {stdout:?}"
+            );
+        }
+        if !native_marks {
+            return;
+        }
+        let (code, log, stdout) = run_interactive_hook_shell_env(
+            "fish",
+            rc,
+            "echo hook-body\nexit 0\n",
+            FISH_HOOK,
+            "xterm-256color",
+        );
+        assert_eq!(code, Some(0), "{log}");
+        let reports: Vec<&str> = log
+            .lines()
+            .filter(|line| line.starts_with("REPORT"))
+            .collect();
+        assert!(
+            reports
+                .iter()
+                .any(|line| line.contains("--command echo hook-body")),
+            "{log}"
+        );
+        assert!(
+            reports.iter().all(|line| line.contains("--no-marker")),
+            "native fish closes blocks itself: {log}"
+        );
+        assert!(
+            !reports.iter().any(|line| line.contains("--exit")),
+            "native fish reports only metadata at command start: {log}"
+        );
+        assert!(stdout.contains("133;C;"), "expected native C: {stdout:?}");
+        assert!(stdout.contains("133;D;"), "expected native D: {stdout:?}");
+        assert!(
+            !stdout.contains("\x1b]133;C\x1b\\"),
+            "hook must not add explicit C when fish marks natively: {stdout:?}"
+        );
     }
 
     #[test]

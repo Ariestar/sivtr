@@ -23,14 +23,13 @@ Both devices need `sivtr` installed. The daemon auto-starts when share/remote co
 On the device that owns the workspace:
 
 ```bash
-sivtr share                   # pick workspace (Enter = current); create share only
-sivtr share invite <name>     # single-use invite (stdout = bare key)
+sivtr share create --to peer           # create/reuse this workspace peer share; stdout = bare invite key
 ```
 
 On the other device, from the workspace where you want the remote:
 
 ```bash
-sivtr remote add desk <invite>
+sivtr share accept --as desk <invite>
 sivtr remote test desk
 ```
 
@@ -50,8 +49,8 @@ sivtr filter @remote_hits -m "cargo test" --save remote_tests --refs
 Owner:
 
 ```bash
-sivtr share grants alice-desk
-sivtr share revoke alice-desk <peer>
+sivtr share grants
+sivtr share revoke --peer <peer>
 ```
 
 Peer:
@@ -63,4 +62,4 @@ sivtr remote remove desk
 
 ## Demo video outline
 
-Show two machines: owner runs `sivtr share` then `share invite`, consumer redeems the invite as remote `desk`, searches `desk:terminal` for a failure, zooms the hit, and continues the fix from the teammate's evidence.
+Show two machines: owner runs `sivtr share create --to peer`, consumer redeems the invite as remote `desk`, searches `desk:terminal` for a failure, zooms the hit, and continues the fix from the teammate's evidence.

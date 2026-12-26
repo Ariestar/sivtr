@@ -11,10 +11,9 @@ pub fn execute(cmd: ConfigCommand) -> Result<()> {
             println!("Config file: {}", path.display());
             println!();
 
-            if path.exists() {
-                let content = std::fs::read_to_string(&path)?;
-                println!("{content}");
-            } else {
+            let value = sivtr_core::config::read_text()?;
+            let content = value.text;
+            if !value.exists {
                 println!("(file does not exist - using defaults)");
                 println!();
                 let config = SivtrConfig::default();
@@ -22,11 +21,18 @@ pub fn execute(cmd: ConfigCommand) -> Result<()> {
                 println!("{content}");
                 println!();
                 println!("Run `sivtr config init` to create the config file.");
+            } else {
+                println!("{content}");
             }
         }
         Some(ConfigAction::Init) => {
-            let path = SivtrConfig::init_default()?;
-            println!("Config file created: {}", path.display());
+            let path = SivtrConfig::config_path()?;
+            let content = sivtr_core::config::to_toml_string(&SivtrConfig::default())?;
+            if sivtr_core::config::create_text(&content)? {
+                println!("Config file created: {}", path.display());
+            } else {
+                println!("Config file already exists: {}", path.display());
+            }
         }
         Some(ConfigAction::Edit) => {
             let path = SivtrConfig::init_default()?;

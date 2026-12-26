@@ -1,70 +1,52 @@
+//! Qoder CLI sessions (global channel, `qodercli`) and the CN channel
+//! (`qoderclicn`). The global CLI shares its home with the Qoder IDE, so one
+//! provider covers both.
+//!
+//! Layout (`QODER_HOME`, default `~/.qoder`):
+//! ```text
+//! projects/<cwd-slug>/<session-uuid>.jsonl
+//! ```
+//! The cwd slug replaces path separators with `--` (e.g. `D:\Coding\sivtr` →
+//! `D--Coding-sivtr`). The CN channel uses the same schema under
+//! `QODER_CN_HOME` (default `~/.qoder-cn`); only the home directory differs.
+//! Both environment overrides treat blank values as unset, so the platform
+//! home default stays in effect unless an override names a root.
+
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::agents::paths;
 use crate::agents::{
     extract_content_text, filter_sessions_by_workspace, parse_jsonl_meta, parse_jsonl_session,
-    pretty_json_value, push_block, push_tool_block, AgentBlockKind, AgentProvider, AgentSession,
-    AgentSessionMeta, AgentSessionProvider, SessionInfo,
+    pretty_json_value, push_block, push_tool_block, AgentBlockKind, AgentDraft, AgentSessionMeta,
+    SessionInfo, SessionListing,
 };
 
 const PROVIDER_NAME: &str = "Qoder";
 
-/// Qoder CLI sessions (global channel, `qodercli`).
-///
-/// The global CLI shares its home with the Qoder IDE, so one provider covers
-/// both. Layout (default `~/.qoder`):
-/// ```text
-/// projects/<cwd-slug>/<session-uuid>.jsonl
-/// ```
-/// The cwd slug replaces path separators with `--` (e.g. `D:\Coding\sivtr` → `D--Coding-sivtr`).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct QoderProvider;
-
-/// Qoder CLI CN sessions (`qoderclicn`).
-///
-/// Same JSONL schema as the global CLI, separate home (default `~/.qoder-cn`);
-/// only the home directory differs.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct QoderCnProvider;
-
-impl AgentSessionProvider for QoderProvider {
-    fn provider(&self) -> AgentProvider {
-        AgentProvider::Qoder
-    }
-
-    fn list_recent_sessions(&self, cwd: Option<&Path>) -> Result<Vec<SessionInfo>> {
-        list_recent_sessions_in(&qoder_projects_dir(), cwd)
-    }
-
-    fn parse_session_file(&self, path: &Path) -> Result<AgentSession> {
-        parse_jsonl_session(path, PROVIDER_NAME, apply_event)
-    }
+pub(crate) fn list(cwd: Option<&Path>) -> Result<SessionListing> {
+    list_recent_sessions_in(&qoder_projects_dir(), cwd)
 }
 
-impl AgentSessionProvider for QoderCnProvider {
-    fn provider(&self) -> AgentProvider {
-        AgentProvider::QoderCn
-    }
+pub(crate) fn list_cn_outcome(cwd: Option<&Path>) -> Result<SessionListing> {
+    list_recent_sessions_in(&qoder_cn_projects_dir(), cwd)
+}
 
-    fn list_recent_sessions(&self, cwd: Option<&Path>) -> Result<Vec<SessionInfo>> {
-        list_recent_sessions_in(&qoder_cn_projects_dir(), cwd)
-    }
-
-    fn parse_session_file(&self, path: &Path) -> Result<AgentSession> {
-        parse_jsonl_session(path, PROVIDER_NAME, apply_event)
-    }
+pub(crate) fn decode_transcript(path: &Path) -> Result<AgentDraft> {
+    parse_jsonl_session(path, PROVIDER_NAME, apply_event)
 }
 
 /// Scan `projects/<cwd-slug>/<session>.jsonl` under `root`, newest first.
 /// Shared by the global and CN Qoder providers; only `root` differs.
-fn list_recent_sessions_in(root: &Path, cwd: Option<&Path>) -> Result<Vec<SessionInfo>> {
+fn list_recent_sessions_in(root: &Path, cwd: Option<&Path>) -> Result<SessionListing> {
     if !root.exists() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let mut sessions = Vec::new();
+    let mut failures = Vec::new();
     for bucket in fs::read_dir(root)
         .with_context(|| format!("Failed to read Qoder projects dir {}", root.display()))?
     {
@@ -95,23 +77,29 @@ fn list_recent_sessions_in(root: &Path, cwd: Option<&Path>) -> Result<Vec<Sessio
                         modified,
                     });
                 }
-                Err(_) => continue,
+                Err(error) => failures.push((path, format!("{error:#}"))),
             }
         }
     }
 
     sessions.sort_by_key(|s| s.modified);
     sessions.reverse();
-    Ok(filter_sessions_by_workspace(sessions, cwd))
+    Ok((filter_sessions_by_workspace(sessions, cwd), failures))
 }
 
 pub fn qoder_home() -> PathBuf {
+    if let Some(path) = paths::env_path("QODER_HOME") {
+        return path;
+    }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".qoder")
 }
 
 pub fn qoder_cn_home() -> PathBuf {
+    if let Some(path) = paths::env_path("QODER_CN_HOME") {
+        return path;
+    }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".qoder-cn")
@@ -157,7 +145,7 @@ fn update_meta(meta: &mut AgentSessionMeta, value: &Value) {
     }
 }
 
-fn apply_event(session: &mut AgentSession, value: &Value) {
+fn apply_event(session: &mut AgentDraft, value: &Value) {
     update_session_meta(session, value);
 
     if value.get("isMeta").and_then(Value::as_bool) == Some(true) {
@@ -176,7 +164,7 @@ fn apply_event(session: &mut AgentSession, value: &Value) {
     }
 }
 
-fn update_session_meta(session: &mut AgentSession, value: &Value) {
+fn update_session_meta(session: &mut AgentDraft, value: &Value) {
     if session.id.is_none() {
         session.id = value
             .get("sessionId")
@@ -202,7 +190,7 @@ fn update_session_meta(session: &mut AgentSession, value: &Value) {
 }
 
 fn apply_message(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     value: &Value,
     kind: AgentBlockKind,
     timestamp: Option<String>,
@@ -214,7 +202,7 @@ fn apply_message(
 }
 
 fn push_content_blocks(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     kind: AgentBlockKind,
     timestamp: Option<String>,
     content: &Value,
@@ -283,8 +271,51 @@ fn push_content_blocks(
 
 #[cfg(test)]
 mod tests {
-    use super::{QoderCnProvider, QoderProvider};
-    use crate::agents::{AgentBlockKind, AgentSessionProvider};
+    use super::*;
+    use crate::agents::{AgentBlockKind, AgentProvider};
+    use crate::test_fixtures::EnvGuard;
+
+    #[test]
+    fn homes_honour_env_overrides() {
+        let _guard = EnvGuard::capture(&["QODER_HOME", "QODER_CN_HOME"]);
+        let global = tempfile::tempdir().unwrap();
+        let cn = tempfile::tempdir().unwrap();
+
+        std::env::set_var("QODER_HOME", global.path());
+        std::env::set_var("QODER_CN_HOME", cn.path());
+
+        assert_eq!(qoder_home(), global.path());
+        assert_eq!(qoder_projects_dir(), global.path().join("projects"));
+        assert_eq!(qoder_cn_home(), cn.path());
+        assert_eq!(qoder_cn_projects_dir(), cn.path().join("projects"));
+
+        let bucket = qoder_projects_dir().join("repo");
+        std::fs::create_dir_all(&bucket).unwrap();
+        std::fs::write(
+            bucket.join("session.jsonl"),
+            r#"{"type":"user","sessionId":"env-1","cwd":"D:\\repo","message":{"role":"user","content":"hi"}}
+{"type":"assistant","sessionId":"env-1","cwd":"D:\\repo","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}
+"#,
+        )
+        .unwrap();
+        let listed = list(None).unwrap().0;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id.as_deref(), Some("env-1"));
+    }
+
+    #[test]
+    fn blank_home_overrides_fall_back_to_defaults() {
+        let _guard = EnvGuard::capture(&["QODER_HOME", "QODER_CN_HOME"]);
+
+        for blank in ["", "   "] {
+            std::env::set_var("QODER_HOME", blank);
+            std::env::set_var("QODER_CN_HOME", blank);
+            assert!(qoder_home().ends_with(".qoder"));
+            assert!(qoder_cn_home().ends_with(".qoder-cn"));
+            assert!(qoder_projects_dir().ends_with(PathBuf::from(".qoder").join("projects")));
+            assert!(qoder_cn_projects_dir().ends_with(PathBuf::from(".qoder-cn").join("projects")));
+        }
+    }
 
     #[test]
     fn parses_qoder_messages_and_tools() {
@@ -301,19 +332,49 @@ mod tests {
         )
         .unwrap();
 
-        let session = QoderProvider.parse_session_file(&path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Qoder, &path).unwrap();
 
         assert_eq!(session.id.as_deref(), Some("abc"));
         assert_eq!(session.cwd.as_deref(), Some("D:\\repo"));
-        assert_eq!(session.blocks.len(), 5);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[2].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[2].label.as_deref(), Some("Bash"));
-        assert_eq!(session.blocks[2].call_id.as_deref(), Some("toolu_1"));
-        assert_eq!(session.blocks[3].kind, AgentBlockKind::ToolOutput);
-        assert_eq!(session.blocks[3].call_id.as_deref(), Some("toolu_1"));
-        assert_eq!(session.blocks[4].kind, AgentBlockKind::Assistant);
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 5);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::Assistant
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].kind,
+            AgentBlockKind::ToolCall
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2]
+                .label
+                .as_deref(),
+            Some("Bash")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2]
+                .call_id
+                .as_deref(),
+            Some("toolu_1")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3].kind,
+            AgentBlockKind::ToolOutput
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[3]
+                .call_id
+                .as_deref(),
+            Some("toolu_1")
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[4].kind,
+            AgentBlockKind::Assistant
+        );
     }
 
     #[test]
@@ -331,12 +392,22 @@ mod tests {
         )
         .unwrap();
 
-        let session = QoderProvider.parse_session_file(&path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Qoder, &path).unwrap();
 
         assert_eq!(session.title.as_deref(), Some("My Session"));
-        assert_eq!(session.blocks.len(), 2);
-        assert_eq!(session.blocks[0].text.trim(), "real task");
-        assert_eq!(session.blocks[1].text.trim(), "done");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 2);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0]
+                .text
+                .trim(),
+            "real task"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1]
+                .text
+                .trim(),
+            "done"
+        );
     }
 
     #[test]
@@ -352,7 +423,7 @@ mod tests {
         )
         .unwrap();
 
-        let session = QoderProvider.parse_session_file(&path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::Qoder, &path).unwrap();
 
         assert_eq!(session.cwd.as_deref(), Some("D:\\Coding\\sivtr"));
     }
@@ -370,12 +441,22 @@ mod tests {
         )
         .unwrap();
 
-        let session = QoderCnProvider.parse_session_file(&path).unwrap();
+        let session = crate::agents::test_parse(AgentProvider::QoderCn, &path).unwrap();
 
         assert_eq!(session.id.as_deref(), Some("cn-1"));
         assert_eq!(session.cwd.as_deref(), Some("D:\\repo"));
-        assert_eq!(session.blocks.len(), 2);
-        assert_eq!(session.blocks[0].text.trim(), "hello");
-        assert_eq!(session.blocks[1].text.trim(), "done");
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 2);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0]
+                .text
+                .trim(),
+            "hello"
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1]
+                .text
+                .trim(),
+            "done"
+        );
     }
 }

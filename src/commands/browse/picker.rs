@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use crossterm::event::{
     self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
@@ -19,8 +19,8 @@ use crate::tui::workspace::{
     active_rows, help_action_for_key, panel_inner_rows, render_workspace, search_match_half,
     selected_index, workspace_help_entries, workspace_hit_test, workspace_layout, ContentIoFocus,
     ContentIoFrame, ContentScrolls, ExpandedBlocks, ListPane, Rows, WorkspaceDialogue,
-    WorkspaceFocus, WorkspaceHelpAction, WorkspacePublishView, WorkspaceSearchView,
-    WorkspaceSession, WorkspaceSource, WorkspaceView,
+    WorkspaceFocus, WorkspaceHelpAction, WorkspaceSearchView, WorkspaceSession, WorkspaceSource,
+    WorkspaceView,
 };
 
 use super::content::{
@@ -34,13 +34,13 @@ use super::nav::{
     open_link_target, row_list_index, source_list_index, ContentBlockCursor,
 };
 use super::panes::{ContentCtx, ContentPane, DialogueCtx, DialoguePane};
-use super::publish_overlay::{self, OverlayFocus, OverlayKey, PublishOverlay};
 use super::selection::{refresh_next_level, toggle_block_selection, toggle_row_selection};
+use super::versions::{self as version_panel, OverlayOutcome};
 use super::visual::{
     apply_workspace_mouse_scroll, handle_content_mouse_select, handle_visual_select_key,
     MouseSelectionStart, VisualContentContext, VisualSelectMode, MOUSE_SCROLL_LINES,
 };
-use super::{PickerMode, PickerResult, PICK_CANCELLED_MESSAGE};
+use super::{cancelled, PickerResult};
 use crate::pane::{Pane, PaneInput, Viewport};
 
 fn session_record_snapshot(
@@ -64,7 +64,6 @@ pub(crate) fn run(
     source_scope: Vec<bool>,
     cwd: PathBuf,
     initial_focus: WorkspaceFocus,
-    options: &super::PickerOptions,
 ) -> Result<PickerResult> {
     debug_assert_eq!(sources.len(), source_scope.len());
     debug_assert_eq!(sources.len(), source_states.len());
@@ -116,11 +115,11 @@ pub(crate) fn run(
     let mut mouse_down_select: Option<MouseSelectionStart> = None;
     let mut show_help = false;
     let mut show_diagnostics = false;
+    let mut studio_panel: Option<version_panel::VersionPanel> = None;
+    let mut studio_conn: Option<rusqlite::Connection> = None;
     // First entry selected so the initial Down/j moves to the second line
     // instead of silently skipping the oldest warning.
     let mut diagnostics_state = ListState::default().with_selected(Some(0));
-    let mut publish_overlay: Option<PublishOverlay> = None;
-    let mut publish_error: Option<String> = None;
     let mut show_search = false;
     let mut search_query = String::new();
     let mut search_output = WorkspaceSearchOutput::default();
@@ -483,19 +482,6 @@ pub(crate) fn run(
                         fullscreen,
                         content_selection: visual_select_mode
                             .map(|mode: VisualSelectMode| mode.selection),
-                        publish: publish_overlay
-                            .as_ref()
-                            .map(|overlay| WorkspacePublishView {
-                                name: &overlay.name,
-                                name_input: overlay.focus == OverlayFocus::Name,
-                                selected: overlay.selected,
-                                redaction_count: overlay.draft.redaction_count,
-                                warning_count: overlay.draft.warning_count(),
-                                item_count: overlay.draft.item_count(),
-                                schema_version: overlay.draft.snapshot.schema_version(),
-                                preview: options.mode == PickerMode::Preview,
-                            }),
-                        publish_error: publish_error.as_deref(),
                         content_block_cursor: cursor_focus,
                         content_range: rows
                             .range_start(WorkspaceFocus::Content)
@@ -503,16 +489,16 @@ pub(crate) fn run(
                         content_marked: &content_marked,
                         content_frame: &content_frame,
                     },
-                )
+                );
+                if let Some(panel) = studio_panel.as_ref() {
+                    version_panel::render_overlay(frame, panel);
+                }
             })?;
             // Ratatui reveals the cursor after every frame. Keep it visible
             // only while typing in an overlay or while selecting text — a
             // plain click (no drag) never shows it.
             if show_search
                 || line_filter_input_open
-                || publish_overlay
-                    .as_ref()
-                    .is_some_and(|overlay| overlay.focus == OverlayFocus::Name)
                 || visual_select_mode
                     .is_some_and(|mode| mode.selection.anchor != mode.selection.cursor)
             {
@@ -548,8 +534,10 @@ pub(crate) fn run(
         match read_interaction()? {
             Event::Paste(text) => {
                 // Bracketed paste delivers the whole clipboard as one event;
-                // route it to the open text input (search or line filter).
-                if show_search {
+                // route it to the open text input (search, studio overlay, or line filter).
+                if let Some(panel) = studio_panel.as_mut() {
+                    version_panel::handle_paste(panel, &text);
+                } else if show_search {
                     // Search terms match single lines: fold every line break
                     // into a space so a trailing newline (common when copying
                     // a line) or a multi-line clipboard searches as one query
@@ -567,13 +555,6 @@ pub(crate) fn run(
                     );
                 } else if line_filter_input_open {
                     handle_line_filter_paste(&text, &mut line_filter, &mut line_filter_error);
-                } else if publish_overlay
-                    .as_ref()
-                    .is_some_and(|overlay| overlay.focus == OverlayFocus::Name)
-                {
-                    if let Some(overlay) = publish_overlay.as_mut() {
-                        overlay.name.push_str(&text);
-                    }
                 }
             }
             Event::Key(key) => {
@@ -590,9 +571,9 @@ pub(crate) fn run(
                         key.modifiers,
                         show_search
                             || line_filter_input_open
-                            || publish_overlay
+                            || studio_panel
                                 .as_ref()
-                                .is_some_and(|overlay| overlay.focus == OverlayFocus::Name),
+                                .is_some_and(version_panel::VersionPanel::is_text_editing),
                     )
                 {
                     continue;
@@ -601,58 +582,23 @@ pub(crate) fn run(
                 // Raw mode swallows Ctrl+C; without this the picker is unkillable by terminal
                 // control sequences and requires an external kill.
                 if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                    anyhow::bail!(PICK_CANCELLED_MESSAGE);
+                    return cancelled();
                 }
 
-                if let Some(overlay) = publish_overlay.as_mut() {
-                    let action = publish_overlay::handle_key(
-                        key,
-                        &mut overlay.selected,
-                        &mut overlay.name,
-                        &mut overlay.focus,
-                    );
-                    match action {
-                        OverlayKey::Cancel => {
-                            publish_overlay = None;
-                            publish_error = None;
-                        }
-                        OverlayKey::Confirm => {
-                            let Some(overlay) = publish_overlay.take() else {
-                                continue;
-                            };
-                            let PublishOverlay {
-                                selected,
-                                name,
-                                mut set,
-                                draft: preview_draft,
-                                ..
-                            } = overlay;
-                            let expires = publish_overlay::selected_expiry(selected);
-                            let title = preview_draft.snapshot.title().to_string();
-                            let draft = crate::commands::publish::load_draft_from_set(
-                                &mut set,
-                                Some(title),
-                                expires,
-                            )
-                            .context("rebuild publish draft from selected WorkSet")?;
-                            let save_name = (!name.is_empty()).then_some(name);
-                            return Ok(PickerResult::Publish {
-                                set,
-                                draft: Box::new(draft),
-                                expires,
-                                save_name,
-                            });
-                        }
-                        OverlayKey::Continue => {}
+                if let Some(panel) = studio_panel.as_mut() {
+                    let Some(conn) = studio_conn.as_ref() else {
+                        panel.show_error("the local archive is unavailable");
+                        continue;
+                    };
+                    let outcome = version_panel::handle_key(panel, conn, key);
+                    match outcome {
+                        OverlayOutcome::Continue => {}
+                        OverlayOutcome::Close => studio_panel = None,
                     }
                     continue;
                 }
 
                 if let Some(mode) = visual_select_mode.as_mut() {
-                    if key.code == KeyCode::Char('p') && key.modifiers == KeyModifiers::NONE {
-                        publish_error = Some("发布需要完整的区块选择".into());
-                        continue;
-                    }
                     let active = content_frame.active(content_io_focus, &mut content_scrolls);
                     if let Some(picked) = handle_visual_select_key(
                         key.code,
@@ -743,7 +689,7 @@ pub(crate) fn run(
                             show_help = false;
                             continue;
                         }
-                        KeyCode::Char('q') => anyhow::bail!(PICK_CANCELLED_MESSAGE),
+                        KeyCode::Char('q') => return cancelled(),
                         KeyCode::Up | KeyCode::Char('k') => {
                             let next = selected_index(&help_state).saturating_sub(1);
                             help_state.select(Some(next));
@@ -832,6 +778,23 @@ pub(crate) fn run(
                 };
 
                 if let Some(action) = action {
+                    if action == WorkspaceHelpAction::OpenThreadVersions {
+                        show_help = false;
+                        show_diagnostics = false;
+                        show_search = false;
+                        visual_select_mode = None;
+                        let (panel, conn) = match sivtr_core::archive::open() {
+                            Ok(conn) => {
+                                let panel = version_panel::VersionPanel::open(&conn);
+                                (panel, Some(conn))
+                            }
+                            Err(error) => (version_panel::VersionPanel::failed(error), None),
+                        };
+                        studio_panel = Some(panel);
+                        studio_conn = conn;
+                        redraw = true;
+                        continue;
+                    }
                     if action == WorkspaceHelpAction::CopyBlock {
                         if let Some(picked) =
                             workspace_picked_content_for_selected_parts(&rows.selection, &dialogues)
@@ -901,24 +864,6 @@ pub(crate) fn run(
                     )? {
                         HelpDispatch::Continue => {}
                         HelpDispatch::Picked(picked) => return Ok(PickerResult::Picked(picked)),
-                        HelpDispatch::Publish => {
-                            show_search = false;
-                            match crate::commands::publish::prepare_picker(
-                                &rows.selection,
-                                options.publish_title.as_deref(),
-                                options.publish_expiry,
-                            ) {
-                                Ok((set, draft)) => {
-                                    publish_error = None;
-                                    publish_overlay = Some(publish_overlay::new(
-                                        set,
-                                        draft,
-                                        options.publish_expiry,
-                                    ));
-                                }
-                                Err(error) => publish_error = Some(error.to_string()),
-                            }
-                        }
                         HelpDispatch::Refresh => {
                             let size = terminal.size()?;
                             let layout = workspace_layout(
@@ -956,7 +901,6 @@ pub(crate) fn run(
                     }
                 }
             }
-            Event::Mouse(_) if publish_overlay.is_some() => {}
             Event::Mouse(mouse) if show_help && !show_search => match mouse.kind {
                 MouseEventKind::ScrollUp => {
                     for _ in 0..MOUSE_SCROLL_LINES {
@@ -989,7 +933,7 @@ pub(crate) fn run(
                 }
                 _ => {}
             },
-            Event::Mouse(mouse) if !show_help && !show_search => {
+            Event::Mouse(mouse) if !show_help && !show_search && studio_panel.is_none() => {
                 let size = terminal.size()?;
                 let layout = workspace_layout(
                     ratatui::layout::Rect::new(0, 0, size.width, size.height),
@@ -1535,7 +1479,12 @@ mod tests {
         .contains("old:o1"));
         assert_eq!(
             dialogues[0].work_ref.as_ref().unwrap().to_string(),
-            "claude/test/1"
+            sivtr_core::record::WorkRef::agent(
+                sivtr_core::agents::AgentProvider::parse("claude").unwrap(),
+                "test",
+                1
+            )
+            .to_string()
         );
     }
 
@@ -1581,7 +1530,26 @@ mod tests {
                 .iter()
                 .map(|dialogue| dialogue.work_ref.as_ref().unwrap().to_string())
                 .collect::<Vec<_>>(),
-            vec!["codex/test/1", "codex/test/2", "claude/test/1"]
+            vec![
+                sivtr_core::record::WorkRef::agent(
+                    sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+                    "test",
+                    1
+                )
+                .to_string(),
+                sivtr_core::record::WorkRef::agent(
+                    sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+                    "test",
+                    2
+                )
+                .to_string(),
+                sivtr_core::record::WorkRef::agent(
+                    sivtr_core::agents::AgentProvider::parse("claude").unwrap(),
+                    "test",
+                    1
+                )
+                .to_string()
+            ]
         );
     }
 
@@ -2304,7 +2272,16 @@ mod tests {
         })
         .expect("work ref");
 
-        assert_eq!(work_ref.to_string(), "codex/test/1/p1");
+        assert_eq!(
+            work_ref.to_string(),
+            sivtr_core::record::WorkRef::agent(
+                sivtr_core::agents::AgentProvider::parse("codex").unwrap(),
+                "test",
+                1
+            )
+            .with_part(1)
+            .to_string()
+        );
     }
 
     #[test]
@@ -2656,17 +2633,17 @@ mod tests {
         plain: &str,
         index: usize,
     ) -> WorkRecord {
-        let work_ref = match source.kind {
+        let work_ref = match source.kind.as_ref() {
             None => WorkRef::terminal("test", index + 1),
-            Some(provider) => WorkRef::agent(provider, "test", index + 1),
+            Some(provider) => WorkRef::agent(provider.clone(), "test", index + 1),
         };
         WorkRecord {
             schema_version: RECORD_SCHEMA_VERSION,
             work_ref: work_ref.clone(),
             session: WorkSessionRef {
-                id: "test".to_string(),
                 canonical_id: Some("test-session-0123456789abcdef".to_string()),
                 path: None,
+                provider: source.kind.clone(),
             },
             cwd: None,
             time: WorkTime::default(),

@@ -16,12 +16,16 @@ pub struct SivtrConfig {
     pub theme: ThemeConfig,
     /// MCP stdio server settings.
     pub mcp: McpConfig,
-    /// Browser publication service settings.
-    pub publish: PublishConfig,
     /// OpenAI-compatible embedding service for semantic search.
     pub embedding: EmbeddingConfig,
     /// Terminal capture proxy settings.
     pub pty_proxy: PtyProxyConfig,
+    /// Sharing defaults.
+    pub share: ShareConfig,
+    /// Background provider capture.
+    pub capture: CaptureConfig,
+    /// Scheduled local retention.
+    pub retention: RetentionConfig,
 }
 
 /// Editor configuration.
@@ -90,15 +94,6 @@ pub struct McpConfig {
     pub idle_exit_secs: u64,
 }
 
-/// Endpoint for encrypted browser publications.  The endpoint is deliberately
-/// the only configurable publication integration point in v1; override
-/// `endpoint` in `config.toml` to use a self-hosted or staging service.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct PublishConfig {
-    pub endpoint: String,
-}
-
 /// Semantic-search embedding service. An empty endpoint deliberately disables
 /// semantic modes; callers must configure a concrete local or remote service.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,6 +108,73 @@ pub struct EmbeddingConfig {
     pub api_key_env: String,
     /// Maximum inputs per request.
     pub batch_size: usize,
+}
+
+/// Sharing defaults.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShareConfig {
+    /// Default TUI hosted-link lifetime: `2h`, `1d`, `3d`, `7d`, or `30d`.
+    pub expires: String,
+}
+
+impl Default for ShareConfig {
+    fn default() -> Self {
+        Self {
+            expires: "7d".to_string(),
+        }
+    }
+}
+
+/// Background provider capture.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CaptureConfig {
+    /// Scan provider stores continuously while the daemon runs.
+    pub enabled: bool,
+    /// Seconds between capture passes; values below 5 are raised to 5.
+    pub interval_secs: u64,
+    /// Push changed sessions to the configured cloud remote after each pass.
+    pub cloud_push: bool,
+    /// Pull remote sessions that are not offloaded after each push.
+    pub cloud_pull: bool,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_secs: 60,
+            cloud_push: true,
+            cloud_pull: true,
+        }
+    }
+}
+
+/// Scheduled local retention.
+///
+/// When enabled, the daemon applies `session prune --days <days> --apply`
+/// after each background capture pass. Only local archive rows are removed;
+/// native sources and cloud copies stay.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetentionConfig {
+    /// Apply retention during background capture.
+    pub enabled: bool,
+    /// Remove sessions inactive for at least this many days.
+    pub days: u64,
+    /// Keep starred sessions.
+    pub keep_starred: bool,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            days: 30,
+            keep_starred: true,
+        }
+    }
 }
 
 /// Terminal capture settings.
@@ -145,14 +207,6 @@ impl Default for HotkeyConfig {
 impl Default for McpConfig {
     fn default() -> Self {
         Self { idle_exit_secs: 60 }
-    }
-}
-
-impl Default for PublishConfig {
-    fn default() -> Self {
-        Self {
-            endpoint: "https://share.hnnulwh.cn".to_string(),
-        }
     }
 }
 
@@ -218,6 +272,63 @@ pub fn to_toml_string(config: &SivtrConfig) -> Result<String> {
     toml::to_string_pretty(config).context("Failed to serialize config to TOML")
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfigText {
+    pub text: String,
+    pub exists: bool,
+}
+
+/// Read the config file as text for `config show` and the web editor.
+pub fn read_text() -> Result<ConfigText> {
+    let path = SivtrConfig::config_path()?;
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(ConfigText { text, exists: true }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ConfigText {
+            text: String::new(),
+            exists: false,
+        }),
+        Err(error) => Err(error).with_context(|| format!("Failed to read {}", path.display())),
+    }
+}
+
+/// Create the config file only when it does not exist. Returns `false` when a
+/// file is already present.
+pub fn create_text(text: &str) -> Result<bool> {
+    use std::io::Write;
+
+    let path = SivtrConfig::config_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut file) => {
+            file.write_all(text.as_bytes())
+                .with_context(|| format!("Failed to write {}", path.display()))?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("Failed to create {}", path.display())),
+    }
+}
+
+/// Replace the config file with `text` using a temporary file.
+pub fn write_text(text: &str) -> Result<()> {
+    let path = SivtrConfig::config_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create {}", parent.display()))?;
+    }
+    let temporary = path.with_extension("toml.web.tmp");
+    std::fs::write(&temporary, text)
+        .with_context(|| format!("Failed to write {}", temporary.display()))?;
+    std::fs::rename(&temporary, &path)
+        .with_context(|| format!("Failed to replace {}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,6 +360,22 @@ mod tests {
         assert!(toml.contains("[sync]"));
         assert!(toml.contains("max_age_secs = 120"));
         assert_eq!(SivtrConfig::default().sync.max_age_secs, 15);
+    }
+
+    #[test]
+    fn retention_defaults_off_and_serializes() {
+        let config = SivtrConfig::default();
+        assert!(!config.retention.enabled);
+        assert_eq!(config.retention.days, 30);
+        assert!(config.retention.keep_starred);
+        let toml = to_toml_string(&config).expect("serialize retention config");
+        assert!(toml.contains("[retention]"));
+        assert!(toml.contains("days = 30"));
+        let parsed: SivtrConfig =
+            toml::from_str("[retention]\nenabled = true\ndays = 7\n").expect("parse retention");
+        assert!(parsed.retention.enabled);
+        assert_eq!(parsed.retention.days, 7);
+        assert!(parsed.retention.keep_starred);
     }
 
     #[test]
@@ -312,18 +439,6 @@ mod tests {
         assert!(toml.contains("[mcp]"));
         assert!(toml.contains("idle_exit_secs = 60"));
         assert_eq!(SivtrConfig::default().mcp.idle_exit_secs, 60);
-    }
-
-    #[test]
-    fn serializes_publish_endpoint() {
-        let toml = to_toml_string(&SivtrConfig::default()).expect("serialize publish config");
-        assert!(toml.contains("[publish]"));
-        assert!(toml.contains("endpoint = \"https://share.hnnulwh.cn\""));
-
-        assert!(
-            toml::from_str::<SivtrConfig>("[publish]\nendpont = \"https://example.com\"\n")
-                .is_err()
-        );
     }
 
     #[test]

@@ -3,9 +3,9 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 use crate::agents::{
-    extract_content_text, list_recent_jsonl_sessions, parse_jsonl_meta, parse_jsonl_session,
-    pretty_json_value, push_block, AgentBlockKind, AgentProvider, AgentSession, AgentSessionMeta,
-    AgentSessionProvider, SessionInfo,
+    extract_content_text, list_recent_jsonl_sessions_outcome, parse_jsonl_meta,
+    parse_jsonl_session, pretty_json_value, push_block, AgentBlockKind, AgentDraft,
+    AgentSessionMeta, SessionListing,
 };
 
 const PROVIDER_NAME: &str = "Cursor";
@@ -16,26 +16,17 @@ const PROVIDER_NAME: &str = "Cursor";
 /// `~/.cursor/projects/<project-id>/agent-transcripts/**/*.jsonl`
 ///
 /// When no transcripts exist, returns empty rather than inventing content.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CursorProvider;
+pub(crate) fn list(cwd: Option<&Path>) -> Result<SessionListing> {
+    list_recent_jsonl_sessions_outcome(
+        PROVIDER_NAME,
+        &cursor_transcripts_root(),
+        cwd,
+        parse_cursor_meta,
+    )
+}
 
-impl AgentSessionProvider for CursorProvider {
-    fn provider(&self) -> AgentProvider {
-        AgentProvider::Cursor
-    }
-
-    fn list_recent_sessions(&self, cwd: Option<&Path>) -> Result<Vec<SessionInfo>> {
-        list_recent_jsonl_sessions(
-            PROVIDER_NAME,
-            &cursor_transcripts_root(),
-            cwd,
-            parse_cursor_meta,
-        )
-    }
-
-    fn parse_session_file(&self, path: &Path) -> Result<AgentSession> {
-        parse_jsonl_session(path, PROVIDER_NAME, apply_event)
-    }
+pub(crate) fn decode_transcript(path: &Path) -> Result<AgentDraft> {
+    parse_jsonl_session(path, PROVIDER_NAME, apply_event)
 }
 
 pub fn cursor_home() -> PathBuf {
@@ -85,7 +76,7 @@ fn update_meta(meta: &mut AgentSessionMeta, value: &Value) {
     }
 }
 
-fn apply_event(session: &mut AgentSession, value: &Value) {
+fn apply_event(session: &mut AgentDraft, value: &Value) {
     if session.id.is_none() {
         session.id = value
             .get("sessionId")
@@ -174,7 +165,7 @@ fn apply_event(session: &mut AgentSession, value: &Value) {
     }
 }
 
-fn push_assistant(session: &mut AgentSession, timestamp: Option<String>, value: &Value) {
+fn push_assistant(session: &mut AgentDraft, timestamp: Option<String>, value: &Value) {
     let content = value
         .get("content")
         .or_else(|| value.get("text"))
@@ -232,7 +223,7 @@ fn push_assistant(session: &mut AgentSession, timestamp: Option<String>, value: 
 }
 
 fn push_text(
-    session: &mut AgentSession,
+    session: &mut AgentDraft,
     kind: AgentBlockKind,
     timestamp: Option<String>,
     value: &Value,
@@ -250,15 +241,14 @@ fn push_text(
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_event, CursorProvider};
-    use crate::agents::{AgentBlockKind, AgentProvider, AgentSession, AgentSessionProvider};
+    use super::{apply_event, list};
+    use crate::agents::{AgentBlockKind, AgentDraft, AgentProvider};
     use serde_json::json;
     use std::path::PathBuf;
 
     #[test]
     fn provider_name_is_cursor() {
         assert_eq!(AgentProvider::Cursor.name(), "Cursor");
-        assert_eq!(CursorProvider.provider(), AgentProvider::Cursor);
     }
 
     #[test]
@@ -283,17 +273,18 @@ mod tests {
         )
         .unwrap();
 
-        assert!(CursorProvider
-            .list_recent_sessions(Some(&dir.path().join("shared")))
-            .unwrap()
-            .is_empty());
-        let missing = CursorProvider
-            .find_current_session(&dir.path().join("shared"))
-            .unwrap();
-        let matching = CursorProvider
-            .find_current_session(&dir.path().join("other"))
-            .unwrap();
-        assert_eq!(CursorProvider.list_recent_sessions(None).unwrap().len(), 2);
+        assert!(list(Some(&dir.path().join("shared"))).unwrap().0.is_empty());
+        let missing = crate::agents::profile::find_current_session(
+            &AgentProvider::Cursor,
+            &dir.path().join("shared"),
+        )
+        .unwrap();
+        let matching = crate::agents::profile::find_current_session(
+            &AgentProvider::Cursor,
+            &dir.path().join("other"),
+        )
+        .unwrap();
+        assert_eq!(list(None).unwrap().0.len(), 2);
 
         assert_eq!(missing, None);
         assert_eq!(matching, Some(projects.join("other.jsonl")));
@@ -301,12 +292,12 @@ mod tests {
 
     #[test]
     fn maps_cursor_like_message_events() {
-        let mut session = AgentSession {
+        let mut session = AgentDraft {
             path: PathBuf::from("t.jsonl"),
             id: None,
             cwd: None,
             title: None,
-            blocks: Vec::new(),
+            events: Vec::new(),
         };
         apply_event(
             &mut session,
@@ -323,20 +314,29 @@ mod tests {
             }),
         );
         assert_eq!(session.cwd.as_deref(), Some("D:/repo"));
-        assert_eq!(session.blocks.len(), 3);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::Assistant);
-        assert_eq!(session.blocks[2].kind, AgentBlockKind::ToolCall);
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 3);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::Assistant
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].kind,
+            AgentBlockKind::ToolCall
+        );
     }
 
     #[test]
     fn maps_composer_role_message_envelope() {
-        let mut session = AgentSession {
+        let mut session = AgentDraft {
             path: PathBuf::from("t.jsonl"),
             id: None,
             cwd: None,
             title: None,
-            blocks: Vec::new(),
+            events: Vec::new(),
         };
         apply_event(
             &mut session,
@@ -359,13 +359,31 @@ mod tests {
                 }
             }),
         );
-        assert_eq!(session.blocks.len(), 3);
-        assert_eq!(session.blocks[0].kind, AgentBlockKind::User);
-        assert!(session.blocks[0].text.contains("kimi 3"));
-        assert_eq!(session.blocks[1].kind, AgentBlockKind::Assistant);
-        assert!(session.blocks[1].text.contains("Jina"));
-        assert_eq!(session.blocks[2].kind, AgentBlockKind::ToolCall);
-        assert_eq!(session.blocks[2].label.as_deref(), Some("Read"));
+        assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 3);
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[0].kind,
+            AgentBlockKind::User
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[0]
+            .text
+            .contains("kimi 3"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[1].kind,
+            AgentBlockKind::Assistant
+        );
+        assert!(crate::agents::test_session(session.clone()).blocks[1]
+            .text
+            .contains("Jina"));
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2].kind,
+            AgentBlockKind::ToolCall
+        );
+        assert_eq!(
+            crate::agents::test_session(session.clone()).blocks[2]
+                .label
+                .as_deref(),
+            Some("Read")
+        );
 
         for role in ["tool", "tool_result", "toolResult"] {
             for enveloped in [false, true] {
@@ -376,11 +394,17 @@ mod tests {
                     content
                 };
                 event["role"] = json!(role);
-                session.blocks.clear();
+                session.events.clear();
                 apply_event(&mut session, &event);
-                assert_eq!(session.blocks.len(), 1);
-                assert_eq!(session.blocks[0].kind, AgentBlockKind::ToolOutput);
-                assert_eq!(session.blocks[0].text, "tool output");
+                assert_eq!(crate::agents::test_session(session.clone()).blocks.len(), 1);
+                assert_eq!(
+                    crate::agents::test_session(session.clone()).blocks[0].kind,
+                    AgentBlockKind::ToolOutput
+                );
+                assert_eq!(
+                    crate::agents::test_session(session.clone()).blocks[0].text,
+                    "tool output"
+                );
             }
         }
     }

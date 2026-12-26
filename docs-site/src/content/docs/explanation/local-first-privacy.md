@@ -21,21 +21,20 @@ It does not provide a hosted transcript service by default.
 Terminal captures and agent sessions live in one local SQLite archive (`cache/archive.db`) under sivtr's home directory. Nothing leaves the machine in the process. Native session files remain the source of truth: the sync engine reads them locally, and session-addressed loads self-heal by parsing the native file when the archive copy is missing or stale.
 ## Explicit remote share
 
-Cross-device memory access is also opt-in. Nothing leaves the machine until you create a share (`sivtr share` / `share add`), issue an invite (`share invite`), and a peer redeems it:
+Cross-device memory access is also opt-in. Nothing leaves the machine until you run `sivtr share create --to peer` and a peer redeems the invite:
 
 ```bash
-sivtr share                   # interactive; create share only
-sivtr share invite alice-desk # single-use invite (stdout = bare key)
-sivtr remote add desk <invite> # peer names the remote in their workspace
+sivtr share create --to peer           # create/reuse this workspace peer share; stdout = bare invite key
+sivtr share accept --as desk <invite> # peer names the remote in their workspace
 ```
 
 Remote access is read-only. Secret redaction is on by default before records leave the device (`--no-redact` to disable for a share). Invites expire (default `10m`). Transport between daemons is encrypted iroh. Local-first remains the default: unregistered origins error.
 
 Full guide: [Remote Access](/usage/remote-access/).
 
-`sivtr publish` is a separate outbound boundary: an immutable snapshot from a local WorkSet, not a live mount. Whole-record WorkSets use v1 and project consecutive User/Assistant turns from one local agent session; `publish preview` without a source opens the existing TUI to select non-contiguous User, Assistant, Tool, Skill, and Thinking atoms within one session. Raw WorkSets, WorkRefs, `cwd`, session paths, and provider envelopes stay local; only the projected, redacted snapshot enters the encrypted envelope. The hosted service stores AES-256-GCM ciphertext; the viewing key stays in the URL fragment. `[publish].endpoint` defaults to `https://share.hnnulwh.cn` and can be changed in `config.toml`; there is no automatic failover between self-host and Cloudflare.
+`sivtr share create` is the browser-sharing boundary: it creates a capability with an explicit scope, optional expiry, and recipient. The capability is stored on the encrypted cloud remote; the read-only web link renders only the sessions inside that scope. The share host uses a managed key and performs server-side decryption, so links are bearer credentials until they expire or the owner runs `sivtr share revoke`. Raw WorkSets, WorkRefs, `cwd`, and session paths remain local.
 
-Guide: [Publish conversation links](/usage/publish/).
+Guide: [Share session history](/usage/remote-access/).
 
 ## Clipboard is an output boundary
 
@@ -54,5 +53,5 @@ Treat clipboard contents as shared with your desktop environment and clipboard m
 - Review copied text before pasting it into public chats, issues, hosted agents, or external AI tools.
 - Use line and regex filters to copy only the necessary evidence.
 - Prefer `--format json` / `--refs` search output for tooling, but remember JSON content can still include sensitive text.
-- Prefer short-lived invites and revoke grants (`sivtr share revoke`) when collaboration ends.
+- Prefer short-lived invites and revoke grants (`sivtr share revoke --peer`) when collaboration ends.
 

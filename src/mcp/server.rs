@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::commands::memory::{filter, search, show, workset, zoom};
+use crate::app::workset;
 use crate::remote::ipc;
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -15,9 +15,8 @@ use rmcp::{
 use serde::Serialize;
 
 use super::types::{
-    memory_result, show_result, to_filter_args, to_search_args, to_show_args, to_zoom_args,
-    FilterParams, ProviderStatus, SearchParams, ShowParams, StatsParams, StatusParams,
-    StatusResult, UsageParams, VarStatus, ZoomParams,
+    ProviderStatus, SearchParams, ShowParams, StatsParams, StatusParams, StatusResult, UsageParams,
+    VarStatus, ZoomParams,
 };
 
 #[derive(Clone)]
@@ -25,6 +24,18 @@ pub struct SivtrMcp {
     // Used by #[tool_handler] macro-generated ServerHandler methods.
     #[allow(dead_code)]
     tool_router: ToolRouter<Self>,
+}
+
+impl Default for SivtrMcp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct ThreadParams {
+    /// Thread model request, for example {"op":"thread_list"} or {"op":"thread_show","thread":"thread/<id>"}.
+    request: serde_json::Value,
 }
 
 #[tool_router]
@@ -36,62 +47,53 @@ impl SivtrMcp {
     }
 
     #[tool(
-        description = "Search local or mounted remote workspace memory (terminal + AI sessions). Uses the same bounds as CLI search: defaults to latest=5 when neither latest nor limit is set. Prefer narrow queries. Returns refs and compact summaries by default."
+        description = "Thread model operations: list/show/spaces/search Threads, inspect Versions, resolve Thread refs, fork/merge/compose/split/edit/exclude/reorder/undo/restore Version manifests, and label/archive/delete Threads. Returns Thread/Version/Turn refs. Never launches providers or commands, reads arbitrary files, accesses field keys, mutates cloud/shares, or publishes."
+    )]
+    fn sivtr_thread(
+        &self,
+        Parameters(params): Parameters<ThreadParams>,
+    ) -> Result<CallToolResult, McpError> {
+        ok_json(run_tool("thread", &params)?)
+    }
+
+    #[tool(
+        description = "Search local or mounted Thread space memory. Defaults to source=memory and latest=5 when neither latest nor limit is set. Returns Thread/Version/Turn refs, compact summaries, match evidence, and any sync warnings."
     )]
     fn sivtr_search(
         &self,
         Parameters(params): Parameters<SearchParams>,
     ) -> Result<CallToolResult, McpError> {
-        let detail = params.detail.clone();
-        let save = params.save.clone();
-        let args = to_search_args(&params).map_err(invalid_params)?;
-        let set = search::run(&args).map_err(tool_error)?;
-        let result = memory_result(&set, detail.as_deref(), save).map_err(tool_error)?;
-        ok_json(result)
+        ok_json(run_tool("search", &params)?)
     }
 
     #[tool(
-        description = "Show exact content for a WorkRef or WorkSet handle (@last, @name, desk:terminal/...). Use after search to expand evidence."
+        description = "Show exact content for a Thread ref or WorkSet handle (@last, @name, thread/<id>@<version>/<turn>). Use after search to expand evidence. Full content is capped per item by max_chars (default 16384; 0 disables); truncated items carry total_chars."
     )]
     fn sivtr_show(
         &self,
         Parameters(params): Parameters<ShowParams>,
     ) -> Result<CallToolResult, McpError> {
-        let mode = params.mode.clone();
-        let args = to_show_args(&params).map_err(invalid_params)?;
-        let set = show::run(&args).map_err(tool_error)?;
-        let result = show_result(&set, mode.as_deref()).map_err(tool_error)?;
-        ok_json(result)
+        ok_json(run_tool("show", &params)?)
     }
 
     #[tool(
-        description = "Expand neighboring records around search hits (default source @last). Useful for handoff context."
+        description = "Expand neighboring Turns around Thread refs (default source @last). Useful for handoff context."
     )]
     fn sivtr_zoom(
         &self,
         Parameters(params): Parameters<ZoomParams>,
     ) -> Result<CallToolResult, McpError> {
-        let detail = params.detail.clone();
-        let save = params.save.clone();
-        let args = to_zoom_args(&params);
-        let set = zoom::run(&args).map_err(tool_error)?;
-        let result = memory_result(&set, detail.as_deref(), save).map_err(tool_error)?;
-        ok_json(result)
+        ok_json(run_tool("zoom", &params)?)
     }
 
     #[tool(
-        description = "Filter/narrow an existing WorkSet or source. Defaults to @last. Prefer this over re-running broad searches."
+        description = "Filter/narrow an existing WorkSet or Thread source. Defaults to @last. Prefer this over re-running broad searches."
     )]
     fn sivtr_filter(
         &self,
-        Parameters(params): Parameters<FilterParams>,
+        Parameters(params): Parameters<SearchParams>,
     ) -> Result<CallToolResult, McpError> {
-        let detail = params.detail.clone();
-        let save = params.save.clone();
-        let args = to_filter_args(&params).map_err(invalid_params)?;
-        let set = filter::run(&args).map_err(tool_error)?;
-        let result = memory_result(&set, detail.as_deref(), save).map_err(tool_error)?;
-        ok_json(result)
+        ok_json(run_tool("filter", &params)?)
     }
 
     #[tool(
@@ -101,32 +103,15 @@ impl SivtrMcp {
         &self,
         Parameters(params): Parameters<StatusParams>,
     ) -> Result<CallToolResult, McpError> {
-        let result = collect_status(params.cwd.as_deref()).map_err(tool_error)?;
-        ok_json(result)
+        ok_json(run_tool("status", &params)?)
     }
 
-    #[tool(
-        description = "Read token usage and exact model costs from the unified archive. Supports optional provider, session_id, and inclusive UTC day bounds; unknown model prices are reported as unpriced instead of guessed."
-    )]
+    #[tool(description = "Read token usage and exact model costs from the unified archive.")]
     fn sivtr_usage(
         &self,
         Parameters(params): Parameters<UsageParams>,
     ) -> Result<CallToolResult, McpError> {
-        let query = sivtr_core::usage::UsageQuery {
-            provider: params.provider,
-            session_id: params.session_id,
-            since: params.since,
-            until: params.until,
-        };
-        query.validate().map_err(invalid_params)?;
-        let conn = sivtr_core::archive::open().map_err(tool_error)?;
-        let skipped =
-            sivtr_core::archive::sync::ensure_fresh_with_conn(&conn).map_err(tool_error)?;
-        let summary = sivtr_core::usage::summarize(&conn, &query).map_err(tool_error)?;
-        ok_json(sivtr_core::usage::UsageResult {
-            summary,
-            warnings: sivtr_core::usage::warnings_from_sync(&skipped),
-        })
+        ok_json(run_tool("usage", &params)?)
     }
 
     #[tool(
@@ -136,31 +121,22 @@ impl SivtrMcp {
         &self,
         Parameters(params): Parameters<StatsParams>,
     ) -> Result<CallToolResult, McpError> {
-        let query = sivtr_core::archive::stats::StatsQuery {
-            provider: params.provider,
-            since: params.since,
-            until: params.until,
-        };
-        query.validate().map_err(invalid_params)?;
-        let conn = sivtr_core::archive::open().map_err(tool_error)?;
-        let skipped =
-            sivtr_core::archive::sync::ensure_fresh_with_conn(&conn).map_err(tool_error)?;
-        let report = sivtr_core::archive::stats::compute(&conn, &query).map_err(tool_error)?;
-        ok_json(serde_json::json!({
-            "stats": report,
-            "warnings": sivtr_core::usage::warnings_from_sync(&skipped),
-        }))
+        ok_json(run_tool("stats", &params)?)
     }
 }
+
+/// Execute an MCP state tool in this process. The server validates the wire
+/// parameters and delegates to the same command handlers the CLI uses.
 
 #[tool_handler]
 impl ServerHandler for SivtrMcp {
     fn get_info(&self) -> InitializeResult {
         let mut info = InitializeResult::default();
         info.instructions = Some(
-            "sivtr is local workspace memory for terminal output and AI sessions. \
+            "sivtr is local workspace Thread memory. Use sivtr_thread to inspect Threads, Versions and Turns; search returns Thread refs. \
 Search narrowly, expand with show/zoom, and treat results as evidence—verify current files and tests before claiming present state. \
-Search defaults to latest=5 when neither latest nor limit is set (same as CLI). \
+Search defaults to source=memory (terminal + every agent provider in this workspace) and latest=5 when neither latest nor limit is set. \
+Any warnings in a result mean history may be incomplete; say so instead of claiming absence. \
 Use origin-prefixed sources like desk:terminal only after mounts exist (see sivtr_status)."
                 .into(),
         );
@@ -265,15 +241,39 @@ fn ok_json<T: Serialize>(value: T) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
 }
 
+fn run_tool<T: Serialize>(tool: &str, params: &T) -> Result<serde_json::Value, McpError> {
+    let params = serde_json::to_value(params).map_err(tool_error)?;
+    super::state::run(tool, params).map_err(tool_error)
+}
+
 fn tool_error(error: impl std::fmt::Display) -> McpError {
-    McpError::internal_error(error.to_string(), None)
+    let message = error.to_string();
+    // Parse/selection failures are the caller's to fix; everything else is a
+    // server-side failure and stays an internal error.
+    let user_error = message.starts_with("No record found")
+        || message.starts_with("Invalid work ref")
+        || message.starts_with("Invalid filter")
+        || message.starts_with("unknown scope")
+        || message.starts_with("unknown show mode")
+        || message.starts_with("Unknown MCP state tool")
+        || message.starts_with("semantic and hybrid")
+        || message.starts_with("head_conflict")
+        || message.starts_with("invalid_")
+        || message.starts_with("not_found")
+        || message.starts_with("run_")
+        || message.starts_with("lease_")
+        || message.starts_with("execution_rejected")
+        || message.starts_with("forbidden_scope")
+        || message.starts_with("corrupt_content")
+        || message.starts_with("operation `");
+    if user_error {
+        McpError::invalid_params(message, None)
+    } else {
+        McpError::internal_error(message, None)
+    }
 }
 
-fn invalid_params(error: impl std::fmt::Display) -> McpError {
-    McpError::invalid_params(error.to_string(), None)
-}
-
-fn collect_status(cwd: Option<&str>) -> anyhow::Result<StatusResult> {
+pub(crate) fn collect_status(cwd: Option<&str>) -> anyhow::Result<StatusResult> {
     let cwd = cwd.map(PathBuf::from).unwrap_or(std::env::current_dir()?);
 
     let config_path = Some(sivtr_core::workspace::home_dir().join("config.toml"));

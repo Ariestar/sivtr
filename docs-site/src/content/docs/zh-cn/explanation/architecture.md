@@ -54,7 +54,6 @@ sivtr/
 | `commands/capture/` | run、pipe、copy、init、import、diff、clear、browse |
 | `commands/memory/` | search、filter、var、nav、zoom、show、work、WorkSet store |
 | `commands/remote/` | serve、share、remote（git-remote 风格命名）、peer、workspace list |
-| `commands/publish/` | 本地 WorkSet 的隐私投影、AES-GCM envelope、公开链接状态与撤销 |
 | `commands/system/` | config、doctor、hotkey、migrate、sync、version |
 | `remote/` | 设备 daemon、identity、SQLite state、protocol、本地 IPC |
 | `app.rs` | 捕获输出 browser 状态机 |
@@ -133,8 +132,8 @@ terminal context + provider sessions -> WorkspaceSession list -> search/pick/sho
 ## Remote memory 流程
 
 ```text
-owner:  sivtr share -> daemon Share + InviteTicket
-peer:   sivtr remote add alias invite -> 当前 workspace 的 Mount
+owner:  sivtr share create --to peer -> daemon Share + InviteTicket
+peer:   sivtr share accept --as alias invite -> 当前 workspace 的 Mount
 query:  desk:terminal/... -> resolve origin -> daemon IPC -> iroh -> authorize(share_id)
         -> load_workspace_source(root, body) -> SourceResponse -> WorkSet/show
 ```
