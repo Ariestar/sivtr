@@ -952,7 +952,11 @@ fn thread_list_filters_authored_and_imported_origin() {
 
 #[test]
 fn thread_list_filters_workspaces_and_bound_threads() {
-    let repo_a_path = if cfg!(windows) { "C:/repo-a" } else { "/repo-a" };
+    let repo_a_path = if cfg!(windows) {
+        "C:/repo-a"
+    } else {
+        "/repo-a"
+    };
     let conn = open();
     let mut ids = Vec::new();
     for (title, cwd) in [
