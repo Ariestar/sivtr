@@ -911,7 +911,11 @@ fn thread_list_filters_pages_and_loads_bindings_without_per_row_queries() {
 
 #[test]
 fn thread_list_filters_workspaces_and_bound_threads() {
-    let repo_a_path = if cfg!(windows) { "C:/repo-a" } else { "/repo-a" };
+    let repo_a_path = if cfg!(windows) {
+        "C:/repo-a"
+    } else {
+        "/repo-a"
+    };
     let conn = open();
     let mut ids = Vec::new();
     for (title, cwd) in [
