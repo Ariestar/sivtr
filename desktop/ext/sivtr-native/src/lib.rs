@@ -17,14 +17,16 @@ use std::os::windows::ffi::OsStrExt;
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use nsh_base as _;
 use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-const PROTOCOL_VERSION: u32 = 9;
+const PROTOCOL_VERSION: u32 = 10;
+static RESTART_LOCK: Mutex<()> = Mutex::new(());
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const READ_TIMEOUT: Duration = Duration::from_secs(300);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -195,6 +197,7 @@ fn parse_response_line(line: &str) -> Result<Value, ResponseError> {
 #[derive(Debug)]
 enum ExchangeError {
     Connection(String),
+    Busy(String),
     Timeout(String),
     Daemon(String),
     Protocol(String),
@@ -204,6 +207,7 @@ impl ExchangeError {
     fn message(self) -> String {
         match self {
             Self::Connection(message)
+            | Self::Busy(message)
             | Self::Timeout(message)
             | Self::Daemon(message)
             | Self::Protocol(message) => message,
@@ -214,31 +218,41 @@ impl ExchangeError {
 trait ReadWrite: Read + Write + Send {}
 impl<T: Read + Write + Send> ReadWrite for T {}
 
+#[cfg(windows)]
+fn open_pipe_file(info: &DaemonInfo) -> Result<std::fs::File, ExchangeError> {
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let name = info.socket.as_deref().ok_or_else(|| {
+        ExchangeError::Connection("sivtr daemon pipe name is missing".to_owned())
+    })?;
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    loop {
+        match OpenOptions::new().read(true).write(true).open(name) {
+            Ok(stream) => return Ok(stream),
+            Err(error)
+                if error.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                return Err(ExchangeError::Busy(
+                    "sivtr daemon is busy; retry shortly".to_owned(),
+                ));
+            }
+            Err(_) => {
+                return Err(ExchangeError::Connection(
+                    "sivtr daemon is not responding; run `sivtr serve restart`".to_owned(),
+                ));
+            }
+        }
+    }
+}
+
 fn connect_stream(info: &DaemonInfo) -> Result<Box<dyn ReadWrite>, ExchangeError> {
     if info.transport == "pipe" {
-        #[cfg(windows)]
-        {
-            let name = info.socket.as_deref().ok_or_else(|| {
-                ExchangeError::Connection("sivtr daemon pipe name is missing".to_owned())
-            })?;
-            let stream = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(name)
-                .map_err(|_| {
-                    ExchangeError::Connection(
-                        "sivtr daemon is not responding; run `sivtr serve restart`".to_owned(),
-                    )
-                })?;
-            Ok(Box::new(stream))
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = info;
-            Err(ExchangeError::Connection(
-                "named pipe daemon transport is not supported on this platform".to_owned(),
-            ))
-        }
+        Err(ExchangeError::Connection(
+            "named pipe daemon transport is not available on this platform".to_owned(),
+        ))
     } else if info.transport == "unix" {
         #[cfg(unix)]
         {
@@ -294,12 +308,111 @@ fn connect_stream(info: &DaemonInfo) -> Result<Box<dyn ReadWrite>, ExchangeError
     }
 }
 
-fn exchange_value(info: &DaemonInfo, request: &Value) -> Result<Value, ExchangeError> {
-    let mut stream = connect_stream(info)?;
+fn encode_envelope(info: &DaemonInfo, request: &Value) -> Result<Vec<u8>, ExchangeError> {
     let envelope = envelope_value(info, request);
     let mut encoded = serde_json::to_vec(&envelope)
         .map_err(|_| ExchangeError::Protocol("Failed to encode local request".to_owned()))?;
     encoded.push(b'\n');
+    Ok(encoded)
+}
+
+#[cfg(windows)]
+fn exchange_value(info: &DaemonInfo, request: &Value) -> Result<Value, ExchangeError> {
+    if info.transport == "pipe" {
+        let file = open_pipe_file(info)?;
+        return exchange_pipe_file(file, info, request);
+    }
+    exchange_stream(info, request)
+}
+
+#[cfg(not(windows))]
+fn exchange_value(info: &DaemonInfo, request: &Value) -> Result<Value, ExchangeError> {
+    exchange_stream(info, request)
+}
+
+#[cfg(windows)]
+fn exchange_pipe_file(
+    mut file: std::fs::File,
+    info: &DaemonInfo,
+    request: &Value,
+) -> Result<Value, ExchangeError> {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE,
+    };
+    use windows_sys::Win32::System::IO::CancelSynchronousIo;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+
+    let encoded = encode_envelope(info, request)?;
+    file.write_all(&encoded)
+        .and_then(|_| file.flush())
+        .map_err(|error| ExchangeError::Connection(error.to_string()))?;
+
+    let (sender, receiver) = mpsc::channel();
+    let (thread_sender, thread_receiver) = mpsc::channel::<Option<usize>>();
+    let reader = std::thread::spawn(move || {
+        let process = unsafe { GetCurrentProcess() };
+        let mut duplicate: HANDLE = std::ptr::null_mut();
+        let duplicated = unsafe {
+            DuplicateHandle(
+                process,
+                GetCurrentThread(),
+                process,
+                &mut duplicate,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        let handle = (duplicated != 0).then_some(duplicate as usize);
+        let _ = thread_sender.send(handle);
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        let result = reader.read_line(&mut line).map(|_| line).map_err(|error| {
+            ExchangeError::Connection(error.to_string())
+        });
+        let _ = sender.send(result);
+        if duplicated != 0 {
+            unsafe {
+                CloseHandle(duplicate);
+            }
+        }
+    });
+    let thread_handle = thread_receiver
+        .recv_timeout(CONNECT_TIMEOUT)
+        .map_err(|_| {
+            ExchangeError::Connection(
+                "sivtr daemon is not responding; run `sivtr serve restart`".to_owned(),
+            )
+        })?;
+    let line_result = match receiver.recv_timeout(READ_TIMEOUT) {
+        Ok(result) => {
+            let _ = reader.join();
+            result
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            if let Some(handle) = thread_handle {
+                unsafe {
+                    CancelSynchronousIo(handle as HANDLE);
+                }
+            }
+            let _ = reader.join();
+            return Err(ExchangeError::Timeout(
+                "sivtr daemon request timed out".to_owned(),
+            ));
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = reader.join();
+            return Err(ExchangeError::Connection(
+                "sivtr daemon closed the local connection".to_owned(),
+            ));
+        }
+    };
+    parse_response(line_result?)
+}
+
+fn exchange_stream(info: &DaemonInfo, request: &Value) -> Result<Value, ExchangeError> {
+    let mut stream = connect_stream(info)?;
+    let encoded = encode_envelope(info, request)?;
     stream
         .write_all(&encoded)
         .and_then(|_| stream.flush())
@@ -315,8 +428,7 @@ fn exchange_value(info: &DaemonInfo, request: &Value) -> Result<Value, ExchangeE
         let _ = sender.send(result);
     });
     let line = match receiver.recv_timeout(READ_TIMEOUT) {
-        Ok(Ok(line)) => line,
-        Ok(Err(error)) => return Err(error),
+        Ok(result) => result?,
         Err(mpsc::RecvTimeoutError::Timeout) => {
             return Err(ExchangeError::Timeout(
                 "sivtr daemon request timed out".to_owned(),
@@ -328,6 +440,10 @@ fn exchange_value(info: &DaemonInfo, request: &Value) -> Result<Value, ExchangeE
             ));
         }
     };
+    parse_response(line)
+}
+
+fn parse_response(line: String) -> Result<Value, ExchangeError> {
     if line.trim().is_empty() {
         return Err(ExchangeError::Connection(
             "sivtr daemon closed the local connection".to_owned(),
@@ -637,8 +753,7 @@ fn request_blocking(request_json: &str) -> Result<String, String> {
         return match exchange_value(&info, &request) {
             Ok(value) => serialize_response(value),
             Err(ExchangeError::Connection(_)) => {
-                run_serve(&home, "restart")?;
-                exchange_after_start(&home, &request).and_then(serialize_response)
+                restart_and_exchange(&home, &request).and_then(serialize_response)
             }
             Err(error) => Err(error.message()),
         };
@@ -650,13 +765,23 @@ fn request_blocking(request_json: &str) -> Result<String, String> {
     match exchange_value(&info, &request) {
         Ok(value) => serialize_response(value),
         Err(ExchangeError::Connection(_)) => {
-            // One restart after a start can recover a daemon that exited or
-            // raced another launcher; never loop past this single retry.
-            run_serve(&home, "restart")?;
-            exchange_after_start(&home, &request).and_then(serialize_response)
+            restart_and_exchange(&home, &request).and_then(serialize_response)
         }
         Err(error) => Err(error.message()),
     }
+}
+
+fn restart_and_exchange(home: &Path, request: &Value) -> Result<Value, String> {
+    let _guard = RESTART_LOCK
+        .lock()
+        .map_err(|_| "sivtr daemon restart lock poisoned".to_owned())?;
+    if let Some(info) = read_current_info(home) {
+        if let Ok(value) = exchange_value(&info, request) {
+            return Ok(value);
+        }
+    }
+    run_serve(home, "restart")?;
+    exchange_after_start(home, request)
 }
 
 fn serialize_response(value: Value) -> Result<String, String> {
@@ -786,7 +911,7 @@ mod tests {
     #[test]
     fn parses_daemon_info_and_requires_a_token() {
         let parsed = parse_daemon_info(
-            r#"{"port":5000,"token":"t","protocol_version":9,"transport":"pipe","socket":"sivtr-test"}"#,
+            r#"{"port":5000,"token":"t","protocol_version":10,"transport":"pipe","socket":"sivtr-test"}"#,
         )
         .expect("valid daemon info");
         assert_eq!(parsed.port, 5000);

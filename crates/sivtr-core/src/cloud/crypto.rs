@@ -323,6 +323,20 @@ pub(crate) fn chunk_scope(key: &[u8; 32], session_id: &str) -> String {
         .collect()
 }
 
+/// Short stable fingerprint for displaying a configured library key without
+/// exposing the key bytes.
+pub fn key_fingerprint(key: &[u8; 32]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"sivtr-cloud-key-fingerprint-v1");
+    hasher.update(key);
+    let digest = hasher.finalize();
+    digest
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex_digest(Sha256::digest(bytes).as_slice())
 }

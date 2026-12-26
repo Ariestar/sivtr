@@ -9,11 +9,9 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use super::{
-    attachment_manifest_for_entry, chunk_key, chunk_scope, create_library_key,
-    create_recipient_key, decode_attachment_payload, decode_chunk, ensure_capability_active,
-    load_recipient_key, load_settings, now_rfc3339, read_capability, recipient_public_key,
-    register_public_key, save_settings, session_hash_with, settings_path, CapabilityPayload,
-    ChunkCodec, CloudBackend, CloudSettings, SessionEntry,
+    attachment_manifest_for_entry, chunk_key, chunk_scope, decode_attachment_payload, decode_chunk,
+    ensure_capability_active, load_settings, now_rfc3339, read_capability, session_hash_with,
+    CapabilityPayload, ChunkCodec, CloudBackend, CloudSettings, SessionEntry,
 };
 use crate::archive::store;
 
@@ -115,25 +113,6 @@ pub fn settings_for_share(remote_override: Option<&str>) -> Result<CloudSettings
         "cloud sync is not initialized; run `sivtr sync init` or pass --remote"
     );
     Ok(settings)
-}
-
-/// Initialize the local library key and device public key, then persist the
-/// settings. The caller supplies an already-constructed backend.
-pub fn init(settings: &CloudSettings, backend: &dyn CloudBackend, device_id: &str) -> Result<()> {
-    ensure!(
-        load_settings()?.is_none(),
-        "cloud sync is already initialized; remove {}",
-        settings_path().display()
-    );
-    create_library_key(&settings.key_file)?;
-    let recipient_path = crate::workspace::home_dir().join("recipient.key");
-    let recipient_secret = if recipient_path.exists() {
-        load_recipient_key(&recipient_path)?
-    } else {
-        create_recipient_key(&recipient_path)?
-    };
-    register_public_key(backend, device_id, &recipient_public_key(&recipient_secret))?;
-    save_settings(settings)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

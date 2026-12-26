@@ -10,12 +10,15 @@ import {
 } from "nsh";
 import {
   continueDialogRequested,
+  dismissThreadStream,
   effectiveThreadSyncLabel,
   refreshSpaces,
   requestThreadRefresh,
   spaces,
+  startThreadStream,
   threadRefreshVersion,
   threadShareRequested,
+  threadStream,
 } from "../app/thread-state";
 import { navigate, route, type ThreadTab } from "../app/router";
 import {
@@ -29,7 +32,6 @@ import {
 import { errorTextOr } from "../console/common";
 import {
   TURN_PAGE_SIZE,
-  acpUpdateText,
   provenanceLine,
   shortHash,
   segmentFields,
@@ -51,7 +53,6 @@ import {
   type ThreadContinuePlan,
   type ThreadSharePreview,
   type ThreadShowResult,
-  type ThreadStreamPoll,
   type ThreadVersion,
   type Turn,
 } from "../lib/thread";
@@ -90,7 +91,7 @@ function SegmentView(props: { segment: TurnSegment }) {
         </View>
       </If>
       <If when={view().kind === "message"}>
-        <View class="gap-0.5 border-l-2 border-rule pl-2.5">
+        <View class="gap-0.5">
           <View class="flex-row items-center gap-1.5">
             <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
               {view().role}
@@ -103,7 +104,7 @@ function SegmentView(props: { segment: TurnSegment }) {
         </View>
       </If>
       <If when={view().kind === "action"}>
-        <View class="gap-1 border-l-2 border-rule pl-2.5">
+        <View class="gap-1">
           <View class="flex-row flex-wrap items-center gap-1.5">
             <Icon name="Terminal" size={12} tone="muted" />
             <Text class="font-mono text-[11px] font-medium text-ink">{view().target}</Text>
@@ -427,13 +428,18 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
   const continueConsent = signal(false);
   const continuePrompt = signal("");
   const continueResult = signal<ThreadContinuePlan | null>(null);
-  const streamThreadId = signal("");
-  const streamJobId = signal("");
-  const streamStatus = signal<"idle" | "running" | "done" | "error">("idle");
-  const streamMode = signal("");
-  const streamText = signal("");
-  const streamError = signal("");
-  let streamGeneration = 0;
+  const activeStream = computed(() => {
+    const current = threadStream();
+    return current && current.threadId === props.threadId ? current : null;
+  });
+  const streamThreadId = computed(() => activeStream()?.threadId ?? "");
+  const streamJobId = computed(() => activeStream()?.jobId ?? "");
+  const streamStatus = computed<"idle" | "running" | "done" | "error">(
+    () => activeStream()?.status ?? "idle",
+  );
+  const streamMode = computed(() => activeStream()?.mode ?? "");
+  const streamText = computed(() => activeStream()?.text ?? "");
+  const streamError = computed(() => activeStream()?.error ?? "");
   const bindModal = signal(false);
   const bindProvider = signal("");
   const bindSessionId = signal("");
@@ -460,13 +466,6 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
     if (route().name === "space" && props.threadId) {
       openContinue();
     }
-  });
-
-  effect(() => {
-    void props.threadId;
-    return () => {
-      streamGeneration += 1;
-    };
   });
 
   function openContinue() {
@@ -686,7 +685,6 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
         consent: true,
         provider: continueProvider().trim() || bound?.provider || undefined,
         prompt: continuePrompt().trim() || undefined,
-        turns: [],
       });
       continueResult.set(result);
       const mode = result.plan?.mode ?? result.mode;
@@ -734,74 +732,12 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
       const jobId = result.job_id;
       if (!jobId) throw new Error("stream start returned no job id");
       continueModal.set(false);
-      streamGeneration += 1;
-      const generation = streamGeneration;
-      streamThreadId.set(threadId);
-      streamJobId.set(jobId);
-      streamMode.set(result.mode ?? result.plan?.mode ?? "");
-      streamStatus.set("running");
-      streamText.set("");
-      streamError.set("");
-      void pollStream(jobId, 0, generation);
+      startThreadStream(threadId, jobId, result.mode ?? result.plan?.mode ?? "");
     } catch (error) {
       toast.error(shortError(error, "Could not start live ACP session"));
     } finally {
       actionBusy.set(null);
     }
-  }
-
-  async function pollStream(jobId: string, cursor: number, generation: number) {
-    if (generation !== streamGeneration) return;
-    try {
-      const page = await threadCall<ThreadStreamPoll>({
-        op: "thread_stream_poll",
-        job_id: jobId,
-        cursor,
-      });
-      if (generation !== streamGeneration) return;
-      const updates = Array.isArray(page.updates) ? page.updates : [];
-      for (const update of updates) {
-        const chunk = acpUpdateText(update);
-        if (chunk) streamText.update((text) => text + chunk);
-      }
-      const next =
-        typeof page.next_cursor === "number" ? page.next_cursor : cursor + updates.length;
-      if (page.status === "done") {
-        streamStatus.set("done");
-        requestThreadRefresh();
-        void refreshSpaces();
-        toast.success(
-          streamMode() === "resume"
-            ? "Resumed ACP session and committed Turn"
-            : "Started ACP session and committed Turn",
-        );
-      } else if (page.status === "error") {
-        const message = page.error ?? "ACP streaming failed";
-        streamStatus.set("error");
-        streamError.set(message);
-        toast.error(message);
-      } else {
-        setTimeout(() => {
-          void pollStream(jobId, next, generation);
-        }, 150);
-      }
-    } catch (error) {
-      if (generation !== streamGeneration) return;
-      const message = shortError(error, "ACP streaming failed");
-      streamStatus.set("error");
-      streamError.set(message);
-      toast.error(message);
-    }
-  }
-
-  function dismissStream() {
-    streamGeneration += 1;
-    streamStatus.set("idle");
-    streamJobId.set("");
-    streamThreadId.set("");
-    streamMode.set("");
-    streamText.set("");
-    streamError.set("");
   }
 
   async function submitBind() {
@@ -847,7 +783,12 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
     if (actionBusy()) return;
     actionBusy.set("unbind");
     try {
-      await threadCall({ op: "thread_unbind", thread: props.threadId });
+      await threadCall({
+        op: "thread_unbind",
+        thread: props.threadId,
+        expected: headVersion() || undefined,
+        force: true,
+      });
       unbindConfirm.set(false);
       toast.success("Live binding cleared");
       requestThreadRefresh();
@@ -1115,7 +1056,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
                 label="Dismiss stream"
                 testID="stream-dismiss"
                 class="h-7 w-7"
-                onPress={dismissStream}
+                onPress={dismissThreadStream}
               />
             </View>
             <If when={streamText().length > 0}>
@@ -1309,12 +1250,20 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
               <If when={Boolean(version().message)}>
                 <Text class="text-[12px] text-ink">{version().message}</Text>
               </If>
-              <If when={version().labels.length > 0 || version().annotations.length > 0}>
+              <If
+                when={
+                  (version().labels ?? []).length > 0 ||
+                  (version().annotations ?? []).length > 0
+                }
+              >
                 <View class="flex-row flex-wrap items-center gap-1.5">
-                  <Each of={version().labels} key={(label) => label}>
+                  <Each of={version().labels ?? []} key={(label) => label}>
                     {(label) => <Badge variant="default" label={label()} />}
                   </Each>
-                  <Each of={version().annotations} key={(annotation) => `${annotation.kind}-${annotation.position}`}>
+                  <Each
+                    of={version().annotations ?? []}
+                    key={(annotation) => `${annotation.kind}-${annotation.position}`}
+                  >
                     {(annotation) => (
                       <Badge
                         variant="default"

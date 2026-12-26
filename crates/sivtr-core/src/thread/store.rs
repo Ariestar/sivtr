@@ -828,14 +828,24 @@ pub fn read_turn(conn: &Connection, turn_id: &str) -> Result<Turn> {
 }
 
 pub fn read_turn_items(conn: &Connection, turn_id: &str) -> Result<Vec<TurnItem>> {
-    let turn = read_turn(conn, turn_id)?;
-    turn.body
-        .into_iter()
-        .map(|reference| {
-            let value = crate::studio::store::get_cell(conn, &reference.cell)?;
-            Ok(TurnItem { reference, value })
-        })
-        .collect()
+    read_turn_with_items(conn, turn_id).map(|(_, items)| items)
+}
+
+/// Read one Turn manifest and its body items, verifying each cell exactly once.
+pub fn read_turn_with_items(conn: &Connection, turn_id: &str) -> Result<(Turn, Vec<TurnItem>)> {
+    let stored = read_stored_turn_optional(conn, turn_id)?.ok_or_else(|| {
+        error(
+            ThreadErrorCode::InvalidTurn,
+            format!("unknown turn `{turn_id}`"),
+        )
+    })?;
+    let mut items = Vec::with_capacity(stored.turn.body.len());
+    for reference in stored.turn.body.clone() {
+        let value = crate::studio::store::get_cell(conn, &reference.cell)
+            .with_context(|| format!("read turn `{turn_id}` body item"))?;
+        items.push(TurnItem { reference, value });
+    }
+    Ok((stored.turn, items))
 }
 
 fn version_from_manifest(

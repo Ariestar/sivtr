@@ -293,8 +293,7 @@ fn resolve_request(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
                 "resolve requires a turn in the thread ref",
             )
         })?;
-        let turn_obj = store::read_turn(conn, turn_id)?;
-        let items = store::read_turn_items(conn, turn_id)?;
+        let (turn_obj, items) = store::read_turn_with_items(conn, turn_id)?;
         return Ok(json!({
             "op": "thread_resolve",
             "ref": WorkRef::thread_turn(thread_id, Some(version_id), turn_id).with_at(parsed.at).to_string(),

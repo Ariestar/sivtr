@@ -88,8 +88,16 @@ impl<R: BufRead, W: Write> AcpClient<R, W> {
             }
             let value: Value =
                 serde_json::from_str(line.trim()).context("ACP sent invalid JSON")?;
-            if let Some(response_id) = value.get("id").and_then(Value::as_u64) {
-                if response_id != id {
+            if let Some(server_method) = value.get("method").and_then(Value::as_str) {
+                if value.get("id").is_some_and(|id| !id.is_null()) {
+                    self.answer_server_request(&value, server_method)?;
+                } else {
+                    on_notification(&value).context("ACP notification callback failed")?;
+                }
+                continue;
+            }
+            if let Some(response_id) = value.get("id") {
+                if response_id.as_u64() != Some(id) {
                     bail!("ACP answered request {id} with id {response_id}");
                 }
                 if let Some(error) = value.get("error") {
@@ -97,8 +105,38 @@ impl<R: BufRead, W: Write> AcpClient<R, W> {
                 }
                 return Ok(value.get("result").cloned().unwrap_or(Value::Null));
             }
-            on_notification(&value).context("ACP notification callback failed")?;
+            bail!("ACP sent a message without a method or id");
         }
+    }
+
+    fn answer_server_request(&mut self, request: &Value, method: &str) -> Result<()> {
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let reply = if method == "session/request_permission" {
+            let params = request.get("params").unwrap_or(&Value::Null);
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": permission_result(params),
+            })
+        } else {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32601,
+                    "message": format!("client does not support `{method}`"),
+                },
+            })
+        };
+        serde_json::to_writer(&mut self.writer, &reply)
+            .context("failed to encode ACP client response")?;
+        self.writer
+            .write_all(b"\n")
+            .context("failed to write ACP client response")?;
+        self.writer
+            .flush()
+            .context("failed to flush ACP client response")?;
+        Ok(())
     }
 
     pub fn initialize(&mut self) -> Result<Value> {
@@ -148,6 +186,28 @@ impl<R: BufRead, W: Write> AcpClient<R, W> {
             },
         )?;
         Ok(notifications)
+    }
+}
+
+fn permission_result(params: &Value) -> Value {
+    let reject = params
+        .get("options")
+        .and_then(Value::as_array)
+        .and_then(|options| {
+            options.iter().find(|option| {
+                option
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind.starts_with("reject"))
+            })
+        });
+    if let Some(option_id) = reject
+        .and_then(|option| option.get("optionId"))
+        .and_then(Value::as_str)
+    {
+        json!({"outcome": {"outcome": "selected", "optionId": option_id}})
+    } else {
+        json!({"outcome": {"outcome": "cancelled"}})
     }
 }
 
@@ -227,5 +287,34 @@ mod tests {
         ]);
         let error = client.initialize().unwrap_err();
         assert!(error.to_string().contains("nope"));
+    }
+
+    #[test]
+    fn server_permission_request_is_denied_and_prompt_completes() {
+        let mut client = client(vec![
+            json!({
+                "jsonrpc": "2.0",
+                "id": "perm-1",
+                "method": "session/request_permission",
+                "params": {
+                    "options": [
+                        { "optionId": "allow", "kind": "allow_once" },
+                        { "optionId": "deny", "kind": "reject_once" }
+                    ]
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 1, "result": { "stopReason": "end_turn" } }),
+        ]);
+        client
+            .prompt("s1", "hi")
+            .expect("prompt completes after denial");
+        let written = String::from_utf8(client.writer().get_ref().clone()).expect("utf8");
+        let reply = written
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|value| value.get("id") == Some(&json!("perm-1")))
+            .expect("permission reply");
+        assert_eq!(reply["result"]["outcome"]["outcome"], json!("selected"));
+        assert_eq!(reply["result"]["outcome"]["optionId"], json!("deny"));
     }
 }

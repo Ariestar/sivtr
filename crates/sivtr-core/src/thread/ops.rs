@@ -794,12 +794,15 @@ pub fn thread_show(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
                 continue;
             }
         }
-        let turn = store::read_turn(conn, turn_id)?;
+        let (turn, items) = if include_items {
+            store::read_turn_with_items(conn, turn_id)?
+        } else {
+            (store::read_turn(conn, turn_id)?, Vec::new())
+        };
         let mut value = serde_json::to_value(&turn)?;
         value["position"] = json!(turn_offset + offset + 1);
         value["number"] = json!(turn_offset + offset + 1);
         if include_items {
-            let items = store::read_turn_items(conn, turn_id)?;
             value["items"] = serde_json::to_value(items)?;
         }
         turns.push(value);
@@ -1558,8 +1561,7 @@ pub fn thread_edit(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
         "edit operates on a version; pass `version` for non-head edits"
     );
     let (position, turn_id) = resolve_position_turn(&version, fields)?;
-    let turn = store::read_turn(&tx, &turn_id)?;
-    let items = store::read_turn_items(&tx, &turn_id)?;
+    let (turn, items) = store::read_turn_with_items(&tx, &turn_id)?;
     let mut studio_items: Vec<crate::studio::edit::Item> = items
         .into_iter()
         .map(|item| crate::studio::edit::Item {
@@ -2057,8 +2059,7 @@ pub fn resolve_thread_ref(
             format!("thread ref `{reference}` must select a turn"),
         )
     })?;
-    let turn = store::read_turn(conn, turn_id)?;
-    let items = store::read_turn_items(conn, turn_id)?;
+    let (turn, items) = store::read_turn_with_items(conn, turn_id)?;
     let filtered = if let Some(part) = reference.part() {
         // Part selection addresses parts inside the turn's projected record.
         items

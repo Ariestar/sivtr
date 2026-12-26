@@ -1,4 +1,4 @@
-//! Build the persisted cloud settings from CLI/web init arguments.
+//! Build the persisted cloud settings from CLI/daemon setup arguments.
 
 use std::path::PathBuf;
 

@@ -1,10 +1,10 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde_json::{json, Value};
 use sivtr_cloud::{
     credentials_delete as keychain_delete, credentials_set as keychain_set,
-    credentials_status as keychain_status, CloudRuntime,
+    credentials_status as keychain_status, CloudRuntime, CloudSetupInput,
 };
 use sivtr_core::archive::db_path;
 use sivtr_core::storage;
@@ -119,6 +119,62 @@ pub fn cloud_status(remote_override: Option<&str>, key_file: Option<&str>) -> Re
         return Ok(Value::Null);
     };
     crate::commands::system::cloud::thread_status(&runtime)
+}
+
+pub fn cloud_setup_status() -> Result<Value> {
+    Ok(serde_json::to_value(sivtr_cloud::setup::status()?)?)
+}
+
+pub fn cloud_setup_apply(
+    remote: &str,
+    credential_profile: Option<&str>,
+    s3_region: Option<&str>,
+    s3_endpoint: Option<&str>,
+    include_attachments: bool,
+    generate_key_if_missing: bool,
+) -> Result<Value> {
+    let input = CloudSetupInput {
+        remote: remote.to_string(),
+        key_file: None,
+        credential_profile: credential_profile.map(str::to_string),
+        s3_region: s3_region.map(str::to_string),
+        s3_endpoint: s3_endpoint.map(str::to_string),
+        include_attachments,
+        generate_key_if_missing,
+    };
+    Ok(serde_json::to_value(sivtr_cloud::setup::apply(&input)?)?)
+}
+
+pub fn cloud_test(
+    remote: &str,
+    credential_profile: Option<&str>,
+    s3_region: Option<&str>,
+    s3_endpoint: Option<&str>,
+) -> Result<Value> {
+    let input = CloudSetupInput {
+        remote: remote.to_string(),
+        key_file: None,
+        credential_profile: credential_profile.map(str::to_string),
+        s3_region: s3_region.map(str::to_string),
+        s3_endpoint: s3_endpoint.map(str::to_string),
+        include_attachments: true,
+        generate_key_if_missing: false,
+    };
+    Ok(serde_json::to_value(sivtr_cloud::setup::test_connection(
+        &input,
+    )?)?)
+}
+
+pub fn cloud_key_generate() -> Result<Value> {
+    Ok(serde_json::to_value(
+        sivtr_cloud::setup::generate_library_key()?,
+    )?)
+}
+
+pub fn cloud_key_import(path: &str) -> Result<Value> {
+    Ok(serde_json::to_value(
+        sivtr_cloud::setup::import_library_key(Path::new(path))?,
+    )?)
 }
 
 pub fn credentials_status(profile: &str) -> Result<Value> {

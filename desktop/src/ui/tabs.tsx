@@ -60,7 +60,7 @@ export function Segmented(props: {
             selected={item().value === props.value}
             disabled={item().disabled}
             onPress={() => props.onChange(item().value)}
-            class="h-7 items-center rounded-sm px-2.5 text-[13px] font-medium text-muted selected:text-ink disabled:opacity-50"
+            class="h-7 items-center justify-center rounded-sm px-2.5 text-[13px] font-medium text-muted selected:text-ink disabled:opacity-50"
           >
             <Text class="text-[13px] font-medium">{item().label}</Text>
           </Tab>

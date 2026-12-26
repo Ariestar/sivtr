@@ -16,6 +16,76 @@ type RawCloudStatus = {
   device_id?: string | null;
 };
 
+export type CloudSetupStatus = {
+  configured: boolean;
+  remote: string | null;
+  key_file: string;
+  key_configured: boolean;
+  key_fingerprint: string | null;
+  credential_profile: string | null;
+  s3_region: string | null;
+  s3_endpoint: string | null;
+  include_attachments: boolean;
+  device_id: string;
+  config_path: string;
+};
+
+export type CloudProbe = {
+  objects: number;
+  stored_bytes: number;
+  write_ok: boolean;
+  read_ok: boolean;
+  delete_ok: boolean;
+};
+
+export function getCloudSetupStatus(): Promise<CloudSetupStatus> {
+  return daemonRequest<CloudSetupStatus>("CloudSetupStatus");
+}
+
+export function applyCloudSetup(input: {
+  remote: string;
+  credentialProfile?: string;
+  s3Region?: string;
+  s3Endpoint?: string;
+  includeAttachments: boolean;
+  generateKeyIfMissing: boolean;
+}): Promise<CloudSetupStatus> {
+  return daemonRequest<CloudSetupStatus>({
+    CloudSetupApply: {
+      remote: input.remote,
+      credential_profile: input.credentialProfile?.trim() || null,
+      s3_region: input.s3Region?.trim() || null,
+      s3_endpoint: input.s3Endpoint?.trim() || null,
+      include_attachments: input.includeAttachments,
+      generate_key_if_missing: input.generateKeyIfMissing,
+    },
+  });
+}
+
+export function testCloudConnection(input: {
+  remote: string;
+  credentialProfile?: string;
+  s3Region?: string;
+  s3Endpoint?: string;
+}): Promise<CloudProbe> {
+  return daemonRequest<CloudProbe>({
+    CloudTest: {
+      remote: input.remote,
+      credential_profile: input.credentialProfile?.trim() || null,
+      s3_region: input.s3Region?.trim() || null,
+      s3_endpoint: input.s3Endpoint?.trim() || null,
+    },
+  });
+}
+
+export function generateCloudLibraryKey(): Promise<CloudSetupStatus> {
+  return daemonRequest<CloudSetupStatus>("CloudKeyGenerate");
+}
+
+export function importCloudLibraryKey(path: string): Promise<CloudSetupStatus> {
+  return daemonRequest<CloudSetupStatus>({ CloudKeyImport: { path } });
+}
+
 export async function getCloudStatus(): Promise<CloudStatus | null> {
   const raw = await daemonRequest<RawCloudStatus | null>({
     CloudStatus: { remote: null, key_file: null },

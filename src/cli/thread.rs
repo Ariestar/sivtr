@@ -52,7 +52,7 @@ pub enum ThreadAction {
     /// Bind a Thread to a live ACP/native session
     Bind(ThreadBindArgs),
     /// Clear a Thread binding
-    Unbind(ThreadTargetArgs),
+    Unbind(ThreadUnbindArgs),
     /// Plan or execute continue/resume/replay on an explicit node target
     Continue(ThreadContinueArgs),
     /// Search Turns and return Thread/Version/Turn refs with provenance facets
@@ -474,6 +474,21 @@ pub struct ThreadTargetArgs {
     pub target: Option<String>,
     #[arg(long)]
     pub thread: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ThreadUnbindArgs {
+    pub target: Option<String>,
+    #[arg(long)]
+    pub thread: Option<String>,
+    #[arg(long)]
+    pub expected: Option<String>,
+    #[arg(long)]
+    pub lease_holder: Option<String>,
+    #[arg(long)]
+    pub force: bool,
     #[arg(long)]
     pub json: bool,
 }

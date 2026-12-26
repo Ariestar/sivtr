@@ -13,7 +13,7 @@ use crate::cli::{
     ThreadForkArgs, ThreadImportArgs, ThreadJsonArgs, ThreadLabelArgs, ThreadListArgs,
     ThreadMergeArgs, ThreadNewArgs, ThreadReorderArgs, ThreadRestoreArgs, ThreadSearchArgs,
     ThreadShareArgs, ThreadShowArgs, ThreadSpacesArgs, ThreadSplitArgs, ThreadSyncArgs,
-    ThreadTargetArgs, ThreadUndoArgs, ThreadVersionsArgs,
+    ThreadUnbindArgs, ThreadUndoArgs, ThreadVersionsArgs,
 };
 
 fn read_json_file(path: &Path) -> Result<Value> {
@@ -690,9 +690,12 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             }
             (map, json)
         }
-        ThreadAction::Unbind(ThreadTargetArgs {
+        ThreadAction::Unbind(ThreadUnbindArgs {
             target,
             thread,
+            expected,
+            lease_holder,
+            force,
             json,
         }) => {
             let mut map = Map::new();
@@ -701,6 +704,11 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
                 "thread".into(),
                 json!(target_or_thread(target, thread, "unbind")?),
             );
+            insert_opt(&mut map, "expected", expected);
+            insert_opt(&mut map, "lease_holder", lease_holder);
+            if force {
+                map.insert("force".into(), json!(true));
+            }
             (map, json)
         }
         ThreadAction::Continue(args) => {

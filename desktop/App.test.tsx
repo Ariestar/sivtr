@@ -330,6 +330,7 @@ function fixture(options: {
     }
   }
   const calls: JsonObject[] = [];
+  const cloudCalls: JsonObject[] = [];
   let forkSequence = 1;
 
   function findThread(id: string): FixtureThread | undefined {
@@ -871,6 +872,36 @@ function fixture(options: {
       if (request === "CloudStatus") {
         return cloudStatusJson();
       }
+      if (request === "CloudSetupStatus") {
+        if (options.cloudConfigured === false) {
+          return JSON.stringify({
+            configured: false,
+            remote: null,
+            key_file: "/home/dev/.sivtr/cloud.key",
+            key_configured: false,
+            key_fingerprint: null,
+            credential_profile: null,
+            s3_region: null,
+            s3_endpoint: null,
+            include_attachments: true,
+            device_id: "device-1",
+            config_path: "/home/dev/.sivtr/cloud.toml",
+          });
+        }
+        return JSON.stringify({
+          configured: true,
+          remote: "file:///tmp/cloud",
+          key_file: "/home/dev/.sivtr/cloud.key",
+          key_configured: true,
+          key_fingerprint: "0123456789abcdef",
+          credential_profile: null,
+          s3_region: null,
+          s3_endpoint: null,
+          include_attachments: true,
+          device_id: "device-1",
+          config_path: "/home/dev/.sivtr/cloud.toml",
+        });
+      }
       throw new Error(`unexpected daemon request ${request}`);
     }
     if (typeof request === "object" && request !== null && "Thread" in request) {
@@ -886,11 +917,37 @@ function fixture(options: {
       }
       if ("ConfigWrite" in record) return JSON.stringify({ saved: true });
       if ("StorageAction" in record) return JSON.stringify({ ok: true });
+      if ("CloudSetupApply" in record) {
+        cloudCalls.push(record);
+        const input = record.CloudSetupApply as { remote: string };
+        return JSON.stringify({
+          configured: true,
+          remote: input.remote,
+          key_file: "/home/dev/.sivtr/cloud.key",
+          key_configured: true,
+          key_fingerprint: "0123456789abcdef",
+          credential_profile: null,
+          s3_region: null,
+          s3_endpoint: null,
+          include_attachments: true,
+          device_id: "device-1",
+          config_path: "/home/dev/.sivtr/cloud.toml",
+        });
+      }
+      if ("CloudTest" in record) {
+        return JSON.stringify({
+          objects: 2,
+          stored_bytes: 2048,
+          write_ok: true,
+          read_ok: true,
+          delete_ok: true,
+        });
+      }
     }
     throw new Error(`unexpected daemon request ${requestJson}`);
   };
 
-  return { calls, state, modules: { "sivtr-native": { "Backend.request": backend } } };
+  return { calls, cloudCalls, state, modules: { "sivtr-native": { "Backend.request": backend } } };
 }
 
 test("opens on Spaces with Threads list/detail, no duplicate brand or legacy silos, and numbers from #1", async () => {
@@ -1342,4 +1399,25 @@ test("Space replica sync, Space settings sections and new Thread creation use Th
   await app.press("id:nav-settings");
   await app.waitFor("id:settings-screen");
   expect(app.texts().join("\n")).toContain("Cloud");
+});
+
+test("Settings configures cloud remote and generates the library key through the daemon", async () => {
+  const { cloudCalls, modules } = fixture({ cloudConfigured: false });
+  const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await app.waitFor("id:thread-detail");
+  await app.press("id:nav-settings");
+  await app.waitFor("id:settings-screen");
+  await app.waitFor("id:cloud-remote");
+  await app.type("id:cloud-remote", "file:///tmp/new-cloud");
+  await app.press("id:cloud-apply");
+  await app.waitUntil(() =>
+    cloudCalls.some(
+      (call) =>
+        "CloudSetupApply" in call &&
+        (call.CloudSetupApply as JsonObject).remote === "file:///tmp/new-cloud",
+    ),
+  );
+  const apply = cloudCalls.find((call) => "CloudSetupApply" in call)?.CloudSetupApply as JsonObject;
+  expect(apply.generate_key_if_missing).toBe(true);
+  expect(app.shows("id:cloud-key-generate")).toBe(true);
 });

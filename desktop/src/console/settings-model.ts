@@ -62,13 +62,11 @@ export const DEFAULT_CREDENTIAL_FORM: CredentialForm = {
 };
 
 export const SETTINGS_SECTIONS = [
-  { key: "cloud", label: "Cloud" },
-  { key: "storage", label: "Object storage" },
-  { key: "credentials", label: "Credentials" },
+  { key: "cloud", label: "Cloud & sync" },
   { key: "capture", label: "Capture" },
   { key: "editor", label: "Editor & hotkey" },
   { key: "mcp", label: "MCP & embedding" },
-  { key: "diagnostics", label: "Local archive" },
+  { key: "diagnostics", label: "Storage & diagnostics" },
 ] as const;
 
 export type SettingsSectionKey = (typeof SETTINGS_SECTIONS)[number]["key"];

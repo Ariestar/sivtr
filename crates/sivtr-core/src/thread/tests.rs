@@ -572,6 +572,82 @@ fn live_create_resume_and_derived_replay_with_synthetic_acp() {
     assert!(requests.contains("session/new"), "{requests}");
     assert!(!requests.contains("session/load"), "{requests}");
     assert!(!edited["version"]["id"].is_null());
+    let head = store::get_thread(&conn, &thread_id)
+        .expect("thread")
+        .head_version;
+    let head_version = store::read_version(&conn, &head).expect("version");
+    let last_turn = head_version.turns.last().expect("replayed turn");
+    let (_, items) = store::read_turn_with_items(&conn, last_turn).expect("turn items");
+    let recorded: Vec<String> = items.iter().map(|item| item.value.to_string()).collect();
+    assert!(
+        recorded.iter().any(|text| text.contains("after edit")),
+        "user prompt must be recorded: {recorded:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .all(|text| !text.contains("Replay context from selected turns")),
+        "replay seed must not be recorded as a Turn: {recorded:?}"
+    );
+}
+
+#[test]
+fn unbind_requires_matching_lease_unless_forced() {
+    let conn = open();
+    let created = execute(
+        &conn,
+        json!({"op": "thread_create", "title": "Unbind lease", "text": "one", "provider": "codex"}),
+    )
+    .expect("create");
+    let thread_id = created["thread"]["id"].as_str().expect("id").to_string();
+    execute(
+        &conn,
+        json!({
+            "op": "thread_bind",
+            "thread": thread_id,
+            "provider": "codex",
+            "session_id": "sess-unbind",
+            "cwd": std::env::current_dir().expect("absolute test cwd"),
+            "lease_holder": "node-a",
+            "until": "2099-01-01T00:00:00Z",
+        }),
+    )
+    .expect("bind");
+    let denied = execute(&conn, json!({"op": "thread_unbind", "thread": thread_id}))
+        .expect_err("unbind without lease holder");
+    assert_eq!(code_of(&denied), Some(ThreadErrorCode::LeaseConflict));
+    let wrong = execute(
+        &conn,
+        json!({"op": "thread_unbind", "thread": thread_id, "lease_holder": "node-b"}),
+    )
+    .expect_err("unbind with wrong lease holder");
+    assert_eq!(code_of(&wrong), Some(ThreadErrorCode::LeaseConflict));
+    let allowed = execute(
+        &conn,
+        json!({"op": "thread_unbind", "thread": thread_id, "lease_holder": "node-a"}),
+    )
+    .expect("unbind with matching lease holder");
+    assert_eq!(allowed["binding"], Value::Null);
+
+    execute(
+        &conn,
+        json!({
+            "op": "thread_bind",
+            "thread": thread_id,
+            "provider": "codex",
+            "session_id": "sess-unbind",
+            "cwd": std::env::current_dir().expect("absolute test cwd"),
+            "lease_holder": "node-a",
+            "until": "2099-01-01T00:00:00Z",
+        }),
+    )
+    .expect("rebind");
+    let forced = execute(
+        &conn,
+        json!({"op": "thread_unbind", "thread": thread_id, "force": true}),
+    )
+    .expect("forced unbind");
+    assert_eq!(forced["binding"], Value::Null);
 }
 
 #[test]
@@ -1069,7 +1145,8 @@ fn cloud_sync_fast_forwards_and_forks_divergence_without_lww() {
         fork.forked_from
             .as_ref()
             .map(|origin| origin.version_id.as_str()),
-        Some(b_head.as_str())
+        Some(a_local_head.as_str()),
+        "diverged fork records the local base version it forked from"
     );
     // Sync never replicates bindings.
     execute(
@@ -1145,6 +1222,21 @@ fn sync_rejects_local_only_upload_and_survives_fault_injection() {
         }
         fn put_if_absent(&self, key: &str, bytes: &[u8]) -> anyhow::Result<bool> {
             self.inner.put_if_absent(key, bytes)
+        }
+        fn put_if_unchanged(
+            &self,
+            key: &str,
+            expected: Option<&[u8]>,
+            bytes: &[u8],
+        ) -> anyhow::Result<bool> {
+            if key == super::sync::CATALOG_KEY
+                && self
+                    .fail_catalog_writes
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                anyhow::bail!("injected catalog write failure");
+            }
+            self.inner.put_if_unchanged(key, expected, bytes)
         }
         fn get(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
             self.inner.get(key)

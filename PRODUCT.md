@@ -8,7 +8,7 @@ desktop
 
 ## Stack
 
-Native Shell (NSH 0.10.1) desktop app: TSX UI in `desktop/` with a Rust `nshm` extension (`desktop/ext/sivtr-native`) bridging the local daemon over protocol 9. `desktop/src/ui/*` provides the console primitives over NSH views; `desktop/theme.json` owns the light/dark tokens; `desktop/src/api/*` validates Thread requests in-process before forwarding them over the local daemon protocol. Build and verify from `desktop/` with `nsh check`, `nsh test`, `nsh build`, `nsh run`, and `nsh package`; on Windows install NSH with `scoop install nsh`. Public hosted share pages remain a separate Cloudflare Worker in `deploy/cloudflare-share`. The packaged app currently resolves the `sivtr` CLI via `SIVTR_BIN`, a sibling binary, repo `target/debug|release` ancestors, or `PATH`.
+Native Shell (NSH 0.10.1) desktop app: TSX UI in `desktop/` with a Rust `nshm` extension (`desktop/ext/sivtr-native`) bridging the local daemon over protocol 10. `desktop/src/ui/*` provides the console primitives over NSH views; `desktop/theme.json` owns the light/dark tokens; `desktop/src/api/*` validates Thread requests in-process before forwarding them over the local daemon protocol. Build and verify from `desktop/` with `nsh check`, `nsh test`, `nsh build`, `nsh run`, and `nsh package`; on Windows install NSH with `scoop install nsh`. Public hosted share pages remain a separate Cloudflare Worker in `deploy/cloudflare-share`. The packaged app currently resolves the `sivtr` CLI via `SIVTR_BIN`, a sibling binary, repo `target/debug|release` ancestors, or `PATH`.
 
 The existing Rust CLI, TUI, and `sivtr-core` remain the ingestion and archive layer. The desktop console is the unified visual and management surface over the same session-history model.
 

@@ -1,4 +1,5 @@
 import { computed, Text, View } from "nsh";
+import { Link } from "nsh/base";
 import {
   mathToUnicode,
   parseMarkdown,
@@ -46,9 +47,9 @@ function InlineNode(props: { node: MarkdownInline }) {
       );
     case "link":
       return (
-        <Text class="text-ink underline">
+        <Link href={node.href} openWith="system" class="text-ink underline">
           <InlineNodes nodes={node.children} />
-        </Text>
+        </Link>
       );
     case "math":
       return (
