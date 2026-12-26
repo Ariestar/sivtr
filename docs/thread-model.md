@@ -144,7 +144,11 @@ migrate without thousands of per-session commits.
   and Turn timeline use offset-based Prev/Next pages with page counters.
   Turn checkboxes and Select page feed a cross-Thread Selection bar for
   Compose / Merge / snapshot Share; Share always works on a Version snapshot
-  (selection share composes a snapshot Thread first). The binding banner
+  (selection share composes a snapshot Thread first). Turn message bodies render
+  Markdown (headings, lists, fenced code, blockquotes, tables, emphasis, code
+  spans, links) and math: inline `$...$`/`\(...\)`, block `$$...$$`/`\[...\]`,
+  with common LaTeX converted to Unicode expressions and centered block math
+  (built in, no external renderer dependency). The binding banner
   supports node-local Bind/Unbind (metadata only); Continue labels a valid
   binding as `Resume session` and otherwise `Start new session from Thread`,
   sending the explicit node target, absolute cwd, provider, prompt and consent

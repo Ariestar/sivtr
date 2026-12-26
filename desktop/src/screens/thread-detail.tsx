@@ -63,6 +63,7 @@ import { ConfirmDialog, Modal } from "../ui/dialog";
 import { EmptyState, ErrorState, Skeleton } from "../ui/empty-state";
 import { Icon } from "../ui/icon";
 import { TextInput } from "../ui/input";
+import { MarkdownView } from "../ui/markdown";
 import { Segmented, Tabs } from "../ui/tabs";
 import { ScrollArea } from "../ui/scroll";
 import { toast } from "../ui/toast";
@@ -98,9 +99,7 @@ function SegmentView(props: { segment: TurnSegment }) {
               <Text class="font-mono text-[10px] text-muted">{view().label}</Text>
             </If>
           </View>
-          <Text class="text-[13px] leading-5 text-ink">
-            {view().text}
-          </Text>
+          <MarkdownView text={view().text} testID="message-markdown" />
         </View>
       </If>
       <If when={view().kind === "action"}>
@@ -1120,9 +1119,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
               />
             </View>
             <If when={streamText().length > 0}>
-              <Text class="text-[13px] leading-5 text-ink">
-                {streamText()}
-              </Text>
+              <MarkdownView text={streamText()} testID="stream-markdown" />
             </If>
             <If when={streamError().length > 0}>
               <Text class="text-[12px] leading-5 text-danger">{streamError()}</Text>
