@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **sivtr** is a terminal output workspace that captures, browses, searches, and reuses terminal command output and AI coding assistant sessions. Agent providers are registry-driven (Codex, Claude Code, Cursor, OpenCode, OpenClaw, Grok, Hermes, Pi, …) and five shells (Bash, Zsh, Fish, PowerShell, Nushell). Cross-device remote memory uses a local daemon with Share/Grant/Mount over encrypted iroh transport.
 
-Architecture: CLI binary (`src/`) wrapping a core library (`crates/sivtr-core/`). Native sources sync into one local archive as capture input; the Thread model (`crates/sivtr-core/src/thread/`) is the product/domain root with immutable Versions/Turns, node-local bindings, cloud replication and Version-scoped shares (see `docs/thread-model.md`). CLI, TUI, MCP, the native NSH desktop console (`desktop/`), and exports read Thread refs; `thread_migrate` is the one-way migration from archive/legacy Studio tables. The desktop console is TSX + a Rust `nshm` extension (`desktop/ext/sivtr-native`) talking to the local daemon (protocol 8); public hosted share pages remain a separate Cloudflare Worker in `deploy/cloudflare-share`. Clap-based subcommands cover capture, search, Thread operations, usage, stats, import/export, quality, cloud config, remote access, and diagnostics.
+Architecture: CLI binary (`src/`) wrapping a core library (`crates/sivtr-core/`). Native sources sync into one local archive as capture input; the Thread model (`crates/sivtr-core/src/thread/`) is the product/domain root with immutable Versions/Turns, node-local bindings, cloud replication and Version-scoped shares (see `docs/thread-model.md`). CLI, TUI, MCP, the native NSH desktop console (`desktop/`), and exports read Thread refs; `thread_migrate` is the one-way migration from archive/legacy Studio tables. The desktop console is TSX + a Rust `nshm` extension (`desktop/ext/sivtr-native`) talking to the local daemon (protocol 9); public hosted share pages remain a separate Cloudflare Worker in `deploy/cloudflare-share`. Clap-based subcommands cover capture, search, Thread operations, usage, stats, import/export, quality, cloud config, remote access, and diagnostics.
 
 ## Development Commands
 
@@ -83,7 +83,7 @@ desktop/                   ← Native NSH (TSX + Rust ext) console app
   src/screens/             ← Spaces/Threads, Thread detail (Timeline/Versions/Studio/Share), Space Replica/Settings, Settings
   src/console/             ← Thread and Settings presentation models/controls
   src/ui/                  ← NSH console primitives
-  src/api/                 ← in-process /api/thread, /api/cloud, /api/config, /api/storage, /api/system routes
+  src/api/                 ← in-process /api/thread validation and daemon proxy
   src/lib/                 ← Thread client, daemon/app-config/config helpers
   ext/sivtr-native/        ← Rust nshm daemon IPC bridge
 deploy/cloudflare-share/   ← Public hosted share Worker (self-contained HTML renderer)

@@ -11,7 +11,7 @@ async function parseResponse<T>(request: unknown): Promise<T> {
 
 /**
  * Sends one local daemon request through the native bridge. The Rust side
- * resolves SIVTR_HOME, ensures the daemon is running on protocol 8, and
+ * resolves SIVTR_HOME, ensures the daemon is running on protocol 9, and
  * unwraps the daemon's response envelope before returning its inner JSON.
  */
 export function daemonRequest<T>(request: unknown): Promise<T> {

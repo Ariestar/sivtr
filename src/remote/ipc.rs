@@ -62,15 +62,6 @@ pub fn call(request: LocalRequest) -> Result<LocalResponse> {
     call_with_read_timeout(request, DEFAULT_READ_TIMEOUT)
 }
 
-/// Call a state operation exposed by the local daemon.
-pub fn web(request: LocalRequest) -> Result<serde_json::Value> {
-    super::launch::ensure_running()?;
-    match call_with_read_timeout(request, Duration::from_secs(1800))? {
-        LocalResponse::WebJson(value) => Ok(value),
-        response => bail!("Unexpected daemon response: {response:?}"),
-    }
-}
-
 /// Like [`call`], but caps how long we wait for the daemon response.
 ///
 /// Useful for interactive multi-source loads: a stuck peer should fail this

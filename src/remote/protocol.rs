@@ -16,7 +16,7 @@ pub const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 /// Wire protocol version. Every request and response travels inside a
 /// [`RemoteEnvelope`] carrying this version; a daemon rejects any envelope
 /// whose version it does not speak instead of failing on an unknown variant.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 pub fn env_fingerprint() -> String {
     use std::collections::hash_map::DefaultHasher;
@@ -275,32 +275,32 @@ pub enum LocalRequest {
     Thread {
         request: serde_json::Value,
     },
-    WebConfigRead,
-    WebConfigWrite {
+    ConfigRead,
+    ConfigWrite {
         text: String,
     },
-    WebSystem,
-    WebStorage,
-    WebStorageAction {
+    SystemInfo,
+    StorageStatus,
+    StorageAction {
         action: String,
         dry_run: bool,
         include_bm25: bool,
         apply: bool,
     },
-    WebCloudStatus {
+    CloudStatus {
         remote: Option<String>,
         key_file: Option<String>,
     },
-    WebCredentialsStatus {
+    CredentialsStatus {
         profile: String,
     },
-    WebCredentialsSet {
+    CredentialsSet {
         profile: String,
         access_key_id: String,
         secret_access_key: String,
         session_token: Option<String>,
     },
-    WebCredentialsDelete {
+    CredentialsDelete {
         profile: String,
     },
     ShareAdd {
@@ -417,7 +417,7 @@ pub enum LocalRequest {
 pub enum LocalResponse {
     Ok,
     Status(DaemonStatus),
-    WebJson(serde_json::Value),
+    Json(serde_json::Value),
     Share(ShareInfo),
     Shares(Vec<ShareInfo>),
     Invitation {

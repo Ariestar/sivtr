@@ -41,12 +41,12 @@ pub fn execute(conn: &Connection, request: Value) -> Result<Value> {
     }
     migrate::migrate_once(conn)?;
     match op.as_str() {
-        "space_list" | "spaces" => {
+        "space_list" => {
             let mut value = ops::space_list(conn)?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "space_set_policy" | "space_update" => {
+        "space_set_policy" => {
             let mut value = ops::space_set_policy(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
@@ -57,135 +57,132 @@ pub fn execute(conn: &Connection, request: Value) -> Result<Value> {
             let space = store::ensure_group_space(conn, &group)?;
             Ok(json!({"op": op, "space": space}))
         }
-        "thread_list" | "list" => {
+        "thread_list" => {
             let mut value = ops::thread_list(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_show" | "show" => {
+        "thread_show" => {
             let mut value = ops::thread_show(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
         }
         "thread_live_create" => live_create(conn, &fields, &op),
-        "thread_create" | "thread_new" | "create" | "new" | "thread_import" | "import"
+        "thread_create" | "thread_new" | "thread_import"
             if ops::optional_bool(&fields, "live", false)? =>
         {
             live_create(conn, &fields, &op)
         }
-        "thread_create" | "thread_new" | "create" | "new" | "thread_import" | "import" => {
+        "thread_create" | "thread_new" | "thread_import" => {
             let mut value = ops::thread_create(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_append" | "append" => {
+        "thread_append" => {
             let mut value = ops::thread_append(conn, &fields, false)?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_external_append" | "external_append" => {
+        "thread_external_append" => {
             let mut value = ops::thread_append(conn, &fields, true)?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_fork" | "fork" => {
+        "thread_fork" => {
             let mut value = ops::thread_fork(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_merge" | "merge" | "thread_cherry_pick" | "cherry_pick" | "cherry-pick" => {
+        "thread_merge" | "thread_cherry_pick" => {
             let mut value = ops::thread_merge(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_compose" | "compose" => {
+        "thread_compose" => {
             let mut value = ops::thread_compose(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_split" | "split" => {
+        "thread_split" => {
             let mut value = ops::thread_split(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_edit" | "edit" => {
+        "thread_edit" => {
             let mut value = ops::thread_edit(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_mask" | "mask" => {
+        "thread_mask" => {
             let mut value = ops::thread_edit_with_single(conn, &fields, "mask")?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_replace" | "replace" => {
+        "thread_replace" => {
             let mut value = ops::thread_edit_with_single(conn, &fields, "replace")?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_exclude" | "exclude" => {
+        "thread_exclude" => {
             let mut value = ops::thread_exclude(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_reorder" | "reorder" => {
+        "thread_reorder" => {
             let mut value = ops::thread_reorder(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_undo" | "undo" => {
+        "thread_undo" => {
             let mut value = ops::thread_undo(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_restore" | "restore" => {
+        "thread_restore" => {
             let mut value = ops::thread_restore(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_versions" | "versions" => {
+        "thread_versions" => {
             let mut value = ops::thread_versions(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_label" | "label" | "thread_label_add" | "thread_label_remove" => {
-            if op.ends_with("_remove") {
-                fields.entry("remove".to_string()).or_insert(json!(true));
-            }
+        "thread_label" => {
             let mut value = ops::thread_label(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_update" | "update_meta" => {
+        "thread_update" => {
             let mut value = ops::thread_update(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_archive" | "archive" => {
+        "thread_archive" => {
             let mut value = ops::thread_archive(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_delete" | "delete" => {
+        "thread_delete" => {
             let mut value = ops::thread_delete(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_resolve" | "resolve" => resolve_request(conn, &fields),
+        "thread_resolve" => resolve_request(conn, &fields),
         "thread_search" => {
             let mut value = search::search(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_share" | "share" => share::execute(conn, &fields),
-        "thread_bind" | "bind" => binding::bind(conn, &fields),
-        "thread_unbind" | "unbind" => binding::unbind(conn, &fields),
-        "thread_continue_plan" | "continue_plan" => {
+        "thread_share" => share::execute(conn, &fields),
+        "thread_bind" => binding::bind(conn, &fields),
+        "thread_unbind" => binding::unbind(conn, &fields),
+        "thread_continue_plan" => {
             let mut value = binding::continue_plan_json(conn, &fields)?;
             value["op"] = json!(op);
             Ok(value)
         }
-        "thread_continue" | "continue" => {
+        "thread_continue" => {
             if ops::optional_bool(&fields, "execute", false)? {
                 let (cmd_value, cwd) = validate_command_target(&fields)?;
                 let argv = parse_command_argv(&cmd_value)?;

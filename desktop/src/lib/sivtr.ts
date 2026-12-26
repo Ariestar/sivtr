@@ -18,7 +18,7 @@ type RawCloudStatus = {
 
 export async function getCloudStatus(): Promise<CloudStatus | null> {
   const raw = await daemonRequest<RawCloudStatus | null>({
-    WebCloudStatus: { remote: null, key_file: null },
+    CloudStatus: { remote: null, key_file: null },
   });
   if (!raw) return null;
   return {
@@ -30,25 +30,28 @@ export async function getCloudStatus(): Promise<CloudStatus | null> {
   };
 }
 
-export async function storageStatus() {
-  return daemonRequest<Record<string, unknown>>("WebStorage");
+export function getSystemInfo<T>(): Promise<T> {
+  return daemonRequest<T>("SystemInfo");
+}
+
+export function storageStatus() {
+  return daemonRequest<Record<string, unknown>>("StorageStatus");
 }
 
 export async function storageAction(action: "vacuum" | "prune-cache") {
-  const result = await daemonRequest<Record<string, unknown>>({
-    WebStorageAction: {
+  return daemonRequest<Record<string, unknown>>({
+    StorageAction: {
       action,
       dry_run: false,
       include_bm25: action === "prune-cache",
       apply: action === "prune-cache",
     },
   });
-  return JSON.stringify(result);
 }
 
 export async function credentialStatus(profile = "default") {
   return daemonRequest<{ profile: string; configured: boolean }>({
-    WebCredentialsStatus: { profile },
+    CredentialsStatus: { profile },
   });
 }
 
@@ -59,7 +62,7 @@ export async function saveCloudCredentials(
   sessionToken?: string,
 ) {
   return daemonRequest<{ profile: string; configured: boolean }>({
-    WebCredentialsSet: {
+    CredentialsSet: {
       profile,
       access_key_id: accessKeyId,
       secret_access_key: secretAccessKey,
@@ -70,6 +73,6 @@ export async function saveCloudCredentials(
 
 export async function deleteCloudCredentials(profile = "default") {
   return daemonRequest<{ profile: string; configured: boolean }>({
-    WebCredentialsDelete: { profile },
+    CredentialsDelete: { profile },
   });
 }

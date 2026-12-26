@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod context;
 pub mod daemon;
 pub mod fanout;
@@ -10,4 +11,3 @@ pub mod protocol;
 pub mod startup;
 pub mod state;
 pub mod transport;
-pub mod web_admin;

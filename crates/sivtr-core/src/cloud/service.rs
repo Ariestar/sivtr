@@ -1,5 +1,5 @@
-//! Cloud settings and initialization services shared by the CLI, daemon and
-//! web adapters. Thread replication lives in `crate::thread::sync`.
+//! Cloud settings and initialization services shared by the CLI and daemon
+//! adapters. Thread replication lives in `crate::thread::sync`.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

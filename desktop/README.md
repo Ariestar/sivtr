@@ -47,7 +47,7 @@ nsh.json                name, id, version, icon, appearance: system, tailwind fo
 assets/                 fonts, Lucide icons, generated application icon
 ext/sivtr-native/       Rust nshm: local daemon IPC bridge
 src/
-  api/                  in-process /api/* dispatcher, route validation/projection and contract tests
+  api/                  in-process /api/thread validation and contract tests
   ui/                   NSH primitives (buttons, icon, inputs, dialogs, tabs, toast, scroll, panels)
   app/                  signal router (spaces/settings), shell, Thread state, toolbar, command palette, commands
   console/              Thread and Settings presentation models/controls
@@ -82,9 +82,9 @@ src/
     functions) without external dependencies.
 - **Space Replica/Settings:** cloud sync status/direction controls, Space policy
   and team/space settings; sync calls `{"op":"thread_sync",...}`. The screen
-  reads actual cloud status from `/api/cloud`: unconfigured Spaces and Threads
-  show `local` instead of `cloud-backed`/`pending`, and sync controls are
-  disabled until a remote is configured.
+  reads actual cloud status through the daemon `CloudStatus` request:
+  unconfigured Spaces and Threads show `local` instead of `cloud-backed`/`pending`,
+  and sync controls are disabled until a remote is configured.
 - **Settings:** native preferences with a category navigation column and flat
   sections (Cloud, Object storage, Credentials, Capture & sync, Editor & hotkey,
   MCP & embedding, Local archive), a sticky status/save bar, native inputs,
@@ -101,9 +101,9 @@ src/
 `import { Backend } from "sivtr-native"` exposes:
 
 - `Backend.request(requestJson: string): Promise<string>` — sends one
-  externally-tagged local daemon request (`"WebSystem"`, `{"Thread":{"request":{...}}}`,
-  `{"WebCloudStatus":{...}}`, `{"WebStorageAction":{...}}`, ...) over named
-  pipe / Unix socket / TCP using protocol version 8 and the credentials in
+  externally-tagged local daemon request (`"SystemInfo"`, `{"Thread":{"request":{...}}}`,
+  `{"CloudStatus":{...}}`, `{"StorageAction":{...}}`, ...) over named
+  pipe / Unix socket / TCP using protocol version 9 and the credentials in
   `<SIVTR_HOME>/daemon.json`. Starts the daemon with `sivtr serve start` when
   its state is missing/stale, and retries once with `sivtr serve restart` after
   a connection failure. Returns the unwrapped inner JSON response as a string;
@@ -128,14 +128,14 @@ The extension resolves the `sivtr` binary in this order:
 ## Local API layer
 
 `src/api/index.ts` installs `apiFetch` as the transport for `src/lib/utils.ts#fetchJson`.
-Every route builds a same-origin loopback `Request` and calls the handler in-process:
+The single route builds a same-origin loopback `Request` and calls its handler in-process:
 
 - `POST /api/thread` — validated Thread operation envelope forwarded to
   `LocalRequest::Thread` (same-origin + field allowlists).
-- `GET /api/cloud`, `GET/POST/DELETE /api/cloud/credentials` — Thread cloud
-  status and S3 keychain credential management.
-- `GET/POST /api/config`, `GET/POST /api/storage`, `GET /api/system` — local
-  configuration, storage maintenance and daemon system info.
+
+Settings and Space Replica call the typed helpers in `src/lib/sivtr.ts` and
+`src/lib/app-config.ts` directly; those helpers send `Config*`, `SystemInfo`,
+`Storage*`, `CloudStatus` and `Credentials*` daemon requests over the bridge.
 
 ## Domain notes
 

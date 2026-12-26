@@ -31,11 +31,11 @@ pub(crate) fn load_credentials(profile: &str) -> Result<Option<StoredCredentials
     }
 }
 
-pub fn web_credentials_status(profile: &str) -> Result<bool> {
+pub fn credentials_status(profile: &str) -> Result<bool> {
     Ok(load_credentials(profile)?.is_some())
 }
 
-pub fn web_credentials_set(
+pub fn credentials_set(
     profile: &str,
     access_key_id: &str,
     secret_access_key: &str,
@@ -63,7 +63,7 @@ pub fn web_credentials_set(
     Ok(())
 }
 
-pub fn web_credentials_delete(profile: &str) -> Result<()> {
+pub fn credentials_delete(profile: &str) -> Result<()> {
     match credential_entry(profile)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(error) => Err(error).context("Failed to delete keychain profile"),

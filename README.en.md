@@ -361,7 +361,7 @@ nsh run
 nsh package
 ```
 
-The desktop console is a native NSH TSX app plus Rust extension (`desktop/ext/sivtr-native`) that talks to the local daemon over protocol 8. The packaged app currently resolves the `sivtr` CLI via `SIVTR_BIN`, a sibling binary, repo `target/debug|release` ancestors, then `PATH`. Public hosted share pages remain a separate Cloudflare Worker (`deploy/cloudflare-share`). See [`desktop/README.md`](desktop/README.md).
+The desktop console is a native NSH TSX app plus Rust extension (`desktop/ext/sivtr-native`) that talks to the local daemon over protocol 9. The packaged app currently resolves the `sivtr` CLI via `SIVTR_BIN`, a sibling binary, repo `target/debug|release` ancestors, then `PATH`. Public hosted share pages remain a separate Cloudflare Worker (`deploy/cloudflare-share`). See [`desktop/README.md`](desktop/README.md).
 
 Repository layout:
 

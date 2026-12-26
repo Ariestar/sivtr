@@ -12,6 +12,7 @@ use iroh::Endpoint;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 
+use super::admin;
 use super::context::DaemonContext;
 use super::groups;
 use super::identity::Identity;
@@ -24,7 +25,6 @@ use super::protocol::{
 };
 use super::state::{MountInfo, StateStore};
 use super::transport::{LocalListener, LocalStream};
-use super::web_admin;
 
 pub fn run() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -420,46 +420,40 @@ async fn process_local(
             protocol_version: PROTOCOL_VERSION,
         }),
         LocalRequest::Shutdown => return Ok((LocalResponse::Ok, true)),
-        LocalRequest::Thread { request } => LocalResponse::WebJson(
+        LocalRequest::Thread { request } => LocalResponse::Json(
             blocking(move || {
                 crate::thread_api::execute_request(&sivtr_core::archive::open()?, request)
             })
             .await?,
         ),
-        LocalRequest::WebConfigRead => {
-            LocalResponse::WebJson(blocking(web_admin::config_read).await?)
+        LocalRequest::ConfigRead => LocalResponse::Json(blocking(admin::config_read).await?),
+        LocalRequest::ConfigWrite { text } => {
+            LocalResponse::Json(blocking(move || admin::config_write(&text)).await?)
         }
-        LocalRequest::WebConfigWrite { text } => {
-            LocalResponse::WebJson(blocking(move || web_admin::config_write(&text)).await?)
-        }
-        LocalRequest::WebSystem => LocalResponse::WebJson(blocking(web_admin::system_info).await?),
-        LocalRequest::WebStorage => {
-            LocalResponse::WebJson(blocking(web_admin::storage_report).await?)
-        }
-        LocalRequest::WebStorageAction {
+        LocalRequest::SystemInfo => LocalResponse::Json(blocking(admin::system_info).await?),
+        LocalRequest::StorageStatus => LocalResponse::Json(blocking(admin::storage_report).await?),
+        LocalRequest::StorageAction {
             action,
             dry_run,
             include_bm25,
             apply,
-        } => LocalResponse::WebJson(
-            blocking(move || web_admin::storage_action(&action, dry_run, include_bm25, apply))
-                .await?,
+        } => LocalResponse::Json(
+            blocking(move || admin::storage_action(&action, dry_run, include_bm25, apply)).await?,
         ),
-        LocalRequest::WebCloudStatus { remote, key_file } => LocalResponse::WebJson(
-            blocking(move || web_admin::cloud_status(remote.as_deref(), key_file.as_deref()))
-                .await?,
+        LocalRequest::CloudStatus { remote, key_file } => LocalResponse::Json(
+            blocking(move || admin::cloud_status(remote.as_deref(), key_file.as_deref())).await?,
         ),
-        LocalRequest::WebCredentialsStatus { profile } => {
-            LocalResponse::WebJson(blocking(move || web_admin::credentials_status(&profile)).await?)
+        LocalRequest::CredentialsStatus { profile } => {
+            LocalResponse::Json(blocking(move || admin::credentials_status(&profile)).await?)
         }
-        LocalRequest::WebCredentialsSet {
+        LocalRequest::CredentialsSet {
             profile,
             access_key_id,
             secret_access_key,
             session_token,
-        } => LocalResponse::WebJson(
+        } => LocalResponse::Json(
             blocking(move || {
-                web_admin::credentials_set(
+                admin::credentials_set(
                     &profile,
                     &access_key_id,
                     &secret_access_key,
@@ -468,8 +462,8 @@ async fn process_local(
             })
             .await?,
         ),
-        LocalRequest::WebCredentialsDelete { profile } => {
-            LocalResponse::WebJson(blocking(move || web_admin::credentials_delete(&profile)).await?)
+        LocalRequest::CredentialsDelete { profile } => {
+            LocalResponse::Json(blocking(move || admin::credentials_delete(&profile)).await?)
         }
         LocalRequest::ShareAdd {
             workspace_key,
