@@ -17,9 +17,8 @@ Sivtr is a **cloud-native, offline-capable Thread version workspace**.
   team-collaborative.
 - Cloud, local devices and remote nodes are replicas of the same Thread graph,
   not separate products or data models.
-- Local-first is not the identity. Offline is a replica capability; a configured
-  personal/team Space is cloud-backed by default, with explicit `local-only` as a
-  privacy exception.
+- Local-first is not the identity. Offline is a replica capability; each Thread
+  is cloud-backed by default, with explicit `local-only` as a privacy exception.
 
 Session is removed from the product/domain model. A provider or terminal session
 is an internal capture source and, when live, a node-local Run on a Thread.
@@ -27,10 +26,10 @@ is an internal capture source and, when live, a node-local Run on a Thread.
 ## 2. Core concepts
 
 ```text
-Space (personal / team)
-  └─ Thread                one line of work; stable id, head Version, pinned/Run state
-       └─ Version          immutable snapshot; id, parents[], ordered turns[]
-            └─ Turn        immutable logical work round; content, provenance, derivation
+Thread                     one line of work; stable id, head Version, pinned/Run state
+  └─ Version               immutable snapshot; id, parents[], ordered turns[]
+       └─ Turn             immutable logical work round; content, provenance, derivation
+  └─ Run                   node-local execution lifecycle attached to a Version
 ```
 
 ### 2.1 Turn
@@ -81,7 +80,6 @@ Version {
 ```text
 Thread {
   id
-  space_id
   head_version        CAS pointer; never mutated in place without CAS
   title
   labels / tags
@@ -97,14 +95,6 @@ Thread {
   snapshot Threads).
 - Thread lineage is derived from `forked_from`, Version parents and per-Turn
   provenance; no second lineage table should duplicate the graph.
-
-### 2.4 Space
-
-- `Space` is the ownership/access/sync boundary: personal Space or team Space.
-- Existing `workspace`/repository context remains a Thread facet/tag, not a
-  Space and not a parent object.
-- Spaces own cloud replication policy, membership/roles, retention, sharing
-  policy and server/local search scope.
 
 ### 2.5 Run
 
@@ -194,7 +184,7 @@ scope:thread/...                                    # remote node / team / mount
 | Continue / resume | Resume or resume-with-delta only for a compatible Run/session with a matching prefix; otherwise replay into a new native session seeded by selected Turns |
 | Workspace checkpoint | Existing workspace snapshot tied to a Version or pointed to by a label; restore stays explicit and isolated |
 | Share snapshot | Capability grant on an exact Version; recipient projection uses disclosure/redaction before bytes leave |
-| Team share | Live replica access inside a shared Space; external/public links remain frozen snapshot grants by default |
+| Team share | Live replica access via group/grant/mount; external/public links remain frozen snapshot grants by default |
 | Archive / delete | Reversible archive/tombstone semantics; content GC only after no references/shares remain |
 | Search | Index Turns; return Thread/Version/Turn refs and provenance facets |
 | Sync | Push/pull Version graph, Turn bodies, blobs and tombstones; Runs, leases and local paths never sync |
@@ -210,9 +200,9 @@ Required validation and failures:
 - No `unwrap()` in production; errors use `anyhow::Result` with context per
   repository Rust rules.
 
-## 5. Cloud, Spaces, sync and collaboration
+## 5. Cloud, sync and collaboration
 
-- A configured personal or team Space is cloud-backed and authoritative for its
+- A cloud-backed Thread is authoritative for its
   canonical heads. Devices hold full or partial replicas and may work offline.
 - Offline edits produce local Versions marked pending. Sync either fast-forwards
   a head or detects divergence; it must never use last-writer-wins.
@@ -226,7 +216,7 @@ Required validation and failures:
   shares are the storage/transport layer; no new hosted SaaS service is required
   for this PRD. When a server-side index exists it indexes Thread/Version/Turn
   manifests with the same typed model; local search stays available offline.
-- Team membership reuses the existing group/grant/mount model as Space access;
+- Team membership reuses the existing group/grant/mount model as shared access;
   no separate team database or duplicate Thread copy.
 - Privacy contract from ADR 0002 applies: server-side keys/decryption for search
   or preview must be stated, never claimed zero-knowledge. `local-only` prevents
@@ -240,7 +230,7 @@ Required validation and failures:
 crates/sivtr-core/src/thread/       Thread/Turn/Version/Run domain, ops, migration
 crates/sivtr-core/src/studio/       reusable revision/blob/disclosure/workspace engine
 crates/sivtr-core/src/cloud/        Thread graph replication over existing backend
-crates/sivtr-core/src/share/        Version grants and team Space capabilities
+crates/sivtr-core/src/share/        Version grants and team capabilities
 src/remote/                         independent node daemon: replica, capture, Runs, exec, IPC
 src/commands/                       CLI thread surface
 src/mcp/                            MCP Thread tool
@@ -262,7 +252,7 @@ deploy/cloudflare-share/            frozen snapshot renderer
 
 ### 7.1 Desktop (NSH)
 
-- Primary navigation: `Spaces` → `Threads` list → Thread detail.
+- Primary navigation: Home shelf → All Threads / Archive → Thread Room.
 - Thread detail:
   - Workline of Turns with provenance, tools, attachments, status, Markdown +
     math rendering and cross-Thread Turn selection (Compose / Merge / snapshot
@@ -278,12 +268,14 @@ deploy/cloudflare-share/            frozen snapshot renderer
   - Continuation can plan only or start an explicit-node ACP stream with an
     argv command; ACP `session/update` notifications stream into the Workline
     and the completed Turn/Version commits once at the end.
-  - The Thread list has sticky full-width `Main` (pinned Threads + running
-    Runs) and collapsible `Threads` sections; `Threads` contains collapsible
-    workspace groups with multi-select workspace filtering.
-- Space settings: members/roles, cloud sync/replica state, retention, keys.
+  - Primary navigation is Home Shelf → All Threads / Archive → Thread Room.
+    Home shows Live Shelf cards (pinned + running) and Recent Threads. All
+    Threads has sticky Main/Threads headers and collapsible workspace groups
+    with multi-select workspace filtering. Thread Room has a compact header,
+    Context rail, center Workline/Versions tabs, and Agents/Runs rail. There is
+    no Space entity/navigation or Workspace navigation tree.
 - Remove top-level parallel `Library` / `Studio` / `Cloud` / `Shares` silos;
-  Studio is a Thread editor mode, Cloud is Space replica state, Shares is
+  Studio is a Thread editor mode, Replica is sync state, Shares is
   Thread/Version access.
 - Fix known visible defects while replacing the session UI:
   - remove duplicate top-left brand/icon inside the app shell;
@@ -301,7 +293,7 @@ deploy/cloudflare-share/            frozen snapshot renderer
 - Legacy `sivtr studio` and session-centric commands are removed; `sivtr thread`
   is the only Thread/Version/Turn surface. `sivtr sync` keeps cloud config/admin
   and `sivtr share` keeps peer workspace invites and capability admin.
-- Remote refs/scopes target nodes or Spaces without depending on desktop.
+- Remote refs/scopes target nodes/workspaces without depending on desktop.
 
 ### 7.3 TUI and MCP
 
@@ -329,7 +321,7 @@ deploy/cloudflare-share/            frozen snapshot renderer
   - branches become forked Threads;
   - checkpoints/tags/marks become Version labels/metadata (or annotations);
   - field protection/disclosure stays on projection paths;
-  - per-session drive policy becomes Space/Thread replication policy;
+  - per-session drive policy becomes Thread replication policy;
   - org sync merges Version/labels within the new graph;
   - snapshot shares point at exact Versions.
 - Legacy refs are recorded as migration provenance only and are rejected for
@@ -373,11 +365,11 @@ deploy/cloudflare-share/            frozen snapshot renderer
 5. **M4 — Cloud, team and sharing**
    - Replicate Thread/Version/Turn/blob graphs over the existing encrypted cloud
      backend; fast-forward/CAS sync, divergence fork/merge candidates, tombstones.
-   - Map team Space to group/grant/mount; Version-scoped snapshot shares.
+   - Map team access to group/grant/mount; Version-scoped snapshot shares.
    - Verify with temporary file backends and fault injection; never real S3 or
      real external publishing.
 6. **M5 — Desktop Thread workspace**
-   - Replace session/studio/cloud/share silos with Spaces → Threads → Thread
+   - Replace session/studio/cloud/share silos with Home → Threads → Thread
      workspace; bind actions to new API; fix known UI defects.
    - Update tests to cover shell, thread list/detail, fork/merge/history, share,
      cloud/sync, settings and migration states.

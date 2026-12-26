@@ -121,8 +121,6 @@ fn warnings_since(before: &[String]) -> Vec<String> {
 }
 
 const MCP_THREAD_OPS: &[&str] = &[
-    "space_list",
-    "spaces",
     "thread_list",
     "list",
     "thread_show",

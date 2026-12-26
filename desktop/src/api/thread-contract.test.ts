@@ -52,7 +52,6 @@ describe("Thread desktop API contract", () => {
 
     const ok = await call({
       op: "thread_list",
-      space: " personal ",
       query: "  fix  ",
       active: true,
       offset: 0,
@@ -62,13 +61,14 @@ describe("Thread desktop API contract", () => {
     expect(requests).toEqual([
       {
         op: "thread_list",
-        space: "personal",
         query: "fix",
         active: true,
         offset: 0,
         limit: 25,
       },
     ]);
+    const legacySpace = await call({ op: "thread_list", space: "personal" });
+    expect(legacySpace.status).toBe(400);
 
     const show = await call({
       op: "thread_show",

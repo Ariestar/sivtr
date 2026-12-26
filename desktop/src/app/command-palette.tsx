@@ -5,9 +5,10 @@ import { closePalette, paletteOpen } from "./shell-state";
 import { Icon, type IconName } from "../ui/icon";
 
 const COMMAND_ICONS: Record<string, IconName> = {
-  "goto-threads": "FileStack",
+  "goto-home": "LayoutDashboard",
+  "goto-threads": "ListTree",
+  "goto-archive": "History",
   "goto-replica": "Cloud",
-  "goto-space-settings": "Settings2",
   "goto-settings": "Settings",
   "focus-search": "Search",
   "toggle-sidebar": "PanelLeftClose",

@@ -26,7 +26,6 @@ type FixtureVersion = {
 
 type FixtureThread = {
   id: string;
-  space_id: string;
   head_version: string;
   title: string;
   labels: string[];
@@ -148,25 +147,6 @@ function baseFixture(options: {
   importedThreads?: number;
   multiWorkspace?: boolean;
 } = {}) {
-  const spaces = [
-    {
-      id: "personal",
-      name: "Personal",
-      kind: "personal",
-      policy: "cloud-backed",
-      created_at: "2026-12-19T09:00:00Z",
-      thread_count: 2 + (options.extraThreads ?? 0) + (options.importedThreads ?? 0),
-    },
-    {
-      id: "team:core",
-      name: "Core Team",
-      kind: "team",
-      policy: "cloud-backed",
-      team_group: "core",
-      created_at: "2026-12-19T09:00:00Z",
-      thread_count: 0,
-    },
-  ];
   const turns = options.manyTurns
     ? Array.from({ length: 25 }, (_, index) => makeTurn(index + 1, `work item ${index + 1}`))
     : [makeTurn(1, "Inspect the patch"), makeTurn(2, "Run the tests")];
@@ -196,7 +176,6 @@ function baseFixture(options: {
   const threads: FixtureThread[] = [
     {
       id: "thread-live",
-      space_id: "personal",
       head_version: HASH(1),
       title: "Fix the overview",
       labels: ["release"],
@@ -207,7 +186,7 @@ function baseFixture(options: {
       pinned: true,
       archived: false,
       deleted: false,
-      policy: "inherit",
+      policy: "cloud-backed",
       sync_state: "synced",
       created_by: "local",
       created_at: "2026-12-19T10:00:00Z",
@@ -217,7 +196,6 @@ function baseFixture(options: {
     },
     {
       id: "thread-fork",
-      space_id: "personal",
       head_version: HASH(3),
       title: "Review the patch",
       labels: [],
@@ -227,7 +205,7 @@ function baseFixture(options: {
       forked_from: { thread_id: "thread-live", version_id: HASH(1) },
       archived: false,
       deleted: false,
-      policy: "inherit",
+      policy: "cloud-backed",
       sync_state: "pending",
       created_by: "local",
       created_at: "2026-12-19T11:00:00Z",
@@ -254,7 +232,6 @@ function baseFixture(options: {
     const turn = makeTurn(100 + index, `extra thread ${index + 1}`);
     threads.push({
       id,
-      space_id: "personal",
       head_version: HASH(100 + index),
       title: `Extra Thread ${index + 1}`,
       labels: [],
@@ -264,7 +241,7 @@ function baseFixture(options: {
       forked_from: null,
       archived: false,
       deleted: false,
-      policy: "inherit",
+      policy: "cloud-backed",
       sync_state: "pending",
       created_by: "local",
       created_at: "2026-12-19T09:00:00Z",
@@ -289,7 +266,6 @@ function baseFixture(options: {
     const turn = makeTurn(200 + index, `imported session ${index + 1}`);
     threads.push({
       id,
-      space_id: "personal",
       head_version: HASH(200 + index),
       title: `Imported session ${index + 1}`,
       labels: [],
@@ -299,7 +275,7 @@ function baseFixture(options: {
       forked_from: null,
       archived: false,
       deleted: false,
-      policy: "inherit",
+      policy: "cloud-backed",
       sync_state: "pending",
       created_by: "migration",
       created_at: "2026-12-19T08:00:00Z",
@@ -319,7 +295,7 @@ function baseFixture(options: {
       ],
     });
   }
-  return { spaces, threads };
+  return { threads };
 }
 
 function fixture(options: {
@@ -471,26 +447,11 @@ function fixture(options: {
   function handleThread(payload: JsonObject): JsonObject {
     calls.push(payload);
     const op = payload.op;
-    if (op === "space_list") {
-      return {
-        spaces: state.spaces.map((space) => ({
-          ...space,
-          thread_count: state.threads.filter((thread) => thread.space_id === space.id && !thread.deleted).length,
-        })),
-      };
-    }
-    if (op === "space_set_policy") {
-      const space = state.spaces.find((entry) => entry.id === payload.space);
-      if (space) space.policy = String(payload.policy);
-      return { space };
-    }
     if (op === "thread_list") {
-      const spaceId = typeof payload.space === "string" ? payload.space : "personal";
       const query = typeof payload.query === "string" ? payload.query.toLowerCase() : "";
       const base = state.threads.filter(
         (thread) =>
-          thread.space_id === spaceId &&
-          (!query || `${thread.title} ${thread.project} ${thread.labels.join(" ")}`.toLowerCase().includes(query)),
+          !query || `${thread.title} ${thread.project} ${thread.labels.join(" ")}`.toLowerCase().includes(query),
       );
       const facetMap = new Map<string, { key: string; label: string; count: number }>();
       for (const thread of base) {
@@ -579,7 +540,6 @@ function fixture(options: {
       };
       const thread: FixtureThread = {
         id,
-        space_id: String(payload.space ?? "personal"),
         head_version: version.id,
         title: String(payload.title ?? "Untitled Thread"),
         labels: [],
@@ -588,7 +548,7 @@ function fixture(options: {
         forked_from: null,
           archived: false,
         deleted: false,
-        policy: "inherit",
+        policy: "cloud-backed",
         sync_state: "pending",
         created_by: "local",
         created_at: "2026-12-19T12:00:00Z",
@@ -1039,58 +999,78 @@ function fixture(options: {
   return { calls, cloudCalls, state, modules: { "sivtr-native": { "Backend.request": backend } } };
 }
 
-test("opens on unified Threads with workspace navigation, no Space layer, and numbers from #1", async () => {
+async function openThreadRoom(
+  app: Awaited<ReturnType<typeof open>>,
+  id = "thread-live",
+) {
+  await app.waitFor("id:home-screen");
+  if (app.shows(`id:home-thread-${id}`)) {
+    await app.press(`id:home-thread-${id}`);
+  } else if (app.shows(`id:home-recent-${id}`)) {
+    await app.press(`id:home-recent-${id}`);
+  } else {
+    await app.press("id:nav-threads");
+    await app.waitFor("id:thread-list");
+    await app.press(`id:thread-row-${id}`);
+  }
+  await app.waitFor("id:thread-detail");
+}
+
+test("opens on Home shelf, opens Thread Room, no Space or Workspace hierarchy, and numbers from #1", async () => {
   const { modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
-  await app.waitFor("id:threads-screen");
-  await app.waitFor("id:thread-detail");
-  await app.waitFor("text:Fix the overview");
-  await app.waitFor("id:workspace-nav-demo");
+  await app.waitFor("id:home-screen");
+  await app.waitFor("id:home-thread-thread-live");
 
   expect(app.shows("id:app-sidebar")).toBe(true);
+  expect(app.shows("id:nav-home")).toBe(true);
   expect(app.shows("id:nav-threads")).toBe(true);
-  expect(app.shows("id:workspace-nav-all")).toBe(true);
-  expect(app.shows("id:workspace-nav-demo")).toBe(true);
+  expect(app.shows("id:nav-archive")).toBe(true);
   expect(app.shows("id:nav-replica")).toBe(true);
-  expect(app.shows("id:nav-policy")).toBe(true);
+  expect(app.shows("id:nav-settings")).toBe(true);
   expect(app.shows("id:nav-library")).toBe(false);
   expect(app.shows("id:nav-shares")).toBe(false);
   expect(app.shows("id:nav-cloud")).toBe(false);
-  expect(app.shows("id:nav-settings")).toBe(true);
-  expect(app.shows("id:thread-list")).toBe(true);
-  expect(app.shows("id:thread-detail")).toBe(true);
-  expect(app.layout("id:thread-list-pane")?.width ?? 0).toBeGreaterThan(240);
-  expect(app.layout("id:thread-detail")?.width ?? 0).toBeGreaterThan(300);
   expect(app.layout("id:app-sidebar")?.height ?? 0).toBeGreaterThan(600);
 
   expect(app.texts()).not.toContain("sivtr");
   const texts = app.texts();
+  expect(texts).toContain("Home");
+  expect(texts).toContain("LIVE SHELF");
+  expect(texts).toContain("RECENT THREADS");
   expect(texts).toContain("All Threads");
-  expect(texts).toContain("Workspaces");
-  expect(texts).toContain("All workspaces");
-  expect(texts).toContain("demo");
-  expect(texts).toContain("Threads");
+  expect(texts).toContain("Archive");
   expect(texts).toContain("Replica");
-  expect(texts).toContain("Policy & keys");
   expect(texts).toContain("Settings");
+  expect(texts).toContain("Fix the overview");
+  expect(texts).toContain("Review the patch");
   expect(texts).not.toContain("Spaces");
+  expect(texts).not.toContain("Workspaces");
   expect(texts).not.toContain("Space settings");
+  expect(texts).not.toContain("Policy & keys");
   expect(texts).not.toContain("Library");
   expect(texts).not.toContain("Open Studio");
 
-  expect(texts.indexOf("#1")).toBeGreaterThanOrEqual(0);
-  expect(texts.indexOf("#1")).toBeLessThan(texts.indexOf("#2"));
-  expect(texts).not.toContain("#0");
-  expect(texts.join("\n")).toContain("Inspect the patch");
-  expect(texts.join("\n")).toContain("handled: Inspect the patch");
-
+  await app.press("id:home-thread-thread-live");
+  await app.waitFor("id:thread-detail");
+  await app.waitFor("text:Fix the overview");
   await app.waitFor("id:run-banner");
-  const runTexts = app.texts().join("\n");
-  expect(runTexts).toContain("Agent Run");
-  expect(runTexts).toContain("acp-sess-1");
-  expect(runTexts).toContain("/home/dev/demo/app");
+  await app.waitFor("id:thread-context-rail");
+  await app.waitFor("id:thread-runs-rail");
+  const roomTexts = app.texts().join("\n");
+  expect(roomTexts).toContain("Agent Run");
+  expect(roomTexts).toContain("acp-sess-1");
+  expect(roomTexts).toContain("/home/dev/demo/app");
+  expect(roomTexts.indexOf("#1")).toBeGreaterThanOrEqual(0);
+  expect(roomTexts.indexOf("#1")).toBeLessThan(roomTexts.indexOf("#2"));
+  expect(roomTexts).not.toContain("#0");
+  expect(roomTexts).toContain("Inspect the patch");
+  expect(roomTexts).toContain("handled: Inspect the patch");
 
-  await app.press("id:thread-row-thread-fork");
+  await app.press("id:thread-back");
+  await app.waitFor("id:home-screen");
+  await app.press("id:home-recent-thread-fork");
+  await app.waitFor("id:thread-detail");
   await app.waitUntil(() => app.texts().join("\n").includes("Review the patch"));
   await app.waitFor("text:No agent Run yet");
   const unbound = app.texts().join("\n");
@@ -1103,11 +1083,11 @@ test("opens on unified Threads with workspace navigation, no Space layer, and nu
 test("Thread list and Turn timeline switch pages with Prev/Next controls", async () => {
   const { calls, modules } = fixture({ extraThreads: 30, manyTurns: true });
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await app.waitFor("id:home-screen");
+  await app.press("id:nav-threads");
   await app.waitFor("id:thread-list-count");
   await app.waitFor("text:Showing 1–25 of 31 Thread(s)");
   await app.waitFor("text:Page 1 of 2");
-  expect(app.texts().join("\n")).toContain("Showing 1–20 of 25 Turn(s)");
-  expect(app.texts().join("\n")).toContain("Page 1 of 2");
   expect(
     calls.some(
       (call) =>
@@ -1119,6 +1099,16 @@ test("Thread list and Turn timeline switch pages with Prev/Next controls", async
   expect(app.shows("id:load-more-threads")).toBe(false);
   expect(app.shows("id:load-more-turns")).toBe(false);
 
+  await app.press("id:thread-page-next");
+  await app.waitFor("text:Showing 26–31 of 31 Thread(s)");
+  expect(calls.some((call) => call.op === "thread_list" && Number(call.offset) === 25)).toBe(true);
+
+  await app.press("id:nav-home");
+  await app.waitFor("id:home-thread-thread-live");
+  await app.press("id:home-thread-thread-live");
+  await app.waitFor("id:thread-detail");
+  await app.waitFor("text:Showing 1–20 of 25 Turn(s)");
+  expect(app.texts().join("\n")).toContain("Page 1 of 2");
   await app.press("id:turn-page-next");
   await app.waitFor("text:Showing 21–25 of 25 Turn(s)");
   await app.waitFor("id:turn-page-info");
@@ -1135,15 +1125,12 @@ test("Thread list and Turn timeline switch pages with Prev/Next controls", async
   expect(texts).toContain("#21");
   expect(texts).toContain("#25");
   expect(texts).not.toContain("#1");
-
-  await app.press("id:thread-page-next");
-  await app.waitFor("text:Showing 26–31 of 31 Thread(s)");
-  expect(calls.some((call) => call.op === "thread_list" && Number(call.offset) === 25)).toBe(true);
 });
 
 test("Run banner, pinning and continue planning include node, cwd, provider, command and prompt", async () => {
   const { calls, modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await openThreadRoom(app);
   await app.waitFor("id:run-banner");
   await app.waitFor("text:Agent Run");
   expect(app.texts().join("\n")).toContain("acp-sess-1");
@@ -1173,7 +1160,7 @@ test("Run banner, pinning and continue planning include node, cwd, provider, com
 test("Thread messages render Markdown and math", async () => {
   const { modules } = fixture({ richText: true });
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
-  await app.waitFor("id:thread-detail");
+  await openThreadRoom(app);
   await app.waitFor("id:message-markdown");
   const rendered = app.texts().join("\n");
   expect(rendered).toContain("Summary");
@@ -1185,7 +1172,7 @@ test("Thread messages render Markdown and math", async () => {
 test("live ACP continuation streams updates into the Workline", async () => {
   const { calls, modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
-  await app.waitFor("id:thread-detail");
+  await openThreadRoom(app);
   await app.waitFor("text:Fix the overview");
 
   await app.press("id:thread-continue");
@@ -1214,23 +1201,22 @@ test("live ACP continuation streams updates into the Workline", async () => {
   ).toBe(true);
 });
 
-test("narrow desktop width keeps Thread detail reachable with a back button", async () => {
+test("narrow desktop width keeps Thread Room reachable with a back button", async () => {
   const { modules } = fixture();
   const app = await open("./App.tsx", { width: 1000, height: 820, modules });
-  await app.waitFor("id:thread-list");
-  await app.press("id:thread-row-thread-live");
+  await app.waitFor("id:home-screen");
+  await app.press("id:home-thread-thread-live");
   await app.waitFor("id:thread-detail");
   expect(app.shows("id:thread-back")).toBe(true);
   expect(app.texts().join("\n")).toContain("Inspect the patch");
   await app.press("id:thread-back");
-  await app.waitFor("id:thread-list");
+  await app.waitFor("id:home-screen");
 });
 
 test("unconfigured cloud shows local state without cloud-backed or pending labels", async () => {
   const { modules } = fixture({ cloudConfigured: false });
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
-  await app.waitFor("id:threads-screen");
-  await app.waitFor("id:thread-detail");
+  await openThreadRoom(app);
   await app.waitFor("id:run-banner");
   const texts = app.texts().join("\n");
   expect(texts).not.toContain("cloud-backed");
@@ -1245,14 +1231,16 @@ test("unconfigured cloud shows local state without cloud-backed or pending label
 test("multi-Thread Turn selection composes a new Thread from selected Turns", async () => {
   const { calls, modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
-  await app.waitFor("id:thread-detail");
+  await openThreadRoom(app);
   await app.waitFor("text:Fix the overview");
 
   await app.press("id:turn-select-turn-1");
   await app.waitFor("id:selection-bar");
   await app.waitFor("text:1 Turn(s) · 1 Thread(s)");
 
-  await app.press("id:thread-row-thread-fork");
+  await app.press("id:thread-back");
+  await app.waitFor("id:home-screen");
+  await app.press("id:home-recent-thread-fork");
   await app.waitFor("text:Review the patch");
   await app.press("id:turn-select-turn-file");
   await app.waitFor("text:2 Turn(s) · 2 Thread(s)");
@@ -1275,7 +1263,7 @@ test("multi-Thread Turn selection composes a new Thread from selected Turns", as
 test("selection share creates a snapshot Thread and opens Share; selection merge targets a Thread", async () => {
   const { calls, modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
-  await app.waitFor("id:thread-detail");
+  await openThreadRoom(app);
   await app.waitFor("text:Fix the overview");
 
   await app.press("id:turn-select-turn-1");
@@ -1288,10 +1276,14 @@ test("selection share creates a snapshot Thread and opens Share; selection merge
   expect(app.texts().join("\n")).toContain("Version-scoped snapshot share");
   await app.press("id:share-close");
 
-  await app.press("id:thread-row-thread-live");
+  await app.press("id:nav-home");
+  await app.waitFor("id:home-screen");
+  await app.press("id:home-thread-thread-live");
   await app.waitFor("text:Fix the overview");
   await app.press("id:turn-select-turn-1");
-  await app.press("id:thread-row-thread-fork");
+  await app.press("id:nav-home");
+  await app.waitFor("id:home-screen");
+  await app.press("id:home-recent-thread-fork");
   await app.waitFor("text:Review the patch");
   await app.press("id:turn-select-turn-1");
   await app.press("id:selection-merge");
@@ -1309,6 +1301,8 @@ test("selection share creates a snapshot Thread and opens Share; selection merge
 test("Thread list groups Main and collapsible workspace Threads with multi-select filtering", async () => {
   const { calls, modules } = fixture({ importedThreads: 2, multiWorkspace: true });
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await app.waitFor("id:home-screen");
+  await app.press("id:nav-threads");
   await app.waitFor("id:thread-list");
   await app.waitFor("text:Fix the overview");
   const initial = app.texts().join("\n");
@@ -1337,15 +1331,6 @@ test("Thread list groups Main and collapsible workspace Threads with multi-selec
   await app.press("id:workspace-toggle-demo");
   await app.waitFor("text:Imported session 1");
 
-  await app.press("id:thread-row-thread-fork");
-  await app.waitFor("text:Review the patch");
-  await app.press("id:threads-section-toggle");
-  await app.waitUntil(() => !app.shows("id:workspace-group-demo"));
-  expect(app.shows("id:thread-row-thread-fork")).toBe(true);
-  expect(app.shows("id:thread-row-thread-imported-1")).toBe(false);
-  await app.press("id:threads-section-toggle");
-  await app.waitFor("id:workspace-group-demo");
-
   await app.press("id:workspace-filter");
   await app.waitFor("id:workspace-option-demo");
   await app.press("id:workspace-option-demo");
@@ -1368,9 +1353,10 @@ test("Thread list groups Main and collapsible workspace Threads with multi-selec
 test("sidebar toggle is available on Threads and Settings and Settings nav stays fixed", async () => {
   const { modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
-  await app.waitFor("id:threads-screen");
-  await app.waitFor("id:thread-detail");
+  await app.waitFor("id:home-screen");
   expect(app.shows("id:sidebar-toggle")).toBe(true);
+  await app.press("id:nav-threads");
+  await app.waitFor("id:thread-list");
   await app.press("id:sidebar-toggle");
   await app.waitUntil(() => !app.shows("id:app-sidebar"));
   expect(app.shows("id:sidebar-toggle")).toBe(true);
@@ -1396,6 +1382,8 @@ test("sidebar toggle is available on Threads and Settings and Settings nav stays
 test("Main and Threads section headers stick while the Thread list scrolls", async () => {
   const { modules } = fixture({ extraThreads: 24 });
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await app.waitFor("id:home-screen");
+  await app.press("id:nav-threads");
   await app.waitFor("id:thread-list");
   await app.waitFor("text:Extra Thread 1");
   const scroll = app.layout("id:thread-list-scroll");
@@ -1410,7 +1398,7 @@ test("Main and Threads section headers stick while the Thread list scrolls", asy
 test("fork, versions/history, restore, merge and Studio edits call the Thread core", async () => {
   const { calls, modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
-  await app.waitFor("id:thread-detail");
+  await openThreadRoom(app);
   await app.waitFor("text:Fix the overview");
 
   await app.press("text:Versions");
@@ -1477,7 +1465,7 @@ test("fork, versions/history, restore, merge and Studio edits call the Thread co
 test("Version snapshot share previews redacted disclosure and confirms the exact digest", async () => {
   const { calls, modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
-  await app.waitFor("id:thread-detail");
+  await openThreadRoom(app);
   await app.press("id:thread-share-open");
   await app.waitFor("id:thread-share");
   const shareTexts = app.texts().join("\n");
@@ -1507,15 +1495,15 @@ test("Version snapshot share previews redacted disclosure and confirms the exact
   expect(app.texts().join("\n")).toContain("https://share.example/new");
 });
 
-test("Replica, policy sections and new Thread creation use Thread APIs", async () => {
+test("Replica sync and new Thread creation use Thread APIs", async () => {
   const { calls, modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
-  await app.waitFor("id:threads-screen");
+  await app.waitFor("id:home-screen");
 
   await app.press("id:nav-replica");
-  await app.waitFor("id:space-replica");
+  await app.waitFor("id:replica-panel");
   const replicaCopy = app.texts().join("\n");
-  expect(replicaCopy).toContain("Space replica state");
+  expect(replicaCopy).toContain("Replica state");
   expect(replicaCopy).toContain("never uses last-writer-wins");
   await app.press("id:replica-sync");
   await app.waitFor("id:replica-result");
@@ -1523,18 +1511,6 @@ test("Replica, policy sections and new Thread creation use Thread APIs", async (
   const resultTexts = app.texts().join("\n");
   expect(resultTexts).toContain("generation 9");
   expect(resultTexts).toContain("forked 1");
-
-  await app.press("id:nav-policy");
-  await app.waitFor("id:space-settings");
-  const settingsTexts = app.texts().join("\n");
-  expect(settingsTexts).toContain("Members & roles");
-  expect(settingsTexts).toContain("Cloud sync & replica");
-  expect(settingsTexts).toContain("Retention");
-  expect(settingsTexts).toContain("Keys");
-  await app.press("text:Local-only");
-  await app.press("id:space-policy-save");
-  await app.waitUntil(() => calls.some((call) => call.op === "space_set_policy"));
-  expect(calls.some((call) => call.op === "space_set_policy" && call.policy === "local-only")).toBe(true);
 
   await app.press("id:nav-threads");
   await app.waitFor("id:thread-list");
@@ -1561,7 +1537,7 @@ test("Replica, policy sections and new Thread creation use Thread APIs", async (
 test("Settings configures cloud remote and generates the library key through the daemon", async () => {
   const { cloudCalls, modules } = fixture({ cloudConfigured: false });
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
-  await app.waitFor("id:thread-detail");
+  await app.waitFor("id:home-screen");
   await app.press("id:nav-settings");
   await app.waitFor("id:settings-screen");
   await app.waitFor("id:cloud-remote");

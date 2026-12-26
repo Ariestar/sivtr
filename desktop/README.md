@@ -1,8 +1,8 @@
 # sivtr desktop console (Native Shell)
 
 Native NSH (TSX + Rust extension) desktop workspace for sivtr. It is a client
-for the Thread model: Spaces → Threads → Thread detail (Timeline, Versions,
-Studio edit mode, Share) plus Space Replica/Settings and global Settings. The
+for the Thread model: Home Shelf → All Threads / Archive → Thread Room
+(Timeline, Versions, Studio edit mode, Share) plus Replica and global Settings. The
 old Library / Studio / Cloud / Shares silos, session screens and compatibility
 routes are removed. Public hosted share pages remain a separate Cloudflare
 Worker in `deploy/cloudflare-share`.
@@ -49,19 +49,20 @@ ext/sivtr-native/       Rust nshm: local daemon IPC bridge
 src/
   api/                  in-process /api/thread validation and contract tests
   ui/                   NSH primitives (buttons, icon, inputs, dialogs, tabs, toast, scroll, panels)
-  app/                  signal router (spaces/settings), shell, Thread state, toolbar, command palette, commands
+  app/                  signal router (home/threads/archive/replica/settings), shell, Thread state, toolbar, command palette, commands
   console/              Thread and Settings presentation models/controls
-  screens/              space.tsx (Space → Threads list/detail, Timeline/Versions/Studio/Share, Replica settings),
+  screens/              threads.tsx (Home shelf, Thread list, Thread Room, Replica),
                         settings.tsx (cloud, storage, credentials, capture, editor/hotkey, MCP, embedding, archive)
   lib/                  Thread client/types, daemon bridge, app config, local sivtr API helpers, utils
 ```
 
 ## Native shell behavior
 
-- **Unified Thread pool:** sidebar has `All Threads`, a derived `Workspaces`
-  list (clicking one filters the list), and footer navigation for `Replica`,
-  `Policy & keys` and `Settings`; there is no top-level Space layer or Space
-  tabs. The workspace shows one Thread list with Prev/Next offset pagination and two
+- **Home / Thread pool:** sidebar has `Home`, `All Threads`, `Archive`, and
+  footer `Replica` / `Settings`; there is no Space layer and no Workspace
+  navigation tree. Workspaces are Thread tags shown as filter chips/list groups.
+  Home shows the Live Shelf (pinned + running cards) and Recent Threads. All
+  Threads has Prev/Next offset pagination and two
   sticky, same-level, full-width section headers: `Main` (pinned Threads and
   Threads with a running agent Run, streaming first; non-collapsible) and
   `Threads` (collapsible) containing collapsible workspace groups including
@@ -97,11 +98,11 @@ src/
     math; a built-in TeX-to-Unicode converter covers common LaTeX notation
     (Greek/operators/relations, fractions, roots, scripts, matrices, common
     functions) without external dependencies.
-- **Space Replica/Settings:** cloud sync status/direction controls, Space policy
-  and team/space settings; sync calls `{"op":"thread_sync",...}`. The screen
-  reads actual cloud status through the daemon `CloudStatus` request:
-  unconfigured Spaces and Threads show `local` instead of `cloud-backed`/`pending`,
-  and sync controls are disabled until a remote is configured.
+- **Replica:** cloud sync status/direction controls; sync calls
+  `{"op":"thread_sync",...}`. The screen reads actual cloud status through the
+  daemon `CloudStatus` request: unconfigured Threads show `local` instead of
+  `cloud-backed`/`pending`, and sync controls are disabled until a remote is
+  configured. Per-Thread replication policy is `cloud-backed` or `local-only`.
 - **Settings:** native preferences with a fixed full-height right-side section
   navigation rail on desktop (top rail on narrow windows) and flat sections
   (Cloud & sync, Capture, Editor & hotkey, MCP & embedding,
@@ -155,7 +156,7 @@ The single route builds a same-origin loopback `Request` and calls its handler i
 - `POST /api/thread` — validated Thread operation envelope forwarded to
   `LocalRequest::Thread` (same-origin + field allowlists).
 
-Settings and Space Replica call the typed helpers in `src/lib/sivtr.ts` and
+Settings and Replica call the typed helpers in `src/lib/sivtr.ts` and
 `src/lib/app-config.ts` directly; those helpers send `Config*`, `SystemInfo`,
 `Storage*`, `CloudStatus` and `Credentials*` daemon requests over the bridge.
 

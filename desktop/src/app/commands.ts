@@ -7,7 +7,7 @@ import {
   syncBusy,
   syncNow,
 } from "./thread-state";
-import { currentSpaceId, currentThreadId, navigate, route } from "./router";
+import { currentThreadId, navigate, route } from "./router";
 import {
   appearance,
   closePalette,
@@ -19,9 +19,10 @@ import {
 } from "./shell-state";
 
 export type AppCommandId =
+  | "goto-home"
   | "goto-threads"
+  | "goto-archive"
   | "goto-replica"
-  | "goto-space-settings"
   | "goto-settings"
   | "focus-search"
   | "toggle-sidebar"
@@ -43,34 +44,23 @@ export type PaletteCommand = {
   checked?: boolean;
 };
 
-function gotoSpaceView(view: "threads" | "replica" | "workspace-settings"): void {
-  const current = route();
-  const spaceId = currentSpaceId();
-  const threadId = current.name === "space" ? current.threadId : undefined;
-  const tab = current.name === "space" ? current.tab : undefined;
-  navigate({
-    name: "space",
-    spaceId,
-    view,
-    threadId: view === "threads" ? threadId : undefined,
-    tab: view === "threads" ? tab : undefined,
-  });
-}
-
 function openSettings(): void {
   if (route().name !== "settings") navigate({ name: "settings" });
 }
 
 export function runAppCommand(id: AppCommandId): void {
   switch (id) {
+    case "goto-home":
+      navigate({ name: "home" });
+      return;
     case "goto-threads":
-      gotoSpaceView("threads");
+      navigate({ name: "threads" });
+      return;
+    case "goto-archive":
+      navigate({ name: "threads", archived: true });
       return;
     case "goto-replica":
-      gotoSpaceView("replica");
-      return;
-    case "goto-space-settings":
-      gotoSpaceView("workspace-settings");
+      navigate({ name: "replica" });
       return;
     case "goto-settings":
       openSettings();
@@ -85,9 +75,8 @@ export function runAppCommand(id: AppCommandId): void {
       openPalette();
       return;
     case "new-thread": {
-      const current = route();
-      if (current.name !== "space" || (current.view ?? "threads") !== "threads") {
-        navigate({ name: "space", spaceId: currentSpaceId(), view: "threads" });
+      if (route().name !== "threads") {
+        navigate({ name: "threads" });
       }
       requestNewThread();
       return;
@@ -113,11 +102,12 @@ export function runAppCommand(id: AppCommandId): void {
 /** Commands shown in the native command palette, in section order. */
 export function paletteCommands(): PaletteCommand[] {
   const current = route();
-  const hasThread = current.name === "space" && Boolean(current.threadId);
+  const hasThread = current.name === "threads" && Boolean(current.threadId);
   return [
-    { id: "goto-threads", label: "Go to Threads", group: "Go", shortcut: "mod+1", keywords: ["home", "workspaces"] },
-    { id: "goto-replica", label: "Go to Replica", group: "Go", shortcut: "mod+2", keywords: ["cloud", "sync"] },
-    { id: "goto-space-settings", label: "Go to Policy & keys", group: "Go", shortcut: "mod+3", keywords: ["members", "retention", "keys"] },
+    { id: "goto-home", label: "Go to Home", group: "Go", shortcut: "mod+1", keywords: ["live", "shelf", "pinned"] },
+    { id: "goto-threads", label: "Go to All Threads", group: "Go", shortcut: "mod+2", keywords: ["workspaces", "search"] },
+    { id: "goto-archive", label: "Go to Archive", group: "Go", keywords: ["archived"] },
+    { id: "goto-replica", label: "Go to Replica", group: "Go", shortcut: "mod+3", keywords: ["cloud", "sync"] },
     { id: "goto-settings", label: "Go to Settings", group: "Go", shortcut: "mod+,", keywords: ["preferences", "config"] },
     { id: "focus-search", label: "Search Threads", group: "Threads", shortcut: "mod+f", keywords: ["find", "filter", "query"] },
     { id: "new-thread", label: "New Thread", group: "Threads", shortcut: "mod+n", keywords: ["create", "compose"] },
@@ -173,9 +163,9 @@ export const APP_SHORTCUTS: Record<string, () => void> = {
   "mod+,": () => runAppCommand("goto-settings"),
   "mod+n": () => runAppCommand("new-thread"),
   "mod+shift+s": () => runAppCommand("sync-now"),
-  "mod+1": () => runAppCommand("goto-threads"),
-  "mod+2": () => runAppCommand("goto-replica"),
-  "mod+3": () => runAppCommand("goto-space-settings"),
+  "mod+1": () => runAppCommand("goto-home"),
+  "mod+2": () => runAppCommand("goto-threads"),
+  "mod+3": () => runAppCommand("goto-replica"),
 };
 
 export function shortcutLabel(keystroke: string): string {
@@ -276,19 +266,23 @@ export function applicationMenuItems(): (MenuItem | null | undefined | false)[] 
       },
       { type: "separator" },
       {
-        label: "Threads",
+        label: "Home",
         shortcut: "mod+1",
+        onSelect: () => runAppCommand("goto-home"),
+      },
+      {
+        label: "All Threads",
+        shortcut: "mod+2",
         onSelect: () => runAppCommand("goto-threads"),
       },
       {
-        label: "Space Replica",
-        shortcut: "mod+2",
-        onSelect: () => runAppCommand("goto-replica"),
+        label: "Archive",
+        onSelect: () => runAppCommand("goto-archive"),
       },
       {
-        label: "Space Settings",
+        label: "Replica",
         shortcut: "mod+3",
-        onSelect: () => runAppCommand("goto-space-settings"),
+        onSelect: () => runAppCommand("goto-replica"),
       },
       { type: "separator" },
       {

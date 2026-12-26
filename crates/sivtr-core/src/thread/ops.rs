@@ -106,18 +106,10 @@ pub(crate) fn created_by(fields: &Map<String, Value>) -> String {
         })
 }
 
-fn initial_sync_state(conn: &Connection, thread: &Thread) -> SyncState {
-    let space = store::get_space_optional(conn, &thread.space_id)
-        .ok()
-        .flatten();
-    match (thread.policy, space) {
-        (ReplicationPolicy::LocalOnly, _) => SyncState::LocalOnly,
-        (_, Some(space)) if !thread_sync_allowed(thread, &space) => SyncState::LocalOnly,
-        (ReplicationPolicy::CloudBacked, _) => SyncState::Pending,
-        (ReplicationPolicy::Inherit, Some(space)) if space.policy == SpacePolicy::CloudBacked => {
-            SyncState::Pending
-        }
-        _ => SyncState::Pending,
+fn initial_sync_state(thread: &Thread) -> SyncState {
+    match thread.policy {
+        ReplicationPolicy::LocalOnly => SyncState::LocalOnly,
+        ReplicationPolicy::CloudBacked => SyncState::Pending,
     }
 }
 
@@ -666,33 +658,19 @@ fn select_turns_from(conn: &Connection, source: &Value, version: &Version) -> Re
     Ok(version.turns.clone())
 }
 
-pub fn space_list(conn: &Connection) -> Result<Value> {
-    let spaces = store::list_spaces(conn)?;
-    let mut out = Vec::with_capacity(spaces.len());
-    for space in spaces {
-        let threads: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM studio.threads WHERE space_id=?1 AND deleted=0",
-            [&space.id],
-            |row| row.get(0),
-        )?;
-        let mut value = serde_json::to_value(&space)?;
-        value["thread_count"] = json!(threads);
-        out.push(value);
-    }
-    Ok(json!({"spaces": out}))
-}
-
-pub fn space_set_policy(conn: &Connection, fields: &Map<String, Value>) -> Result<Value> {
-    let id = optional_str(fields, "space")?.unwrap_or_else(|| DEFAULT_SPACE_ID.to_string());
-    let policy_raw = required_str(fields, "policy")?;
-    let policy = SpacePolicy::parse(&policy_raw)?;
-    let space = store::update_space_policy(conn, &id, policy)?;
-    Ok(json!({"space": space}))
-}
-
 pub fn thread_list(conn: &Connection, fields: &Map<String, Value>) -> Result<Value> {
-    let space = optional_str(fields, "space")?;
-    let include_archived = optional_bool(fields, "include_archived", false)?;
+    let archived = match fields.get("archived") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => {
+            return Err(error(
+                ThreadErrorCode::InvalidRequest,
+                "`archived` must be a boolean",
+            ))
+        }
+    };
+    let include_archived =
+        optional_bool(fields, "include_archived", false)? || archived == Some(true);
     let include_deleted = optional_bool(fields, "include_deleted", false)?;
     let query = optional_str(fields, "query")?;
     let workspaces = match fields.get("workspaces") {
@@ -733,7 +711,6 @@ pub fn thread_list(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
     let limit = optional_u32(fields, "limit")?.unwrap_or(50);
     let (total, threads) = store::list_threads_query(
         conn,
-        space.as_deref(),
         include_archived,
         include_deleted,
         query.as_deref(),
@@ -741,17 +718,12 @@ pub fn thread_list(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
         limit,
         workspaces.as_deref(),
         active,
+        archived,
     )?;
     let workspace_facets = if active == Some(true) {
         Vec::new()
     } else {
-        store::list_workspace_facets(
-            conn,
-            space.as_deref(),
-            include_archived,
-            include_deleted,
-            query.as_deref(),
-        )?
+        store::list_workspace_facets(conn, include_archived, include_deleted, query.as_deref())?
     };
     let ids: Vec<String> = threads.iter().map(|thread| thread.id.clone()).collect();
     let head_ids: Vec<String> = threads
@@ -799,7 +771,6 @@ pub(crate) fn create_thread_with_turns_in_tx(
 ) -> Result<(Thread, Version)> {
     let labels = optional_str_vec(fields, "labels")?.unwrap_or_default();
     let tags = optional_str_vec(fields, "tags")?.unwrap_or_default();
-    let space = optional_str(fields, "space")?;
     create_thread_row(
         tx,
         fields,
@@ -808,7 +779,6 @@ pub(crate) fn create_thread_with_turns_in_tx(
         Vec::new(),
         VersionRelation::Initial,
         None,
-        space,
         labels,
         tags,
         message,
@@ -889,14 +859,11 @@ fn create_thread_row(
     parents: Vec<String>,
     relation: VersionRelation,
     forked_from: Option<ForkOrigin>,
-    space_id: Option<String>,
     labels: Vec<String>,
     tags: Vec<String>,
     message: &str,
     workspace_cwd: Option<&str>,
 ) -> Result<(Thread, Version)> {
-    let space_id = space_id.unwrap_or_else(|| DEFAULT_SPACE_ID.to_string());
-    store::get_space(conn, &space_id)?;
     let now = store::now();
     let manifest = VersionManifest {
         schema_version: THREAD_SCHEMA_VERSION,
@@ -910,12 +877,11 @@ fn create_thread_row(
     let version = store::insert_version(conn, &manifest, &[], &[])?;
     let policy = match optional_str(fields, "policy")? {
         Some(value) => ReplicationPolicy::parse(&value)?,
-        None => ReplicationPolicy::Inherit,
+        None => ReplicationPolicy::CloudBacked,
     };
     let (workspace_key, project) = workspace_facets(workspace_cwd);
     let mut thread = Thread {
         id: store::new_id(),
-        space_id,
         head_version: version.id.clone(),
         title,
         labels,
@@ -932,7 +898,7 @@ fn create_thread_row(
         created_at: now,
         updated_at: store::now(),
     };
-    thread.sync_state = initial_sync_state(conn, &thread);
+    thread.sync_state = initial_sync_state(&thread);
     store::insert_thread(conn, &thread)?;
     if let Some(cwd) = workspace_cwd {
         let (workspace_key, project) = workspace_facets(Some(cwd));
@@ -978,7 +944,6 @@ pub fn thread_create(conn: &Connection, fields: &Map<String, Value>) -> Result<V
         .unwrap_or_else(|| "Untitled Thread".to_string());
     let labels = optional_str_vec(fields, "labels")?.unwrap_or_default();
     let tags = optional_str_vec(fields, "tags")?.unwrap_or_default();
-    let space = optional_str(fields, "space")?;
     let cwd = optional_str(fields, "cwd")?;
     let tx = conn.unchecked_transaction()?;
     let (thread, version) = create_thread_row(
@@ -989,7 +954,6 @@ pub fn thread_create(conn: &Connection, fields: &Map<String, Value>) -> Result<V
         Vec::new(),
         VersionRelation::Initial,
         None,
-        space,
         labels,
         tags,
         "initial version",
@@ -1177,7 +1141,6 @@ fn divergence_candidate(
     let version = store::insert_version(tx, &manifest, &[], &[])?;
     let candidate = Thread {
         id: store::new_id(),
-        space_id: thread.space_id.clone(),
         head_version: version.id.clone(),
         title: format!("{} (diverged candidate)", thread.title),
         labels: vec!["merge-candidate".to_string()],
@@ -1327,10 +1290,8 @@ pub fn thread_fork(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
     let title = optional_str(fields, "title")?
         .filter(|title| !title.trim().is_empty())
         .unwrap_or_else(|| format!("{} (fork)", source.title));
-    let space_id = optional_str(fields, "space")?.unwrap_or(source.space_id.clone());
     let thread = Thread {
         id: store::new_id(),
-        space_id,
         head_version: version.id.clone(),
         title,
         labels: optional_str_vec(fields, "labels")?.unwrap_or_default(),
@@ -1347,7 +1308,7 @@ pub fn thread_fork(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
         policy: optional_str(fields, "policy")?
             .map(|value| ReplicationPolicy::parse(&value))
             .transpose()?
-            .unwrap_or(ReplicationPolicy::Inherit),
+            .unwrap_or(source.policy),
         sync_state: SyncState::Pending,
         created_by: created_by(fields),
         created_at: store::now(),
@@ -1355,7 +1316,7 @@ pub fn thread_fork(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
     };
     let tx = conn.unchecked_transaction()?;
     let mut thread = thread;
-    thread.sync_state = initial_sync_state(&tx, &thread);
+    thread.sync_state = initial_sync_state(&thread);
     store::insert_thread(&tx, &thread)?;
     tx.commit().context("commit fork")?;
     Ok(json!({
@@ -1485,8 +1446,6 @@ pub fn thread_compose(conn: &Connection, fields: &Map<String, Value>) -> Result<
         .filter(|title| !title.trim().is_empty())
         .unwrap_or_else(|| "Composed Thread".to_string());
     let now = store::now();
-    let space_id = optional_str(fields, "space")?.unwrap_or_else(|| DEFAULT_SPACE_ID.to_string());
-    store::get_space(&tx, &space_id)?;
     let manifest = VersionManifest {
         schema_version: THREAD_SCHEMA_VERSION,
         parents,
@@ -1499,11 +1458,10 @@ pub fn thread_compose(conn: &Connection, fields: &Map<String, Value>) -> Result<
     let version = store::insert_version(&tx, &manifest, &[], &[])?;
     let policy = match optional_str(fields, "policy")? {
         Some(value) => ReplicationPolicy::parse(&value)?,
-        None => ReplicationPolicy::Inherit,
+        None => ReplicationPolicy::CloudBacked,
     };
     let mut thread = Thread {
         id: store::new_id(),
-        space_id,
         head_version: version.id.clone(),
         title,
         labels: optional_str_vec(fields, "labels")?.unwrap_or_default(),
@@ -1520,7 +1478,7 @@ pub fn thread_compose(conn: &Connection, fields: &Map<String, Value>) -> Result<
         created_at: now,
         updated_at: store::now(),
     };
-    thread.sync_state = initial_sync_state(&tx, &thread);
+    thread.sync_state = initial_sync_state(&thread);
     store::insert_thread(&tx, &thread)?;
     tx.commit().context("commit compose")?;
     Ok(json!({
@@ -1558,7 +1516,6 @@ pub fn thread_split(conn: &Connection, fields: &Map<String, Value>) -> Result<Va
     let version = store::insert_version(&tx, &manifest, &[], &[])?;
     let mut thread = Thread {
         id: store::new_id(),
-        space_id: source_thread.space_id.clone(),
         head_version: version.id.clone(),
         title,
         labels: optional_str_vec(fields, "labels")?.unwrap_or_default(),
@@ -1572,13 +1529,13 @@ pub fn thread_split(conn: &Connection, fields: &Map<String, Value>) -> Result<Va
         pinned: false,
         archived: false,
         deleted: false,
-        policy: ReplicationPolicy::Inherit,
+        policy: source_thread.policy,
         sync_state: SyncState::Pending,
         created_by: created_by(fields),
         created_at: now,
         updated_at: store::now(),
     };
-    thread.sync_state = initial_sync_state(&tx, &thread);
+    thread.sync_state = initial_sync_state(&thread);
     store::insert_thread(&tx, &thread)?;
     tx.commit().context("commit split")?;
     Ok(json!({

@@ -5,7 +5,7 @@ import {
   requestThreadRefresh,
   threadRefreshVersion,
 } from "../app/thread-state";
-import { currentSpaceId, navigate } from "../app/router";
+import { navigate } from "../app/router";
 import { errorTextOr } from "../console/common";
 import {
   CheckRow,
@@ -677,7 +677,7 @@ export function SettingsScreen() {
                         size="sm"
                         variant="outline"
                         onPress={() =>
-                          navigate({ name: "space", spaceId: currentSpaceId(), view: "replica" })
+                          navigate({ name: "replica" })
                         }
                       >
                         <Text class="text-[13px] font-medium">Open replica</Text>

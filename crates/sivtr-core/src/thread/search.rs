@@ -109,7 +109,6 @@ pub fn search(conn: &Connection, fields: &Map<String, Value>) -> Result<Value> {
         .or(optional_str(fields, "text")?)
         .or(optional_str(fields, "q")?)
         .unwrap_or_default();
-    let space = optional_str(fields, "space")?;
     let thread_filter = optional_str(fields, "thread")?;
     let provider_filter = optional_str(fields, "provider")?;
     let source_kind_filter = optional_str(fields, "source_kind")?;
@@ -120,17 +119,8 @@ pub fn search(conn: &Connection, fields: &Map<String, Value>) -> Result<Value> {
     if query_terms.is_empty() && query.trim().is_empty() {
         // Empty query browses recent Threads/Turns rather than returning nothing.
     }
-    let (_, threads) = store::list_threads_query(
-        conn,
-        space.as_deref(),
-        include_archived,
-        false,
-        None,
-        0,
-        0,
-        None,
-        None,
-    )?;
+    let (_, threads) =
+        store::list_threads_query(conn, include_archived, false, None, 0, 0, None, None, None)?;
     let mut hits = Vec::new();
     let mut providers: BTreeMap<String, usize> = BTreeMap::new();
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();

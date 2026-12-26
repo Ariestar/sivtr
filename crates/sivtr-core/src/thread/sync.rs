@@ -39,7 +39,6 @@ pub struct ThreadSyncEnv<'a> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RemoteThread {
     id: String,
-    space_id: String,
     title: String,
     #[serde(default)]
     labels: Vec<String>,
@@ -69,8 +68,6 @@ struct SyncCatalog {
     #[serde(default)]
     created_at: String,
     #[serde(default)]
-    spaces: BTreeMap<String, Space>,
-    #[serde(default)]
     threads: BTreeMap<String, RemoteThread>,
     #[serde(default)]
     version_labels: BTreeMap<String, Vec<String>>,
@@ -91,7 +88,6 @@ impl Default for SyncCatalog {
             generation: 0,
             device_id: String::new(),
             created_at: String::new(),
-            spaces: BTreeMap::new(),
             threads: BTreeMap::new(),
             version_labels: BTreeMap::new(),
             version_annotations: BTreeMap::new(),
@@ -208,7 +204,6 @@ fn blob_key(hash: &str) -> String {
 fn remote_thread_from_local(thread: &Thread) -> RemoteThread {
     RemoteThread {
         id: thread.id.clone(),
-        space_id: thread.space_id.clone(),
         title: thread.title.clone(),
         labels: thread.labels.clone(),
         tags: thread.tags.clone(),
@@ -225,7 +220,6 @@ fn remote_thread_from_local(thread: &Thread) -> RemoteThread {
 fn thread_from_remote(remote: &RemoteThread, sync_state: SyncState) -> Result<Thread> {
     Ok(Thread {
         id: remote.id.clone(),
-        space_id: remote.space_id.clone(),
         head_version: remote.head_version.clone(),
         title: remote.title.clone(),
         labels: remote.labels.clone(),
@@ -381,35 +375,6 @@ fn validate_id_for_sync(value: &str, label: &str) -> Result<()> {
         "invalid {label} `{value}`"
     );
     Ok(())
-}
-
-fn ensure_space_available(
-    conn: &Connection,
-    catalog: &SyncCatalog,
-    space_id: &str,
-) -> Result<Option<Space>> {
-    if let Some(space) = store::get_space_optional(conn, space_id)? {
-        return Ok(Some(space));
-    }
-    if space_id == DEFAULT_SPACE_ID {
-        return Ok(Some(store::ensure_default_space(conn)?));
-    }
-    if let Some(remote_space) = catalog.spaces.get(space_id) {
-        let space = Space {
-            id: remote_space.id.clone(),
-            name: remote_space.name.clone(),
-            kind: remote_space.kind,
-            policy: remote_space.policy,
-            team_group: remote_space.team_group.clone(),
-            created_at: remote_space.created_at.clone(),
-        };
-        store::insert_space(conn, &space)?;
-        return Ok(Some(space));
-    }
-    if let Some(group) = space_id.strip_prefix("team:") {
-        return Ok(Some(store::ensure_group_space(conn, group)?));
-    }
-    Ok(None)
 }
 
 fn update_local_sync(
@@ -612,13 +577,12 @@ fn sync_push_with_lock(
     env: &ThreadSyncEnv<'_>,
     catalog: &mut SyncCatalog,
 ) -> Result<(Vec<Value>, PushCounts)> {
-    let (_, threads) = store::list_threads_query(conn, None, true, true, None, 0, 0, None, None)?;
+    let (_, threads) = store::list_threads_query(conn, true, true, None, 0, 0, None, None, None)?;
     let mut report = Vec::new();
     let mut counts = PushCounts::default();
     let mut changed = false;
     for thread in threads {
-        let space = store::get_space(conn, &thread.space_id)?;
-        if !thread_sync_allowed(&thread, &space) {
+        if thread.policy == ReplicationPolicy::LocalOnly {
             report.push(json!({
                 "thread": thread.id,
                 "status": "skipped",
@@ -626,7 +590,6 @@ fn sync_push_with_lock(
             }));
             continue;
         }
-        catalog.spaces.insert(space.id.clone(), space.clone());
         let remote = catalog.threads.get(&thread.id).cloned();
         let Some(remote) = remote else {
             let pushed = push_version_graph(conn, env, catalog, &thread.head_version)?;
@@ -726,7 +689,6 @@ fn sync_push_with_lock(
         let tx = conn.unchecked_transaction()?;
         let mut fork = Thread {
             id: fork_id.clone(),
-            space_id: thread.space_id.clone(),
             head_version: thread.head_version.clone(),
             title: format!("{} (fork)", thread.title),
             labels: thread.labels.clone(),
@@ -757,9 +719,6 @@ fn sync_push_with_lock(
             &remote_head,
             SyncState::Synced,
         )?;
-        if let Some(remote_space) = catalog.spaces.get(&remote.space_id) {
-            let _ = remote_space;
-        }
         let remote_metadata = thread_from_remote(&remote, SyncState::Synced)?;
         let _ = store::update_thread_metadata(
             &tx,
@@ -844,31 +803,8 @@ pub fn push(conn: &Connection, env: &ThreadSyncEnv<'_>) -> Result<Value> {
     }))
 }
 
-fn insert_remote_thread_local(
-    conn: &Connection,
-    catalog: &SyncCatalog,
-    remote: &RemoteThread,
-) -> Result<Thread> {
-    let space = ensure_space_available(conn, catalog, &remote.space_id)?.ok_or_else(|| {
-        super::model::error(
-            ThreadErrorCode::InvalidRequest,
-            format!(
-                "remote thread `{}` references unknown space `{}`",
-                remote.id, remote.space_id
-            ),
-        )
-    })?;
-    let mut thread = thread_from_remote(remote, SyncState::Synced)?;
-    if space.policy == SpacePolicy::LocalOnly && thread.policy != ReplicationPolicy::CloudBacked {
-        return Err(super::model::error(
-            ThreadErrorCode::ForbiddenScope,
-            format!(
-                "space `{}` is local-only; refusing to import remote thread `{}`",
-                space.id, remote.id
-            ),
-        ));
-    }
-    thread.space_id = space.id;
+fn insert_remote_thread_local(conn: &Connection, remote: &RemoteThread) -> Result<Thread> {
+    let thread = thread_from_remote(remote, SyncState::Synced)?;
     store::insert_thread(conn, &thread)?;
     Ok(thread)
 }
@@ -885,8 +821,7 @@ pub fn pull(conn: &Connection, env: &ThreadSyncEnv<'_>) -> Result<Value> {
     for (thread_id, remote) in &catalog.threads {
         let local = store::get_thread_optional(conn, thread_id)?;
         if let Some(local) = &local {
-            let space = store::get_space(conn, &local.space_id)?;
-            if !thread_sync_allowed(local, &space) {
+            if local.policy == ReplicationPolicy::LocalOnly {
                 report.push(json!({
                     "thread": thread_id,
                     "status": "skipped",
@@ -896,22 +831,9 @@ pub fn pull(conn: &Connection, env: &ThreadSyncEnv<'_>) -> Result<Value> {
             }
         }
         let Some(local) = local else {
-            // Local-only space cannot receive remote content.
-            if let Some(space) = catalog.spaces.get(&remote.space_id) {
-                let explicit_cloud = ReplicationPolicy::parse(&remote.policy)
-                    .is_ok_and(|policy| policy == ReplicationPolicy::CloudBacked);
-                if space.policy == SpacePolicy::LocalOnly && !explicit_cloud {
-                    report.push(json!({
-                        "thread": thread_id,
-                        "status": "skipped",
-                        "reason": "local-only-space",
-                    }));
-                    continue;
-                }
-            }
             let graph = download_graph(env, &catalog, &remote.head_version)?;
             apply_graph(conn, &graph)?;
-            let thread = insert_remote_thread_local(conn, &catalog, remote)?;
+            let thread = insert_remote_thread_local(conn, remote)?;
             let history = store::reachable_versions(conn, &remote.head_version)?;
             for version in history.iter().rev() {
                 store::add_history(conn, &thread.id, &version.id)?;
@@ -1001,7 +923,6 @@ pub fn pull(conn: &Connection, env: &ThreadSyncEnv<'_>) -> Result<Value> {
         let tx = conn.unchecked_transaction()?;
         let fork = Thread {
             id: fork_id.clone(),
-            space_id: local.space_id.clone(),
             head_version: local.head_version.clone(),
             title: format!("{} (local fork)", local.title),
             labels: local.labels.clone(),

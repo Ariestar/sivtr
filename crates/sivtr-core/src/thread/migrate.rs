@@ -363,7 +363,6 @@ fn materialize_session_in_tx(
     let labels: Vec<String> = Vec::new();
     let thread = Thread {
         id: thread_id.clone(),
-        space_id: DEFAULT_SPACE_ID.to_string(),
         head_version: version.id.clone(),
         title: seed
             .title
@@ -384,7 +383,7 @@ fn materialize_session_in_tx(
         pinned: false,
         archived: seed.library_state.as_deref() == Some("archived"),
         deleted: seed.library_state.as_deref() == Some("trashed"),
-        policy: ReplicationPolicy::Inherit,
+        policy: ReplicationPolicy::CloudBacked,
         sync_state: SyncState::Pending,
         created_by: "migration".to_string(),
         created_at: created_at.clone(),
@@ -882,7 +881,6 @@ fn migrate_views(conn: &Connection, report: &mut MigrationReport) -> Result<()> 
                 .unwrap_or_else(|| name.clone());
             let thread = Thread {
                 id: id.clone(),
-                space_id: DEFAULT_SPACE_ID.to_string(),
                 head_version: version.id.clone(),
                 title: format!("{title} ({name})"),
                 labels: vec![format!("view:{name}")],
@@ -896,7 +894,7 @@ fn migrate_views(conn: &Connection, report: &mut MigrationReport) -> Result<()> 
                 pinned: false,
                 archived: false,
                 deleted: false,
-                policy: ReplicationPolicy::Inherit,
+                policy: ReplicationPolicy::CloudBacked,
                 sync_state: SyncState::Pending,
                 created_by: "migration".to_string(),
                 created_at: version.created_at.clone(),
@@ -981,7 +979,6 @@ fn migrate_branches(conn: &Connection, report: &mut MigrationReport) -> Result<(
             let id = deterministic_id(&format!("sivtr:thread:branch:{session}"));
             let thread = Thread {
                 id: id.clone(),
-                space_id: DEFAULT_SPACE_ID.to_string(),
                 head_version: version.id.clone(),
                 title: format!("Branch {}", &session[..8.min(session.len())]),
                 labels: vec!["studio-branch".to_string()],
@@ -995,7 +992,7 @@ fn migrate_branches(conn: &Connection, report: &mut MigrationReport) -> Result<(
                 pinned: false,
                 archived: false,
                 deleted: false,
-                policy: ReplicationPolicy::Inherit,
+                policy: ReplicationPolicy::CloudBacked,
                 sync_state: SyncState::Pending,
                 created_by: "migration".to_string(),
                 created_at: version.created_at.clone(),
@@ -1129,8 +1126,7 @@ fn migrate_drive_policy(conn: &Connection, report: &mut MigrationReport) -> Resu
         };
         let policy = match sync_mode.as_deref() {
             Some("local-only") => ReplicationPolicy::LocalOnly,
-            Some("encrypted-cloud") | Some("team") => ReplicationPolicy::CloudBacked,
-            _ => ReplicationPolicy::Inherit,
+            _ => ReplicationPolicy::CloudBacked,
         };
         store::update_thread_metadata(conn, &thread_id, None, None, None, Some(policy), None)?;
         store::record_migration(
@@ -1139,7 +1135,7 @@ fn migrate_drive_policy(conn: &Connection, report: &mut MigrationReport) -> Resu
             &source_id,
             Some(&thread_id),
             None,
-            Some(sync_mode.as_deref().unwrap_or("inherit")),
+            Some(sync_mode.as_deref().unwrap_or("cloud-backed")),
         )?;
         report.policies += 1;
     }

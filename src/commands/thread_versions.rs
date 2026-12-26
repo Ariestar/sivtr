@@ -72,7 +72,7 @@ pub(crate) struct RevisionDiff {
 pub(crate) fn catalog(conn: &Connection) -> Result<Vec<VersionEntry>> {
     thread::migrate_once(conn)?;
     let (_, threads) =
-        thread::store::list_threads_query(conn, None, true, false, None, 0, 0, None, None)?;
+        thread::store::list_threads_query(conn, true, false, None, 0, 0, None, None, None)?;
     let mut entries = Vec::new();
     for thread in threads {
         let versions = thread::store::version_history(conn, &thread.id)?;
@@ -214,7 +214,7 @@ fn truncate(text: &str, max_chars: usize) -> String {
 /// lineage table).
 pub(crate) fn owner_thread(conn: &Connection, version_id: &str) -> Result<String> {
     let (_, threads) =
-        thread::store::list_threads_query(conn, None, true, false, None, 0, 0, None, None)?;
+        thread::store::list_threads_query(conn, true, false, None, 0, 0, None, None, None)?;
     for thread in threads {
         let versions = thread::store::version_history(conn, &thread.id)?;
         if versions.iter().any(|version| version.id == version_id) {

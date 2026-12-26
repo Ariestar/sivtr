@@ -1,4 +1,4 @@
-//! Canonical Thread / Version / Turn / Space / Run model.
+//! Canonical Thread / Version / Turn / Run model.
 
 use anyhow::Error;
 use serde::{Deserialize, Serialize};
@@ -7,8 +7,6 @@ use std::fmt;
 
 /// Schema version embedded in Turn and Version manifests.
 pub const THREAD_SCHEMA_VERSION: u32 = 1;
-/// Stable id of the default personal Space.
-pub const DEFAULT_SPACE_ID: &str = "personal";
 
 /// Machine-readable Thread error codes. Every failure raised by this module
 /// can be downcast to [`ThreadError`] and inspected via [`code_of`].
@@ -117,55 +115,10 @@ pub fn thread_error_of(error: &Error) -> Option<&ThreadError> {
         .find_map(|cause| cause.downcast_ref::<ThreadError>())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SpaceKind {
-    Personal,
-    Team,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SpacePolicy {
-    /// Cloud-backed by default; explicit local-only is the privacy exception.
-    CloudBacked,
-    LocalOnly,
-}
-
-impl SpacePolicy {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::CloudBacked => "cloud-backed",
-            Self::LocalOnly => "local-only",
-        }
-    }
-
-    pub fn parse(value: &str) -> anyhow::Result<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "cloud-backed" | "cloud_backed" | "cloud" | "shared" => Ok(Self::CloudBacked),
-            "local-only" | "local_only" | "local" | "offline" => Ok(Self::LocalOnly),
-            other => {
-                anyhow::bail!("unknown space policy `{other}`; expected cloud-backed or local-only")
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Space {
-    pub id: String,
-    pub name: String,
-    pub kind: SpaceKind,
-    pub policy: SpacePolicy,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub team_group: Option<String>,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReplicationPolicy {
-    Inherit,
+    #[default]
     CloudBacked,
     LocalOnly,
 }
@@ -173,7 +126,6 @@ pub enum ReplicationPolicy {
 impl ReplicationPolicy {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Inherit => "inherit",
             Self::CloudBacked => "cloud-backed",
             Self::LocalOnly => "local-only",
         }
@@ -181,11 +133,10 @@ impl ReplicationPolicy {
 
     pub fn parse(value: &str) -> anyhow::Result<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "inherit" | "default" => Ok(Self::Inherit),
             "cloud-backed" | "cloud_backed" | "cloud" => Ok(Self::CloudBacked),
             "local-only" | "local_only" | "local" => Ok(Self::LocalOnly),
             other => anyhow::bail!(
-                "unknown replication policy `{other}`; expected inherit, cloud-backed, or local-only"
+                "unknown replication policy `{other}`; expected cloud-backed or local-only"
             ),
         }
     }
@@ -386,7 +337,6 @@ pub struct VersionManifest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,
-    pub space_id: String,
     pub head_version: String,
     pub title: String,
     #[serde(default)]
@@ -405,6 +355,7 @@ pub struct Thread {
     pub archived: bool,
     #[serde(default)]
     pub deleted: bool,
+    #[serde(default)]
     pub policy: ReplicationPolicy,
     pub sync_state: SyncState,
     pub created_by: String,
@@ -491,14 +442,5 @@ pub struct TurnItem {
 impl Turn {
     pub fn has_body_kind(&self, kind: &str) -> bool {
         self.body.iter().any(|item| item.kind == kind)
-    }
-}
-
-/// Effective replication decision for one Thread in one Space.
-pub fn thread_sync_allowed(thread: &Thread, space: &Space) -> bool {
-    match thread.policy {
-        ReplicationPolicy::LocalOnly => false,
-        ReplicationPolicy::CloudBacked => true,
-        ReplicationPolicy::Inherit => space.policy == SpacePolicy::CloudBacked,
     }
 }

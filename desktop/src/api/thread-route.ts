@@ -17,9 +17,6 @@ import { threadRequest } from "../lib/daemon";
  * `thread_stream_poll`.
  */
 const THREAD_OPS = [
-  "space_list",
-  "space_set_policy",
-  "space_create_team",
   "thread_list",
   "thread_show",
   "thread_versions",
@@ -56,16 +53,13 @@ const THREAD_OPS = [
 type ThreadOp = (typeof THREAD_OPS)[number];
 
 const FIELDS: Record<ThreadOp, readonly string[]> = {
-  space_list: [],
-  space_set_policy: ["space", "policy"],
-  space_create_team: ["group", "name"],
   thread_list: [
-    "space",
     "query",
     "workspaces",
     "active",
     "offset",
     "limit",
+    "archived",
     "include_archived",
     "include_deleted",
   ],
@@ -82,15 +76,15 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
   ],
   thread_versions: ["thread", "ref"],
   thread_resolve: ["ref"],
-  thread_search: ["query", "provider", "space", "thread", "source_kind", "offset", "limit"],
-  thread_create: ["source", "title", "text", "response", "space", "labels", "tags", "policy", "cwd"],
-  thread_new: ["source", "title", "text", "response", "space", "labels", "tags", "policy", "cwd"],
+  thread_search: ["query", "provider", "thread", "source_kind", "offset", "limit"],
+  thread_create: ["source", "title", "text", "response", "labels", "tags", "policy", "cwd"],
+  thread_new: ["source", "title", "text", "response", "labels", "tags", "policy", "cwd"],
   thread_import: ["source", "title"],
   thread_append: ["thread", "ref", "expected", "text", "response", "message", "provider", "session_id"],
-  thread_fork: ["thread", "ref", "version", "title", "space", "labels", "tags", "policy"],
+  thread_fork: ["thread", "ref", "version", "title", "labels", "tags", "policy"],
   thread_merge: ["thread", "base", "expected", "message", "sources"],
   thread_cherry_pick: ["thread", "base", "expected", "message", "sources"],
-  thread_compose: ["sources", "title", "space", "message", "labels", "tags", "policy"],
+  thread_compose: ["sources", "title", "message", "labels", "tags", "policy"],
   thread_split: ["thread", "ref", "version", "turns", "title", "message", "labels"],
   thread_edit: [
     "thread",
@@ -380,19 +374,7 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
   };
 
   switch (op) {
-    case "space_list":
-    case "thread_migrate":
-      break;
-    case "space_set_policy":
-      out.policy = enumField(body.policy, "policy", ["cloud-backed", "local-only", "cloud", "local"]);
-      if (!out.policy) fail("space_set_policy requires policy");
-      putString("space", 128);
-      break;
-    case "space_create_team":
-      out.group = boundedString(body.group ?? body.name, "group", 128);
-      break;
     case "thread_list":
-      putString("space", 128);
       putString("query", 512);
       if (body.workspaces !== undefined) {
         if (!Array.isArray(body.workspaces) || body.workspaces.length > 256) {
@@ -406,6 +388,7 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
         });
       }
       putBool("active");
+      putBool("archived");
       putInt("offset", 0, 1_000_000);
       putInt("limit", 1, 200);
       putBool("include_archived");
@@ -432,7 +415,6 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
     case "thread_search":
       putString("query", 512);
       putString("provider", 128);
-      putString("space", 128);
       putString("thread", 256);
       putString("source_kind", 64);
       putInt("offset", 0, 1_000_000);
@@ -444,7 +426,6 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       putString("title", 512);
       putText("text");
       putText("response");
-      putString("space", 128);
       putArray("labels", 100, 128);
       putArray("tags", 100, 128);
       out.policy = enumField(body.policy, "policy", ["inherit", "cloud-backed", "local-only"]);
@@ -476,7 +457,6 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       if (!out.thread && !out.ref) fail("thread_fork requires thread or ref");
       putString("version", 256);
       putString("title", 512);
-      putString("space", 128);
       putArray("labels", 100, 128);
       putArray("tags", 100, 128);
       out.policy = enumField(body.policy, "policy", ["inherit", "cloud-backed", "local-only"]);
@@ -500,7 +480,6 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       }
       out.sources = body.sources.map(validateSourceEntry);
       putString("title", 512);
-      putString("space", 128);
       putString("message", 512);
       putArray("labels", 100, 128);
       putArray("tags", 100, 128);

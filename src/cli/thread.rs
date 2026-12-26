@@ -9,9 +9,7 @@ pub struct ThreadCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum ThreadAction {
-    /// List Spaces and Thread counts
-    Spaces(ThreadSpacesArgs),
-    /// List Threads, optionally filtered by Space or query text
+    /// List Threads, optionally filtered by query text
     List(ThreadListArgs),
     /// Show a Thread Version timeline (paginated Turns)
     Show(ThreadShowArgs),
@@ -66,15 +64,7 @@ pub struct ThreadJsonArgs {
 }
 
 #[derive(Args, Debug)]
-pub struct ThreadSpacesArgs {
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Args, Debug)]
 pub struct ThreadListArgs {
-    #[arg(long)]
-    pub space: Option<String>,
     #[arg(long)]
     pub query: Option<String>,
     #[arg(long, default_value_t = 0)]
@@ -130,8 +120,6 @@ pub struct ThreadNewArgs {
     pub text: Option<String>,
     #[arg(long)]
     pub response: Option<String>,
-    #[arg(long)]
-    pub space: Option<String>,
     #[arg(long = "label")]
     pub labels: Vec<String>,
     #[arg(long = "tag")]
@@ -228,8 +216,6 @@ pub struct ThreadForkArgs {
     #[arg(long)]
     pub title: Option<String>,
     #[arg(long)]
-    pub space: Option<String>,
-    #[arg(long)]
     pub json: bool,
 }
 
@@ -262,8 +248,6 @@ pub struct ThreadComposeArgs {
     pub sources: Vec<String>,
     #[arg(long)]
     pub title: Option<String>,
-    #[arg(long)]
-    pub space: Option<String>,
     #[arg(long)]
     pub message: Option<String>,
     #[arg(long)]
@@ -492,8 +476,6 @@ pub struct ThreadSearchArgs {
     pub query: Option<String>,
     #[arg(long)]
     pub provider: Option<String>,
-    #[arg(long)]
-    pub space: Option<String>,
     #[arg(long)]
     pub thread: Option<String>,
     #[arg(long)]
