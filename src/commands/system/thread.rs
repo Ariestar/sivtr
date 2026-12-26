@@ -719,6 +719,7 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
                 turns,
                 command,
                 execute,
+                stream,
                 json,
             } = args;
             let mut map = Map::new();
@@ -755,6 +756,9 @@ fn request_for_action(action: ThreadAction) -> Result<(Value, bool)> {
             }
             if execute {
                 map.insert("execute".into(), json!(true));
+            }
+            if stream && execute {
+                map.insert("stream".into(), json!(true));
             }
             (map, json)
         }
@@ -845,6 +849,17 @@ fn emit(value: &Value, json_flag: bool) -> Result<()> {
 pub fn execute(command: ThreadCommand) -> Result<()> {
     let (request, json_flag) = request_for_action(command.action)?;
     let conn = sivtr_core::archive::open().context("failed to open the workspace archive")?;
-    let value = crate::thread_api::execute_request(&conn, request)?;
+    let streaming = request
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let value = if streaming {
+        crate::thread_api::execute_request_streaming(&conn, request, &mut |update| {
+            eprintln!("{}", serde_json::to_string(update)?);
+            Ok(())
+        })?
+    } else {
+        crate::thread_api::execute_request(&conn, request)?
+    };
     emit(&value, json_flag)
 }

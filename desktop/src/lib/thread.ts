@@ -201,6 +201,16 @@ export type ThreadContinuePlan = {
   note?: string;
 };
 
+export type ThreadStreamPoll = {
+  op?: string;
+  job_id?: string;
+  status: "running" | "done" | "error" | string;
+  updates?: unknown[];
+  next_cursor?: number;
+  result?: unknown;
+  error?: string;
+};
+
 export function threadCall<T>(
   request: Record<string, unknown>,
   requestFn: (request: Record<string, unknown>) => Promise<T> = threadApiRequest,

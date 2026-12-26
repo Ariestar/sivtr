@@ -652,6 +652,76 @@ function fixture(options: {
       const version = versionFor(thread, typeof payload.version === "string" ? payload.version : undefined);
       return { version: { ...version, labels: [...version.labels, String(payload.label)] } };
     }
+    if (op === "thread_continue_stream_start") {
+      const thread = findThread(String(payload.thread));
+      if (!thread) throw new Error("not_found: unknown thread");
+      const mode = thread.binding ? "resume" : "replay";
+      return {
+        job_id: "stream-job-1",
+        mode,
+        reason: "",
+        plan: {
+          mode,
+          thread_id: thread.id,
+          head_version: thread.head_version,
+          provider: String(payload.provider ?? "codex"),
+          cwd: String(payload.cwd),
+          transport: "acp",
+          capabilities: [mode],
+          seed_turn_ids: [],
+        },
+      };
+    }
+    if (op === "thread_stream_poll") {
+      const cursor = Number(payload.cursor ?? 0);
+      if (cursor === 0) {
+        return {
+          job_id: payload.job_id,
+          status: "running",
+          updates: [
+            {
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "acp-stream",
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "streamed " },
+                },
+              },
+            },
+          ],
+          next_cursor: 1,
+        };
+      }
+      if (cursor === 1) {
+        return {
+          job_id: payload.job_id,
+          status: "running",
+          updates: [
+            {
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "acp-stream",
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "answer" },
+                },
+              },
+            },
+          ],
+          next_cursor: 2,
+        };
+      }
+      return {
+        job_id: payload.job_id,
+        status: "done",
+        updates: [],
+        next_cursor: 2,
+        result: { mode: "resume", session_id: "acp-sess-1" },
+      };
+    }
     if (op === "thread_continue_plan") {
       const thread = findThread(String(payload.thread));
       if (!thread) throw new Error("not_found: unknown thread");
@@ -954,6 +1024,38 @@ test("binding actions and continue planning include node, cwd, provider and prom
   expect(planCall?.node).toBe("local");
   expect(planCall?.cwd).toBe("/home/dev/demo/app");
   await app.waitFor("id:continue-plan-result");
+});
+
+test("live ACP continuation streams updates into the Workline", async () => {
+  const { calls, modules } = fixture();
+  const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await app.waitFor("id:thread-detail");
+  await app.waitFor("text:Fix the overview");
+
+  await app.press("id:thread-continue");
+  await app.waitFor("text:Resume session");
+  await app.type("id:continue-command", "codex-acp --stdio");
+  await app.type("id:continue-prompt", "stream the next patch");
+  await app.press("id:continue-consent");
+  await app.press("id:continue-stream-start");
+  await app.waitUntil(() => calls.some((call) => call.op === "thread_continue_stream_start"));
+  const startCall = calls.find((call) => call.op === "thread_continue_stream_start");
+  expect(startCall?.command).toEqual(["codex-acp", "--stdio"]);
+  expect(startCall?.prompt).toBe("stream the next patch");
+  expect(startCall?.consent).toBe(true);
+  await app.waitFor("id:stream-panel");
+  await app.waitFor("text:streamed answer");
+  await app.waitUntil(() => app.texts().join("\n").includes("Turn committed to this Thread"));
+  expect(
+    calls.some(
+      (call) => call.op === "thread_stream_poll" && Number(call.cursor) === 0,
+    ),
+  ).toBe(true);
+  expect(
+    calls.some(
+      (call) => call.op === "thread_stream_poll" && Number(call.cursor) === 1,
+    ),
+  ).toBe(true);
 });
 
 test("narrow desktop width keeps Thread detail reachable with a back button", async () => {
