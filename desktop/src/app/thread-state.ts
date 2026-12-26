@@ -3,12 +3,14 @@ import { errorTextOr } from "../console/common";
 import { acpUpdateText } from "../console/thread-model";
 import {
   listSpaces,
+  listThreads,
   syncStateLabel,
   threadCall,
   type Space,
   type SyncState,
   type ThreadStreamPoll,
   type ThreadSyncResult,
+  type WorkspaceFacet,
 } from "../lib/thread";
 import { getCloudStatus, type CloudStatus } from "../lib/sivtr";
 import { toast } from "../ui/toast";
@@ -28,6 +30,10 @@ export const threadSearchFocusRequest = signal(0);
 export const newThreadRequested = signal(0);
 export const continueDialogRequested = signal(0);
 export const threadShareRequested = signal(0);
+/** Unified Thread pool filters shared by the sidebar and Thread list header. */
+export const workspaceSelection = signal<string[] | null>(null);
+export const workspaceFacets = signal<WorkspaceFacet[]>([]);
+export const threadPoolTotal = signal(0);
 
 export type ThreadStreamState = {
   threadId: string;
@@ -184,6 +190,16 @@ export async function refreshSpaces(): Promise<void> {
     spacesError.set(errorTextOr(error, "Could not load Spaces"));
   } finally {
     spacesLoaded.set(true);
+  }
+}
+
+export async function refreshWorkspaceFacets(): Promise<void> {
+  try {
+    const page = await listThreads({ offset: 0, limit: 1 });
+    workspaceFacets.set(page.workspaces ?? []);
+    threadPoolTotal.set(page.total ?? 0);
+  } catch {
+    // Keep the last known facets; the Thread list reports load errors itself.
   }
 }
 

@@ -151,7 +151,9 @@ migrate without thousands of per-session commits.
 
 - The NSH desktop console is Spaces → Threads → Thread detail with `Workline`
   and top-tab `Versions` (continuous Canvas lane graph), focused editor/share
-  modals, Replica and Space settings views. The Thread list has two sticky,
+  modals, and footer Replica / Policy & keys views; there is no top-level Space
+  layer in the sidebar or workspace tabs. The sidebar lists `All Threads`,
+  derived `Workspaces` filters, and footer navigation. The Thread list has two sticky,
   same-level, full-width section headers: `Main` (non-collapsible; pinned
   Threads and Threads with a running agent Run, streaming first) and `Threads`
   (collapsible) containing collapsible workspace groups, including

@@ -84,9 +84,14 @@ export function runAppCommand(id: AppCommandId): void {
     case "open-command-palette":
       openPalette();
       return;
-    case "new-thread":
+    case "new-thread": {
+      const current = route();
+      if (current.name !== "space" || (current.view ?? "threads") !== "threads") {
+        navigate({ name: "space", spaceId: currentSpaceId(), view: "threads" });
+      }
       requestNewThread();
       return;
+    }
     case "continue-thread":
       requestContinueThread();
       return;
@@ -110,9 +115,9 @@ export function paletteCommands(): PaletteCommand[] {
   const current = route();
   const hasThread = current.name === "space" && Boolean(current.threadId);
   return [
-    { id: "goto-threads", label: "Go to Threads", group: "Go", shortcut: "mod+1", keywords: ["spaces", "home"] },
-    { id: "goto-replica", label: "Go to Space Replica", group: "Go", shortcut: "mod+2", keywords: ["cloud", "sync"] },
-    { id: "goto-space-settings", label: "Go to Space Settings", group: "Go", shortcut: "mod+3", keywords: ["members", "retention", "keys"] },
+    { id: "goto-threads", label: "Go to Threads", group: "Go", shortcut: "mod+1", keywords: ["home", "workspaces"] },
+    { id: "goto-replica", label: "Go to Replica", group: "Go", shortcut: "mod+2", keywords: ["cloud", "sync"] },
+    { id: "goto-space-settings", label: "Go to Policy & keys", group: "Go", shortcut: "mod+3", keywords: ["members", "retention", "keys"] },
     { id: "goto-settings", label: "Go to Settings", group: "Go", shortcut: "mod+,", keywords: ["preferences", "config"] },
     { id: "focus-search", label: "Search Threads", group: "Threads", shortcut: "mod+f", keywords: ["find", "filter", "query"] },
     { id: "new-thread", label: "New Thread", group: "Threads", shortcut: "mod+n", keywords: ["create", "compose"] },
@@ -127,7 +132,7 @@ export function paletteCommands(): PaletteCommand[] {
     {
       id: "sync-now",
       label: "Sync Now",
-      group: "Space",
+      group: "Replica",
       shortcut: "mod+shift+s",
       disabled: syncBusy(),
       keywords: ["node", "replica", "upload", "download"],

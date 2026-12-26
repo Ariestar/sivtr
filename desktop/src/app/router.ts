@@ -13,7 +13,7 @@ export type AppRoute =
     }
   | { name: "settings" };
 
-export type NavKey = "spaces" | "settings";
+export type NavKey = "threads" | "replica" | "policy" | "settings";
 
 export const DEFAULT_SPACE_ID = "personal";
 export const DEFAULT_ROUTE: AppRoute = { name: "space", spaceId: DEFAULT_SPACE_ID };
@@ -55,7 +55,14 @@ export function canGoBack(): boolean {
 export function routeTitle(current: AppRoute): string {
   switch (current.name) {
     case "space":
-      return "Spaces";
+      switch (current.view) {
+        case "replica":
+          return "Replica";
+        case "workspace-settings":
+          return "Policy & keys";
+        default:
+          return "Threads";
+      }
     case "settings":
       return "Settings";
   }
@@ -63,7 +70,14 @@ export function routeTitle(current: AppRoute): string {
 
 export function activeNav(current: AppRoute): NavKey {
   if (current.name === "settings") return "settings";
-  return "spaces";
+  switch (current.view) {
+    case "replica":
+      return "replica";
+    case "workspace-settings":
+      return "policy";
+    default:
+      return "threads";
+  }
 }
 
 export function isNavActive(current: AppRoute, key: NavKey): boolean {
@@ -71,9 +85,14 @@ export function isNavActive(current: AppRoute, key: NavKey): boolean {
 }
 
 export function navTarget(key: NavKey): AppRoute {
+  const spaceId = currentSpaceId();
   switch (key) {
-    case "spaces":
-      return DEFAULT_ROUTE;
+    case "threads":
+      return { name: "space", spaceId, view: "threads" };
+    case "replica":
+      return { name: "space", spaceId, view: "replica" };
+    case "policy":
+      return { name: "space", spaceId, view: "workspace-settings" };
     case "settings":
       return { name: "settings" };
   }

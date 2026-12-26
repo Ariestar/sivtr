@@ -1901,9 +1901,6 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
               forked from {shortHash(currentThread()?.forked_from?.thread_id, 10)} @ {shortHash(currentThread()?.forked_from?.version_id, 10)}
             </Text>
           </If>
-          <If when={currentThread()?.space_id}>
-            <Text class="font-mono text-[11px] text-muted">Space {currentThread()?.space_id}</Text>
-          </If>
         </View>
       </View>
 
