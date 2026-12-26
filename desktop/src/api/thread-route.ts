@@ -31,7 +31,6 @@ const THREAD_OPS = [
   "thread_resolve",
   "thread_search",
   "thread_create",
-  "thread_new",
   "thread_import",
   "thread_append",
   "thread_fork",
@@ -39,12 +38,6 @@ const THREAD_OPS = [
   "thread_cherry_pick",
   "thread_compose",
   "thread_split",
-  "thread_edit",
-  "thread_mask",
-  "thread_replace",
-  "thread_exclude",
-  "thread_reorder",
-  "thread_undo",
   "thread_restore",
   "thread_label",
   "thread_update",
@@ -56,7 +49,6 @@ const THREAD_OPS = [
   "thread_continue_stream_start",
   "thread_continue_stream_cancel",
   "thread_stream_poll",
-  "thread_migrate",
 ] as const;
 type ThreadOp = (typeof THREAD_OPS)[number];
 
@@ -86,7 +78,6 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
   thread_resolve: ["ref"],
   thread_search: ["query", "provider", "thread", "source_kind", "offset", "limit"],
   thread_create: ["source", "title", "text", "response", "labels", "tags", "policy", "cwd"],
-  thread_new: ["source", "title", "text", "response", "labels", "tags", "policy", "cwd"],
   thread_import: ["source", "title"],
   thread_append: ["thread", "ref", "expected", "text", "response", "message", "provider", "session_id"],
   thread_fork: ["thread", "ref", "version", "title", "labels", "tags", "policy"],
@@ -94,50 +85,6 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
   thread_cherry_pick: ["thread", "base", "expected", "message", "sources"],
   thread_compose: ["sources", "title", "message", "labels", "tags", "policy"],
   thread_split: ["thread", "ref", "version", "turns", "title", "message", "labels"],
-  thread_edit: [
-    "thread",
-    "ref",
-    "expected",
-    "version",
-    "turn",
-    "turn_id",
-    "position",
-    "edits",
-    "action",
-    "index",
-    "path",
-    "value",
-    "message",
-  ],
-  thread_mask: [
-    "thread",
-    "ref",
-    "expected",
-    "version",
-    "turn",
-    "turn_id",
-    "position",
-    "index",
-    "path",
-    "value",
-    "message",
-  ],
-  thread_replace: [
-    "thread",
-    "ref",
-    "expected",
-    "version",
-    "turn",
-    "turn_id",
-    "position",
-    "index",
-    "path",
-    "value",
-    "message",
-  ],
-  thread_exclude: ["thread", "ref", "expected", "turns", "message", "version"],
-  thread_reorder: ["thread", "ref", "expected", "turns", "order", "message", "version"],
-  thread_undo: ["thread", "ref", "expected"],
   thread_restore: ["thread", "ref", "version", "expected"],
   thread_label: ["thread", "ref", "version", "label", "remove"],
   thread_update: ["thread", "ref", "title", "labels", "tags", "policy", "pinned"],
@@ -195,7 +142,6 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
   terminal_input: ["id", "text", "consent"],
   terminal_read: ["id"],
   terminal_stop: ["id"],
-  thread_migrate: [],
 };
 
 const MAX_BODY = 1_000_000;
@@ -326,45 +272,6 @@ function validateSourceEntry(value: unknown, index: number): JsonObject {
   return out;
 }
 
-function validateEditEntry(value: unknown, index: number): JsonObject {
-  if (!isObject(value)) fail(`edits[${index}] must be an object`);
-  const action = typeof value.action === "string" ? value.action : "";
-  if (!["keep", "exclude", "order", "mask", "replace"].includes(action)) {
-    fail(`edits[${index}].action must be keep, exclude, order, mask, or replace`);
-  }
-  const allowed =
-    action === "keep" || action === "exclude" || action === "order"
-      ? new Set(["action", "indices"])
-      : action === "mask"
-        ? new Set(["action", "index", "path"])
-        : new Set(["action", "index", "path", "value"]);
-  for (const key of Object.keys(value)) {
-    if (!allowed.has(key)) fail(`edits[${index}] has unknown field \`${key}\``);
-  }
-  const out: JsonObject = { action };
-  if (action === "keep" || action === "exclude" || action === "order") {
-    if (!Array.isArray(value.indices) || value.indices.length > 10_000) {
-      fail(`edits[${index}].indices must be an array`);
-    }
-    out.indices = value.indices.map((item, offset) => {
-      const position = optionalInteger(item, `edits[${index}].indices[${offset}]`, 1, 100_000);
-      if (position === undefined) fail(`edits[${index}].indices[${offset}] is required`);
-      return position;
-    });
-  } else {
-    const position = optionalInteger(value.index, `edits[${index}].index`, 1, 100_000) ?? 1;
-    out.index = position;
-    const path = boundedString(value.path, `edits[${index}].path`, 512);
-    if (!path.startsWith("/")) fail(`edits[${index}].path must be a JSON pointer`);
-    out.path = path;
-    if (action === "replace") {
-      if (value.value === undefined) fail(`edits[${index}].value is required for replace`);
-      out.value = value.value;
-    }
-  }
-  return out;
-}
-
 function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
   const allowed = new Set(FIELDS[op]);
   for (const key of Object.keys(body)) {
@@ -481,7 +388,6 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       putInt("limit", 1, 200);
       break;
     case "thread_create":
-    case "thread_new":
       putString("source", 512);
       putString("title", 512);
       putText("text");
@@ -556,60 +462,6 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       putString("title", 512);
       putString("message", 512);
       putArray("labels", 100, 128);
-      break;
-    case "thread_edit":
-    case "thread_mask":
-    case "thread_replace":
-      putString("thread", 256);
-      putString("ref", 512);
-      if (!out.thread && !out.ref) fail(`${op} requires thread or ref`);
-      putString("expected", 128);
-      putString("version", 256);
-      putString("turn", 256);
-      putString("turn_id", 256);
-      putInt("position", 1, 1_000_000);
-      putString("action", 64);
-      putInt("index", 1, 100_000);
-      putString("path", 512);
-      putString("message", 512);
-      if (body.value !== undefined) {
-        if (JSON.stringify(body.value).length > MAX_TEXT) fail("value is too large");
-        out.value = body.value;
-      }
-      if (op === "thread_edit") {
-        if (!Array.isArray(body.edits) || body.edits.length === 0 || body.edits.length > 200) {
-          fail("edits must be a non-empty array of at most 200 entries");
-        }
-        out.edits = body.edits.map(validateEditEntry);
-      } else if (!out.path) {
-        fail(`${op} requires path`);
-      }
-      break;
-    case "thread_exclude":
-      putString("thread", 256);
-      putString("ref", 512);
-      if (!out.thread && !out.ref) fail("thread_exclude requires thread or ref");
-      putString("expected", 128);
-      putString("version", 256);
-      putArray("turns", 512, 256);
-      if (!out.turns) fail("thread_exclude requires turns");
-      putString("message", 512);
-      break;
-    case "thread_reorder":
-      putString("thread", 256);
-      putString("ref", 512);
-      if (!out.thread && !out.ref) fail("thread_reorder requires thread or ref");
-      putString("expected", 128);
-      putString("version", 256);
-      putArray("turns", 512, 256);
-      if (!out.turns) fail("thread_reorder requires turns");
-      putString("message", 512);
-      break;
-    case "thread_undo":
-      putString("thread", 256);
-      putString("ref", 512);
-      if (!out.thread && !out.ref) fail("thread_undo requires thread or ref");
-      putString("expected", 128);
       break;
     case "thread_restore":
       putString("thread", 256);

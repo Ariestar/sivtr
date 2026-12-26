@@ -95,6 +95,10 @@ describe("Thread desktop API contract", () => {
       { op: "thread_share", thread: "t", confirm: true },
       { op: "thread_create", title: "x", command: ["ls"] },
       { op: "thread_edit", thread: "t", edits: [{ action: "drop", index: 1 }] },
+      { op: "thread_new", title: "Retired alias" },
+      { op: "thread_undo", thread: "t" },
+      { op: "thread_migrate" },
+      { op: "thread_create", title: "No inherited policy", policy: "inherit" },
       { op: "thread_merge", thread: "t", sources: [{ thread: "x", unknown: 1 }] },
       { op: "not_an_op" },
     ]) {
