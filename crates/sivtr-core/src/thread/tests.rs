@@ -719,6 +719,119 @@ fn legacy_session_migration_is_idempotent_and_old_refs_are_provenance_only() {
 }
 
 #[test]
+fn migration_gate_skips_repeated_scans_until_new_legacy_session() {
+    let conn = open();
+    let first = execute(&conn, json!({"op": "thread_list"})).expect("initial list");
+    assert_eq!(first["total"], json!(0));
+    let marker: String = conn
+        .query_row(
+            "SELECT value FROM studio.thread_meta WHERE key='legacy_session_max_id_v1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("migration watermark marker");
+    assert_eq!(marker, "0");
+
+    // Ordinary reads must not run the legacy migration again: corrupt legacy
+    // Studio data would fail a full migration pass.
+    conn.execute(
+        "INSERT INTO studio.revisions(hash, manifest) VALUES ('corrupt', X'00')",
+        [],
+    )
+    .expect("insert corrupt legacy revision");
+    let skipped = execute(&conn, json!({"op": "thread_list"})).expect("list skips migration");
+    assert_eq!(skipped["total"], json!(0));
+    conn.execute("DELETE FROM studio.revisions WHERE hash='corrupt'", [])
+        .expect("drop corrupt revision");
+
+    // A newly captured legacy session advances the watermark and is migrated.
+    let records = vec![terminal_record("new-legacy", 1, "cmd", "fresh output")];
+    let mut session = Session::from_records(
+        SessionId::new("new-legacy").expect("session id"),
+        "terminal",
+        records,
+    );
+    session.source_path = Some("capture://new-legacy.jsonl".to_string());
+    session.title = Some("New legacy session".to_string());
+    crate::archive::session_store::ingest(
+        &conn,
+        &session,
+        None,
+        crate::archive::SessionOrigin::Native,
+    )
+    .expect("ingest new legacy session");
+    let after = execute(&conn, json!({"op": "thread_list"})).expect("lazy migrate new session");
+    assert_eq!(after["total"], json!(1));
+    let marker: String = conn
+        .query_row(
+            "SELECT value FROM studio.thread_meta WHERE key='legacy_session_max_id_v1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("updated watermark marker");
+    assert_ne!(marker, "0");
+}
+
+#[test]
+fn thread_list_filters_pages_and_loads_bindings_without_per_row_queries() {
+    let conn = open();
+    let mut ids = Vec::new();
+    for (index, title) in ["Alpha task", "Beta task", "100% complete", "Gamma task"]
+        .into_iter()
+        .enumerate()
+    {
+        let created = execute(
+            &conn,
+            json!({
+                "op": "thread_create",
+                "title": title,
+                "text": format!("body {index}"),
+                "tags": ["team-alpha"],
+            }),
+        )
+        .expect("create");
+        ids.push(created["thread"]["id"].as_str().expect("id").to_string());
+    }
+    execute(
+        &conn,
+        json!({
+            "op": "thread_bind",
+            "thread": ids[0],
+            "provider": "codex",
+            "session_id": "page-session",
+            "cwd": std::env::current_dir().expect("absolute test cwd"),
+            "capabilities": ["resume"],
+        }),
+    )
+    .expect("bind");
+
+    let page_one =
+        execute(&conn, json!({"op": "thread_list", "offset": 0, "limit": 2})).expect("page one");
+    assert_eq!(page_one["total"], json!(4));
+    assert_eq!(page_one["threads"].as_array().expect("threads").len(), 2);
+    let page_two =
+        execute(&conn, json!({"op": "thread_list", "offset": 2, "limit": 2})).expect("page two");
+    assert_eq!(page_two["total"], json!(4));
+    assert_eq!(page_two["threads"].as_array().expect("threads").len(), 2);
+    let all = execute(&conn, json!({"op": "thread_list", "limit": 0})).expect("all");
+    let bound = all["threads"]
+        .as_array()
+        .expect("threads")
+        .iter()
+        .find(|thread| thread["id"] == json!(ids[0]))
+        .expect("bound thread");
+    assert_eq!(bound["binding"]["session_id"], json!("page-session"));
+
+    let by_tag =
+        execute(&conn, json!({"op": "thread_list", "query": "TEAM-ALPHA"})).expect("tag filter");
+    assert_eq!(by_tag["total"], json!(4));
+    let literal = execute(&conn, json!({"op": "thread_list", "query": "100%"}))
+        .expect("literal percent filter");
+    assert_eq!(literal["total"], json!(1));
+    assert_eq!(literal["threads"][0]["title"], json!("100% complete"));
+}
+
+#[test]
 fn studio_migration_maps_views_checkpoints_marks_and_preserves_content() {
     let conn = open();
     let records = vec![terminal_record("studio", 1, "cmd", "output")];

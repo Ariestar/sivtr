@@ -21,7 +21,7 @@ pub use binding::{
     AcpClientDriver, AcpDriver, ContinueMode, ContinuePlan,
 };
 pub use execute::{error_json, execute};
-pub use migrate::{migrate_all, MigrationReport};
+pub use migrate::{migrate_all, migrate_once, MigrationReport};
 pub use model::*;
 pub use resolve::{all_head_records, query_records, records_for_ref};
 pub use search::search;

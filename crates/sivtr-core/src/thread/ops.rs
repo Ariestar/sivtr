@@ -708,10 +708,9 @@ pub fn thread_list(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
     )?;
     let mut rows = Vec::with_capacity(threads.len());
     for thread in threads {
-        let version = store::read_version(conn, &thread.head_version)?;
         let mut value = serde_json::to_value(&thread)?;
-        value["turn_count"] = json!(version.turns.len());
-        value["version_count"] = json!(store::version_history(conn, &thread.id)?.len());
+        value["turn_count"] = json!(store::version_turn_count(conn, &thread.head_version)?);
+        value["version_count"] = json!(store::version_history_count(conn, &thread.id)?);
         rows.push(value);
     }
     Ok(json!({
