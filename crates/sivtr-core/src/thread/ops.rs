@@ -703,6 +703,40 @@ pub fn thread_list(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
         );
     }
     let origin_filter = origin.as_deref().filter(|value| *value != "all");
+    let workspaces = match fields.get("workspaces") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => {
+            ensure!(items.len() <= 256, "`workspaces` accepts at most 256 keys");
+            let mut keys = Vec::with_capacity(items.len());
+            for item in items {
+                let key = item.as_str().ok_or_else(|| {
+                    error(
+                        ThreadErrorCode::InvalidRequest,
+                        "`workspaces` entries must be strings",
+                    )
+                })?;
+                ensure!(key.len() <= 1024, "workspace key is too long");
+                keys.push(key.to_string());
+            }
+            Some(serde_json::to_string(&keys)?)
+        }
+        Some(_) => {
+            return Err(error(
+                ThreadErrorCode::InvalidRequest,
+                "`workspaces` must be an array of workspace keys",
+            ))
+        }
+    };
+    let bound = match fields.get("bound") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => {
+            return Err(error(
+                ThreadErrorCode::InvalidRequest,
+                "`bound` must be a boolean",
+            ))
+        }
+    };
     let offset = optional_u32(fields, "offset")?.unwrap_or(0);
     let limit = optional_u32(fields, "limit")?.unwrap_or(50);
     let (total, threads) = store::list_threads_query(
@@ -714,7 +748,21 @@ pub fn thread_list(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
         offset,
         limit,
         origin_filter,
+        workspaces.as_deref(),
+        bound,
     )?;
+    let workspace_facets = if bound == Some(true) {
+        Vec::new()
+    } else {
+        store::list_workspace_facets(
+            conn,
+            space.as_deref(),
+            include_archived,
+            include_deleted,
+            query.as_deref(),
+            origin_filter,
+        )?
+    };
     let mut rows = Vec::with_capacity(threads.len());
     for thread in threads {
         let mut value = serde_json::to_value(&thread)?;
@@ -727,6 +775,7 @@ pub fn thread_list(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
         "offset": offset,
         "limit": limit,
         "threads": rows,
+        "workspaces": workspace_facets,
     }))
 }
 

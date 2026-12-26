@@ -59,10 +59,17 @@ src/
 ## Native shell behavior
 
 - **Spaces → Threads:** sidebar lists Spaces (personal/team, cloud/local policy);
-  the workspace shows the Thread list with Prev/Next offset pagination and a
-  `Worklines` / `Imported` origin filter (legacy migrated sessions stay out of
-  the authored list by default). Thread detail has `Workline` and `History`
-  tabs; Share and the Thread editor open as focused modals, and secondary
+  the workspace shows one Thread list with Prev/Next offset pagination:
+  `Live on this device` on top for every locally bound Thread (streaming first,
+  multiple allowed), then other Threads grouped by workspace. Workspace filtering
+  is multi-select: All workspaces selects every workspace; clearing individual
+  entries narrows the list to the selected subset. Migrated Sources are regular
+  Threads with an `imported` badge, not a separate list. Thread detail has
+  `Workline` and top-tab `Versions`; the Versions tab draws a git-style lane
+  graph with Head/relation badges and View/Restore/Fork actions. Thread data is
+  cached per Thread/page and stale-revalidated so switching Threads keeps the
+  previous view until fresh data arrives instead of flashing a skeleton.
+  Share and the Thread editor open as focused modals, and secondary
   actions live under `More`. Turn numbering starts at 1; the Turn timeline also
   uses Prev/Next pages. Each Turn has a selection checkbox (plus page select);
   the global Selection bar composes, merges or snapshot-shares selected Turns

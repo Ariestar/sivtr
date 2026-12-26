@@ -32,6 +32,7 @@ type FixtureThread = {
   labels: string[];
   tags: string[];
   project: string;
+  workspace_key?: string;
   forked_from?: { thread_id: string; version_id: string } | null;
   binding?: Record<string, unknown> | null;
   archived: boolean;
@@ -128,6 +129,7 @@ function baseFixture(options: {
   extraThreads?: number;
   manyTurns?: boolean;
   importedThreads?: number;
+  multiWorkspace?: boolean;
 } = {}) {
   const spaces = [
     {
@@ -183,6 +185,7 @@ function baseFixture(options: {
       labels: ["release"],
       tags: ["repo"],
       project: "demo",
+      workspace_key: "demo",
       forked_from: null,
       binding: {
         provider: "codex",
@@ -211,7 +214,8 @@ function baseFixture(options: {
       title: "Review the patch",
       labels: [],
       tags: [],
-      project: "demo",
+      project: options.multiWorkspace ? "other" : "demo",
+      workspace_key: options.multiWorkspace ? "other" : "demo",
       forked_from: { thread_id: "thread-live", version_id: HASH(1) },
       binding: null,
       archived: false,
@@ -249,6 +253,7 @@ function baseFixture(options: {
       labels: [],
       tags: [],
       project: "demo",
+      workspace_key: "demo",
       forked_from: null,
       binding: null,
       archived: false,
@@ -284,6 +289,7 @@ function baseFixture(options: {
       labels: [],
       tags: [],
       project: "demo",
+      workspace_key: "demo",
       forked_from: null,
       binding: null,
       archived: false,
@@ -316,6 +322,7 @@ function fixture(options: {
   manyTurns?: boolean;
   cloudConfigured?: boolean;
   importedThreads?: number;
+  multiWorkspace?: boolean;
   richText?: boolean;
 } = {}) {
   const state = baseFixture(options);
@@ -395,7 +402,7 @@ function fixture(options: {
       const spaceId = typeof payload.space === "string" ? payload.space : "personal";
       const query = typeof payload.query === "string" ? payload.query.toLowerCase() : "";
       const origin = typeof payload.origin === "string" ? payload.origin : "all";
-      const filtered = state.threads.filter(
+      const base = state.threads.filter(
         (thread) =>
           thread.space_id === spaceId &&
           (origin === "all" ||
@@ -404,6 +411,24 @@ function fixture(options: {
               : thread.created_by !== "migration")) &&
           (!query || `${thread.title} ${thread.project} ${thread.labels.join(" ")}`.toLowerCase().includes(query)),
       );
+      const facetMap = new Map<string, { key: string; label: string; count: number }>();
+      for (const thread of base) {
+        const key = thread.workspace_key ?? "";
+        const label = thread.project?.trim() || key.trim() || "No workspace";
+        const facet = facetMap.get(key);
+        if (facet) facet.count += 1;
+        else facetMap.set(key, { key, label, count: 1 });
+      }
+      const bound = typeof payload.bound === "boolean" ? payload.bound : undefined;
+      const workspaces = Array.isArray(payload.workspaces)
+        ? (payload.workspaces as string[])
+        : undefined;
+      const filtered = base.filter((thread) => {
+        if (bound === true && !thread.binding) return false;
+        if (bound === false && thread.binding) return false;
+        if (workspaces && !workspaces.includes(thread.workspace_key ?? "")) return false;
+        return true;
+      });
       const offset = Number(payload.offset ?? 0);
       const limit = Number(payload.limit ?? 25);
       return {
@@ -411,6 +436,9 @@ function fixture(options: {
         offset,
         limit,
         threads: filtered.slice(offset, offset + limit).map(summary),
+        workspaces: [...facetMap.values()].sort((left, right) =>
+          left.label.localeCompare(right.label),
+        ),
       };
     }
     if (op === "thread_show") {
@@ -1008,7 +1036,7 @@ test("Thread list and Turn timeline switch pages with Prev/Next controls", async
   const { calls, modules } = fixture({ extraThreads: 30, manyTurns: true });
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
   await app.waitFor("id:thread-list-count");
-  await app.waitFor("text:Showing 1–25 of 32 Thread(s)");
+  await app.waitFor("text:Showing 1–25 of 31 Thread(s)");
   await app.waitFor("text:Page 1 of 2");
   expect(app.texts().join("\n")).toContain("Showing 1–20 of 25 Turn(s)");
   expect(app.texts().join("\n")).toContain("Page 1 of 2");
@@ -1041,7 +1069,7 @@ test("Thread list and Turn timeline switch pages with Prev/Next controls", async
   expect(texts).not.toContain("#1");
 
   await app.press("id:thread-page-next");
-  await app.waitFor("text:Showing 26–32 of 32 Thread(s)");
+  await app.waitFor("text:Showing 26–31 of 31 Thread(s)");
   expect(calls.some((call) => call.op === "thread_list" && Number(call.offset) === 25)).toBe(true);
 });
 
@@ -1232,22 +1260,36 @@ test("selection share creates a snapshot Thread and opens Share; selection merge
   expect(mergedSources[0]?.thread).toBe("thread-live");
 });
 
-test("Imported filter separates captured legacy sessions from authored worklines", async () => {
-  const { calls, modules } = fixture({ importedThreads: 2 });
+test("Thread list is one list with Live top and multi-select workspace grouping", async () => {
+  const { calls, modules } = fixture({ importedThreads: 2, multiWorkspace: true });
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
   await app.waitFor("id:thread-list");
   await app.waitFor("text:Fix the overview");
-  const authored = app.texts().join("\n");
-  expect(authored).not.toContain("Imported session 1");
-  expect(
-    calls.some((call) => call.op === "thread_list" && call.origin === "authored"),
-  ).toBe(true);
+  const initial = app.texts().join("\n");
+  expect(initial).toContain("LIVE ON THIS DEVICE");
+  expect(initial).toContain("Imported session 1");
+  expect(initial).not.toContain("Worklines");
+  expect(initial).not.toContain("Imported\n");
+  expect(app.shows("id:workspace-group-demo")).toBe(true);
+  expect(app.shows("id:workspace-group-other")).toBe(true);
 
-  await app.press("text:Imported");
+  await app.press("id:workspace-filter");
+  await app.waitFor("id:workspace-option-demo");
+  await app.press("id:workspace-option-demo");
+  await app.waitUntil(() =>
+    calls.some(
+      (call) =>
+        call.op === "thread_list" &&
+        Array.isArray(call.workspaces) &&
+        (call.workspaces as string[]).length === 1 &&
+        (call.workspaces as string[])[0] === "other",
+    ),
+  );
+  await app.waitUntil(() => !app.texts().join("\n").includes("Imported session 1"));
+  expect(app.texts().join("\n")).toContain("Review the patch");
+
+  await app.press("id:workspace-all");
   await app.waitFor("text:Imported session 1");
-  expect(
-    calls.some((call) => call.op === "thread_list" && call.origin === "imported"),
-  ).toBe(true);
 });
 
 test("fork, versions/history, restore, merge and Studio edits call the Thread core", async () => {
@@ -1256,8 +1298,9 @@ test("fork, versions/history, restore, merge and Studio edits call the Thread co
   await app.waitFor("id:thread-detail");
   await app.waitFor("text:Fix the overview");
 
-  await app.press("text:History");
+  await app.press("text:Versions");
   await app.waitFor("id:thread-versions");
+  await app.waitFor("id:version-graph");
   const versionsTexts = app.texts().join("\n");
   expect(versionsTexts).toContain("Head");
   expect(versionsTexts).toContain("Merge");

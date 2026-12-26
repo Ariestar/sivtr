@@ -401,6 +401,13 @@ pub(crate) fn meta_set(conn: &Connection, key: &str, value: &str) -> Result<()> 
     Ok(())
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WorkspaceFacet {
+    pub key: String,
+    pub label: String,
+    pub count: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn list_threads_query(
     conn: &Connection,
@@ -411,6 +418,8 @@ pub fn list_threads_query(
     offset: u32,
     limit: u32,
     origin: Option<&str>,
+    workspaces: Option<&str>,
+    bound: Option<bool>,
 ) -> Result<(usize, Vec<Thread>)> {
     let needle = query
         .map(|value| value.trim().to_ascii_lowercase())
@@ -425,7 +434,13 @@ pub fn list_threads_query(
             OR instr(lower(workspace_key), ?4) > 0)
        AND (?7 IS NULL
             OR (?7 = 'imported' AND created_by = 'migration')
-            OR (?7 = 'authored' AND created_by <> 'migration'))";
+            OR (?7 = 'authored' AND created_by <> 'migration'))
+       AND (?8 IS NULL OR workspace_key IN (SELECT value FROM json_each(?8)))
+       AND (?9 IS NULL
+            OR (?9 = 1 AND EXISTS (
+                SELECT 1 FROM studio.thread_bindings b WHERE b.thread_id = studio.threads.id))
+            OR (?9 = 0 AND NOT EXISTS (
+                SELECT 1 FROM studio.thread_bindings b WHERE b.thread_id = studio.threads.id)))";
     let total: i64 = conn
         .query_row(
             &format!("SELECT COUNT(*) FROM studio.threads {filter}"),
@@ -436,7 +451,9 @@ pub fn list_threads_query(
                 needle,
                 0i64,
                 0i64,
-                origin
+                origin,
+                workspaces,
+                bound
             ],
             |row| row.get(0),
         )
@@ -456,7 +473,9 @@ pub fn list_threads_query(
             needle,
             limit,
             i64::from(offset),
-            origin
+            origin,
+            workspaces,
+            bound
         ])
         .context("query threads")?;
     let mut threads = Vec::new();
@@ -472,6 +491,79 @@ pub fn list_threads_query(
         thread.binding = bindings.get(&thread.id).cloned();
     }
     Ok((total, threads))
+}
+
+/// Workspace facets for the Thread list filter, ignoring the workspace filter
+/// itself so selected options stay visible as the subset changes.
+pub fn list_workspace_facets(
+    conn: &Connection,
+    space_id: Option<&str>,
+    include_archived: bool,
+    include_deleted: bool,
+    query: Option<&str>,
+    origin: Option<&str>,
+) -> Result<Vec<WorkspaceFacet>> {
+    let needle = query
+        .map(|value| value.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let filter = "WHERE (?1 IS NULL OR space_id = ?1)
+       AND (?2 OR archived = 0)
+       AND (?3 OR deleted = 0)
+       AND (?4 = ''
+            OR instr(lower(title), ?4) > 0
+            OR instr(lower(tags), ?4) > 0
+            OR instr(lower(project), ?4) > 0
+            OR instr(lower(workspace_key), ?4) > 0)
+       AND (?7 IS NULL
+            OR (?7 = 'imported' AND created_by = 'migration')
+            OR (?7 = 'authored' AND created_by <> 'migration'))";
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT workspace_key, MAX(project), COUNT(*)
+             FROM studio.threads {filter}
+             GROUP BY workspace_key"
+        ))
+        .context("prepare workspace facets")?;
+    let rows = stmt
+        .query_map(
+            params![
+                space_id,
+                include_archived,
+                include_deleted,
+                needle,
+                0i64,
+                0i64,
+                origin
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .context("query workspace facets")?;
+    let mut facets = Vec::new();
+    for row in rows {
+        let (key, project, count) = row.context("read workspace facet row")?;
+        let count = usize::try_from(count).context("workspace facet count out of range")?;
+        let label = if !project.trim().is_empty() {
+            project.trim().to_string()
+        } else if !key.trim().is_empty() {
+            key.trim().to_string()
+        } else {
+            "No workspace".to_string()
+        };
+        facets.push(WorkspaceFacet { key, label, count });
+    }
+    facets.sort_by(|left, right| {
+        left.label
+            .to_ascii_lowercase()
+            .cmp(&right.label.to_ascii_lowercase())
+            .then_with(|| left.key.cmp(&right.key))
+    });
+    Ok(facets)
 }
 
 fn bindings_for_threads(

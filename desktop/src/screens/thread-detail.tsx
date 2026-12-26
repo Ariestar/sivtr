@@ -2,7 +2,6 @@ import {
   computed,
   effect,
   linkedSignal,
-  resource,
   signal,
   Text,
   untracked,
@@ -32,6 +31,7 @@ import {
 import { errorTextOr } from "../console/common";
 import {
   TURN_PAGE_SIZE,
+  buildVersionGraph,
   provenanceLine,
   shortHash,
   segmentFields,
@@ -44,6 +44,12 @@ import {
   versionRelationLabel,
   type TurnSegment,
 } from "../console/thread-model";
+import {
+  cacheThreadShow,
+  cacheThreadVersions,
+  cachedThreadShow,
+  cachedThreadVersions,
+} from "../app/thread-cache";
 import {
   showThread,
   threadCall,
@@ -317,21 +323,110 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
     return 1;
   });
   const pageKey = computed(() => `${turnBaseKey()}:${turnPage()}`);
-  const showResource = resource(pageKey, async () =>
-    showThread({
-      thread: props.threadId,
-      version: viewingVersion(),
-      turn_offset: (turnPage() - 1) * TURN_PAGE_SIZE,
-      turn_limit: TURN_PAGE_SIZE,
-      include_items: true,
-    }),
+  const initialShow = untracked(() =>
+    cachedThreadShow(props.threadId, viewingVersion(), turnPage()),
   );
-  const versionsResource = resource(
-    () => `${props.threadId}:${threadRefreshVersion()}`,
-    async () => getThreadVersions(props.threadId),
+  const initialVersions = untracked(() =>
+    currentTab() === "history" ? cachedThreadVersions(props.threadId) : undefined,
   );
-  const show = computed<ThreadShowResult | undefined>(() => showResource());
-  const versions = computed(() => versionsResource()?.versions ?? []);
+  const show = signal<ThreadShowResult | undefined>(initialShow);
+  const showError = signal<unknown>(undefined);
+  const showLoading = signal(false);
+  const versionsList = signal<ThreadVersion[]>(initialVersions?.versions ?? []);
+  const versionsThread = signal(initialVersions ? props.threadId : "");
+  const versionsError = signal<unknown>(undefined);
+  const versionsLoading = signal(false);
+  const versions = computed(() =>
+    versionsThread() === props.threadId ? versionsList() : [],
+  );
+  const versionGraph = computed(() => buildVersionGraph(versions()));
+  let lastShowKey = "";
+  let showRequestGeneration = 0;
+  effect(() => {
+    const key = pageKey();
+    if (key === lastShowKey) return;
+    lastShowKey = key;
+    const threadId = props.threadId;
+    const version = viewingVersion();
+    const page = turnPage();
+    const cached = cachedThreadShow(threadId, version, page);
+    if (cached) {
+      untracked(() => {
+        show.set(cached);
+        showError.set(undefined);
+      });
+    }
+    untracked(() => {
+      showLoading.set(true);
+      showError.set(undefined);
+    });
+    const generation = ++showRequestGeneration;
+    void (async () => {
+      try {
+        const result = await showThread({
+          thread: threadId,
+          version,
+          turn_offset: (page - 1) * TURN_PAGE_SIZE,
+          turn_limit: TURN_PAGE_SIZE,
+          include_items: true,
+        });
+        cacheThreadShow(threadId, version, page, result);
+        if (generation !== showRequestGeneration) return;
+        untracked(() => {
+          show.set(result);
+          showError.set(undefined);
+          showLoading.set(false);
+        });
+      } catch (error) {
+        if (generation !== showRequestGeneration) return;
+        untracked(() => {
+          showError.set(error);
+          showLoading.set(false);
+        });
+      }
+    })();
+  });
+  let lastVersionsKey = "";
+  let versionsRequestGeneration = 0;
+  effect(() => {
+    const tab = currentTab();
+    const key = `${props.threadId}:${threadRefreshVersion()}`;
+    if (tab !== "history" || key === lastVersionsKey) return;
+    lastVersionsKey = key;
+    const threadId = props.threadId;
+    const cached = cachedThreadVersions(threadId);
+    if (cached) {
+      untracked(() => {
+        versionsThread.set(threadId);
+        versionsList.set(cached.versions);
+        versionsError.set(undefined);
+      });
+    }
+    untracked(() => {
+      versionsLoading.set(true);
+      versionsError.set(undefined);
+    });
+    const generation = ++versionsRequestGeneration;
+    void (async () => {
+      try {
+        const result = await getThreadVersions(threadId);
+        cacheThreadVersions(threadId, result);
+        if (generation !== versionsRequestGeneration) return;
+        untracked(() => {
+          versionsThread.set(threadId);
+          versionsList.set(result.versions);
+          versionsError.set(undefined);
+          versionsLoading.set(false);
+        });
+      } catch (error) {
+        if (generation !== versionsRequestGeneration) return;
+        untracked(() => {
+          versionsError.set(error);
+          versionsLoading.set(false);
+        });
+      }
+    })();
+  });
   const thread = computed<Thread | undefined>(() => show()?.thread);
   const turns = computed(() => show()?.turns ?? []);
   const totalTurns = computed(() => show()?.total_turns ?? turns().length);
@@ -353,7 +448,12 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
     return current.version.relation !== "initial" && current.version.relation !== "append";
   });
   const binding = computed(() => show()?.thread.binding ?? show()?.binding ?? null);
-  const headVersion = computed(() => show()?.thread.head_version ?? versionsResource()?.head ?? "");
+  const headVersion = computed(
+    () =>
+      show()?.thread.head_version ??
+      versions().find((version) => version.is_head)?.id ??
+      "",
+  );
   const canResume = computed(() => {
     const current = binding();
     return Boolean(current && isHead() && current.bound_version === headVersion());
@@ -1069,7 +1169,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
               {streamStatus() === "running"
                 ? "ACP session/update notifications stream here; the Turn and Version commit on completion."
                 : streamStatus() === "done"
-                  ? "Turn committed to this Thread; History has the new Version."
+                  ? "Turn committed to this Thread; Versions has the new snapshot."
                   : ""}
             </Text>
           </View>
@@ -1165,15 +1265,25 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
   }
 
   function renderVersions() {
-    if (versionsResource.error() !== undefined && versions().length === 0) {
+    const versionsErrorValue = versionsError();
+    if (versionsErrorValue !== undefined && versions().length === 0) {
       return (
         <ErrorState
-          message={shortError(versionsResource.error(), "Could not load Version history")}
+          message={shortError(versionsErrorValue, "Could not load Version history")}
           onRetry={() => requestThreadRefresh()}
         />
       );
     }
     if (versions().length === 0) {
+      if (!versionsLoading()) {
+        return (
+          <EmptyState
+            icon="GitBranch"
+            title="No Versions yet"
+            description="This Thread has no Version history."
+          />
+        );
+      }
       return (
         <View class="flex-1 items-center justify-center">
           <Skeleton class="h-24 w-full" />
@@ -1181,10 +1291,12 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
       );
     }
     const forkOrigin = thread()?.forked_from;
+    const graph = versionGraph();
+    const graphWidth = graph.laneCount * 18 + 8;
     return (
-      <ScrollArea class="min-h-0 flex-1" contentClass="gap-3 p-4" testID="thread-versions">
+      <ScrollArea class="min-h-0 flex-1" contentClass="gap-0" testID="thread-versions">
         <If when={forkOrigin !== null && forkOrigin !== undefined}>
-          <View class="flex-row flex-wrap items-center gap-2 rounded-md border border-rule bg-surface px-3 py-2">
+          <View class="mx-4 my-3 flex-row flex-wrap items-center gap-2 rounded-md border border-rule bg-surface px-3 py-2">
             <Icon name="GitFork" size={13} tone="muted" />
             <Text class="text-[12px] font-medium text-ink">Fork origin</Text>
             <Text class="font-mono text-[11px] text-muted">
@@ -1192,91 +1304,167 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
             </Text>
           </View>
         </If>
-        <Each of={versions()} key={(version) => version.id}>
-          {(version) => (
-            <View
-              testID={`version-${version().id}`}
-              class="gap-2 rounded-lg border border-rule bg-card p-3"
-            >
-              <View class="flex-row flex-wrap items-center gap-2">
-                <Text class="font-mono text-[12px] font-semibold text-ink">
-                  {shortHash(version().id, 12)}
-                </Text>
-                <If when={version().is_head === true}>
-                  <Badge variant="verified" label="Head" />
-                </If>
-                <Badge variant="default" label={versionRelationLabel(version().relation)} />
-                <Text class="min-w-0 flex-1 shrink truncate text-[11px] text-muted">
-                  {version().created_by} · {version().created_at?.slice(0, 16).replace("T", " ")}
-                </Text>
-                <View class="flex-row items-center gap-1.5">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    testID={`view-version-${shortHash(version().id)}`}
-                    onPress={() => viewingVersion.set(version().id)}
-                  >
-                    <Text class="text-[12px] font-medium">View</Text>
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    testID={`restore-version-${shortHash(version().id)}`}
-                    disabled={actionBusy() !== null}
-                    onPress={() => restoreTarget.set(version())}
-                  >
-                    <Text class="text-[12px] font-medium">Restore</Text>
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    testID={`fork-version-${shortHash(version().id)}`}
-                    disabled={actionBusy() !== null}
-                    onPress={() => {
-                      void forkVersion(version());
-                    }}
-                  >
-                    <Text class="text-[12px] font-medium">Fork</Text>
-                  </Button>
-                </View>
-              </View>
-              <View class="flex-row flex-wrap items-center gap-2">
-                <Text class="text-[11px] text-muted">{versionParentsText(version().parents)}</Text>
-                <Text class="text-[11px] text-muted">· {version().turns.length} Turn(s)</Text>
-                <Text class="font-mono text-[10px] text-muted">
-                  {version().turns.map((turn) => shortHash(turn, 8)).join(" · ")}
-                </Text>
-              </View>
-              <If when={Boolean(version().message)}>
-                <Text class="text-[12px] text-ink">{version().message}</Text>
-              </If>
-              <If
-                when={
-                  (version().labels ?? []).length > 0 ||
-                  (version().annotations ?? []).length > 0
-                }
+        <View testID="version-graph">
+          <Each of={graph.rows} key={(row) => row.version.id}>
+            {(row) => (
+              <View
+                testID={`version-${row().version.id}`}
+                class="flex-row gap-3 border-b border-rule/70 px-4 py-3 last:border-b-0 hover:bg-surface/40"
               >
-                <View class="flex-row flex-wrap items-center gap-1.5">
-                  <Each of={version().labels ?? []} key={(label) => label}>
-                    {(label) => <Badge variant="default" label={label()} />}
-                  </Each>
-                  <Each
-                    of={version().annotations ?? []}
-                    key={(annotation) => `${annotation.kind}-${annotation.position}`}
-                  >
-                    {(annotation) => (
-                      <Badge
-                        variant="default"
-                        label={`${annotation().kind}:${annotation().position}${annotation().label ? ` ${annotation().label}` : ""}`}
+                <View
+                  class="relative shrink-0"
+                  style={{ width: graphWidth, minHeight: 64 }}
+                >
+                  <Each of={row().through} key={(lane) => `through-${lane}`}>
+                    {(lane) => (
+                      <View
+                        class="absolute top-0 bottom-0 w-[2px] bg-rule"
+                        style={{ left: lane() * 18 + 7 }}
                       />
                     )}
                   </Each>
+                  <Each of={row().top} key={(lane) => `top-${lane}`}>
+                    {(lane) => (
+                      <View
+                        class="absolute top-0 w-[2px] bg-rule"
+                        style={{ left: lane() * 18 + 7, height: "50%" }}
+                      />
+                    )}
+                  </Each>
+                  <Each of={row().bottom} key={(lane) => `bottom-${lane}`}>
+                    {(lane) => (
+                      <View
+                        class="absolute bottom-0 w-[2px] bg-rule"
+                        style={{ left: lane() * 18 + 7, height: "50%" }}
+                      />
+                    )}
+                  </Each>
+                  <Each
+                    of={row().edges}
+                    key={(edge) => `edge-${edge.from}-${edge.to}`}
+                  >
+                    {(edge) => (
+                      <View
+                        class="absolute h-[2px] bg-rule"
+                        style={{
+                          left: Math.min(edge().from, edge().to) * 18 + 7,
+                          width: Math.abs(edge().from - edge().to) * 18,
+                          top: "50%",
+                          marginTop: -1,
+                        }}
+                      />
+                    )}
+                  </Each>
+                  <View
+                    class={cn(
+                      "absolute h-2.5 w-2.5 rounded-full border-2",
+                      row().version.is_head
+                        ? "border-verified bg-verified"
+                        : "border-ink bg-card",
+                    )}
+                    style={{
+                      left: row().lane * 18 + 2,
+                      top: "50%",
+                      marginTop: -5,
+                    }}
+                  />
                 </View>
-              </If>
-              <Text class="font-mono text-[10px] text-muted">{version().id}</Text>
-            </View>
-          )}
-        </Each>
+                <View class="min-w-0 flex-1 gap-1.5">
+                  <View class="flex-row flex-wrap items-center gap-2">
+                    <Text class="font-mono text-[12px] font-semibold text-ink">
+                      {shortHash(row().version.id, 12)}
+                    </Text>
+                    <If when={row().version.is_head === true}>
+                      <Badge variant="verified" label="Head" />
+                    </If>
+                    <Badge
+                      variant="default"
+                      label={versionRelationLabel(row().version.relation)}
+                    />
+                    <Text class="min-w-0 flex-1 shrink truncate text-[11px] text-muted">
+                      {row().version.created_by} ·{" "}
+                      {row().version.created_at?.slice(0, 16).replace("T", " ")}
+                    </Text>
+                    <View class="flex-row items-center gap-1.5">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        testID={`view-version-${shortHash(row().version.id)}`}
+                        onPress={() => viewingVersion.set(row().version.id)}
+                      >
+                        <Text class="text-[12px] font-medium">View</Text>
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        testID={`restore-version-${shortHash(row().version.id)}`}
+                        disabled={actionBusy() !== null}
+                        onPress={() => restoreTarget.set(row().version)}
+                      >
+                        <Text class="text-[12px] font-medium">Restore</Text>
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        testID={`fork-version-${shortHash(row().version.id)}`}
+                        disabled={actionBusy() !== null}
+                        onPress={() => {
+                          void forkVersion(row().version);
+                        }}
+                      >
+                        <Text class="text-[12px] font-medium">Fork</Text>
+                      </Button>
+                    </View>
+                  </View>
+                  <View class="flex-row flex-wrap items-center gap-2">
+                    <Text class="text-[11px] text-muted">
+                      {versionParentsText(row().version.parents ?? [])}
+                    </Text>
+                    <Text class="text-[11px] text-muted">
+                      · {(row().version.turns ?? []).length} Turn(s)
+                    </Text>
+                    <Text class="font-mono text-[10px] text-muted">
+                      {(row().version.turns ?? [])
+                        .map((turn) => shortHash(turn, 8))
+                        .join(" · ")}
+                    </Text>
+                  </View>
+                  <If when={Boolean(row().version.message)}>
+                    <Text class="text-[12px] text-ink">{row().version.message}</Text>
+                  </If>
+                  <If
+                    when={
+                      (row().version.labels ?? []).length > 0 ||
+                      (row().version.annotations ?? []).length > 0
+                    }
+                  >
+                    <View class="flex-row flex-wrap items-center gap-1.5">
+                      <Each of={row().version.labels ?? []} key={(label) => label}>
+                        {(label) => <Badge variant="default" label={label()} />}
+                      </Each>
+                      <Each
+                        of={row().version.annotations ?? []}
+                        key={(annotation) =>
+                          `${annotation.kind}-${annotation.position}`
+                        }
+                      >
+                        {(annotation) => (
+                          <Badge
+                            variant="default"
+                            label={`${annotation().kind}:${annotation().position}${annotation().label ? ` ${annotation().label}` : ""}`}
+                          />
+                        )}
+                      </Each>
+                    </View>
+                  </If>
+                  <Text class="font-mono text-[10px] text-muted">
+                    {row().version.id}
+                  </Text>
+                </View>
+              </View>
+            )}
+          </Each>
+        </View>
       </ScrollArea>
     );
   }
@@ -1554,9 +1742,12 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
 
   const tabItems = [
     { value: "workline", label: "Workline" },
-    { value: "history", label: "History" },
+    { value: "history", label: "Versions" },
   ];
-  const loadingFirst = computed(() => show() === undefined && showResource.error() === undefined);
+  const showFailed = computed(
+    () => showError() !== undefined && show()?.thread.id !== props.threadId,
+  );
+  const loadingFirst = computed(() => show() === undefined && showError() === undefined);
   const currentThread = computed(() => thread());
 
   if (!props.threadId) {
@@ -1564,7 +1755,13 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
   }
 
   return (
-    <View class="flex-1 min-h-0 min-w-0 flex-col bg-background" testID="thread-detail">
+    <View class="relative flex-1 min-h-0 min-w-0 flex-col bg-background" testID="thread-detail">
+      <If when={showLoading()}>
+        <View
+          testID="thread-loading-bar"
+          class="absolute left-0 right-0 top-0 z-30 h-[2px] bg-accent/60 animate-pulse"
+        />
+      </If>
       <View class="shrink-0 gap-2.5 border-b border-rule px-4 py-3">
         <View class="flex-row flex-wrap items-center gap-2">
           <Text
@@ -1677,9 +1874,9 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
         accessibilityLabel="Thread views"
       />
 
-      <If when={showResource.error() !== undefined && show() === undefined}>
+      <If when={showFailed()}>
         <ErrorState
-          message={shortError(showResource.error(), "Could not load Thread")}
+          message={shortError(showError(), "Could not load Thread")}
           onRetry={() => requestThreadRefresh()}
         />
       </If>
@@ -1690,7 +1887,7 @@ export function ThreadDetailScreen(props: { threadId: string; spaceId: string })
           <Skeleton class="h-24 w-full" />
         </View>
       </If>
-      <If when={show() !== undefined}>
+      <If when={show() !== undefined && !showFailed()}>
         <If when={currentTab() === "workline"}>{renderTimeline()}</If>
         <If when={currentTab() === "history"}>{renderVersions()}</If>
       </If>

@@ -612,7 +612,8 @@ fn sync_push_with_lock(
     env: &ThreadSyncEnv<'_>,
     catalog: &mut SyncCatalog,
 ) -> Result<(Vec<Value>, PushCounts)> {
-    let (_, threads) = store::list_threads_query(conn, None, true, true, None, 0, 0, None)?;
+    let (_, threads) =
+        store::list_threads_query(conn, None, true, true, None, 0, 0, None, None, None)?;
     let mut report = Vec::new();
     let mut counts = PushCounts::default();
     let mut changed = false;
