@@ -477,6 +477,41 @@ fn help_action_for_key_is_focus_scoped() {
             Some(WorkspaceHelpAction::ToggleAll)
         );
     }
+    for focus in [
+        WorkspaceFocus::Source,
+        WorkspaceFocus::Sessions,
+        WorkspaceFocus::Dialogues,
+        WorkspaceFocus::Content,
+    ] {
+        assert_eq!(
+            help_action_for_key(KeyCode::Char('V'), KeyModifiers::NONE, focus),
+            Some(WorkspaceHelpAction::OpenStudioVersions)
+        );
+    }
+    for focus in [
+        WorkspaceFocus::Sessions,
+        WorkspaceFocus::Dialogues,
+        WorkspaceFocus::Content,
+    ] {
+        assert_eq!(
+            help_action_for_key(KeyCode::Char('S'), KeyModifiers::NONE, focus),
+            Some(WorkspaceHelpAction::SaveWorkVersion)
+        );
+        assert_eq!(
+            help_action_for_key(KeyCode::Char('B'), KeyModifiers::NONE, focus),
+            Some(WorkspaceHelpAction::BranchWorkVersion)
+        );
+    }
+    for focus in [WorkspaceFocus::Dialogues, WorkspaceFocus::Content] {
+        assert_eq!(
+            help_action_for_key(KeyCode::Char('['), KeyModifiers::NONE, focus),
+            Some(WorkspaceHelpAction::TrimSelectionBefore)
+        );
+        assert_eq!(
+            help_action_for_key(KeyCode::Char(']'), KeyModifiers::NONE, focus),
+            Some(WorkspaceHelpAction::TrimSelectionAfter)
+        );
+    }
 }
 
 #[test]

@@ -1,12 +1,11 @@
 //! Exercise real stdio MCP with invented, fully materialized WorkSets.
 //! Saved-set queries avoid native transcript discovery and archive sync.
 
-use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+mod common;
 
+use std::process::Command;
+
+use common::{McpServer, StudioEnv};
 use serde_json::{json, Value};
 use sivtr_core::workset::WorkSet;
 
@@ -39,126 +38,6 @@ fn current_refs() -> [String; 3] {
     })
 }
 
-struct McpServer {
-    child: Child,
-    input: Option<ChildStdin>,
-    output: Receiver<Result<Value, String>>,
-    next_id: u64,
-}
-
-impl McpServer {
-    fn start(data: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_sivtr"))
-            .args(["mcp", "serve", "--idle-exit", "0"])
-            .current_dir(data)
-            .env("SIVTR_HOME", data)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("start stdio MCP server");
-        let input = child.stdin.take();
-        let stdout = child.stdout.take().expect("capture MCP stdout");
-        let (sender, output) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let value = line.map_err(|error| error.to_string()).and_then(|line| {
-                    serde_json::from_str(&line).map_err(|error| error.to_string())
-                });
-                if sender.send(value).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut server = Self {
-            child,
-            input,
-            output,
-            next_id: 1,
-        };
-        let initialized = server.request(
-            "initialize",
-            json!({
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": {"name": "synthetic-recovery-check", "version": "1.0.0"}
-            }),
-        );
-        assert!(initialized["capabilities"]["tools"].is_object());
-        server.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
-        server
-    }
-
-    fn send(&mut self, message: &Value) {
-        let input = self.input.as_mut().expect("MCP stdin is open");
-        writeln!(input, "{message}").expect("write MCP request");
-        input.flush().expect("flush MCP request");
-    }
-
-    fn request(&mut self, method: &str, params: Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        if method == "tools/call" {
-            println!("MCP request: {request}");
-        }
-        self.send(&request);
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let response = self
-                .output
-                .recv_timeout(remaining)
-                .expect("MCP response within 15 seconds")
-                .expect("MCP stdout contains JSON");
-            if response.get("id").is_none() {
-                continue;
-            }
-            assert_eq!(response["jsonrpc"], "2.0");
-            assert_eq!(response["id"], id);
-            assert!(response.get("error").is_none(), "MCP error: {response}");
-            return response["result"].clone();
-        }
-    }
-
-    fn call(&mut self, name: &str, arguments: Value) -> Value {
-        let result = self.request("tools/call", json!({"name": name, "arguments": arguments}));
-        assert_ne!(result["isError"], true, "tool failed: {result}");
-        let content = result["content"].as_array().expect("MCP content array");
-        assert_eq!(content.len(), 1);
-        assert_eq!(content[0]["type"], "text");
-        let decoded: Value =
-            serde_json::from_str(content[0]["text"].as_str().expect("text result"))
-                .expect("decode sivtr JSON result");
-        println!("Decoded result.content[0].text: {decoded}");
-        decoded
-    }
-
-    fn close(mut self) {
-        drop(self.input.take());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(status) = self.child.try_wait().expect("check MCP exit") {
-                assert!(status.success(), "MCP exited with {status}");
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "MCP did not exit after stdin closed"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-}
-
-impl Drop for McpServer {
-    fn drop(&mut self) {
-        // Also reap the child when an assertion or a response timeout fails.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 #[test]
 fn cli_and_mcp_share_a_durable_view_without_mutating_history() {
     use sivtr_core::archive::{schema, session_store, SessionOrigin};
@@ -177,13 +56,16 @@ fn cli_and_mcp_share_a_durable_view_without_mutating_history() {
     session_store::ingest(&conn, &source, None, SessionOrigin::Import).expect("seed archive");
     drop(conn);
     let cli = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_sivtr"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sivtr"));
+        command
             .arg("studio")
             .args(args)
             .current_dir(home.path())
             .env("SIVTR_HOME", home.path())
-            .output()
-            .expect("studio command");
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path());
+        common::apply_isolated_provider_env(&mut command, home.path());
+        let output = command.output().expect("studio command");
         assert!(
             output.status.success(),
             "{}",
@@ -351,4 +233,552 @@ fn recover_cited_evidence_after_mcp_restart() {
         !data.path().join("cache").join("archive.db").exists(),
         "saved-set recovery must not sync native transcripts"
     );
+}
+
+#[test]
+fn web_daemon_library_restore_survives_restart_and_keeps_audit() {
+    let env = StudioEnv::new().expect("isolated studio env");
+    let _ = env
+        .seed_history("bash", "bash_history", "echo alpha\necho beta\n")
+        .expect("seed bash history");
+    let _ = env
+        .seed_history("zsh", "zsh_history", "echo gamma\necho delta\n")
+        .expect("seed zsh history");
+    let bash_ref = "terminal/history-bash";
+    let zsh_ref = "terminal/history-zsh";
+
+    let archived = env
+        .studio(&json!({"op":"library_archive","sessions":[bash_ref]}))
+        .expect("cli archive");
+    assert_eq!(archived["changed"][0]["after"], "archived");
+    let trashed = env
+        .studio(&json!({"op":"library_trash","sessions":[zsh_ref]}))
+        .expect("cli trash");
+    assert_eq!(trashed["changed"][0]["after"], "trashed");
+
+    env.start_daemon().expect("start isolated daemon");
+    let list = env
+        .daemon_studio(json!({"op":"library_list","state":"archived"}))
+        .expect("daemon list archived");
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["items"][0]["session"], bash_ref);
+    let trashed_list = env
+        .daemon_studio(json!({"op":"library_list","state":"trashed"}))
+        .expect("daemon list trashed");
+    assert_eq!(trashed_list["items"][0]["session"], zsh_ref);
+    let active_list = env
+        .daemon_studio(json!({"op":"library_list","state":"active"}))
+        .expect("daemon list active");
+    assert_eq!(active_list["total"], 0);
+
+    let restored = env
+        .daemon_studio(json!({"op":"library_restore","sessions":[bash_ref]}))
+        .expect("daemon restore");
+    let audit = restored["audit"].as_i64().expect("restore audit id");
+    assert!(audit > 0);
+    assert_eq!(restored["op"], "library_restore");
+    assert_eq!(restored["state"], "active");
+    assert_eq!(restored["changed"][0]["session"], bash_ref);
+    assert_eq!(restored["changed"][0]["before"], "archived");
+    assert_eq!(restored["changed"][0]["after"], "active");
+    assert_eq!(
+        restored["changed"][0]["global_id"],
+        archived["changed"][0]["global_id"]
+    );
+    assert_eq!(restored["unchanged"], json!([]));
+
+    // The Web daemon surface stays limited to local Studio operations:
+    // library restore is allowed, other library mutations and dangerous ops are not.
+    for op in [
+        "library_archive",
+        "library_trash",
+        "library_undo",
+        "library_history",
+        "continue",
+        "retry",
+        "workspace_restore",
+        "drive_push",
+        "replica_push",
+        "share_snapshot",
+        "attachment_gc",
+        "portable_import",
+        "drive_gc",
+        "selection",
+        "set",
+        "insert",
+        "split",
+    ] {
+        let error = env.daemon_studio_error(json!({"op": op}));
+        assert!(error.contains("not available"), "{op}: {error}");
+    }
+
+    env.restart_daemon().expect("restart isolated daemon");
+    let active = env
+        .daemon_studio(json!({"op":"library_list","state":"active"}))
+        .expect("list active after restart");
+    assert_eq!(active["total"], 1);
+    assert_eq!(active["items"][0]["session"], bash_ref);
+    assert_eq!(active["items"][0]["state"], "active");
+    let archived_after = env
+        .daemon_studio(json!({"op":"library_list","state":"archived"}))
+        .expect("list archived after restart");
+    assert_eq!(archived_after["total"], 0);
+    let trashed_after = env
+        .daemon_studio(json!({"op":"library_list","state":"trashed"}))
+        .expect("list trashed after restart");
+    assert_eq!(trashed_after["items"][0]["session"], zsh_ref);
+
+    let history = env
+        .studio(&json!({"op":"library_history","limit":10}))
+        .expect("cli library history");
+    let entry = history["entries"]
+        .as_array()
+        .expect("history entries")
+        .iter()
+        .find(|entry| entry["id"] == json!(audit))
+        .expect("restore audit persisted across restart");
+    assert_eq!(entry["op"], "restore");
+    assert_eq!(entry["undone_at"], Value::Null);
+    assert_eq!(
+        entry["items"][0]["global_id"],
+        archived["changed"][0]["global_id"]
+    );
+
+    let undo = env
+        .studio(&json!({"op":"library_undo","id":audit}))
+        .expect("cli library undo");
+    assert_eq!(undo["original_op"], "restore");
+    assert_eq!(undo["restored"][0]["state"], "archived");
+    let archived_after_undo = env
+        .daemon_studio(json!({"op":"library_list","state":"archived"}))
+        .expect("list archived after undo");
+    assert_eq!(archived_after_undo["total"], 1);
+    assert_eq!(archived_after_undo["items"][0]["session"], bash_ref);
+
+    let second = env
+        .daemon_studio(json!({"op":"library_restore","sessions":[bash_ref]}))
+        .expect("second daemon restore");
+    let second_audit = second["audit"].as_i64().expect("second audit id");
+    assert!(second_audit > audit);
+    env.restart_daemon().expect("restart after second restore");
+    let final_active = env
+        .daemon_studio(json!({"op":"library_list","state":"active"}))
+        .expect("final active list");
+    assert_eq!(final_active["items"][0]["session"], bash_ref);
+    env.stop_daemon().expect("stop isolated daemon");
+    assert!(!env.home().join("daemon.json").exists());
+}
+
+#[test]
+fn cli_web_daemon_mcp_round_trip_keeps_parent_history() {
+    let env = StudioEnv::new().expect("isolated studio env");
+    let _ = env
+        .seed_history("bash", "bash_history", "echo alpha\necho beta\n")
+        .expect("seed history");
+    let session_ref = "terminal/history-bash";
+    let base = env
+        .cli_json(&["studio", "capture", session_ref, "--name", "draft"], None)
+        .expect("cli capture");
+    let parent_before = env
+        .cli_json(&["studio", "capture", session_ref], None)
+        .expect("capture parent");
+    assert_eq!(base["revision"], parent_before["revision"]);
+    assert_eq!(base["items"].as_array().expect("base items").len(), 2);
+    let base_revision = base["revision"]
+        .as_str()
+        .expect("base revision")
+        .to_string();
+    let original_title = base["items"][0]["value"]["title"].clone();
+
+    env.start_daemon().expect("start isolated daemon");
+    let edited = env
+        .daemon_studio(json!({
+            "op": "edit",
+            "revision": base_revision,
+            "edits": [{"action": "mask", "index": 1, "path": "/title"}],
+            "name": "draft",
+            "expected": base_revision,
+        }))
+        .expect("web edit");
+    let edited_revision = edited["revision"]
+        .as_str()
+        .expect("edited revision")
+        .to_string();
+    assert_ne!(edited_revision, base_revision);
+    assert_eq!(edited["items"][0]["value"]["title"], "[masked]");
+    assert_eq!(edited["items"].as_array().expect("edited items").len(), 2);
+    let views = env
+        .daemon_studio(json!({"op":"views"}))
+        .expect("daemon views");
+    let draft = views
+        .as_array()
+        .expect("views")
+        .iter()
+        .find(|view| view["name"] == "draft")
+        .expect("draft view");
+    assert_eq!(draft["revision"], edited_revision);
+
+    let conflict = env.daemon_studio_error(json!({
+        "op": "edit",
+        "revision": base_revision,
+        "edits": [{"action": "mask", "index": 1, "path": "/title"}],
+        "name": "draft",
+        "expected": base_revision,
+    }));
+    assert!(conflict.contains("view conflict"), "{conflict}");
+    let views_after_conflict = env
+        .daemon_studio(json!({"op":"views"}))
+        .expect("views after conflict");
+    assert_eq!(
+        views_after_conflict
+            .as_array()
+            .expect("views")
+            .iter()
+            .find(|view| view["name"] == "draft")
+            .expect("draft")["revision"],
+        edited_revision
+    );
+
+    for op in [
+        "continue",
+        "retry",
+        "workspace_restore",
+        "drive_push",
+        "replica_push",
+        "attachment_gc",
+        "library_archive",
+        "library_trash",
+        "library_undo",
+        "library_history",
+        "share_snapshot",
+        "portable_import",
+        "drive_gc",
+    ] {
+        let error = env.daemon_studio_error(json!({"op": op}));
+        assert!(error.contains("not available"), "{op}: {error}");
+    }
+
+    let mut mcp = McpServer::start_isolated(&env);
+    let shown = mcp.call(
+        "sivtr_studio",
+        json!({"request":{"op":"show","revision":edited_revision}}),
+    );
+    assert_eq!(shown["items"][0]["value"]["title"], "[masked]");
+    let undone = mcp.call(
+        "sivtr_studio",
+        json!({"request":{"op":"undo","name":"draft","expected":edited_revision}}),
+    );
+    assert_eq!(undone["revision"], base_revision);
+    assert_eq!(undone["items"], base["items"]);
+    for op in [
+        "library_restore",
+        "library_archive",
+        "library_trash",
+        "continue",
+        "workspace_restore",
+        "replica_push",
+        "share_snapshot",
+    ] {
+        let error = mcp.call_error("sivtr_studio", json!({"request":{"op": op}}));
+        assert!(error.contains("not available"), "{op}: {error}");
+    }
+    mcp.close();
+
+    env.restart_daemon().expect("restart isolated daemon");
+    let views_after_restart = env
+        .daemon_studio(json!({"op":"views"}))
+        .expect("views after restart");
+    assert_eq!(
+        views_after_restart
+            .as_array()
+            .expect("views")
+            .iter()
+            .find(|view| view["name"] == "draft")
+            .expect("draft")["revision"],
+        base_revision
+    );
+    let shown_after = env
+        .daemon_studio(json!({"op":"show","revision":edited_revision}))
+        .expect("show after restart");
+    assert_eq!(shown_after["items"][0]["value"]["title"], "[masked]");
+    let parent_after = env
+        .cli_json(&["studio", "capture", session_ref], None)
+        .expect("capture parent after");
+    assert_eq!(parent_after, parent_before);
+    assert_eq!(parent_after["items"][0]["value"]["title"], original_title);
+
+    let mut mcp = McpServer::start_isolated(&env);
+    let history = mcp.call(
+        "sivtr_studio",
+        json!({"request":{"op":"history","name":"draft"}}),
+    );
+    assert!(history
+        .as_array()
+        .expect("history")
+        .iter()
+        .any(|entry| entry["revision"] == base_revision));
+    let restored_parent = mcp.call(
+        "sivtr_studio",
+        json!({"request":{"op":"show","revision":base_revision}}),
+    );
+    assert_eq!(restored_parent["items"], base["items"]);
+    mcp.close();
+    env.stop_daemon().expect("stop isolated daemon");
+}
+
+#[test]
+fn web_branch_field_attachment_and_cloud_bridge_boundaries() {
+    let env = StudioEnv::new().expect("isolated studio env");
+    let _ = env
+        .seed_history("bash", "bash_history", "echo alpha\necho beta\n")
+        .expect("seed history");
+    let source = "terminal/history-bash";
+    env.start_daemon().expect("start isolated daemon");
+
+    let base = env
+        .daemon_studio(json!({"op":"capture","source":source}))
+        .expect("capture base");
+    let base_revision = base["revision"]
+        .as_str()
+        .expect("base revision")
+        .to_string();
+    let original_title = base["items"][0]["value"]["title"].clone();
+    let donor = env
+        .daemon_studio(json!({
+            "op": "edit",
+            "revision": base_revision,
+            "edits": [{"action": "mask", "index": 1, "path": "/title"}]
+        }))
+        .expect("donor edit");
+    let donor_revision = donor["revision"]
+        .as_str()
+        .expect("donor revision")
+        .to_string();
+    let merge_sources = json!([{"revision": donor_revision, "indices": [1], "at": 2}]);
+
+    let preview = env
+        .daemon_studio(json!({
+            "op": "branch_merge",
+            "base": base_revision,
+            "sources": merge_sources,
+            "preview": true
+        }))
+        .expect("branch preview");
+    assert_eq!(preview["preview"], json!(true));
+    assert_eq!(preview["applied"], json!(false));
+    assert_eq!(preview["items"].as_array().expect("preview items").len(), 3);
+    let merged_revision = preview["revision"]
+        .as_str()
+        .expect("merged revision")
+        .to_string();
+    assert_eq!(merged_revision.len(), 64);
+
+    let missing = env.daemon_studio_error(json!({
+        "op": "branch_merge",
+        "base": base_revision,
+        "sources": merge_sources,
+        "preview": false
+    }));
+    assert!(missing.contains("preview_revision"), "{missing}");
+    let stale = env.daemon_studio_error(json!({
+        "op": "branch_merge",
+        "base": base_revision,
+        "sources": merge_sources,
+        "preview": false,
+        "preview_revision": "0".repeat(64)
+    }));
+    assert!(stale.contains("conflict"), "{stale}");
+    let applied = env
+        .daemon_studio(json!({
+            "op": "branch_merge",
+            "base": base_revision,
+            "sources": merge_sources,
+            "preview": false,
+            "preview_revision": merged_revision
+        }))
+        .expect("branch apply");
+    assert_eq!(applied["applied"], json!(true));
+    assert_eq!(applied["revision"], json!(merged_revision));
+
+    let _saved = env
+        .daemon_studio(json!({
+            "op": "show",
+            "revision": base_revision,
+            "name": "merge-head"
+        }))
+        .expect("save named head");
+    let denied_preview = env.daemon_studio_error(json!({
+        "op": "branch_merge",
+        "base": base_revision,
+        "sources": merge_sources,
+        "name": "merge-head",
+        "expected": base_revision,
+        "preview": true
+    }));
+    assert!(
+        denied_preview.contains("unsupported field"),
+        "{denied_preview}"
+    );
+    let moved = env
+        .daemon_studio(json!({
+            "op": "show",
+            "revision": merged_revision,
+            "name": "merge-head",
+            "expected": base_revision
+        }))
+        .expect("separate named-head CAS");
+    assert_eq!(moved["revision"], json!(merged_revision));
+    let conflict = env.daemon_studio_error(json!({
+        "op": "show",
+        "revision": merged_revision,
+        "name": "merge-head",
+        "expected": base_revision
+    }));
+    assert!(conflict.contains("view conflict"), "{conflict}");
+
+    let restore_error = env.daemon_studio_error(json!({
+        "op": "branch_workspace",
+        "action": "restore",
+        "checkpoint": "ws",
+        "target": "/tmp/out"
+    }));
+    assert!(restore_error.contains("not available"), "{restore_error}");
+
+    let hidden = env
+        .daemon_studio(json!({
+            "op": "field_hide",
+            "revision": base_revision,
+            "fields": [{"index": 1, "path": "/title"}]
+        }))
+        .expect("field hide");
+    assert_eq!(hidden["items"][0]["value"]["title"], json!("[hidden]"));
+    let key = "ab".repeat(32);
+    let encrypted = env
+        .daemon_studio(json!({
+            "op": "field_encrypt",
+            "revision": base_revision,
+            "fields": [{"index": 1, "path": "/title"}],
+            "key": key
+        }))
+        .expect("field encrypt");
+    let envelope = encrypted["items"][0]["value"]["title"]
+        .as_str()
+        .expect("field envelope");
+    assert!(envelope.starts_with("sivtr-field-v1:"));
+    assert!(!encrypted.to_string().contains(&key));
+    let encrypted_revision = encrypted["revision"]
+        .as_str()
+        .expect("encrypted revision")
+        .to_string();
+    let decrypted = env
+        .daemon_studio(json!({
+            "op": "field_decrypt",
+            "revision": encrypted_revision,
+            "fields": [{"index": 1, "path": "/title"}],
+            "key": key
+        }))
+        .expect("field decrypt");
+    assert_eq!(decrypted["items"][0]["value"]["title"], original_title);
+    assert_eq!(decrypted["revision"], json!(base_revision));
+    let wrong_key = "ff".repeat(32);
+    let wrong_error = env.daemon_studio_error(json!({
+        "op": "field_decrypt",
+        "revision": encrypted_revision,
+        "fields": [{"index": 1, "path": "/title"}],
+        "key": wrong_key
+    }));
+    assert!(!wrong_error.contains(&wrong_key), "{wrong_error}");
+    assert!(!wrong_error.contains(&key), "{wrong_error}");
+
+    let attached = env
+        .daemon_studio(json!({
+            "op": "attachment_attach",
+            "revision": base_revision,
+            "media_type": "text/plain",
+            "name": "note.txt",
+            "data": "YWJj"
+        }))
+        .expect("attachment attach");
+    let hash = attached["attachment"]["hash"]
+        .as_str()
+        .expect("attachment hash")
+        .to_string();
+    assert_eq!(hash, sivtr_core::session::attachment_hash(b"abc"));
+    let attached_revision = attached["revision"]
+        .as_str()
+        .expect("attached revision")
+        .to_string();
+    let listed = env
+        .daemon_studio(json!({"op": "attachment_list", "revision": attached_revision}))
+        .expect("attachment list");
+    assert_eq!(listed["attachments"][0]["hash"], json!(hash));
+    assert!(listed["attachments"][0]["source"]
+        .as_str()
+        .is_some_and(|source| !source.is_empty()));
+    assert_eq!(listed["total_bytes"], json!(3));
+    let verified = env
+        .daemon_studio(json!({"op": "attachment_verify", "hashes": [hash]}))
+        .expect("attachment verify");
+    assert_eq!(verified["attachments"][0]["verified"], json!(true));
+    let read = env
+        .daemon_studio(json!({"op": "attachment_read", "hashes": [hash]}))
+        .expect("attachment read");
+    assert_eq!(read["attachments"][0]["data"], json!("YWJj"));
+    let refs = env
+        .daemon_studio(json!({"op": "attachment_refs", "hash": hash}))
+        .expect("attachment refs");
+    assert!(refs["count"].as_u64().is_some_and(|count| count >= 1));
+    assert_eq!(refs["refs"][0]["revision"], json!(attached_revision));
+    let index = attached["attachment"]["index"]
+        .as_u64()
+        .expect("attachment index");
+    let detached = env
+        .daemon_studio(json!({
+            "op": "attachment_detach",
+            "revision": attached_revision,
+            "index": index
+        }))
+        .expect("attachment detach");
+    assert_eq!(detached["removed"]["hash"], json!(hash));
+    assert_eq!(detached["remaining_refs"], json!(0));
+
+    let cloud_status = env
+        .daemon_studio_cloud(json!({"op": "drive_status"}))
+        .expect("drive status without cloud config");
+    assert_eq!(cloud_status["cloud"]["configured"], json!(false));
+    for request in [
+        json!({"op": "drive_versions", "session": source}),
+        json!({"op": "replica_org_preview"}),
+        json!({"op": "replica_list"}),
+        json!({"op": "replica_push", "revisions": [base_revision], "confirm": false}),
+    ] {
+        let error = env.daemon_studio_cloud_error(request);
+        assert!(error.contains("not configured"), "{error}");
+    }
+    let gc_error = env.daemon_studio_cloud_error(json!({"op": "drive_gc", "apply": true}));
+    assert!(gc_error.contains("not available"), "{gc_error}");
+
+    let mut mcp = McpServer::start_isolated(&env);
+    for request in [
+        json!({"op": "field_hide", "revision": base_revision, "fields": [{"index": 1, "path": "/title"}]}),
+        json!({"op": "field_encrypt", "revision": base_revision, "fields": [{"index": 1, "path": "/title"}], "key": key}),
+        json!({"op": "field_decrypt", "revision": encrypted_revision, "fields": [{"index": 1, "path": "/title"}], "key": key}),
+        json!({"op": "attachment_list", "revision": attached_revision}),
+        json!({"op": "attachment_attach", "revision": base_revision, "media_type": "text/plain", "data": "YWJj"}),
+        json!({"op": "library_restore", "sessions": [source]}),
+        json!({"op": "library_archive", "sessions": [source]}),
+        json!({"op": "library_trash", "sessions": [source]}),
+        json!({"op": "workspace_restore", "checkpoint": "ws", "target": "/tmp/out"}),
+        json!({"op": "branch_workspace", "action": "restore", "checkpoint": "ws", "target": "/tmp/out"}),
+        json!({"op": "continue", "source": source}),
+        json!({"op": "drive_status"}),
+        json!({"op": "replica_push"}),
+        json!({"op": "share_snapshot"}),
+    ] {
+        let error = mcp.call_error("sivtr_studio", json!({"request": request}));
+        assert!(error.contains("not available"), "{request}: {error}");
+        assert!(!error.contains(&key), "{request}: {error}");
+    }
+    mcp.close();
+    env.stop_daemon().expect("stop isolated daemon");
 }

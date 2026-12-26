@@ -3,7 +3,7 @@ title: 共享会话历史
 description: 通过 capability 授权他人只读访问云端会话，并生成只读网页链接。
 ---
 
-Sivtr 用 capability 共享云端会话。一个 capability 定义访问范围（`all`、单个 session、单个 provider 或记录级选择集）、有效期和接收设备。网页端和 CLI 使用同一套 capability 模型。
+Sivtr 用 capability 共享云端会话。一个 capability 定义访问范围（`all`、单个 session、单个 provider 或记录级选择集）、有效期和接收设备。桌面端和 CLI 使用同一套 capability 模型。
 
 ## 创建托管共享
 
@@ -20,15 +20,15 @@ capability created: cap-xxxxxxxxxxxx
 url: https://sivtr.pages.dev/s/cap-web-xxxxxxxxxxxx
 ```
 
-CLI 需要设置 `SIVTR_SHARE_BASE_URL` 为公开共享域名；网页端默认使用请求的 origin。
+CLI 需要设置 `SIVTR_SHARE_BASE_URL` 为公开共享域名；桌面端通过本机 daemon 创建托管链接，共享 origin 使用同一设置。
 
-链接使用与网页 session 页相同的对话视图和设计 token 渲染授权范围内的对话。查看者无需安装任何东西，也无需登录。共享服务使用托管密钥在服务端解密，因此不要把敏感内容放进共享会话。
+链接使用与桌面端 session 页相同的对话分组和设计 token 渲染授权范围内的对话。公开页面由独立的 Cloudflare Worker 渲染；查看者无需安装任何东西，也无需登录。共享服务使用托管密钥在服务端解密，因此不要把敏感内容放进共享会话。
 
 ## 分享选中的对话
 
 在 TUI 中用 `Space` 标记对话或内容块（`v` 可标记区间），按 `s` 分享。标记可以跨多个 session；一条链接只包含这些记录，同一 session 中未选中的记录不会进入 payload。没有标记时，`s` 分享当前聚焦的整个 session。CLI scope 和 TUI 标记会先归一化成同一套记录级选择再上传，因此等价的选择会得到相同的对话内容。
 
-公开页面按网页对话卡片分组展示记录，包含 user、assistant、thinking、skill、tool、result、shell、error 等 part 标签，并使用与网页 session 页相同的明暗 surface、rule、text 和 mono token。
+公开页面按对话卡片分组展示记录，包含 user、assistant、thinking、skill、tool、result、shell、error 等 part 标签，并使用与桌面端 session 页相同的明暗 surface、rule、text 和 mono token。
 
 云同步写入 zstd 压缩的 catalog 和 chunk。共享同一个 remote 的所有设备必须运行同一版本：只要其中一台用新格式发布过，旧版本设备就无法再读取该 remote。已有配置在运行 `sivtr sync upgrade --yes` 前不会推送；确认所有设备都已升级后再执行。
 
@@ -65,7 +65,7 @@ sivtr share create --scope session:<session-id> --to my-laptop --expires 7d
 sivtr share attach cap-xxxxxxxxxxxx
 ```
 
-附件是只读副本。拥有者撤销后，网页链接立即失效；已拉取到本机的副本仍保留在接收方归档中。
+附件是只读副本。拥有者撤销后，公开网页链接立即失效；已拉取到本机的副本仍保留在接收方归档中。
 
 ## 撤销共享
 
@@ -75,15 +75,15 @@ sivtr share revoke cap-xxxxxxxxxxxx
 
 撤销会删除 remote 上的 capability 对象。未知、已撤销、已过期的 capability 只会返回拒绝页面，不渲染任何会话内容。
 
-## 网页端
+## 桌面端
 
-**Shares** 页面列出呼出和接入的 capability，并可撤销。托管只读链接用 TUI 的 `s` 快捷键或 `sivtr share create` 创建；session 页面的 **Create** 操作走设备 `--to` 流程。两边的范围、过期和撤销规则一致。
+**Shares** 页面列出呼出和接入的 capability，并可撤销。桌面端 session 的 **Create share** 默认创建托管只读链接，也可选择设备接收方流程；托管只读链接也可以通过 TUI 的 `s` 快捷键或 `sivtr share create` 创建。两边的范围、过期和撤销规则一致。
 
 ## 安全默认值
 
 - 访问只读。
 - 每个 capability 有明确范围和可选有效期。
-- 撤销后网页视图立即失效。
+- 撤销后公开网页链接立即失效。
 - 共享服务使用托管密钥并在服务端解密；链接在过期或撤销前等同于 bearer 凭证。
 - 通过 `share attach` 拉取的本地副本不会被远端撤销同步删除。
 

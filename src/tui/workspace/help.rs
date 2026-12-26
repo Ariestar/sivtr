@@ -47,6 +47,8 @@ pub(crate) enum WorkspaceHelpAction {
     SaveWorkVersion,
     /// Save the marked selection or focused session, then fork it.
     BranchWorkVersion,
+    /// Open saved views, history entries, and checkpoints in the picker.
+    OpenStudioVersions,
     /// Drop marks before the focused turn in the shown session.
     TrimSelectionBefore,
     /// Drop marks after the focused turn in the shown session.
@@ -189,6 +191,13 @@ pub(crate) fn workspace_help_entries() -> &'static [WorkspaceHelpEntry] {
             action: WorkspaceHelpAction::BranchWorkVersion,
             footer_label: Some("branch"),
             footer_panes: SDC,
+        },
+        WorkspaceHelpEntry {
+            key: "V",
+            description: "open saved views, history and checkpoints",
+            action: WorkspaceHelpAction::OpenStudioVersions,
+            footer_label: Some("versions"),
+            footer_panes: NAV,
         },
         WorkspaceHelpEntry {
             key: "[",

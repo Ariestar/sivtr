@@ -1,13 +1,104 @@
 //! Resolve archive references and materialize derived branches.
+//!
+//! The `branch_*` operation family extends the original single-parent fork
+//! with a persistent, reverse-lookupable lineage DAG:
+//!
+//! - `branch_graph` returns visual-tree nodes, edges and diff summaries.
+//! - `branch_compare` resolves first fork points, common ancestors and diffs.
+//! - `branch_merge` extracts selected turns from other versions into a new
+//!   immutable revision, optionally moving a named head with CAS.
+//! - `branch_workspace` associates workspace checkpoints with versions/branches
+//!   and delegates restore to the explicit `workspace_restore` path.
+//!
+//! Exact request/response examples live in the module rustdoc of
+//! `branch/lineage.rs`, `branch/merge.rs` and `branch/workspace.rs`.
+
+mod lineage;
+mod merge;
+mod workspace;
+
+#[cfg(test)]
+mod tests;
+
+/// Project one already-executed branch response for interactive/Web clients.
+/// Trusted CLI `execute` keeps the raw daemon payload.
+pub(super) fn project_interactive(op: &str, value: &mut Value) {
+    match op {
+        "branch_workspace" => workspace::project_interactive(value),
+        "branch_graph" => lineage::project_interactive(value),
+        _ => {}
+    }
+    super::project_local_paths(value);
+}
 
 use super::{edit::Item, store};
-use crate::archive::{session_crud, session_store, SessionOrigin};
+use crate::archive::{session_crud, session_store};
 use crate::record::{MessageRole, WorkRecord, WorkRef};
 use crate::session::{project, Session, SessionEvent, SessionId};
-use anyhow::{ensure, Context, Result};
-use rusqlite::{params, Connection};
+use anyhow::{bail, ensure, Context, Result};
+use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Execute one `branch_*` request.
+pub(super) fn execute(conn: &Connection, request: Value) -> Result<Value> {
+    let (op, fields) = super::split_request(request)?;
+    lineage::ensure_schema(conn)?;
+    match op.as_str() {
+        "branch_graph" => lineage::graph(conn, fields),
+        "branch_compare" => lineage::compare(conn, fields),
+        "branch_merge" => merge::execute(conn, fields),
+        "branch_workspace" => workspace::execute(conn, fields),
+        _ => bail!("unknown branch operation `{op}`"),
+    }
+}
+
+/// Position-level changes between two selections. Shared by `diff`,
+/// `branch_compare`, `branch_merge` and graph edges so all report the same
+/// shape: `{index, before, after}` with 1-based indices.
+pub(super) fn diff_changes(left: &[Item], right: &[Item]) -> Vec<Value> {
+    (0..left.len().max(right.len()))
+        .filter(|&i| left.get(i) != right.get(i))
+        .map(|i| json!({"index": i + 1, "before": left.get(i), "after": right.get(i)}))
+        .collect()
+}
+
+/// Structural diff counts for manifest entries or items compared by the same
+/// position-level equality.
+pub(super) fn diff_counts_value<T>(
+    left: &[T],
+    right: &[T],
+    equal: impl Fn(&T, &T) -> bool,
+) -> Value {
+    let mut changed = 0usize;
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut unchanged = 0usize;
+    for i in 0..left.len().max(right.len()) {
+        match (left.get(i), right.get(i)) {
+            (Some(a), Some(b)) if equal(a, b) => unchanged += 1,
+            (Some(_), Some(_)) => changed += 1,
+            (None, Some(_)) => added += 1,
+            (Some(_), None) => removed += 1,
+            (None, None) => break,
+        }
+    }
+    json!({
+        "changed": changed,
+        "added": added,
+        "removed": removed,
+        "unchanged": unchanged,
+    })
+}
+
+/// Structural diff counts plus, when requested, the exact change entries.
+pub(super) fn diff_report(left: &[Item], right: &[Item], include_changes: bool) -> Value {
+    let mut report = diff_counts_value(left, right, |a, b| a == b);
+    if include_changes {
+        report["changes"] = Value::Array(diff_changes(left, right));
+    }
+    report
+}
 
 pub(super) fn selection(conn: &Connection, refs: &[WorkRef]) -> Result<String> {
     ensure!(!refs.is_empty(), "empty selection");
@@ -61,45 +152,42 @@ pub(super) fn selection(conn: &Connection, refs: &[WorkRef]) -> Result<String> {
     store::save(conn, &items)
 }
 
-fn branch_target(session: &Session) -> super::drive::policy::Target {
-    super::drive::policy::Target {
-        canonical_id: crate::record::global_session_id_for(&session.provider, session.id.as_str()),
-        provider: session.provider.clone(),
-        session_id: session.id.to_string(),
-        local: true,
-        offloaded: false,
-    }
-}
-
 /// Studio actions must not implicitly upload a new branch (including one assembled
 /// from a local-only or mounted source). Reserve its policy before it becomes visible.
 pub(super) fn reserve_local(
     conn: &Connection,
     session: &Session,
 ) -> Result<super::drive::policy::Target> {
-    let target = branch_target(session);
+    let target = session_crud::local_branch_target(session);
     super::drive::policy::reserve_local(conn, &target)?;
     Ok(target)
 }
 
-fn rollback_failed_fork(
+/// Record the in-session lineage edge for real derived revisions (`edit`,
+/// `compose`, `insert`, `split`, ...). Callers save the revision and call this
+/// inside one transaction; pre-existing content hashes keep their original
+/// parent chain and never gain a self or fake parent edge.
+pub(super) fn record_derivation_lineage(
     conn: &Connection,
-    child: Option<&SessionId>,
-    target: &super::drive::policy::Target,
+    revision: &str,
+    relation: &str,
+    parents: &[String],
+    items: &[Item],
 ) -> Result<()> {
-    if let Some(child) = child {
-        session_crud::delete(conn, child, session_crud::DeleteScope::Archive)
-            .context("remove partially created fork session")?;
-    }
-    super::drive::policy::release_reserved(conn, target).context("remove fork policy reservation")
+    lineage::record_derivation_lineage(conn, revision, relation, parents, items)
 }
 
 pub(super) fn fork(conn: &Connection, revision: &str) -> Result<Value> {
+    lineage::ensure_schema(conn)?;
     let items = store::items(conn, revision)?;
     let sources: BTreeSet<_> = items.iter().map(|i| i.source.as_str()).collect();
+    let mut source_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut events = vec![];
     let mut blobs = BTreeMap::new();
     for (pos, item) in items.iter().enumerate() {
+        *source_counts
+            .entry((item.source.clone(), item.revision.clone()))
+            .or_insert(0) += 1;
         let event = if item.kind == "record" {
             let record: WorkRecord =
                 serde_json::from_value(item.value.clone()).context("invalid derived record")?;
@@ -121,30 +209,59 @@ pub(super) fn fork(conn: &Connection, revision: &str) -> Result<Value> {
     }
     let mut branch = Session::from_events(SessionId::now_v7(), "acp", events);
     branch.attachments = blobs;
-    let target = reserve_local(conn, &branch)?;
-    let mut child = None;
-    let outcome = (|| -> Result<Value> {
-        let ingested = session_store::ingest(conn, &branch, None, SessionOrigin::ArchiveFork)?;
-        child = Some(ingested.clone());
-        if let Some(parent) = sources.first().filter(|_| sources.len() == 1) {
-            session_crud::set_lineage(conn, &ingested, &SessionId::new(*parent)?, "fork")?;
-        }
-        conn.execute(
-            "INSERT INTO studio.branches(session,revision) VALUES (?1,?2)",
-            params![ingested.as_str(), revision],
-        )
-        .context("record branch provenance")?;
-        Ok(
-            json!({"session_id":ingested.as_str(),"revision":revision,"sources":sources,"native":false}),
-        )
-    })();
-    match outcome {
-        Ok(value) => Ok(value),
-        Err(error) => match rollback_failed_fork(conn, child.as_ref(), &target) {
-            Ok(()) => Err(error),
-            Err(cleanup) => Err(error.context(format!("fork rollback failed: {cleanup:#}"))),
+    let parent = sources
+        .first()
+        .filter(|_| sources.len() == 1)
+        .map(|parent| SessionId::new(*parent))
+        .transpose()?;
+    let target = session_crud::local_branch_target(&branch);
+    let ingested = session_crud::create_archive_branch(
+        conn,
+        session_crud::ArchiveBranch {
+            session: &branch,
+            parent: parent.as_ref(),
+            attachments: &[],
+            studio_revision: Some(revision),
         },
+    )?;
+    if let Err(error) = record_fork_lineage(conn, ingested.as_str(), revision, &source_counts) {
+        let cleanup = (|| -> Result<()> {
+            lineage::remove_branch_lineage(conn, ingested.as_str())
+                .context("remove partially created fork lineage")?;
+            session_crud::rollback_archive_branch(conn, Some(&ingested), &target)
+        })();
+        return Err(match cleanup {
+            Ok(()) => error,
+            Err(cleanup) => error.context(format!("fork rollback failed: {cleanup:#}")),
+        });
     }
+    let source_revisions: Vec<_> = source_counts
+        .iter()
+        .map(|((source, snapshot), count)| {
+            json!({"source": source, "revision": snapshot, "items": count})
+        })
+        .collect();
+    Ok(json!({
+        "session_id": ingested.as_str(),
+        "revision": revision,
+        "sources": sources,
+        "source_revisions": source_revisions,
+        "native": false,
+    }))
+}
+
+fn record_fork_lineage(
+    conn: &Connection,
+    child: &str,
+    revision: &str,
+    source_counts: &BTreeMap<(String, String), usize>,
+) -> Result<()> {
+    let tx = conn
+        .unchecked_transaction()
+        .context("begin branch lineage transaction")?;
+    lineage::record_fork_lineage(&tx, child, revision, source_counts)
+        .context("record branch lineage")?;
+    tx.commit().context("record branch lineage")
 }
 
 pub(super) fn inspect(conn: &Connection, revision: &str) -> Result<Value> {

@@ -200,7 +200,7 @@ pub fn capability_create(
     Ok(json!({ "capability_id": id, "expires_at": expires_at }))
 }
 
-/// Create a hosted read-only web link from the web app. `scope` uses the same
+/// Create a hosted read-only web link from the desktop console. `scope` uses the same
 /// `all` / `session:<id>` / `provider:<name>` grammar as the CLI.
 pub fn hosted_share_create(
     scope: &str,

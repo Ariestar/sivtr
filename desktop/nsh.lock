@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "sivtr-native",
+      "version": "0.1.0",
+      "path": "ext/sivtr-native",
+      "module": "sivtr-native"
+    }
+  ]
+}

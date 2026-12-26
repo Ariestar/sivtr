@@ -42,7 +42,7 @@ struct StudioParams {
 #[tool_router]
 impl SivtrMcp {
     #[tool(
-        description = "Capture and edit immutable local revisions: capture, selection, show, edit, compose, views, history, undo, redo, inspect, diff, checkpoints, checkpoint, mark, marks, pinned. Does not launch providers or publish data."
+        description = "Local Studio operations on immutable revisions: capture, selection, show, edit, compose, views, history, undo, redo, inspect, diff, checkpoints, checkpoint, mark, marks, pinned, restore, fork, disclose, context, library_list, collection_list, branch_graph, branch_compare, branch_merge, and branch_workspace link/unlink/list. Never launches providers or commands, reads or writes arbitrary files or workspaces, restores workspaces, accesses field protection keys or attachment payloads, publishes, uses the network, or mutates library archive/trash/restore state."
     )]
     fn sivtr_studio(
         &self,

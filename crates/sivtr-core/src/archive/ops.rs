@@ -279,23 +279,18 @@ fn prune_with_conn(
     // must not turn that reversible state into a permanent forget.
     use crate::studio::drive::policy;
     let hidden = store::library_hidden_ids(conn)?;
-    let policies: BTreeMap<String, policy::EffectivePolicy> = policy::load_all_stored(conn)?
-        .into_iter()
-        .map(|stored| {
-            let effective = policy::resolve_stored(Some(&stored), policy::AccountPolicy::default());
-            (stored.canonical_id, effective)
-        })
-        .collect();
-    for row in store::list_session_rows(conn, None, None, None)? {
+    let rows = store::list_session_rows(conn, None, None, None)?;
+    let policies =
+        policy::PolicySnapshot::load_for_rows(conn, policy::AccountPolicy::default(), &rows)?;
+    for row in rows {
         if hidden.contains(&row.global_id) {
             continue;
         }
-        if let Some(effective) = policies.get(&row.global_id) {
-            let has_attachments =
-                crate::archive::session_log::session_has_attachments(conn, row.row_id)?;
-            if !effective.may_offload(has_attachments) {
-                continue;
-            }
+        let effective = policies.resolve(&row.global_id);
+        let has_attachments =
+            crate::archive::session_log::session_has_attachments(conn, row.row_id)?;
+        if !effective.may_offload(has_attachments) {
+            continue;
         }
         if keep_starred && row.starred {
             report.skipped_starred += 1;

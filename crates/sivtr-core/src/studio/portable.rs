@@ -648,6 +648,15 @@ fn portable_export(conn: &Connection, request: ExportRequest) -> Result<Value> {
     }))
 }
 
+/// Verify one raw portable package (JSON envelope bytes) without touching
+/// local state. Returns the validated revision hash.
+pub(crate) fn verify_package_bytes(bytes: &[u8]) -> Result<String> {
+    let package = STANDARD.encode(bytes);
+    let opened = open_package(&package, None)?;
+    let validated = validate_portable_body(opened.body)?;
+    Ok(validated.body.revision)
+}
+
 fn portable_verify(request: OpenRequest) -> Result<Value> {
     let opened = open_package(&request.package, request.key.as_deref())?;
     let validated = validate_portable_body(opened.body)?;

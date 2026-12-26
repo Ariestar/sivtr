@@ -14,6 +14,7 @@ use crate::tui::workspace::{
 };
 use sivtr_core::record::WorkAt;
 
+use super::cancelled;
 use super::content::{
     dialogue_text_vim_view, workspace_picked_content_for_copy,
     workspace_picked_content_for_cursor_block, PickedContent, WorkspaceCopyShortcut,
@@ -25,7 +26,6 @@ use super::selection::{
     SelectionTrim, WorkspaceSourceSelection,
 };
 use super::vim::open_vim_view;
-use super::PICK_CANCELLED_MESSAGE;
 use crate::commands::studio_selection::StudioTarget;
 
 /// Result of dispatching a help-table action.
@@ -241,6 +241,8 @@ pub(super) fn apply_workspace_help_action(
         WorkspaceHelpAction::TrimSelectionAfter => {
             trim_selection(rows, dialogues, SelectionTrim::After);
         }
+        // Handled by the picker before dispatch: it owns the Studio overlay state.
+        WorkspaceHelpAction::OpenStudioVersions => {}
         WorkspaceHelpAction::ExportNative => {
             if let Some(session_id) = lifecycle_session(rows, *focus, sessions)? {
                 return Ok(HelpDispatch::Lifecycle(super::LifecycleRequest::Export(
@@ -355,9 +357,7 @@ pub(super) fn apply_workspace_help_action(
             invalidate_panes_below(WorkspaceFocus::Source, rows, content_scrolls);
         }
         WorkspaceHelpAction::BackOrCancel => match *focus {
-            WorkspaceFocus::Source | WorkspaceFocus::Sessions => {
-                anyhow::bail!(PICK_CANCELLED_MESSAGE)
-            }
+            WorkspaceFocus::Source | WorkspaceFocus::Sessions => return cancelled(),
             WorkspaceFocus::Dialogues => {
                 set_focus(focus, fullscreen, rows, WorkspaceFocus::Sessions);
             }
@@ -365,7 +365,7 @@ pub(super) fn apply_workspace_help_action(
                 set_focus(focus, fullscreen, rows, WorkspaceFocus::Dialogues);
             }
         },
-        WorkspaceHelpAction::Cancel => anyhow::bail!(PICK_CANCELLED_MESSAGE),
+        WorkspaceHelpAction::Cancel => return cancelled(),
         WorkspaceHelpAction::Refresh => return Ok(HelpDispatch::Refresh),
         // Focus-gated arms that did not match: ignore.
         WorkspaceHelpAction::FocusDialogues
@@ -423,7 +423,7 @@ pub(super) fn share_request(
 /// Resolve what a studio save or branch freezes. Marks win; otherwise the
 /// focused session is captured whole. Remote mounts stay read-only and must
 /// run the action on the owning device.
-fn studio_target(
+pub(super) fn studio_target(
     rows: &Rows,
     focus: WorkspaceFocus,
     sessions: &[WorkspaceSession],

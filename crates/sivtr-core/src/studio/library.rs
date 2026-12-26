@@ -46,6 +46,7 @@ use serde_json::{json, Value};
 use crate::archive::store::{self, LibraryState};
 
 mod collections;
+pub(crate) mod org;
 mod state;
 #[cfg(test)]
 mod tests;

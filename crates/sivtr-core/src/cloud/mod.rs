@@ -11,7 +11,10 @@ mod capability;
 mod catalog;
 mod crypto;
 mod doctor;
+mod guard;
 mod inspect;
+mod lifecycle;
+mod rekey;
 mod service;
 mod sync;
 mod versions;
@@ -22,6 +25,8 @@ pub use catalog::*;
 pub use crypto::*;
 pub use doctor::*;
 pub use inspect::*;
+pub use lifecycle::*;
+pub use rekey::*;
 pub use service::*;
 pub use sync::*;
 pub use versions::*;
@@ -92,7 +97,10 @@ mod settings;
 pub use backend::{CloudBackend, CloudObject, LocalDirBackend};
 pub use settings::{device_id, load_settings, save_settings, settings_path, CloudSettings};
 
+pub(crate) use guard::*;
 pub(crate) use lock::*;
 
+#[cfg(test)]
+mod lifecycle_tests;
 #[cfg(test)]
 mod tests;

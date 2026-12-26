@@ -15,8 +15,15 @@ use sivtr_core::studio::replica::{self, ReplicaEnv};
 pub fn execute(conn: &rusqlite::Connection, request: Value) -> Result<Value> {
     let op = request["op"].as_str().context("missing operation")?;
     let settings = cloud::load_settings()?;
-    if matches!(op, "drive_policy" | "drive_policy_set" | "drive_policies")
-        || (op == "drive_status" && settings.is_none())
+    if matches!(
+        op,
+        "drive_policy"
+            | "drive_policy_set"
+            | "drive_policies"
+            | "drive_policy_rules"
+            | "drive_policy_rule_set"
+            | "drive_policy_rule_delete"
+    ) || (op == "drive_status" && settings.is_none())
     {
         return sivtr_core::studio::execute(conn, request);
     }

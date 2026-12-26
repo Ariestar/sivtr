@@ -14,6 +14,8 @@ mod run;
 mod store;
 #[cfg(test)]
 mod tests;
+/// Local Web daemon adapter; keeps MCP on [`interactive`].
+pub mod web;
 mod workspace;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -45,6 +47,89 @@ pub(crate) fn parse_fields<T: DeserializeOwned>(fields: Map<String, Value>, op: 
 
 pub(crate) fn parse_request<T: DeserializeOwned>(value: Value, op: &str) -> Result<T> {
     serde_json::from_value(value).with_context(|| format!("invalid `{op}` request"))
+}
+
+fn is_path_boundary(previous: Option<char>) -> bool {
+    previous.is_none_or(|character| {
+        character.is_whitespace()
+            || matches!(
+                character,
+                '=' | ':' | ',' | ';' | '"' | '\'' | '(' | '[' | '{' | '<'
+            )
+    })
+}
+
+fn local_path_start(chars: &[char], index: usize) -> bool {
+    if !is_path_boundary(index.checked_sub(1).map(|position| chars[position])) {
+        return false;
+    }
+    let current = chars[index];
+    let next = chars.get(index + 1).copied();
+    let after = chars.get(index + 2).copied();
+    if current.is_ascii_alphabetic() && next == Some(':') && matches!(after, Some('/' | '\\')) {
+        return true;
+    }
+    if current == '~' && matches!(next, Some('/' | '\\')) {
+        return true;
+    }
+    if current == '\\' && next == Some('\\') {
+        return true;
+    }
+    current == '/' && next.is_some_and(|character| character != '/' && !character.is_whitespace())
+}
+
+fn redact_local_paths_in_text(text: &str) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut output = String::with_capacity(text.len());
+    let mut index = 0usize;
+    let mut changed = false;
+    while index < chars.len() {
+        if local_path_start(&chars, index) {
+            let mut end = index + 1;
+            while end < chars.len()
+                && !matches!(
+                    chars[end],
+                    '\n' | '\r' | '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>'
+                )
+            {
+                end += 1;
+            }
+            output.push_str("[REDACTED]");
+            changed = true;
+            index = end;
+            continue;
+        }
+        output.push(chars[index]);
+        index += 1;
+    }
+    changed.then_some(output)
+}
+
+/// Unified safe projection for responses that may contain local paths nested
+/// inside values (for example collection rules or future policy explanations).
+/// Only response copies are rewritten; stored records and rules remain intact.
+pub fn project_local_paths(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            if let Some(projected) = redact_local_paths_in_text(text) {
+                *text = projected;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                project_local_paths(item);
+            }
+        }
+        Value::Object(object) => {
+            for (key, item) in object.iter_mut() {
+                if key == "remote" {
+                    continue;
+                }
+                project_local_paths(item);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }
 
 pub(crate) fn is_sha256_hex(value: &str) -> bool {
@@ -131,42 +216,58 @@ fn hex_digit(byte: u8) -> Result<u8> {
     }
 }
 
+/// Operations available to the stdio MCP `sivtr_studio` tool. These stay
+/// revision-local: no command execution, arbitrary filesystem targets,
+/// publishing, or network access. Library mutations are intentionally absent
+/// so MCP does not gain write permissions that only the Web library surface
+/// needs.
+const INTERACTIVE_OPS: &[&str] = &[
+    "capture",
+    "show",
+    "selection",
+    "compose",
+    "edit",
+    "views",
+    "history",
+    "undo",
+    "redo",
+    "inspect",
+    "diff",
+    "checkpoints",
+    "checkpoint",
+    "mark",
+    "marks",
+    "pinned",
+    "restore",
+    "fork",
+    "disclose",
+    "context",
+    "library_list",
+    "collection_list",
+    "branch_graph",
+    "branch_compare",
+    "branch_merge",
+];
+
 /// Allow only local selection and view operations on interactive clients.
 ///
 /// # Errors
 /// Rejects filesystem access, execution, publishing, or invalid requests.
 pub fn interactive(conn: &Connection, request: Value) -> Result<Value> {
-    ensure!(
-        matches!(
-            request["op"].as_str(),
-            Some(
-                "capture"
-                    | "show"
-                    | "selection"
-                    | "compose"
-                    | "edit"
-                    | "views"
-                    | "history"
-                    | "undo"
-                    | "redo"
-                    | "inspect"
-                    | "diff"
-                    | "checkpoints"
-                    | "checkpoint"
-                    | "mark"
-                    | "marks"
-                    | "pinned"
-                    | "restore"
-                    | "fork"
-                    | "disclose"
-                    | "context"
-                    | "library_list"
-                    | "collection_list"
-            )
-        ),
-        "operation not available on this interface"
-    );
-    execute(conn, request)
+    let op = request["op"].as_str();
+    let allowed = op.is_some_and(|operation| INTERACTIVE_OPS.contains(&operation))
+        || (op == Some("branch_workspace")
+            && matches!(request["action"].as_str(), Some("link" | "unlink" | "list")));
+    ensure!(allowed, "operation not available on this interface");
+    let operation = op.map(str::to_string);
+    let mut result = execute(conn, request)?;
+    if matches!(
+        operation.as_deref(),
+        Some("branch_workspace" | "branch_graph")
+    ) {
+        branch::project_interactive(operation.as_deref().unwrap_or_default(), &mut result);
+    }
+    Ok(result)
 }
 
 #[derive(Deserialize)]
@@ -258,6 +359,7 @@ pub fn execute(conn: &Connection, mut request: Value) -> Result<Value> {
         "disclose" => return disclose::execute(conn, request),
         key if key.starts_with("field_") => return field::execute(conn, request),
         key if key.starts_with("workspace_") => return workspace::execute(conn, request),
+        key if key.starts_with("branch_") => return branch::execute(conn, request),
         key if key.starts_with("drive_") => return drive::execute(conn, request),
         key if key.starts_with("replica_") => return replica::execute(conn, request),
         "attachment_gc" => {}
@@ -341,7 +443,7 @@ pub fn execute(conn: &Connection, mut request: Value) -> Result<Value> {
             for item in &items {
                 validate_typed_item(item)?;
             }
-            store::save(conn, &items)?
+            persist_derived(conn, &[revision], "edit", &items)?
         }
         Action::Compose { revisions } => {
             ensure!(
@@ -350,13 +452,13 @@ pub fn execute(conn: &Connection, mut request: Value) -> Result<Value> {
             );
             let mut entries = Vec::new();
             let mut size = 0;
-            for r in revisions {
-                let next = store::items(conn, &r)?;
+            for r in &revisions {
+                let next = store::items(conn, r)?;
                 size += serde_json::to_vec(&next)?.len();
                 ensure!(size <= 64 * 1024 * 1024, "composition exceeds 64 MiB");
                 entries.extend(next);
             }
-            store::save(conn, &entries)?
+            persist_derived(conn, &revisions, "compose", &entries)?
         }
         Action::Set {
             left,
@@ -371,7 +473,7 @@ pub fn execute(conn: &Connection, mut request: Value) -> Result<Value> {
                 "difference" => edit::difference(&a, &b),
                 _ => bail!("unknown set operation"),
             };
-            store::save(conn, &items)?
+            persist_derived(conn, &[left, right], &operation, &items)?
         }
         Action::Insert { revision, from, at } => {
             let mut items = store::items(conn, &revision)?;
@@ -382,11 +484,16 @@ pub fn execute(conn: &Connection, mut request: Value) -> Result<Value> {
                     items: store::items(conn, &from)?,
                 },
             )?;
-            store::save(conn, &items)?
+            persist_derived(conn, &[revision, from], "insert", &items)?
         }
         Action::Split { revision, at } => {
             let (left, right) = edit::split(&store::items(conn, &revision)?, at)?;
-            return Ok(json!({"left":store::save(conn,&left)?,"right":store::save(conn,&right)?}));
+            let tx = conn.unchecked_transaction()?;
+            let left_revision =
+                persist_derived_in_tx(&tx, std::slice::from_ref(&revision), "split", &left)?;
+            let right_revision = persist_derived_in_tx(&tx, &[revision], "split", &right)?;
+            tx.commit().context("persist split revisions")?;
+            return Ok(json!({"left":left_revision,"right":right_revision}));
         }
         Action::Views | Action::History | Action::Checkpoints => {
             return store::list(conn, &op, name)
@@ -422,10 +529,7 @@ pub fn execute(conn: &Connection, mut request: Value) -> Result<Value> {
         Action::Diff { left, right } => {
             let a = store::items(conn, &left)?;
             let b = store::items(conn, &right)?;
-            let changes: Vec<_> = (0..a.len().max(b.len()))
-                .filter(|&i| a.get(i) != b.get(i))
-                .map(|i| json!({"index":i+1,"before":a.get(i),"after":b.get(i)}))
-                .collect();
+            let changes = branch::diff_changes(&a, &b);
             return Ok(json!({"changes":changes}));
         }
         Action::Mark {
@@ -458,10 +562,10 @@ pub fn execute(conn: &Connection, mut request: Value) -> Result<Value> {
             let mut items = store::items(conn, &revision)?;
             let mut stmt=conn.prepare("SELECT position FROM studio.marks WHERE revision=?1 AND kind='pin' ORDER BY position")?;
             let indices = stmt
-                .query_map([revision], |r| r.get::<_, u32>(0).map(u64::from))?
+                .query_map([revision.as_str()], |r| r.get::<_, u32>(0).map(u64::from))?
                 .collect::<rusqlite::Result<Vec<u64>>>()?;
             edit::apply(&mut items, Edit::Keep { indices })?;
-            store::save(conn, &items)?
+            persist_derived(conn, &[revision], "pinned", &items)?
         }
     };
     let items = store::items(conn, &revision)?;
@@ -469,6 +573,37 @@ pub fn execute(conn: &Connection, mut request: Value) -> Result<Value> {
         store::move_head(conn, name, expected.as_deref(), Some(&revision), &op)?;
     }
     Ok(json!({"revision":revision,"items":items}))
+}
+
+/// Persist a revision derived by an edit-like operation and record its parent
+/// chain in the same transaction. Pre-existing content hashes keep their
+/// original lineage; `record_derivation_lineage` also rejects self edges.
+fn persist_derived(
+    conn: &Connection,
+    parents: &[String],
+    relation: &str,
+    items: &[edit::Item],
+) -> Result<String> {
+    let tx = conn
+        .unchecked_transaction()
+        .context("begin derived revision transaction")?;
+    let revision = persist_derived_in_tx(&tx, parents, relation, items)?;
+    tx.commit().context("persist derived revision")?;
+    Ok(revision)
+}
+
+fn persist_derived_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    parents: &[String],
+    relation: &str,
+    items: &[edit::Item],
+) -> Result<String> {
+    let (revision, created) = store::save_in_tx(tx, items)?;
+    if created {
+        branch::record_derivation_lineage(tx, &revision, relation, parents, items)
+            .context("record derived revision lineage")?;
+    }
+    Ok(revision)
 }
 
 pub(super) fn validate_typed_item(item: &edit::Item) -> Result<()> {

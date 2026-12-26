@@ -3,6 +3,11 @@
 /crates/*/target
 /target*
 
+# Native Shell desktop console build output (also covered by desktop/.gitignore)
+/desktop/.nsh/
+/desktop/target/
+/desktop/ext/sivtr-native/target/
+
 # Editor
 *.swp
 *.swo

@@ -71,6 +71,54 @@ fn read(env: &ReplicaEnv<'_>, id: &str) -> Result<Snapshot> {
     serde_json::from_slice(&bytes).context("invalid metadata snapshot")
 }
 
+/// Validate one metadata snapshot object and return its plaintext bytes.
+pub(crate) fn parse_snapshot_object_key(object_key: &str) -> Result<&str> {
+    let name = object_key
+        .strip_prefix(PREFIX)
+        .context("invalid metadata object name")?;
+    let id = name
+        .strip_suffix(".enc")
+        .context("invalid metadata object name")?;
+    ensure!(
+        crate::studio::is_sha256_hex(id),
+        "invalid metadata snapshot id"
+    );
+    Ok(id)
+}
+
+pub(crate) fn decrypt_snapshot_bytes(
+    key: &[u8; 32],
+    object_key: &str,
+    encrypted: &[u8],
+) -> Result<Vec<u8>> {
+    let id = parse_snapshot_object_key(object_key)?;
+    ensure!(
+        encrypted.len() <= MAX_BYTES + 1024,
+        "oversized metadata snapshot"
+    );
+    let bytes = cloud::decrypt(encrypted, key, object_key)?;
+    ensure!(bytes.len() <= MAX_BYTES, "oversized metadata snapshot");
+    let derived = object_id_for(key, &bytes);
+    ensure!(derived == id, "metadata snapshot mismatch");
+    let _snapshot: Snapshot =
+        serde_json::from_slice(&bytes).context("invalid metadata snapshot")?;
+    Ok(bytes)
+}
+
+/// Derive the snapshot object key for one plaintext under `key`.
+pub(crate) fn object_id_for(key: &[u8; 32], bytes: &[u8]) -> String {
+    super::replica_object_id(key, &crate::session::attachment_hash(bytes))
+}
+
+/// Encrypt one verified snapshot plaintext under `key` at its derived key.
+pub(crate) fn encrypt_snapshot_bytes(key: &[u8; 32], bytes: &[u8]) -> Result<(String, Vec<u8>)> {
+    let id = object_id_for(key, bytes);
+    let object_key = format!("{PREFIX}{id}.enc");
+    let encrypted = cloud::encrypt(bytes, key, &object_key)
+        .context("failed to encrypt the metadata snapshot")?;
+    Ok((object_key, encrypted))
+}
+
 pub(super) fn save(conn: &Connection, env: &ReplicaEnv<'_>, request: Save) -> Result<Value> {
     let tx = conn.unchecked_transaction()?;
     let names = |sql: &str| -> Result<Vec<String>> {
@@ -91,16 +139,38 @@ pub(super) fn save(conn: &Connection, env: &ReplicaEnv<'_>, request: Save) -> Re
     let key = format!("{PREFIX}{id}.enc");
     // The content is checked against local-only and attachment policy before
     // publishing any labels. A failed metadata write is safe to retry.
-    let content = super::push(
-        conn,
-        env,
-        PushRequest {
-            revisions: vec![snapshot.revision.clone()],
-            confirm: request.confirm,
-        },
-    )?;
+    let write_lock = if request.confirm {
+        Some(cloud::acquire_library_write_lock(env.backend, &env.key, None)?.0)
+    } else {
+        None
+    };
+    let content = match &write_lock {
+        Some(lock) => super::push_locked(
+            conn,
+            env,
+            PushRequest {
+                revisions: vec![snapshot.revision.clone()],
+                confirm: request.confirm,
+            },
+            lock,
+        )?,
+        None => super::push(
+            conn,
+            env,
+            PushRequest {
+                revisions: vec![snapshot.revision.clone()],
+                confirm: request.confirm,
+            },
+        )?,
+    };
     if request.confirm {
+        let lock = write_lock
+            .as_ref()
+            .context("confirmed metadata snapshot requires a cloud write lock")?;
+        cloud::validate_library_write_locked(env.backend, &env.key, None)?;
+        lock.ensure_held()?;
         let encrypted = cloud::encrypt(&bytes, &env.key, &key)?;
+        lock.ensure_held()?;
         if !env.backend.put_if_absent(&key, &encrypted)? {
             read(env, &id)?;
         }

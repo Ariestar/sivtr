@@ -56,15 +56,15 @@ pub(super) fn init(conn: &Connection) -> Result<()> {
     ").context("initialize revision store")
 }
 
-#[derive(Serialize, Deserialize)]
-struct Entry {
-    source: String,
-    revision: String,
-    index: u64,
-    kind: String,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Entry {
+    pub(super) source: String,
+    pub(super) revision: String,
+    pub(super) index: u64,
+    pub(super) kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    record_ref: Option<String>,
-    cell: String,
+    pub(super) record_ref: Option<String>,
+    pub(super) cell: String,
 }
 
 #[derive(Serialize)]
@@ -99,37 +99,72 @@ pub(super) fn blob(conn: &Connection, hash: &str) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-pub(super) fn save(conn: &Connection, items: &[Item]) -> Result<String> {
+struct Prepared {
+    hash: String,
+    manifest: Vec<u8>,
+    cells: Vec<(String, Vec<u8>)>,
+}
+
+fn prepare(items: &[Item]) -> Result<Prepared> {
     ensure!(items.len() <= 100_000, "too many revision entries");
-    let tx = conn.unchecked_transaction().context("begin revision")?;
     let mut manifest = Vec::with_capacity(items.len());
+    let mut cells = Vec::with_capacity(items.len());
     let mut size = 0usize;
+    for item in items {
+        let data = serde_json::to_vec(&item.value)?;
+        size = size.saturating_add(data.len());
+        ensure!(size <= 64 * 1024 * 1024, "revision exceeds 64 MiB");
+        let cell = attachment_hash(&data);
+        cells.push((cell.clone(), data));
+        manifest.push(Entry {
+            source: item.source.clone(),
+            revision: item.revision.clone(),
+            index: item.index,
+            kind: item.kind.clone(),
+            record_ref: item.record_ref.clone(),
+            cell,
+        });
+    }
+    let manifest = serde_json::to_vec(&manifest)?;
+    let hash = attachment_hash(&manifest);
+    Ok(Prepared {
+        hash,
+        manifest,
+        cells,
+    })
+}
+
+pub(super) fn preview_hash(items: &[Item]) -> Result<String> {
+    Ok(prepare(items)?.hash)
+}
+
+pub(super) fn revision_exists(conn: &Connection, revision: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM studio.revisions WHERE hash=?1)",
+        [revision],
+        |r| r.get::<_, bool>(0),
+    )
+    .context("check revision existence")
+}
+
+/// Save a revision inside a caller-owned transaction so lineage and head moves
+/// commit or roll back with the immutable content.
+pub(super) fn save_in_tx(tx: &rusqlite::Transaction<'_>, items: &[Item]) -> Result<(String, bool)> {
+    let prepared = prepare(items)?;
     {
         let mut write =
             tx.prepare("INSERT INTO studio.cells VALUES (?1,?2) ON CONFLICT DO NOTHING")?;
-        for item in items {
-            let data = serde_json::to_vec(&item.value)?;
-            size = size.saturating_add(data.len());
-            ensure!(size <= 64 * 1024 * 1024, "revision exceeds 64 MiB");
-            let cell = attachment_hash(&data);
+        for (cell, data) in &prepared.cells {
             write.execute(params![cell, data])?;
-            manifest.push(Entry {
-                source: item.source.clone(),
-                revision: item.revision.clone(),
-                index: item.index,
-                kind: item.kind.clone(),
-                record_ref: item.record_ref.clone(),
-                cell,
-            });
         }
     }
-    let bytes = serde_json::to_vec(&manifest)?;
-    let hash = attachment_hash(&bytes);
-    tx.execute(
-        "INSERT INTO studio.revisions(hash,manifest) VALUES (?1,?2) ON CONFLICT DO NOTHING",
-        params![hash, bytes],
-    )?;
-    if tx.changes() > 0 {
+    let inserted = tx
+        .execute(
+            "INSERT INTO studio.revisions(hash,manifest) VALUES (?1,?2) ON CONFLICT DO NOTHING",
+            params![&prepared.hash, &prepared.manifest],
+        )
+        .context("save revision manifest")?;
+    if inserted > 0 {
         let mut insert = tx.prepare(
             "INSERT INTO studio.attachment_refs VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
         )?;
@@ -139,7 +174,7 @@ pub(super) fn save(conn: &Connection, items: &[Item]) -> Result<String> {
             }
             let value = &item.value;
             insert.execute(params![
-                hash,
+                &prepared.hash,
                 i64::try_from(position + 1)?,
                 item.source,
                 item.revision,
@@ -154,11 +189,41 @@ pub(super) fn save(conn: &Connection, items: &[Item]) -> Result<String> {
             ])?;
         }
     }
+    Ok((prepared.hash, inserted > 0))
+}
+
+pub(super) fn save(conn: &Connection, items: &[Item]) -> Result<String> {
+    let tx = conn.unchecked_transaction().context("begin revision")?;
+    let (hash, _) = save_in_tx(&tx, items)?;
     tx.commit().context("persist revision")?;
     Ok(hash)
 }
 
-pub(super) fn items(conn: &Connection, revision: &str) -> Result<Vec<Item>> {
+/// Verify every attachment event in a selection still has its content-addressed
+/// payload. This runs before a derived revision is persisted so a merge cannot
+/// create a manifest that points at missing or mismatched bytes.
+pub(super) fn validate_attachment_items(conn: &Connection, items: &[Item]) -> Result<()> {
+    for item in items {
+        if item.kind != "event" || item.value["kind"] != "attachment" {
+            continue;
+        }
+        let hash = item.value["hash"]
+            .as_str()
+            .context("attachment event is missing `hash`")?;
+        let bytes = item.value["bytes"]
+            .as_u64()
+            .context("attachment event is missing `bytes`")?;
+        let data = blob(conn, hash).context("revision attachment payload is missing")?;
+        ensure!(
+            data.len() as u64 == bytes,
+            "attachment length mismatch for `{hash}`"
+        );
+    }
+    Ok(())
+}
+
+/// Read and verify a revision's manifest without loading cell payloads.
+pub(super) fn manifest(conn: &Connection, revision: &str) -> Result<Vec<Entry>> {
     let bytes: Vec<u8> = conn
         .query_row(
             "SELECT manifest FROM studio.revisions WHERE hash=?1",
@@ -170,7 +235,11 @@ pub(super) fn items(conn: &Connection, revision: &str) -> Result<Vec<Item>> {
         attachment_hash(&bytes) == revision,
         "corrupt revision manifest"
     );
-    let manifest: Vec<Entry> = serde_json::from_slice(&bytes)?;
+    serde_json::from_slice(&bytes).context("decode revision manifest")
+}
+
+pub(super) fn items(conn: &Connection, revision: &str) -> Result<Vec<Item>> {
+    let manifest = manifest(conn, revision)?;
     let mut read = conn.prepare("SELECT payload FROM studio.cells WHERE hash=?1")?;
     manifest
         .into_iter()
@@ -326,6 +395,41 @@ pub(super) fn move_head(
     Ok((revision, items))
 }
 
+pub(super) fn validate_view_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control),
+        "invalid view name"
+    );
+    Ok(())
+}
+
+pub(super) fn head_revision(conn: &Connection, name: &str) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT revision FROM studio.heads JOIN studio.timeline USING(name,position) WHERE name=?1",
+        [name],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .context("resolve view head")
+}
+
+/// Validate a new empty head name without writing, and return the current head
+/// for response metadata.
+pub(super) fn check_head(
+    conn: &Connection,
+    name: &str,
+    expected: Option<&str>,
+) -> Result<Option<String>> {
+    validate_view_name(name)?;
+    let current = head_revision(conn, name)?;
+    ensure!(
+        current.as_deref() == expected,
+        "view conflict: expected head does not match {}",
+        current.as_deref().unwrap_or("<missing>")
+    );
+    Ok(current)
+}
+
 pub(super) fn set_head(
     tx: &rusqlite::Transaction<'_>,
     name: &str,
@@ -333,10 +437,7 @@ pub(super) fn set_head(
     next: Option<&str>,
     op: &str,
 ) -> Result<String> {
-    ensure!(
-        !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control),
-        "invalid view name"
-    );
+    validate_view_name(name)?;
     let old:Option<(i64,String)>=tx.query_row("SELECT position,revision FROM studio.heads JOIN studio.timeline USING(name,position) WHERE name=?1",[name],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     ensure!(
         old.as_ref().map(|(_, r)| r.as_str()) == expected,
