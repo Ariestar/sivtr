@@ -175,10 +175,19 @@ fn ensure_cloud_backup() -> Result<String> {
     )? {
         return Ok("skipped".to_string());
     }
-    let settings = sivtr_cloud::settings_for_init(&remote, None, None, None, None, false)?;
-    let runtime = sivtr_cloud::CloudRuntime::new(settings)?;
-    runtime.init()?;
-    Ok(format!("initialized at {}", runtime.settings.remote))
+    let status = sivtr_cloud::setup::apply(&sivtr_cloud::CloudSetupInput {
+        remote,
+        key_file: None,
+        credential_profile: None,
+        s3_region: None,
+        s3_endpoint: None,
+        include_attachments: false,
+        generate_key_if_missing: true,
+    })?;
+    Ok(format!(
+        "initialized at {}",
+        status.remote.as_deref().unwrap_or("-")
+    ))
 }
 
 fn run_step(msg: &str, action: impl FnOnce() -> Result<String>) -> Result<()> {

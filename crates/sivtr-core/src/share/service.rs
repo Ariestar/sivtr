@@ -1,4 +1,4 @@
-//! Share use cases shared by the CLI, daemon, and web adapter.
+//! Share use cases shared by the CLI and daemon.
 //!
 //! Transport details stay in [`super::hosted`] and `sivtr_core::cloud`; this
 //! module owns the local registry writes and the ordering between remote
@@ -50,11 +50,25 @@ pub fn recovery_records() -> Result<Vec<(std::path::PathBuf, ShareRecord)>> {
     ShareStore::open().recovery_records()
 }
 
+/// Reject an expiry that is not strictly in the future. The hosted service
+/// stops serving at the exact expiry instant, so creating an already-expired
+/// share would hand the user a link that never opens.
+pub fn ensure_active_expiry(expires_at: Option<DateTime<Utc>>) -> Result<()> {
+    if let Some(expires_at) = expires_at {
+        ensure!(
+            expires_at > Utc::now(),
+            "share expiry must be in the future"
+        );
+    }
+    Ok(())
+}
+
 pub fn create_hosted_share(
     selection: &ShareSelection,
     expires_at: Option<DateTime<Utc>>,
     id: Option<String>,
 ) -> Result<HostedShare> {
+    ensure_active_expiry(expires_at)?;
     let share = hosted::create_hosted(selection, expires_at, id)?;
     let record = ShareRecord {
         id: share.id.clone(),
@@ -86,6 +100,60 @@ pub fn create_hosted_share(
         )),
     );
     Ok(share)
+}
+
+/// Publish one immutable Studio snapshot as a hosted link. The registry row
+/// keeps `source: None`, so live refresh never rebuilds it from the archive.
+pub fn create_hosted_snapshot(
+    selection: &ShareSelection,
+    expires_at: Option<DateTime<Utc>>,
+) -> Result<(HostedShare, String)> {
+    ensure_active_expiry(expires_at)?;
+    let digest = cloud::selection_digest(selection)?;
+    let share = hosted::create_hosted(selection, expires_at, None)?;
+    let now = Utc::now();
+    let created_at = format_expiry(now);
+    let record = ShareRecord {
+        id: share.id.clone(),
+        kind: ShareKind::Hosted,
+        scope: Some(selection.scope.label()),
+        recipient: None,
+        url: Some(share.url.clone()),
+        service: Some(share.service.clone()),
+        revoke_token: Some(share.revoke_token.clone()),
+        size_bytes: Some(share.bytes),
+        created_at,
+        expires_at: expires_at.map(format_expiry),
+        source: None,
+        include_attachments: selection.include_attachments,
+        revision: share.revision,
+        updated_at: Some(format_expiry(now)),
+        capability_created_at: None,
+        pending_revision: None,
+        pending_content_hash: None,
+        content_hash: Some(digest.clone()),
+    };
+    ShareStore::open()
+        .persist_hosted(&record)
+        .context("hosted share was uploaded but the local share registry rejected it")?;
+    let record_count: usize = selection
+        .sessions
+        .iter()
+        .map(|session| session.records.len())
+        .sum();
+    let attachment_count: usize = selection
+        .sessions
+        .iter()
+        .map(|session| session.attachments.len())
+        .sum();
+    cloud::audit::record_best_effort(
+        "share.studio_snapshot",
+        &share.id,
+        Some(format!(
+            "fixed snapshot, {record_count} records, {attachment_count} attachments, digest {digest}"
+        )),
+    );
+    Ok((share, digest))
 }
 
 struct DeviceShareDraft<'a> {
@@ -157,6 +225,7 @@ pub fn create_device_share(
     id: Option<&str>,
     expires_at: Option<DateTime<Utc>>,
 ) -> Result<String> {
+    ensure_active_expiry(expires_at)?;
     let recipient_key = cloud::load_public_key(backend, recipient)?;
     let id = id.map(str::to_string).unwrap_or_else(|| random_id("cap-"));
     ensure!(
@@ -266,6 +335,7 @@ pub fn create_device_selection_share(
     id: Option<&str>,
     expires_at: Option<DateTime<Utc>>,
 ) -> Result<String> {
+    ensure_active_expiry(expires_at)?;
     ensure!(!anchors.is_empty(), "share selection is empty");
     let recipient_key = cloud::load_public_key(backend, recipient)?;
     let library_key = cloud::load_library_key(&settings.key_file)?;
@@ -341,6 +411,11 @@ pub fn refresh_share(
     backend: Option<&dyn CloudBackend>,
     library_key: Option<&[u8; 32]>,
 ) -> Result<RefreshReport> {
+    ensure!(
+        record.refreshable(),
+        "share `{}` is a fixed snapshot and cannot be refreshed",
+        record.id
+    );
     let source = record
         .source
         .clone()
@@ -516,6 +591,55 @@ pub fn revoke_share(id: &str, backend: Option<&dyn CloudBackend>) -> Result<Revo
     Ok(RevokeReport {
         mode: "device",
         local_cleanup_error,
+    })
+}
+
+/// Local control records and server-observed receiver access for one hosted
+/// share. The local list comes from this device's audit log; `server_access`
+/// comes only from the share service's own audit endpoint.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ShareAuditReport {
+    pub id: String,
+    pub transport: &'static str,
+    pub fixed_snapshot: bool,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+    pub service: String,
+    pub local_events: Vec<cloud::audit::AuditEvent>,
+    pub server_access: hosted::HostedAccessAudit,
+}
+
+pub fn audit_share(id: &str) -> Result<ShareAuditReport> {
+    let record = ShareStore::open()
+        .get(id)?
+        .with_context(|| format!("share `{id}` is not recorded on this device"))?;
+    let local_events = cloud::audit::read(usize::MAX)?
+        .into_iter()
+        .filter(|event| event.subject == id)
+        .collect();
+    ensure!(
+        record.kind == ShareKind::Hosted,
+        "server-side receive access is only recorded for hosted shares; `{id}` is a device capability"
+    );
+    let service = record.service.clone().unwrap_or_else(hosted::service_url);
+    let token = record
+        .revoke_token
+        .as_deref()
+        .context("hosted share has no revoke token")?;
+    let server_access = hosted::fetch_access_audit(&service, id, token)?;
+    Ok(ShareAuditReport {
+        id: record.id.clone(),
+        transport: record.kind.as_str(),
+        fixed_snapshot: !record.refreshable(),
+        status: record.status().to_string(),
+        expires_at: record.expires_at.clone(),
+        content_hash: record.content_hash.clone(),
+        service,
+        local_events,
+        server_access,
     })
 }
 
@@ -747,6 +871,58 @@ fn revoke_hosted(id: &str) -> Result<()> {
 
 fn format_expiry(value: DateTime<Utc>) -> String {
     value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// Publish one frozen Thread Version selection as a device capability. The
+/// capability scope is a Version snapshot; recipient attachment hydrates the
+/// disclosed records without touching the recipient's Thread head.
+pub fn create_device_snapshot_share(
+    backend: &dyn CloudBackend,
+    library_key: &[u8; 32],
+    recipient: &str,
+    selection: &ShareSelection,
+    id: Option<&str>,
+    expires_at: Option<DateTime<Utc>>,
+) -> Result<String> {
+    ensure_active_expiry(expires_at)?;
+    let recipient_key = cloud::load_public_key(backend, recipient)?;
+    let id = id.map(str::to_string).unwrap_or_else(|| random_id("cap-"));
+    ensure!(
+        !id.starts_with("cap-web-"),
+        "the `cap-web-` prefix is reserved for hosted links"
+    );
+    let capability = cloud::create_selection_capability(
+        backend,
+        library_key,
+        &recipient_key,
+        selection,
+        &id,
+        expires_at,
+    )?;
+    let content_hash = cloud::selection_digest(selection)?;
+    let record_count: usize = selection
+        .sessions
+        .iter()
+        .map(|session| session.records.len())
+        .sum();
+    let audit_detail =
+        format!("fixed version snapshot, {record_count} records, digest {content_hash}");
+    persist_device_share(
+        backend,
+        DeviceShareDraft {
+            id: &capability.id,
+            scope: &selection.scope.label(),
+            recipient,
+            expires_at,
+            source: ShareSource::Scope(selection.scope.clone()),
+            revision: capability.revision,
+            capability_created_at: capability.created_at.clone(),
+            content_hash: Some(content_hash),
+            audit_detail,
+            include_attachments: selection.include_attachments,
+        },
+    )?;
+    Ok(id)
 }
 
 #[cfg(test)]

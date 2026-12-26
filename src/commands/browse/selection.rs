@@ -8,6 +8,7 @@ use crate::tui::content::block::BlockText;
 use crate::tui::workspace::{
     Rows, WorkspaceDialogue, WorkspaceFocus, WorkspaceSession, WorkspaceSource,
 };
+use sivtr_core::record::WorkRef;
 use sivtr_core::workset::{WorkSelectionAction, WorkSelectionTarget};
 
 use super::load::SessionColumn;
@@ -136,6 +137,51 @@ pub(super) enum SelectionAction {
     Toggle,
     ToggleAll,
     Range,
+}
+
+/// Which side of the focused turn a selection trim drops.
+#[derive(Clone, Copy)]
+pub(super) enum SelectionTrim {
+    Before,
+    After,
+}
+
+/// Trim the WorkSet selection at the focused dialogue.
+///
+/// Marks before (or after) the focused turn in the shown scope and session
+/// are dropped; the focused turn and marks from other sessions stay. This is
+/// the branch-prefix edit: select the turns, focus the boundary, trim one
+/// side, then save or branch the remaining selection. Returns whether the
+/// selection changed.
+pub(super) fn trim_selection(
+    rows: &mut Rows,
+    dialogues: &[WorkspaceDialogue],
+    trim: SelectionTrim,
+) -> bool {
+    let Some(boundary) = dialogues
+        .get(rows.dialogues.cursor())
+        .and_then(|dialogue| dialogue.work_ref.as_ref())
+    else {
+        return false;
+    };
+    let dropped: Vec<WorkRef> = rows
+        .selection
+        .anchors()
+        .iter()
+        .filter(|anchor| anchor.scope == boundary.scope && anchor.session() == boundary.session())
+        .filter(|anchor| match trim {
+            SelectionTrim::Before => anchor.index() < boundary.index(),
+            SelectionTrim::After => anchor.index() > boundary.index(),
+        })
+        .map(WorkRef::whole)
+        .collect();
+    if dropped.is_empty() {
+        return false;
+    }
+    for record in dropped {
+        rows.selection.exclude(&record);
+    }
+    true
 }
 
 pub(super) struct SelectionContext<'a> {
@@ -340,14 +386,8 @@ pub(super) fn apply_selection_action(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sivtr_core::archive::{schema, store};
-    use sivtr_core::cloud::{
-        open_hosted_share, prepare_hosted_share, recipient_public_key, ShareSelection,
-    };
     use sivtr_core::record::model::{MessageRole, WorkRecord, WorkSessionRef, WorkTime};
     use sivtr_core::record::refs::WorkRef;
-    use std::path::Path;
-    use std::time::UNIX_EPOCH;
 
     fn terminal_record(session: &str, index: usize, marker: &str) -> WorkRecord {
         WorkRecord {
@@ -370,37 +410,6 @@ mod tests {
         }
     }
 
-    fn seed(conn: &rusqlite::Connection, session: &str, records: &[WorkRecord]) {
-        store::upsert_session(
-            conn,
-            &store::SessionUpsert {
-                provider: "terminal",
-                session_id: session,
-                source_path: Path::new(&format!("memory://{session}")),
-                cwd: None,
-                workspace_key: "",
-                title: Some(session),
-                stamp: (0, 0, 1),
-                fingerprint: 1,
-                records,
-                usage_events: &[],
-            },
-        )
-        .expect("seed session");
-    }
-
-    fn session(session: &str, records: &[WorkRecord]) -> WorkspaceSession {
-        WorkspaceSession {
-            source: WorkspaceSource::terminal(),
-            session_id: session.to_string(),
-            modified: UNIX_EPOCH,
-            title: session.to_string(),
-            search_title: session.to_string(),
-            records: records.to_vec(),
-            body_loaded: true,
-        }
-    }
-
     fn dialogue(source: &WorkspaceSource, record: &WorkRecord) -> WorkspaceDialogue {
         WorkspaceDialogue {
             source: source.clone(),
@@ -409,237 +418,88 @@ mod tests {
         }
     }
 
-    #[test]
-    fn share_request_falls_back_to_the_focused_session_without_marks() {
-        let records = vec![terminal_record("alpha", 1, "alpha marker")];
-        let sessions = vec![session("alpha", &records)];
-        let rows = Rows::default();
-        let request = crate::commands::browse::help::share_request(
-            &rows,
-            WorkspaceFocus::Sessions,
-            &sessions,
-        )
-        .expect("share request")
-        .expect("share action");
-        match request {
-            crate::commands::browse::ShareRequest::Session(id) => assert_eq!(id, "alpha"),
-            crate::commands::browse::ShareRequest::Selection(_) => {
-                panic!("no marks must share the focused session")
-            }
-        }
+    fn selected_work_set(records: Vec<WorkRecord>) -> sivtr_core::workset::WorkSet {
+        let anchors = records
+            .iter()
+            .map(|record| record.work_ref.whole())
+            .collect();
+        sivtr_core::workset::WorkSet::from_parts(".", records, anchors)
+    }
+
+    fn selected_refs(rows: &Rows) -> Vec<String> {
+        rows.selection
+            .anchors()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
     }
 
     #[test]
-    fn share_selection_marks_whole_sessions() {
-        let alpha: Vec<WorkRecord> = (1..=2)
+    fn trim_selection_drops_marks_before_the_focused_turn() {
+        let alpha: Vec<WorkRecord> = (1..=4)
             .map(|index| terminal_record("alpha", index, &format!("alpha marker {index}")))
             .collect();
-        let beta: Vec<WorkRecord> = vec![terminal_record("beta", 1, "beta marker 1")];
+        let beta = [terminal_record("beta", 1, "beta marker")];
         let source = WorkspaceSource::terminal();
-        let sessions = vec![session("alpha", &alpha), session("beta", &beta)];
-        let session_records = vec![alpha.clone(), beta.clone()];
+        let dialogues: Vec<WorkspaceDialogue> = alpha
+            .iter()
+            .map(|record| dialogue(&source, record))
+            .collect();
+        let mut records = alpha.clone();
+        records.extend(beta.iter().cloned());
         let mut rows = Rows::default();
-        toggle_row_selection(
-            WorkspaceFocus::Sessions,
-            0,
-            &mut rows,
-            std::slice::from_ref(&source),
-            &sessions,
-            &session_records,
-            &[],
-        );
-        toggle_row_selection(
-            WorkspaceFocus::Sessions,
-            1,
-            &mut rows,
-            std::slice::from_ref(&source),
-            &sessions,
-            &session_records,
-            &[],
-        );
+        rows.selection = selected_work_set(records);
+        rows.dialogues.reset(dialogues.len());
+        rows.dialogues.select(1);
 
-        let anchors = match crate::commands::browse::help::share_request(
-            &rows,
-            WorkspaceFocus::Sessions,
-            &sessions,
-        )
-        .expect("share request")
-        .expect("share action")
-        {
-            crate::commands::browse::ShareRequest::Selection(anchors) => anchors,
-            crate::commands::browse::ShareRequest::Session(_) => {
-                panic!("session marks must select the record-level share path")
-            }
-        };
-        assert_eq!(anchors.len(), 3);
-
-        let conn = rusqlite::Connection::open_in_memory().expect("in-memory archive");
-        schema::init_schema(&conn).expect("archive schema");
-        seed(&conn, "alpha", &alpha);
-        seed(&conn, "beta", &beta);
-        let service_secret = [70_u8; 32];
-        let selection = ShareSelection::from_anchors(&conn, &anchors).expect("normalize anchors");
-        let bundle = prepare_hosted_share(
-            &selection,
-            &recipient_public_key(&service_secret),
-            "cap-tui-sessions",
-            None,
-            1,
-        )
-        .expect("prepare session selection bundle");
-        let shared = open_hosted_share(&bundle, &service_secret).expect("open session bundle");
-        assert_eq!(shared.len(), 2);
+        assert!(trim_selection(&mut rows, &dialogues, SelectionTrim::Before));
         assert_eq!(
-            shared
-                .iter()
-                .find(|view| view.session_id == "alpha")
-                .expect("alpha view")
-                .record_count,
-            2
-        );
-        assert_eq!(
-            shared
-                .iter()
-                .find(|view| view.session_id == "beta")
-                .expect("beta view")
-                .record_count,
-            1
+            selected_refs(&rows),
+            vec![
+                alpha[1].work_ref.to_string(),
+                alpha[2].work_ref.to_string(),
+                alpha[3].work_ref.to_string(),
+                beta[0].work_ref.to_string(),
+            ]
         );
     }
 
     #[test]
-    fn share_selection_marks_dialogues_across_sessions() {
-        let alpha: Vec<WorkRecord> = (1..=3)
+    fn trim_selection_drops_marks_after_the_focused_turn() {
+        let alpha: Vec<WorkRecord> = (1..=4)
             .map(|index| terminal_record("alpha", index, &format!("alpha marker {index}")))
             .collect();
-        let beta: Vec<WorkRecord> = (1..=3)
-            .map(|index| terminal_record("beta", index, &format!("beta marker {index}")))
-            .collect();
+        let beta = [terminal_record("beta", 1, "beta marker")];
         let source = WorkspaceSource::terminal();
-        let sessions = vec![session("alpha", &alpha), session("beta", &beta)];
+        let dialogues: Vec<WorkspaceDialogue> = alpha
+            .iter()
+            .map(|record| dialogue(&source, record))
+            .collect();
+        let mut records = alpha.clone();
+        records.extend(beta.iter().cloned());
         let mut rows = Rows::default();
+        rows.selection = selected_work_set(records);
+        rows.dialogues.reset(dialogues.len());
+        rows.dialogues.select(1);
 
-        let alpha_dialogues = vec![dialogue(&source, &alpha[1])];
-        let beta_dialogues = vec![dialogue(&source, &beta[0])];
-        toggle_row_selection(
-            WorkspaceFocus::Dialogues,
-            0,
-            &mut rows,
-            std::slice::from_ref(&source),
-            &sessions,
-            &[],
-            &alpha_dialogues,
+        assert!(trim_selection(&mut rows, &dialogues, SelectionTrim::After));
+        assert_eq!(
+            selected_refs(&rows),
+            vec![
+                alpha[0].work_ref.to_string(),
+                alpha[1].work_ref.to_string(),
+                beta[0].work_ref.to_string(),
+            ]
         );
-        toggle_row_selection(
-            WorkspaceFocus::Dialogues,
-            0,
-            &mut rows,
-            std::slice::from_ref(&source),
-            &sessions,
-            &[],
-            &beta_dialogues,
-        );
-
-        let anchors = match crate::commands::browse::help::share_request(
-            &rows,
-            WorkspaceFocus::Dialogues,
-            &sessions,
-        )
-        .expect("share request")
-        .expect("share action")
-        {
-            crate::commands::browse::ShareRequest::Selection(anchors) => anchors,
-            crate::commands::browse::ShareRequest::Session(_) => {
-                panic!("marks must select the record-level share path")
-            }
-        };
-        assert_eq!(anchors.len(), 2);
-
-        let conn = rusqlite::Connection::open_in_memory().expect("in-memory archive");
-        schema::init_schema(&conn).expect("archive schema");
-        seed(&conn, "alpha", &alpha);
-        seed(&conn, "beta", &beta);
-        let service_secret = [66_u8; 32];
-        let selection = ShareSelection::from_anchors(&conn, &anchors).expect("normalize anchors");
-        let bundle = prepare_hosted_share(
-            &selection,
-            &recipient_public_key(&service_secret),
-            "cap-tui-selection",
-            None,
-            1,
-        )
-        .expect("prepare TUI selection bundle");
-        let shared = open_hosted_share(&bundle, &service_secret).expect("open TUI bundle");
-        assert_eq!(shared.len(), 2);
-        let alpha_view = shared
-            .iter()
-            .find(|view| view.session_id == "alpha")
-            .expect("alpha view");
-        assert_eq!(alpha_view.record_count, 1);
-        assert_eq!(alpha_view.records[0].work_ref.index(), 2);
-        let beta_view = shared
-            .iter()
-            .find(|view| view.session_id == "beta")
-            .expect("beta view");
-        assert_eq!(beta_view.record_count, 1);
-        assert_eq!(beta_view.records[0].work_ref.index(), 1);
     }
 
     #[test]
-    fn share_selection_keeps_part_only_marks() {
-        let mut record = terminal_record("parted", 1, "parted marker");
-        record.parts.push(crate::test_fixtures::message_part(
-            2,
-            MessageRole::Assistant,
-            "part-only marker",
-        ));
-        let sessions = vec![session("parted", &[record.clone()])];
+    fn trim_selection_without_a_focused_turn_is_a_no_op() {
+        let record = terminal_record("alpha", 1, "alpha marker");
         let mut rows = Rows::default();
-        rows.selection.apply_target(
-            sivtr_core::workset::WorkSelectionAction::Toggle,
-            sivtr_core::workset::WorkSelectionTarget::Parts {
-                record: record.clone(),
-                parts: vec![2],
-            },
-            [],
-        );
-
-        let anchors = match crate::commands::browse::help::share_request(
-            &rows,
-            WorkspaceFocus::Content,
-            &sessions,
-        )
-        .expect("share request")
-        .expect("share action")
-        {
-            crate::commands::browse::ShareRequest::Selection(anchors) => anchors,
-            crate::commands::browse::ShareRequest::Session(_) => {
-                panic!("part marks must select the record-level share path")
-            }
-        };
-        assert_eq!(anchors.len(), 1);
-        assert_eq!(anchors[0].part(), Some(2));
-
-        let conn = rusqlite::Connection::open_in_memory().expect("in-memory archive");
-        schema::init_schema(&conn).expect("archive schema");
-        seed(&conn, "parted", &[record]);
-        let service_secret = [67_u8; 32];
-        let selection =
-            ShareSelection::from_anchors(&conn, &anchors).expect("normalize part anchors");
-        let bundle = prepare_hosted_share(
-            &selection,
-            &recipient_public_key(&service_secret),
-            "cap-tui-part-selection",
-            None,
-            1,
-        )
-        .expect("prepare part selection bundle");
-        let shared = open_hosted_share(&bundle, &service_secret).expect("open TUI part bundle");
-        assert_eq!(shared.len(), 1);
-        assert_eq!(shared[0].record_count, 1);
-        let parts = &shared[0].records[0].parts;
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0].seq, 2);
-        assert!(parts[0].text().contains("part-only marker"));
+        rows.selection = selected_work_set(vec![record]);
+        assert!(!trim_selection(&mut rows, &[], SelectionTrim::Before));
+        assert!(!trim_selection(&mut rows, &[], SelectionTrim::After));
+        assert_eq!(rows.selection.anchors().len(), 1);
     }
 }

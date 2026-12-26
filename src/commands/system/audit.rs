@@ -19,8 +19,9 @@ pub fn execute(args: &AuditArgs) -> Result<()> {
     }
     for event in events {
         println!(
-            "{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}",
             event.at,
+            event.origin,
             event.kind,
             event.subject,
             event.detail.unwrap_or_default()

@@ -1,5 +1,5 @@
-//! Local archive use cases shared by the CLI and the daemon web adapter:
-//! session labels, cloud offload/restore, quality findings, and export/import.
+//! Local archive use cases shared by the CLI and the daemon:
+//! session labels, quality findings, and export/import.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -18,7 +18,6 @@ use crate::agents::{
 use crate::archive::store::{self, BlobMode, SessionMeta, SessionUpsert};
 use crate::archive::sync::ensure_fresh_with_conn;
 use crate::cache;
-use crate::cloud::{self, CloudBackend, CloudSettings};
 use crate::record::WorkRecord;
 use crate::usage::{UsageEvent, UsageWarning};
 
@@ -27,15 +26,6 @@ pub struct SessionStarReport {
     pub provider: String,
     pub session_id: String,
     pub starred: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct RestoreReport {
-    pub provider: String,
-    pub session_id: String,
-    pub restored: usize,
-    pub unchanged: usize,
-    pub tombstone_cleared: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,7 +96,7 @@ pub struct SessionTagReport {
     pub tags: Vec<String>,
 }
 
-fn normalize_tag(tag: &str) -> Result<String> {
+pub(crate) fn normalize_tag(tag: &str) -> Result<String> {
     let tag = tag.trim().trim_start_matches('#').trim().to_lowercase();
     if tag.is_empty() {
         bail!("tag must not be empty");
@@ -203,8 +193,11 @@ pub struct PruneReport {
     pub candidates: usize,
     pub removed: usize,
     pub skipped_starred: usize,
+    pub skipped_unsynced: usize,
 }
 
+/// Explicit local CLI prune: voluntary cleanup keeps its pure-local
+/// semantics (native sources stay untouched).
 pub fn session_prune(days: u64, apply: bool, keep_starred: bool) -> Result<PruneReport> {
     if days == 0 {
         bail!("retention days must be positive");
@@ -214,8 +207,7 @@ pub fn session_prune(days: u64, apply: bool, keep_starred: bool) -> Result<Prune
     prune_with_conn(&conn, days, apply, keep_starred)
 }
 
-/// Apply retention on an existing connection. The daemon calls this after a
-/// capture pass; the CLI path validates and syncs first.
+/// Apply automatic retention on an existing connection for the daemon entry.
 pub fn session_prune_with_conn(
     conn: &rusqlite::Connection,
     days: u64,
@@ -243,8 +235,16 @@ fn prune_with_conn(
         candidates: 0,
         removed: 0,
         skipped_starred: 0,
+        skipped_unsynced: 0,
     };
-    for row in store::list_session_rows(conn, None, None, None)? {
+    // Archived and trashed sessions are an explicit user decision; retention
+    // must not turn that reversible state into a permanent forget.
+    let hidden = store::library_hidden_ids(conn)?;
+    let rows = store::list_session_rows(conn, None, None, None)?;
+    for row in rows {
+        if hidden.contains(&row.global_id) {
+            continue;
+        }
         if keep_starred && row.starred {
             report.skipped_starred += 1;
             continue;
@@ -470,6 +470,7 @@ pub(crate) fn session_list_filtered_with_conn(
             starred: filter.starred.then_some(true),
             tag: tag.as_deref(),
             since: since.as_deref(),
+            visibility: store::LibraryVisibility::Active,
             limit: filter.limit,
         },
     )?;
@@ -500,50 +501,6 @@ pub(crate) fn session_list_filtered_with_conn(
         });
     }
     Ok(entries)
-}
-
-pub fn session_offload(
-    settings: &CloudSettings,
-    backend: &dyn CloudBackend,
-    provider: &str,
-    session_id: &str,
-) -> Result<store::OffloadedSession> {
-    let key = cloud::load_library_key(&settings.key_file)?;
-    let conn = crate::archive::open()?;
-    if store::session_row_by_key(&conn, provider, session_id)?.is_none() {
-        if let Some(offloaded) = store::offloaded_session(&conn, provider, session_id)? {
-            return Ok(offloaded);
-        }
-    }
-    cloud::verify_remote_session(&conn, backend, &key, provider, session_id)?;
-    store::offload_session(&conn, provider, session_id)
-}
-
-pub fn session_restore(
-    settings: &CloudSettings,
-    backend: &dyn CloudBackend,
-    provider: &str,
-    session_id: &str,
-) -> Result<RestoreReport> {
-    let key = cloud::load_library_key(&settings.key_file)?;
-    let conn = crate::archive::open()?;
-    store::clear_ignored_session(&conn, provider, session_id)?;
-    let report = cloud::sync_pull_session(&conn, backend, &key, provider, session_id)?;
-    if !report.conflicts.is_empty() {
-        bail!(
-            "session {provider}/{session_id} was not restored: {}",
-            report.conflicts.join("; ")
-        );
-    }
-    let cleared = store::clear_offloaded(&conn, provider, session_id)?;
-    crate::cloud::audit::record_best_effort("sync.pull", &format!("{provider}/{session_id}"), None);
-    Ok(RestoreReport {
-        provider: provider.to_string(),
-        session_id: session_id.to_string(),
-        restored: report.sessions_added,
-        unchanged: report.sessions_unchanged,
-        tombstone_cleared: cleared,
-    })
 }
 
 pub fn quality_secrets() -> Result<QualityReport> {

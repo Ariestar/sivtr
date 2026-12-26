@@ -449,24 +449,6 @@ fn help_action_for_key_is_focus_scoped() {
         None
     );
     for focus in [
-        WorkspaceFocus::Sessions,
-        WorkspaceFocus::Dialogues,
-        WorkspaceFocus::Content,
-    ] {
-        assert_eq!(
-            help_action_for_key(KeyCode::Char('s'), KeyModifiers::NONE, focus),
-            Some(WorkspaceHelpAction::Share)
-        );
-    }
-    assert_eq!(
-        help_action_for_key(
-            KeyCode::Char('s'),
-            KeyModifiers::NONE,
-            WorkspaceFocus::Source
-        ),
-        None
-    );
-    for focus in [
         WorkspaceFocus::Source,
         WorkspaceFocus::Sessions,
         WorkspaceFocus::Dialogues,
@@ -475,6 +457,41 @@ fn help_action_for_key_is_focus_scoped() {
         assert_eq!(
             help_action_for_key(KeyCode::Char('a'), KeyModifiers::NONE, focus),
             Some(WorkspaceHelpAction::ToggleAll)
+        );
+    }
+    for focus in [
+        WorkspaceFocus::Source,
+        WorkspaceFocus::Sessions,
+        WorkspaceFocus::Dialogues,
+        WorkspaceFocus::Content,
+    ] {
+        assert_eq!(
+            help_action_for_key(KeyCode::Char('V'), KeyModifiers::NONE, focus),
+            Some(WorkspaceHelpAction::OpenThreadVersions)
+        );
+    }
+    for focus in [
+        WorkspaceFocus::Sessions,
+        WorkspaceFocus::Dialogues,
+        WorkspaceFocus::Content,
+    ] {
+        assert_eq!(
+            help_action_for_key(KeyCode::Char('S'), KeyModifiers::NONE, focus),
+            None
+        );
+        assert_eq!(
+            help_action_for_key(KeyCode::Char('B'), KeyModifiers::NONE, focus),
+            None
+        );
+    }
+    for focus in [WorkspaceFocus::Dialogues, WorkspaceFocus::Content] {
+        assert_eq!(
+            help_action_for_key(KeyCode::Char('['), KeyModifiers::NONE, focus),
+            Some(WorkspaceHelpAction::TrimSelectionBefore)
+        );
+        assert_eq!(
+            help_action_for_key(KeyCode::Char(']'), KeyModifiers::NONE, focus),
+            Some(WorkspaceHelpAction::TrimSelectionAfter)
         );
     }
 }

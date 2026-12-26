@@ -12,20 +12,12 @@ pub struct SyncCommand {
 pub enum SyncAction {
     /// Configure the cloud remote and library key
     Init(SyncInitArgs),
-    /// Synchronize local history with the configured remote
-    Now(SyncRemoteArgs),
-    /// Show cloud sync state
+    /// Show Thread cloud sync state
     Status(SyncRemoteArgs),
     /// Verify the remote backend and show capacity
     Doctor(SyncRemoteArgs),
-    /// Offload local sessions older than a retention window
-    Retention(SyncRetentionArgs),
     /// Export or import the library key
     Key(SyncKeyCommand),
-    /// Re-encrypt the whole cloud library under a new library key
-    Rekey(SyncRekeyArgs),
-    /// Remove unreferenced encrypted objects from the remote
-    Gc(SyncGcArgs),
     /// Manage S3 credentials in the OS keychain
     Credentials(SyncCredentialsCommand),
 }
@@ -79,28 +71,6 @@ pub struct SyncCredentialsDeleteArgs {
     pub json: bool,
 }
 
-#[derive(Args, Debug)]
-pub struct SyncRetentionArgs {
-    /// Sessions older than this many days are candidates
-    #[arg(long)]
-    pub days: u64,
-
-    /// Offload candidates; without this flag, only report them
-    #[arg(long)]
-    pub apply: bool,
-
-    /// Override the saved remote URL
-    #[arg(long)]
-    pub remote: Option<String>,
-
-    /// Override the saved library key path
-    #[arg(long)]
-    pub key_file: Option<PathBuf>,
-
-    #[arg(long)]
-    pub json: bool,
-}
-
 #[derive(Parser, Debug)]
 pub struct SyncKeyCommand {
     #[command(subcommand)]
@@ -141,20 +111,6 @@ pub struct SyncKeyImportArgs {
     pub json: bool,
 }
 
-#[derive(Args, Debug)]
-pub struct SyncRekeyArgs {
-    /// Library key path; defaults to cloud.toml's key_file
-    #[arg(long)]
-    pub key_file: Option<PathBuf>,
-
-    /// Confirm the re-encryption of the entire remote library
-    #[arg(long)]
-    pub yes: bool,
-
-    #[arg(long)]
-    pub json: bool,
-}
-
 #[derive(Parser, Debug)]
 pub struct ShareCommand {
     #[command(subcommand)]
@@ -165,18 +121,18 @@ pub struct ShareCommand {
 pub enum ShareAction {
     /// Register this device's public key on the remote
     Register(ShareRegisterArgs),
-    /// Share scoped session history (hosted web link by default, or a device)
+    /// Create a peer workspace share invite
     Create(ShareCreateArgs),
-    /// Attach a capability and hydrate its scoped sessions
+    /// Attach a shared capability and hydrate its disclosed records
     Attach(ShareAttachArgs),
-    /// Accept a hosted link, device capability, or peer invite
+    /// Accept a shared capability id or peer invite
     Accept(ShareAcceptArgs),
     /// Revoke a capability on the remote
     Revoke(ShareRevokeArgs),
-    /// List local hosted links and device capabilities
+    /// List local hosted links, device capabilities and peer shares
     List(ShareListArgs),
-    /// Rebuild live shares from the local archive
-    Refresh(ShareRefreshArgs),
+    /// Show local control records and server-observed access for one share
+    Audit(ShareAuditArgs),
     /// Manage registered recipient devices
     Device(ShareDeviceCommand),
     /// List peers granted access to this workspace's peer share
@@ -240,17 +196,9 @@ pub struct ShareListArgs {
 }
 
 #[derive(Args, Debug)]
-pub struct ShareRefreshArgs {
-    /// Capability id; omit to refresh every live share
-    pub capability_id: Option<String>,
-
-    /// Override the saved remote URL
-    #[arg(long)]
-    pub remote: Option<String>,
-
-    /// Override the saved library key path
-    #[arg(long)]
-    pub key_file: Option<PathBuf>,
+pub struct ShareAuditArgs {
+    /// Hosted share capability id
+    pub capability_id: String,
 
     /// Emit the complete machine-readable report
     #[arg(long)]
@@ -298,33 +246,6 @@ pub struct SyncRemoteArgs {
     #[arg(long)]
     pub key_file: Option<PathBuf>,
 
-    /// Remove cached sessions absent from the remote catalog after refresh
-    #[arg(long)]
-    pub prune: bool,
-
-    /// Emit the complete machine-readable report
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Args, Debug)]
-pub struct SyncGcArgs {
-    /// Override the saved remote URL
-    #[arg(long)]
-    pub remote: Option<String>,
-
-    /// Override the saved library key path
-    #[arg(long)]
-    pub key_file: Option<PathBuf>,
-
-    /// Keep unreferenced objects newer than this many hours
-    #[arg(long, default_value_t = 24)]
-    pub grace_hours: u64,
-
-    /// Report unreferenced objects without deleting them
-    #[arg(long)]
-    pub dry_run: bool,
-
     /// Emit the complete machine-readable report
     #[arg(long)]
     pub json: bool,
@@ -351,33 +272,21 @@ pub struct ShareRegisterArgs {
 
 #[derive(Args, Debug)]
 pub struct ShareCreateArgs {
-    /// Scope: all, session:<id>, or provider:<name>
-    #[arg(long)]
-    pub scope: Option<String>,
-
-    /// WorkRefs or a saved WorkSet (`@name`) to share instead of a scope
+    /// WorkRefs or a saved WorkSet (`@name`) to share instead of the whole workspace
     #[arg(long = "refs", num_args = 1..)]
     pub refs: Vec<String>,
 
-    /// Delivery: link, peer, or device:<name>; omit for a hosted link
-    #[arg(long)]
-    pub to: Option<String>,
+    /// Delivery target; only `peer` is supported (Version snapshots use `sivtr thread share`)
+    #[arg(long, default_value = "peer")]
+    pub to: String,
 
     /// Peer share name; defaults to the workspace directory name
     #[arg(long)]
     pub share_name: Option<String>,
 
-    /// Capability id; generated when omitted
-    #[arg(long)]
-    pub id: Option<String>,
-
-    /// Read-only web link lifetime: 2h, 1d, 3d, 7d, or 30d
+    /// Invite lifetime: 10m, 2h, 1d, ...
     #[arg(long)]
     pub expires: Option<String>,
-
-    /// Exclude image/attachment bytes (included by default)
-    #[arg(long = "no-attachments")]
-    pub no_attachments: bool,
 
     /// Emit the complete machine-readable report
     #[arg(long)]

@@ -17,6 +17,8 @@ pub mod session;
 pub mod session_source;
 pub mod share;
 pub mod storage;
+pub mod studio;
+pub mod thread;
 pub mod time;
 pub mod usage;
 pub mod workset;

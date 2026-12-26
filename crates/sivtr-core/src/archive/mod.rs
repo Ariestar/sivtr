@@ -21,7 +21,6 @@ pub mod session_store;
 pub mod stats;
 pub mod store;
 pub mod sync;
-pub mod web;
 
 pub use origin::SessionOrigin;
 pub use schema::{

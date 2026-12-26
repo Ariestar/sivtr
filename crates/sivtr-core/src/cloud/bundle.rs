@@ -291,6 +291,7 @@ pub(crate) fn rows_for_scope(
                     row.provider == provider && session_row_matches(row, session)
                 })
             }),
+            CapabilityScope::Version { .. } => false,
         })
         .collect())
 }

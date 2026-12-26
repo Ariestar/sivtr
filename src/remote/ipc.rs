@@ -2,6 +2,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use fs2::FileExt;
@@ -62,15 +64,6 @@ pub fn call(request: LocalRequest) -> Result<LocalResponse> {
     call_with_read_timeout(request, DEFAULT_READ_TIMEOUT)
 }
 
-/// Call a state operation exposed by the local daemon.
-pub fn web(request: LocalRequest) -> Result<serde_json::Value> {
-    super::launch::ensure_running()?;
-    match call_with_read_timeout(request, Duration::from_secs(1800))? {
-        LocalResponse::WebJson(value) => Ok(value),
-        response => bail!("Unexpected daemon response: {response:?}"),
-    }
-}
-
 /// Like [`call`], but caps how long we wait for the daemon response.
 ///
 /// Useful for interactive multi-source loads: a stuck peer should fail this
@@ -98,7 +91,7 @@ pub fn shutdown_legacy(protocol_version: u32) -> Result<()> {
     }
 }
 
-fn exchange(
+pub fn exchange(
     info: &DaemonInfo,
     request: LocalRequest,
     protocol_version: u32,
@@ -114,11 +107,7 @@ fn exchange(
                 .socket
                 .as_deref()
                 .context("daemon pipe name is missing")?;
-            let stream = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(name)
-                .with_context(|| "sivtr daemon is not responding; run `sivtr serve restart`")?;
+            let stream = open_pipe(name, Duration::from_secs(2))?;
             Box::new(stream)
         }
         #[cfg(not(windows))]
@@ -267,4 +256,28 @@ fn restrict_file(path: &std::path::Path) -> Result<()> {
 #[cfg(not(unix))]
 fn restrict_file(_path: &std::path::Path) -> Result<()> {
     Ok(())
+}
+
+#[cfg(windows)]
+fn open_pipe(name: &str, timeout: Duration) -> Result<std::fs::File> {
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(name)
+        {
+            Ok(stream) => return Ok(stream),
+            Err(error)
+                if error.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| "sivtr daemon is not responding; run `sivtr serve restart`")
+            }
+        }
+    }
 }

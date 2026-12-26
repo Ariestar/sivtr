@@ -1,37 +1,33 @@
-//! Cloud sync and capability sharing command handlers.
+//! Cloud configuration and capability share command handlers.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
+use serde_json::{json, Value};
 use sivtr_cloud::{
-    normalize_remote, settings_for_init, web_credentials_delete, web_credentials_set,
-    web_credentials_status, CloudRuntime, StoredCredentials,
+    credentials_delete as keychain_delete, credentials_set as keychain_set,
+    credentials_status as keychain_status, normalize_remote, CloudRuntime, CloudSetupInput,
+    StoredCredentials,
 };
-use sivtr_core::cloud::{self, CapabilityScope};
+use sivtr_core::cloud;
 use sivtr_core::share;
-
-use crate::app::share::{Delivery, SelectionInput};
+use sivtr_core::thread::sync::{self as thread_sync, ThreadSyncEnv};
 
 use crate::cli::{
-    ShareAcceptArgs, ShareAction, ShareAttachArgs, ShareCommand, ShareCreateArgs,
+    ShareAcceptArgs, ShareAction, ShareAttachArgs, ShareAuditArgs, ShareCommand, ShareCreateArgs,
     ShareDeviceAction, ShareDeviceCommand, ShareDeviceListArgs, ShareDeviceRevokeArgs,
-    ShareListArgs, SharePruneArgs, ShareRefreshArgs, ShareRegisterArgs, ShareRevokeArgs,
-    SyncAction, SyncCommand, SyncCredentialsAction, SyncCredentialsCommand,
-    SyncCredentialsDeleteArgs, SyncCredentialsSetArgs, SyncCredentialsStatusArgs, SyncGcArgs,
-    SyncInitArgs, SyncKeyAction, SyncKeyCommand, SyncKeyExportArgs, SyncKeyImportArgs,
-    SyncRekeyArgs, SyncRemoteArgs, SyncRetentionArgs,
+    ShareListArgs, SharePruneArgs, ShareRegisterArgs, ShareRevokeArgs, SyncAction, SyncCommand,
+    SyncCredentialsAction, SyncCredentialsCommand, SyncCredentialsDeleteArgs,
+    SyncCredentialsSetArgs, SyncCredentialsStatusArgs, SyncInitArgs, SyncKeyAction, SyncKeyCommand,
+    SyncKeyExportArgs, SyncKeyImportArgs, SyncRemoteArgs,
 };
 
 pub fn execute_sync(command: &SyncCommand) -> Result<()> {
     match &command.action {
         SyncAction::Init(args) => sync_init(args),
-        SyncAction::Now(args) => sync_now(args),
         SyncAction::Status(args) => sync_status(args),
         SyncAction::Doctor(args) => sync_doctor(args),
-        SyncAction::Retention(args) => sync_retention(args),
         SyncAction::Key(command) => sync_key(command),
-        SyncAction::Rekey(args) => sync_rekey(args),
-        SyncAction::Gc(args) => sync_gc(args),
         SyncAction::Credentials(command) => sync_credentials(command),
     }
 }
@@ -53,7 +49,7 @@ fn credentials_set(args: &SyncCredentialsSetArgs) -> Result<()> {
     })?;
     let credentials: StoredCredentials =
         serde_json::from_slice(&bytes).context("Credential file must contain JSON")?;
-    web_credentials_set(
+    keychain_set(
         &args.profile,
         &credentials.access_key_id,
         &credentials.secret_access_key,
@@ -68,7 +64,7 @@ fn credentials_set(args: &SyncCredentialsSetArgs) -> Result<()> {
 }
 
 fn credentials_status(args: &SyncCredentialsStatusArgs) -> Result<()> {
-    let configured = web_credentials_status(&args.profile)?;
+    let configured = keychain_status(&args.profile)?;
     if args.json {
         print_json(&serde_json::json!({ "profile": args.profile, "configured": configured }))?;
     } else {
@@ -86,40 +82,13 @@ fn credentials_status(args: &SyncCredentialsStatusArgs) -> Result<()> {
 }
 
 fn credentials_delete(args: &SyncCredentialsDeleteArgs) -> Result<()> {
-    web_credentials_delete(&args.profile)?;
+    keychain_delete(&args.profile)?;
     if args.json {
         print_json(&serde_json::json!({ "profile": args.profile, "configured": false }))?;
     } else {
         println!("credentials deleted from OS keychain: {}", args.profile);
     }
     Ok(())
-}
-
-fn sync_retention(args: &SyncRetentionArgs) -> Result<()> {
-    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
-    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
-    let runtime = CloudRuntime::with_overrides(remote.as_deref(), key_file.as_deref())?;
-    let report = cloud::offload_older_than_days(
-        &runtime.settings,
-        runtime.backend(),
-        args.days,
-        args.apply,
-    )?;
-    if args.json {
-        print_json(&report)
-    } else {
-        println!(
-            "retention ({} days): {} candidates, {} offloaded, {} skipped",
-            args.days, report.candidates, report.offloaded, report.skipped
-        );
-        for error in report.errors {
-            eprintln!("error: {error}");
-        }
-        if !args.apply && report.candidates > 0 {
-            println!("re-run with --apply to offload candidates");
-        }
-        Ok(())
-    }
 }
 
 fn sync_key(command: &SyncKeyCommand) -> Result<()> {
@@ -153,72 +122,6 @@ fn key_export(args: &SyncKeyExportArgs) -> Result<()> {
     }
 }
 
-fn sync_rekey(args: &SyncRekeyArgs) -> Result<()> {
-    ensure!(
-        args.yes,
-        "rekey re-encrypts the entire remote library; pass --yes to confirm"
-    );
-    let mut settings = cloud::load_settings()?.context("cloud sync is not initialized")?;
-    if let Some(path) = &args.key_file {
-        settings.key_file = path.clone();
-    }
-    let runtime = CloudRuntime::new(settings)?;
-    let settings = &runtime.settings;
-    let old_key = cloud::load_library_key(&settings.key_file)?;
-    let next_path = settings.key_file.with_extension("key.next");
-    let backup_path = settings.key_file.with_extension("key.bak");
-    ensure!(
-        !next_path.exists(),
-        "temporary key already exists: {}",
-        next_path.display()
-    );
-    ensure!(
-        !backup_path.exists(),
-        "key backup already exists: {}",
-        backup_path.display()
-    );
-    let new_key = cloud::create_library_key(&next_path)?;
-    let outcome = match cloud::rekey(runtime.backend(), &old_key, &new_key) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            let _ = std::fs::remove_file(&next_path);
-            return Err(error);
-        }
-    };
-    let installed = std::fs::rename(&settings.key_file, &backup_path)
-        .with_context(|| format!("failed to back up {}", settings.key_file.display()))
-        .and_then(|()| {
-            std::fs::rename(&next_path, &settings.key_file)
-                .with_context(|| format!("failed to install {}", settings.key_file.display()))
-        });
-    if let Err(error) = installed {
-        let _ = std::fs::rename(&backup_path, &settings.key_file);
-        let _ = std::fs::remove_file(&next_path);
-        cloud::restore_catalog(runtime.backend(), outcome.previous_catalog.as_deref())?;
-        return Err(error.context("rekey was rolled back; the old key still decrypts the catalog"));
-    }
-    let report = outcome.report;
-    if args.json {
-        print_json(&serde_json::json!({
-            "key_file": settings.key_file,
-            "backup": backup_path,
-            "generation": report.generation,
-            "sessions": report.sessions,
-            "chunks_uploaded": report.chunks_uploaded,
-            "bytes_uploaded": report.bytes_uploaded,
-        }))
-    } else {
-        println!(
-            "rekeyed {} sessions to generation {} ({} chunks, {} bytes)",
-            report.sessions, report.generation, report.chunks_uploaded, report.bytes_uploaded
-        );
-        println!("new key: {}", settings.key_file.display());
-        println!("old key backup: {}", backup_path.display());
-        println!("run `sivtr sync gc` after verifying the new key works");
-        Ok(())
-    }
-}
-
 fn key_import(args: &SyncKeyImportArgs) -> Result<()> {
     let destination = key_path(args.key_file.as_ref())?;
     cloud::import_library_key(&args.path, &destination)?;
@@ -241,7 +144,7 @@ pub fn execute_share(command: &ShareCommand) -> Result<()> {
         ShareAction::Accept(args) => share_accept(args),
         ShareAction::Revoke(args) => share_revoke(args),
         ShareAction::List(args) => share_list(args),
-        ShareAction::Refresh(args) => share_refresh(args),
+        ShareAction::Audit(args) => share_audit(args),
         ShareAction::Device(command) => share_device(command),
         ShareAction::Grants => crate::commands::remote::share::grants_peer(),
         ShareAction::PruneExpired(args) => share_prune_expired(args),
@@ -267,284 +170,55 @@ fn share_prune_expired(args: &SharePruneArgs) -> Result<()> {
     }
 }
 
-fn share_refresh(args: &ShareRefreshArgs) -> Result<()> {
-    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
-    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
-    let value = match &args.capability_id {
-        Some(id) => {
-            let record = share::ShareStore::open()
-                .get(id)?
-                .with_context(|| format!("share `{id}` is not recorded on this device"))?;
-            let runtime = match record.kind {
-                share::ShareKind::Device => Some(
-                    CloudRuntime::optional(remote.as_deref(), key_file.as_deref())?
-                        .context("cloud sync is not initialized")?,
-                ),
-                share::ShareKind::Hosted => None,
-            };
-            let key = runtime
-                .as_ref()
-                .map(CloudRuntime::library_key)
-                .transpose()?;
-            let report = share::refresh_share(
-                &record,
-                runtime.as_ref().map(CloudRuntime::backend),
-                key.as_ref(),
-            )?;
-            serde_json::to_value(report)?
-        }
-        None => {
-            let records = share::ShareStore::open().list()?;
-            let needs_backend = records.iter().any(|record| {
-                record.kind == share::ShareKind::Device
-                    && record.refreshable()
-                    && record.status() == "active"
-            });
-            let mut errors = Vec::new();
-            let runtime = if needs_backend {
-                match CloudRuntime::optional(remote.as_deref(), key_file.as_deref()) {
-                    Ok(runtime) => runtime,
-                    Err(error) => {
-                        errors.push(format!("cloud backend unavailable: {error:#}"));
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            let key = runtime
-                .as_ref()
-                .and_then(|runtime| runtime.library_key().ok());
-            let mut report = share::refresh_live_shares(
-                runtime.as_ref().map(CloudRuntime::backend),
-                key.as_ref(),
-            )?;
-            if !errors.is_empty() {
-                errors.append(&mut report.errors);
-                report.errors = errors;
-            }
-            serde_json::to_value(report)?
-        }
-    };
+fn share_audit(args: &ShareAuditArgs) -> Result<()> {
+    let report = share::audit_share(&args.capability_id)?;
     if args.json {
-        print_json(&value)
-    } else if args.capability_id.is_some() {
-        let changed = value["changed"].as_bool().unwrap_or(false);
-        println!(
-            "{} {}: revision {}{}",
-            if changed { "refreshed" } else { "unchanged" },
-            value["id"].as_str().unwrap_or_default(),
-            value["revision"].as_u64().unwrap_or(0),
-            value["bytes"]
-                .as_u64()
-                .map(|bytes| format!(", {bytes} bytes"))
-                .unwrap_or_default()
-        );
-        Ok(())
-    } else {
-        println!(
-            "live shares: {} refreshed, {} unchanged, {} skipped",
-            value["refreshed"].as_u64().unwrap_or(0),
-            value["unchanged"].as_u64().unwrap_or(0),
-            value["skipped"].as_u64().unwrap_or(0)
-        );
-        if let Some(errors) = value["errors"].as_array() {
-            for error in errors {
-                if let Some(error) = error.as_str() {
-                    eprintln!("error: {error}");
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-fn sync_init(args: &SyncInitArgs) -> Result<()> {
-    let settings = settings_for_init(
-        &args.remote,
-        args.key_file.clone(),
-        args.credential_profile.clone(),
-        args.s3_region.clone(),
-        args.s3_endpoint.clone(),
-        !args.no_attachments,
-    )?;
-    let runtime = CloudRuntime::new(settings)?;
-    cloud::probe_backend(runtime.backend()).context("cloud target validation failed")?;
-    runtime.init()?;
-    if args.json {
-        print_json(&runtime.settings)
-    } else {
-        println!("cloud sync initialized");
-        println!("remote: {}", runtime.settings.remote);
-        println!("key file: {}", runtime.settings.key_file.display());
-        Ok(())
-    }
-}
-
-fn absolute_cli_path(path: &PathBuf) -> Result<String> {
-    let absolute = std::path::absolute(path)?;
-    absolute
-        .to_str()
-        .map(str::to_string)
-        .context("--key-file path is not valid UTF-8")
-}
-
-fn sync_now(args: &SyncRemoteArgs) -> Result<()> {
-    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
-    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
-    let runtime = CloudRuntime::with_overrides(remote.as_deref(), key_file.as_deref())?;
-    let report = runtime.sync_now(args.prune)?;
-    let value = serde_json::to_value(report)?;
-    if args.json {
-        print_json(&value)?;
-        return Ok(());
-    }
-    let pushed = &value["pushed"];
-    let pulled = &value["pulled"];
-    println!(
-        "sync generation {}: {} pushed, {} removed, {} added, {} unchanged",
-        pushed["generation"].as_u64().unwrap_or(0),
-        pushed["sessions_written"].as_u64().unwrap_or(0),
-        pushed["sessions_removed"].as_u64().unwrap_or(0),
-        pulled["sessions_added"].as_u64().unwrap_or(0),
-        pulled["sessions_unchanged"].as_u64().unwrap_or(0)
-    );
-    if let Some(conflicts) = pulled["conflicts"].as_array() {
-        for conflict in conflicts {
-            if let Some(conflict) = conflict.as_str() {
-                println!("conflict: {conflict}");
-            }
-        }
-    }
-    Ok(())
-}
-
-fn sync_status(args: &SyncRemoteArgs) -> Result<()> {
-    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
-    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
-    let runtime = CloudRuntime::with_overrides(remote.as_deref(), key_file.as_deref())?;
-    let view = runtime.sync_status()?;
-    let value = serde_json::to_value(view)?;
-    if args.json {
-        print_json(&value)?;
-        return Ok(());
+        return print_json(&report);
     }
     println!(
-        "remote generation: {}",
-        value["generation"].as_u64().unwrap_or(0)
-    );
-    println!(
-        "sessions: {} local, {} remote",
-        value["local_sessions"].as_u64().unwrap_or(0),
-        value["remote_sessions"].as_u64().unwrap_or(0)
-    );
-    println!(
-        "storage: {} bytes referenced by the catalog, {} bytes logical, {} unique chunks",
-        value["stored_bytes"].as_u64().unwrap_or(0),
-        value["logical_bytes"].as_u64().unwrap_or(0),
-        value["unique_chunks"].as_u64().unwrap_or(0)
-    );
-    for missing in value["missing"].as_array().into_iter().flatten() {
-        if let Some(missing) = missing.as_str() {
-            println!("missing: {missing}");
-        }
-    }
-    for changed in value["changed"].as_array().into_iter().flatten() {
-        if let Some(changed) = changed.as_str() {
-            println!("changed: {changed}");
-        }
-    }
-    let auto = &value["auto_sync"];
-    if let Some(last) = auto["last_success"].as_str() {
-        println!("auto sync: last success {last}");
-    }
-    if let Some(error) = auto["last_error"].as_str() {
-        println!("auto sync: last error {error}");
-    }
-    if let Some(retry) = auto["next_retry"].as_str() {
-        println!("auto sync: next retry {retry}");
-    }
-    Ok(())
-}
-
-fn sync_doctor(args: &SyncRemoteArgs) -> Result<()> {
-    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
-    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
-    let runtime = CloudRuntime::with_overrides(remote.as_deref(), key_file.as_deref())?;
-    let probe =
-        cloud::probe_backend(runtime.backend()).context("cloud target validation failed")?;
-    let status = runtime.sync_status();
-    let value = match &status {
-        Ok(status) => serde_json::json!({ "probe": &probe, "status": status }),
-        Err(error) => serde_json::json!({
-            "probe": &probe,
-            "status_error": format!("{error:#}"),
-        }),
-    };
-    if args.json {
-        print_json(&value)?;
-        return Ok(());
-    }
-    println!(
-        "backend: reachable (write={}, read={}, delete={})",
-        probe.write_ok, probe.read_ok, probe.delete_ok
-    );
-    println!(
-        "storage: {} objects, {} bytes",
-        probe.objects, probe.stored_bytes
-    );
-    match status {
-        Ok(status) => {
-            println!(
-                "catalog: generation {}, {} local sessions, {} remote sessions",
-                status.status.generation,
-                status.status.local_sessions,
-                status.status.remote_sessions
-            );
-            if !status.status.missing.is_empty() {
-                println!("missing: {}", status.status.missing.join(", "));
-            }
-            if !status.status.changed.is_empty() {
-                println!("changed: {}", status.status.changed.join(", "));
-            }
-        }
-        Err(error) => println!("catalog: unavailable ({error:#})"),
-    }
-    Ok(())
-}
-
-fn sync_gc(args: &SyncGcArgs) -> Result<()> {
-    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
-    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
-    let runtime = CloudRuntime::with_overrides(remote.as_deref(), key_file.as_deref())?;
-    let report = runtime.gc(args.grace_hours, args.dry_run)?;
-    let value = serde_json::to_value(report)?;
-    if args.json {
-        print_json(&value)
-    } else {
-        println!(
-            "generation {}: {} scanned, {} referenced, {} orphaned, {} retained",
-            value["generation"].as_u64().unwrap_or(0),
-            value["scanned"].as_u64().unwrap_or(0),
-            value["referenced"].as_u64().unwrap_or(0),
-            value["orphaned"].as_u64().unwrap_or(0),
-            value["retained"].as_u64().unwrap_or(0)
-        );
-        if args.dry_run {
-            println!(
-                "eligible for deletion: {} objects, {} bytes",
-                value["deleted"].as_u64().unwrap_or(0),
-                value["bytes_deleted"].as_u64().unwrap_or(0)
-            );
+        "share: {}\t{}\t{}\t{}",
+        report.id,
+        report.transport,
+        if report.fixed_snapshot {
+            "fixed snapshot"
         } else {
+            "live"
+        },
+        report.status
+    );
+    if let Some(expires) = report.expires_at.as_deref() {
+        println!("expires: {expires}");
+    }
+    println!("local control records (this device, not receiver access):");
+    if report.local_events.is_empty() {
+        println!("  none");
+    } else {
+        for event in &report.local_events {
             println!(
-                "deleted: {} objects, {} bytes",
-                value["deleted"].as_u64().unwrap_or(0),
-                value["bytes_deleted"].as_u64().unwrap_or(0)
+                "  {}\t{}\t{}\t{}\t{}",
+                event.at,
+                event.origin,
+                event.kind,
+                event.subject,
+                event.detail.as_deref().unwrap_or_default()
             );
         }
-        Ok(())
     }
+    println!("server receive access (observed by {}):", report.service);
+    if report.server_access.events.is_empty() {
+        println!("  none");
+    } else {
+        for event in &report.server_access.events {
+            println!(
+                "  {}\t{}\t{}",
+                event.at, report.server_access.origin, event.event
+            );
+        }
+        if report.server_access.truncated {
+            println!("  (newer events truncated by the share service)");
+        }
+    }
+    Ok(())
 }
 
 fn share_register(args: &ShareRegisterArgs) -> Result<()> {
@@ -615,152 +289,35 @@ fn device_revoke(args: &ShareDeviceRevokeArgs) -> Result<()> {
 }
 
 fn share_create(args: &ShareCreateArgs) -> Result<()> {
-    if args.to.as_deref() == Some("peer") {
-        return crate::commands::remote::share::invite_peer(
-            args.expires.as_deref().unwrap_or("1d"),
-            args.share_name.clone(),
-            &args.refs,
-        );
-    }
-    let recipient = match args.to.as_deref() {
-        None | Some("link") => None,
-        Some(value) => Some(
-            value
-                .strip_prefix("device:")
-                .filter(|name| !name.is_empty())
-                .with_context(|| format!("--to `{value}` must be link, peer, or device:<name>"))?,
-        ),
-    };
-    let expires_at = args
-        .expires
-        .as_deref()
-        .map(share::parse_share_expiry)
-        .transpose()?;
-    let selection = if args.refs.is_empty() {
-        SelectionInput::Scope(CapabilityScope::parse(
-            args.scope.as_deref().context("provide --scope or --refs")?,
-        )?)
-    } else {
-        SelectionInput::Anchors(resolve_share_anchors(&args.refs)?)
-    };
-    let delivery = match recipient {
-        Some(recipient) => Delivery::Device(recipient.to_string()),
-        None => Delivery::Hosted,
-    };
-    match crate::app::share::create(
-        selection,
-        delivery,
-        !args.no_attachments,
-        expires_at,
-        args.id.clone(),
-    )? {
-        crate::app::share::Created::Hosted(share) => print_hosted_share(args, &share),
-        crate::app::share::Created::Device(id) => print_device_share(args, &id, expires_at),
-    }
-}
-
-fn resolve_share_anchors(refs: &[String]) -> Result<Vec<sivtr_core::record::WorkRef>> {
-    let mut anchors = Vec::new();
-    for reference in refs {
-        if reference.starts_with('@') {
-            let set = crate::app::workset::load_reference(reference)?;
-            anchors.extend(set.anchors().iter().cloned());
-        } else {
-            anchors.push(
-                reference
-                    .parse()
-                    .with_context(|| format!("invalid WorkRef `{reference}`"))?,
-            );
-        }
-    }
-    Ok(crate::app::workset::unique_anchors(anchors))
-}
-
-fn print_device_share(
-    args: &ShareCreateArgs,
-    id: &str,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
-) -> Result<()> {
-    if args.json {
-        print_json(&serde_json::json!({
-            "capability_id": id,
-            "expires_at": expires_at.map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
-        }))
-    } else {
-        println!("capability created: {id}");
-        println!("attach with: sivtr share attach {id}");
-        Ok(())
-    }
-}
-
-fn print_hosted_share(args: &ShareCreateArgs, share: &share::HostedShare) -> Result<()> {
-    if args.json {
-        print_json(&serde_json::json!({
-            "capability_id": share.id,
-            "url": share.url,
-            "mode": "hosted",
-        }))
-    } else {
-        println!("capability created: {}", share.id);
-        println!("url: {}", share.url);
-        Ok(())
-    }
-}
-
-/// Create a hosted read-only web link for one archived session using the
-/// configured TUI default lifetime.
-pub(crate) fn share_session_to_web_with(
-    session_id: &str,
-    include_attachments: bool,
-) -> Result<(String, String, String)> {
-    ensure!(!session_id.is_empty(), "session id is required");
-    let (expires_at, label) = share_expiry()?;
-    let created = crate::app::share::create(
-        SelectionInput::Scope(CapabilityScope::Session(session_id.to_string())),
-        Delivery::Hosted,
-        include_attachments,
-        Some(expires_at),
-        None,
-    )?;
-    let crate::app::share::Created::Hosted(share) = created else {
-        anyhow::bail!("hosted share returned a device capability");
-    };
-    Ok((share.id, share.url, label))
-}
-
-/// Create a hosted read-only web link for an explicit record/part selection.
-pub(crate) fn share_selection_to_web_with(
-    anchors: &[sivtr_core::record::WorkRef],
-    include_attachments: bool,
-) -> Result<(String, String, String)> {
-    ensure!(!anchors.is_empty(), "share selection is empty");
-    let (expires_at, label) = share_expiry()?;
-    let created = crate::app::share::create(
-        SelectionInput::Anchors(anchors.to_vec()),
-        Delivery::Hosted,
-        include_attachments,
-        Some(expires_at),
-        None,
-    )?;
-    let crate::app::share::Created::Hosted(share) = created else {
-        anyhow::bail!("hosted share returned a device capability");
-    };
-    Ok((share.id, share.url, label))
-}
-
-fn share_expiry() -> Result<(chrono::DateTime<chrono::Utc>, String)> {
-    let config = sivtr_core::config::SivtrConfig::load()?;
-    let label = config.share.expires;
-    let expires_at = share::parse_share_expiry(&label)
-        .with_context(|| format!("invalid share.expires `{label}` in config.toml"))?;
-    Ok((expires_at, label))
+    ensure!(
+        args.to == "peer",
+        "--to `{}` is not supported; use `sivtr thread share` for Version snapshots or `--to peer` for workspace shares",
+        args.to
+    );
+    crate::commands::remote::share::invite_peer(
+        args.expires.as_deref().unwrap_or("1d"),
+        args.share_name.clone(),
+        &args.refs,
+    )
 }
 
 fn share_attach(args: &ShareAttachArgs) -> Result<()> {
     let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
     let runtime = CloudRuntime::for_share(remote.as_deref())?;
-    let report =
-        runtime.attach_capability(&args.capability_id, args.key_file.as_deref().map(Path::new))?;
+    let path = share::recipient_key_path(args.key_file.as_deref().map(Path::new));
+    ensure!(
+        path.exists(),
+        "recipient key is missing; run `sivtr share register` first"
+    );
+    let secret = cloud::load_recipient_key(&path)?;
+    let conn = sivtr_core::archive::open()?;
+    let report = share::attach_capability(
+        &conn,
+        runtime.backend(),
+        &runtime.settings.remote,
+        &args.capability_id,
+        &secret,
+    )?;
     let value = serde_json::to_value(report)?;
     if args.json {
         print_json(&value)
@@ -877,7 +434,7 @@ fn share_list(args: &ShareListArgs) -> Result<()> {
             .map(|bytes| format!("{} bytes", bytes))
             .unwrap_or_else(|| "-".to_string());
         println!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             share.id,
             share.direction.as_str(),
             share.transport.as_str(),
@@ -885,7 +442,12 @@ fn share_list(args: &ShareListArgs) -> Result<()> {
             target,
             share.status,
             share.expires_at.as_deref().unwrap_or("-"),
-            size
+            size,
+            if share.fixed_snapshot {
+                "fixed"
+            } else {
+                "live"
+            }
         );
     }
     for (path, record) in share::recovery_records()? {
@@ -956,6 +518,118 @@ fn share_revoke(args: &ShareRevokeArgs) -> Result<()> {
     }
 }
 
+/// Query the Thread sync catalog against the configured backend.
+pub(crate) fn thread_status(runtime: &CloudRuntime) -> Result<Value> {
+    let key = runtime.library_key()?;
+    let conn = sivtr_core::archive::open()?;
+    let env = ThreadSyncEnv {
+        backend: runtime.backend(),
+        key,
+        device_id: sivtr_core::cloud::device_id()?,
+        remote: runtime.settings.remote.clone(),
+    };
+    let mut status = thread_sync::execute_with_env(&conn, &env, "status")?;
+    status["device_id"] = json!(sivtr_core::cloud::device_id()?);
+    status["auto_sync"] = serde_json::to_value(cloud::auto_sync_status(&conn)?)?;
+    Ok(status)
+}
+
+fn sync_init(args: &SyncInitArgs) -> Result<()> {
+    let status = sivtr_cloud::setup::apply(&CloudSetupInput {
+        remote: args.remote.clone(),
+        key_file: args.key_file.clone(),
+        credential_profile: args.credential_profile.clone(),
+        s3_region: args.s3_region.clone(),
+        s3_endpoint: args.s3_endpoint.clone(),
+        include_attachments: !args.no_attachments,
+        generate_key_if_missing: true,
+    })?;
+    if args.json {
+        print_json(&status)
+    } else {
+        println!("cloud sync initialized");
+        println!("remote: {}", status.remote.as_deref().unwrap_or("-"));
+        println!("key file: {}", status.key_file);
+        Ok(())
+    }
+}
+
+fn sync_status(args: &SyncRemoteArgs) -> Result<()> {
+    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
+    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
+    let runtime = CloudRuntime::with_overrides(remote.as_deref(), key_file.as_deref())?;
+    let value = thread_status(&runtime)?;
+    if args.json {
+        return print_json(&value);
+    }
+    println!("remote: {}", value["remote"].as_str().unwrap_or("-"));
+    println!(
+        "remote generation: {}",
+        value["generation"].as_u64().unwrap_or(0)
+    );
+    println!("threads: {}", value["threads"].as_u64().unwrap_or(0));
+    println!("tombstones: {}", value["tombstones"].as_u64().unwrap_or(0));
+    let auto = &value["auto_sync"];
+    if let Some(last) = auto["last_success"].as_str() {
+        println!("auto sync: last success {last}");
+    }
+    if let Some(error) = auto["last_error"].as_str() {
+        println!("auto sync: last error {error}");
+    }
+    if let Some(retry) = auto["next_retry"].as_str() {
+        println!("auto sync: next retry {retry}");
+    }
+    Ok(())
+}
+
+fn sync_doctor(args: &SyncRemoteArgs) -> Result<()> {
+    let remote = args.remote.as_deref().map(normalize_remote).transpose()?;
+    let key_file = args.key_file.as_ref().map(absolute_cli_path).transpose()?;
+    let runtime = CloudRuntime::with_overrides(remote.as_deref(), key_file.as_deref())?;
+    let probe =
+        cloud::probe_backend(runtime.backend()).context("cloud target validation failed")?;
+    let status = thread_status(&runtime);
+    let value = match &status {
+        Ok(status) => json!({ "probe": &probe, "status": status }),
+        Err(error) => json!({
+            "probe": &probe,
+            "status_error": format!("{error:#}"),
+        }),
+    };
+    if args.json {
+        print_json(&value)?;
+        return Ok(());
+    }
+    println!(
+        "backend: reachable (write={}, read={}, delete={})",
+        probe.write_ok, probe.read_ok, probe.delete_ok
+    );
+    println!(
+        "storage: {} objects, {} bytes",
+        probe.objects, probe.stored_bytes
+    );
+    match status {
+        Ok(status) => {
+            println!(
+                "thread catalog: generation {}, {} threads, {} tombstones",
+                status["generation"].as_u64().unwrap_or(0),
+                status["threads"].as_u64().unwrap_or(0),
+                status["tombstones"].as_u64().unwrap_or(0)
+            );
+        }
+        Err(error) => println!("catalog: unavailable ({error:#})"),
+    }
+    Ok(())
+}
+
+fn absolute_cli_path(path: &PathBuf) -> Result<String> {
+    let absolute = std::path::absolute(path)?;
+    absolute
+        .to_str()
+        .map(str::to_string)
+        .context("--key-file path is not valid UTF-8")
+}
+
 fn print_json<T: serde::Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
@@ -967,12 +641,15 @@ mod tests {
 
     #[test]
     fn parses_scopes() {
-        assert_eq!(CapabilityScope::parse("all").unwrap(), CapabilityScope::All);
         assert_eq!(
-            CapabilityScope::parse("session:abc").unwrap(),
-            CapabilityScope::Session("abc".into())
+            cloud::CapabilityScope::parse("all").unwrap(),
+            cloud::CapabilityScope::All
         );
-        assert!(CapabilityScope::parse("bad").is_err());
+        assert_eq!(
+            cloud::CapabilityScope::parse("session:abc").unwrap(),
+            cloud::CapabilityScope::Session("abc".into())
+        );
+        assert!(cloud::CapabilityScope::parse("bad").is_err());
     }
 
     #[test]

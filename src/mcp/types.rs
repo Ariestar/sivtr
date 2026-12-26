@@ -81,54 +81,6 @@ pub struct SearchParams {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-pub struct SessionImportParams {
-    /// Provider command name, e.g. claude, codex, pi.
-    pub provider: String,
-    /// Absolute path to the native transcript file.
-    pub path: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-pub struct SessionResumeParams {
-    /// ACP agent command and arguments.
-    pub command: Vec<String>,
-    pub session_id: String,
-    pub cwd: String,
-    pub prompt: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-pub struct SessionForkParams {
-    /// ACP agent command and arguments.
-    pub command: Vec<String>,
-    pub session_id: String,
-    pub cwd: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-pub struct SessionForkAtParams {
-    pub session_id: String,
-    /// 1-based event position to keep; the source timeline is not truncated.
-    pub at: u64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-pub struct SessionDeleteParams {
-    pub session_id: String,
-    /// archive (default) or archive-and-native.
-    #[serde(default)]
-    pub scope: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-pub struct SessionExportParams {
-    pub session_id: String,
-    pub provider: String,
-    /// Native provider store root; caller supplies it explicitly.
-    pub root: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct ShowParams {
     /// Ref or WorkSet handle, e.g. terminal/session/3, @last, @failures[1]
     pub source: String,

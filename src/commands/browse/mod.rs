@@ -16,6 +16,7 @@ pub mod perf;
 mod picker;
 mod selection;
 mod text;
+mod versions;
 mod vim;
 mod visual;
 
@@ -36,23 +37,6 @@ use crate::tui::workspace::{WorkspaceFocus, WorkspaceSource};
 
 pub(crate) enum PickerResult {
     Picked(PickedContent),
-    /// Share the focused session, or the current record/part selection.
-    Share(ShareRequest),
-    /// Export, fork, or resume the focused archived session.
-    Lifecycle(LifecycleRequest),
-}
-
-pub(crate) enum LifecycleRequest {
-    Export(String),
-    Fork(String),
-    Resume(String),
-}
-
-pub(crate) enum ShareRequest {
-    /// No marks: share the whole focused session.
-    Session(String),
-    /// Marked dialogues or blocks, possibly across sessions.
-    Selection(Vec<sivtr_core::record::WorkRef>),
 }
 
 struct PickerOptions {
@@ -204,6 +188,59 @@ fn run_picker_guarded(
 /// Shared cancel sentinel for picker Esc/q.
 pub const PICK_CANCELLED_MESSAGE: &str = "Pick cancelled";
 
+/// Typed picker cancellation, recognised through anyhow context layers.
+#[derive(Debug)]
+struct PickCancelled;
+
+impl std::fmt::Display for PickCancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(PICK_CANCELLED_MESSAGE)
+    }
+}
+
+impl std::error::Error for PickCancelled {}
+
+fn cancelled<T>() -> Result<T> {
+    Err(anyhow::Error::new(PickCancelled))
+}
+
 pub fn is_pick_cancelled(error: &anyhow::Error) -> bool {
-    error.to_string() == PICK_CANCELLED_MESSAGE
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<PickCancelled>().is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Context;
+
+    #[test]
+    fn pick_cancel_is_recognised_with_and_without_context() {
+        let direct = cancelled::<()>().expect_err("cancelled result");
+        assert!(is_pick_cancelled(&direct));
+        assert_eq!(direct.to_string(), PICK_CANCELLED_MESSAGE);
+
+        let nested = cancelled::<()>()
+            .context("工作区选择器失败")
+            .context("outer")
+            .expect_err("context preserves cancellation");
+        assert!(is_pick_cancelled(&nested));
+        assert_eq!(nested.to_string(), "outer");
+        assert!(format!("{nested:#}").contains(PICK_CANCELLED_MESSAGE));
+    }
+
+    #[test]
+    fn real_errors_are_not_treated_as_pick_cancel() {
+        let plain = anyhow::anyhow!("workspace load failed");
+        assert!(!is_pick_cancelled(&plain));
+
+        let same_message = anyhow::anyhow!(PICK_CANCELLED_MESSAGE);
+        assert!(!is_pick_cancelled(&same_message));
+
+        let contextual = Err::<(), anyhow::Error>(anyhow::anyhow!("boom"))
+            .context("工作区选择器失败")
+            .expect_err("contextual error");
+        assert!(!is_pick_cancelled(&contextual));
+    }
 }

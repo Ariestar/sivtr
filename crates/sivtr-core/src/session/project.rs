@@ -40,7 +40,7 @@ pub fn project(session: &Session) -> Result<Vec<WorkRecord>> {
     }
 }
 
-fn block_from_event(event: &SessionEvent) -> Option<AgentBlock> {
+pub(crate) fn block_from_event(event: &SessionEvent) -> Option<AgentBlock> {
     let block = match event {
         SessionEvent::Message { role, text, at } => AgentBlock {
             kind: match role {

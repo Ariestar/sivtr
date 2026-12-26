@@ -1,0 +1,34 @@
+{
+  "name": "sivtr",
+  "id": "dev.sivtr.console",
+  "version": "0.1.0",
+  "build": 1,
+  "icon": "assets/icon.png",
+  "theme": "theme.json",
+  "appearance": "system",
+  "dependencies": {
+    "sivtr-native": {
+      "path": "ext/sivtr-native"
+    }
+  },
+  "tailwind": {
+    "fontFamily": {
+      "sans": "system-ui, sans-serif",
+      "mono": "IBM Plex Mono"
+    },
+    "shadow": {
+      "overlay": "0 8px 24px rgba(0, 0, 0, 0.24)"
+    }
+  },
+  "window": {
+    "title": "sivtr",
+    "defaultSize": {
+      "width": 1200,
+      "height": 720
+    },
+    "minSize": {
+      "width": 360,
+      "height": 600
+    }
+  }
+}

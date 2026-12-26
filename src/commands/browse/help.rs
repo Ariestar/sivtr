@@ -9,11 +9,11 @@ use crate::tui::content::view::ContentViewMode;
 use crate::tui::terminal::suspend;
 use crate::tui::workspace::{
     can_open_dialogue_vim, workspace_content_text, ContentIoFocus, ContentScrolls, ExpandedBlocks,
-    Rows, WorkspaceDialogue, WorkspaceFocus, WorkspaceHelpAction, WorkspaceSession,
-    WorkspaceSource,
+    Rows, WorkspaceDialogue, WorkspaceFocus, WorkspaceHelpAction, WorkspaceSource,
 };
 use sivtr_core::record::WorkAt;
 
+use super::cancelled;
 use super::content::{
     dialogue_text_vim_view, workspace_picked_content_for_copy,
     workspace_picked_content_for_cursor_block, PickedContent, WorkspaceCopyShortcut,
@@ -21,20 +21,16 @@ use super::content::{
 use super::nav::{invalidate_panes_below, move_workspace_cursor, ContentBlockCursor};
 use super::panes::ContentPane;
 use super::selection::{
-    apply_selection_action, select_sources, SelectionAction, SelectionContext,
-    WorkspaceSourceSelection,
+    apply_selection_action, select_sources, trim_selection, SelectionAction, SelectionContext,
+    SelectionTrim, WorkspaceSourceSelection,
 };
 use super::vim::open_vim_view;
-use super::PICK_CANCELLED_MESSAGE;
 
 /// Result of dispatching a help-table action.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum HelpDispatch {
     Continue,
     Picked(PickedContent),
-    /// Share the focused session or the current selection.
-    Share(super::ShareRequest),
-    /// Export/fork/resume the focused archived session.
-    Lifecycle(super::LifecycleRequest),
     /// Caller must refresh session/dialogue load (needs SessionColumn).
     Refresh,
 }
@@ -217,32 +213,14 @@ pub(super) fn apply_workspace_help_action(
                 }
             }
         }
-        WorkspaceHelpAction::Share => {
-            if let Some(request) = share_request(rows, *focus, sessions)? {
-                return Ok(HelpDispatch::Share(request));
-            }
+        WorkspaceHelpAction::TrimSelectionBefore => {
+            trim_selection(rows, dialogues, SelectionTrim::Before);
         }
-        WorkspaceHelpAction::ExportNative => {
-            if let Some(session_id) = lifecycle_session(rows, *focus, sessions)? {
-                return Ok(HelpDispatch::Lifecycle(super::LifecycleRequest::Export(
-                    session_id,
-                )));
-            }
+        WorkspaceHelpAction::TrimSelectionAfter => {
+            trim_selection(rows, dialogues, SelectionTrim::After);
         }
-        WorkspaceHelpAction::ForkAcp => {
-            if let Some(session_id) = lifecycle_session(rows, *focus, sessions)? {
-                return Ok(HelpDispatch::Lifecycle(super::LifecycleRequest::Fork(
-                    session_id,
-                )));
-            }
-        }
-        WorkspaceHelpAction::ResumeAcp => {
-            if let Some(session_id) = lifecycle_session(rows, *focus, sessions)? {
-                return Ok(HelpDispatch::Lifecycle(super::LifecycleRequest::Resume(
-                    session_id,
-                )));
-            }
-        }
+        // Handled by the picker before dispatch: it owns the Version overlay state.
+        WorkspaceHelpAction::OpenThreadVersions => {}
         WorkspaceHelpAction::Copy => match *focus {
             WorkspaceFocus::Source => set_focus(focus, fullscreen, rows, WorkspaceFocus::Sessions),
             WorkspaceFocus::Sessions if dialogue_count > 0 => {
@@ -336,9 +314,7 @@ pub(super) fn apply_workspace_help_action(
             invalidate_panes_below(WorkspaceFocus::Source, rows, content_scrolls);
         }
         WorkspaceHelpAction::BackOrCancel => match *focus {
-            WorkspaceFocus::Source | WorkspaceFocus::Sessions => {
-                anyhow::bail!(PICK_CANCELLED_MESSAGE)
-            }
+            WorkspaceFocus::Source | WorkspaceFocus::Sessions => return cancelled(),
             WorkspaceFocus::Dialogues => {
                 set_focus(focus, fullscreen, rows, WorkspaceFocus::Sessions);
             }
@@ -346,7 +322,7 @@ pub(super) fn apply_workspace_help_action(
                 set_focus(focus, fullscreen, rows, WorkspaceFocus::Dialogues);
             }
         },
-        WorkspaceHelpAction::Cancel => anyhow::bail!(PICK_CANCELLED_MESSAGE),
+        WorkspaceHelpAction::Cancel => return cancelled(),
         WorkspaceHelpAction::Refresh => return Ok(HelpDispatch::Refresh),
         // Focus-gated arms that did not match: ignore.
         WorkspaceHelpAction::FocusDialogues
@@ -368,62 +344,6 @@ pub(super) fn apply_workspace_help_action(
     Ok(HelpDispatch::Continue)
 }
 
-/// Resolve what the share shortcut should send. Marks win; otherwise the
-/// focused session is shared whole.
-pub(super) fn share_request(
-    rows: &Rows,
-    focus: WorkspaceFocus,
-    sessions: &[WorkspaceSession],
-) -> Result<Option<super::ShareRequest>> {
-    if !matches!(
-        focus,
-        WorkspaceFocus::Sessions | WorkspaceFocus::Dialogues | WorkspaceFocus::Content
-    ) {
-        return Ok(None);
-    }
-    let anchors = rows.selection.anchors();
-    if !anchors.is_empty() {
-        anyhow::ensure!(
-            anchors.iter().all(|anchor| anchor.scope.is_local()),
-            "mounted remote selections cannot be shared; run share on the owning device"
-        );
-        return Ok(Some(super::ShareRequest::Selection(anchors.to_vec())));
-    }
-    let session = sessions
-        .get(rows.sessions.cursor())
-        .context("no session selected")?;
-    anyhow::ensure!(
-        !session.source.is_remote(),
-        "mounted remote sessions cannot be shared; run share on the owning device"
-    );
-    Ok(Some(super::ShareRequest::Session(
-        session.session_id.clone(),
-    )))
-}
-
-/// Resolve the focused session for export/fork/resume. Remote mounts stay
-/// read-only and must run the action on the owning device.
-fn lifecycle_session(
-    rows: &Rows,
-    focus: WorkspaceFocus,
-    sessions: &[WorkspaceSession],
-) -> Result<Option<String>> {
-    if !matches!(
-        focus,
-        WorkspaceFocus::Sessions | WorkspaceFocus::Dialogues | WorkspaceFocus::Content
-    ) {
-        return Ok(None);
-    }
-    let session = sessions
-        .get(rows.sessions.cursor())
-        .context("no session selected")?;
-    anyhow::ensure!(
-        !session.source.is_remote(),
-        "mounted remote sessions cannot run lifecycle actions; run it on the owning device"
-    );
-    Ok(Some(session.session_id.clone()))
-}
-
 pub(super) fn toggle_fullscreen(
     fullscreen: Option<WorkspaceFocus>,
     focus: WorkspaceFocus,
@@ -435,9 +355,8 @@ pub(super) fn toggle_fullscreen(
     }
 }
 
-/// Toggle the focused list row's selection mark — the single path shared by
-/// the Space key and a dot-gutter click. `true` when panes below need a
-/// refresh (a Source toggle reshapes the session/dialogue trees).
+/// Toggle the focused list row's selection mark. `true` when panes below
+/// need a refresh (a Source toggle reshapes the session/dialogue trees).
 pub(super) fn toggle_list_row(
     focus: WorkspaceFocus,
     idx: usize,

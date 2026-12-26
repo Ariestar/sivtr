@@ -498,7 +498,7 @@ fn rebind_records(records: &[WorkRecord], canonical: &str) -> Vec<WorkRecord> {
         .iter()
         .map(|record| {
             let mut record = record.clone();
-            record.work_ref.path.session = canonical.to_string();
+            record.work_ref.path.set_session(canonical);
             record
         })
         .collect()
@@ -868,7 +868,7 @@ pub fn prune_search_cache(conn: &Connection) -> Result<()> {
 
 /// Bump the global revision and the workspace-scoped one that cached queries
 /// key on, so an ingest in one workspace does not invalidate every other.
-fn bump_search_revision(conn: &Connection, session_row: i64) -> Result<()> {
+pub(crate) fn bump_search_revision(conn: &Connection, session_row: i64) -> Result<()> {
     let workspace_key: String = conn
         .query_row(
             "SELECT workspace_key FROM sessions_native WHERE id = ?1",
@@ -1101,7 +1101,7 @@ fn projected_session_records(conn: &Connection, session_row: i64) -> Result<Vec<
     // happened to hash. Older archives stored refs under a truncated id, so
     // rebinding here keeps reads consistent without a migration.
     for record in &mut records {
-        record.work_ref.path.session = global_id.clone();
+        record.work_ref.path.set_session(global_id.clone());
     }
     Ok(records)
 }
@@ -1207,7 +1207,7 @@ pub fn load_captured_records_page(
             let payload = payload.context("failed to read a captured record")?;
             let mut record: WorkRecord =
                 serde_json::from_slice(&payload).context("failed to decode a captured record")?;
-            record.work_ref.path.session = global.clone();
+            record.work_ref.path.set_session(global.clone());
             records.push(strip_record(record, mode));
         }
         Ok(Some(records))
@@ -1242,6 +1242,25 @@ pub fn list_workspace_sessions(
     cwd: Option<&Path>,
     recent_per_namespace: Option<usize>,
 ) -> Result<Vec<ListedSession>> {
+    list_workspace_sessions_with_visibility(
+        conn,
+        namespaces,
+        cwd,
+        recent_per_namespace,
+        LibraryVisibility::Active,
+    )
+}
+
+/// [`list_workspace_sessions`] with an explicit library visibility. Exact-ref
+/// resolution passes [`LibraryVisibility::All`] so an archived or trashed
+/// session stays addressable by its ref.
+pub(crate) fn list_workspace_sessions_with_visibility(
+    conn: &Connection,
+    namespaces: &[&str],
+    cwd: Option<&Path>,
+    recent_per_namespace: Option<usize>,
+    visibility: LibraryVisibility,
+) -> Result<Vec<ListedSession>> {
     let browsing_key = cwd
         .and_then(crate::workspace::repo_identity)
         .unwrap_or_default();
@@ -1250,18 +1269,20 @@ pub fn list_workspace_sessions(
         .unwrap_or_default();
 
     let mut listed = Vec::new();
+    let visibility = library_visibility_sql(conn, "sessions_native", visibility)?;
     for namespace in namespaces {
         let limit = recent_per_namespace.map(|limit| limit as i64).unwrap_or(-1);
         let no_filter = cwd.is_none() as i64;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT id, source_path FROM sessions_native
              WHERE provider = ?1
                AND (?4 = 1
                     OR cwd_norm = ?2
                     OR (?3 != '' AND workspace_key = ?3))
+               {visibility}
              ORDER BY mtime_secs DESC, mtime_nanos DESC, id DESC
              LIMIT ?5",
-        )?;
+        ))?;
         let rows: Vec<(i64, String)> = stmt
             .query_map(
                 params![namespace, cwd_norm, browsing_key, no_filter, limit],
@@ -1288,12 +1309,33 @@ pub fn list_recent_records(
     window: &crate::search::RecordWindow,
     mode: BlobMode,
 ) -> Result<(Vec<WorkRecord>, Vec<i64>)> {
+    list_recent_records_with_visibility(
+        conn,
+        namespaces,
+        cwd,
+        window,
+        mode,
+        LibraryVisibility::Active,
+    )
+}
+
+/// [`list_recent_records`] with an explicit library visibility. Exact-ref
+/// resolution passes [`LibraryVisibility::All`] so the newest window still
+/// reaches an archived target.
+pub(crate) fn list_recent_records_with_visibility(
+    conn: &Connection,
+    namespaces: &[&str],
+    cwd: Option<&Path>,
+    window: &crate::search::RecordWindow,
+    mode: BlobMode,
+    visibility: LibraryVisibility,
+) -> Result<(Vec<WorkRecord>, Vec<i64>)> {
     // One snapshot: metadata pages and their blobs cannot come from different
     // commits while a sync writer runs in WAL mode.
     let tx = conn
         .unchecked_transaction()
         .context("Failed to start the newest record window")?;
-    let result = list_recent_records_snapshot(&tx, namespaces, cwd, window, mode)?;
+    let result = list_recent_records_snapshot(&tx, namespaces, cwd, window, mode, visibility)?;
     tx.commit()
         .context("Failed to finish the newest record window")?;
     Ok(result)
@@ -1305,6 +1347,7 @@ fn list_recent_records_snapshot(
     cwd: Option<&Path>,
     window: &crate::search::RecordWindow,
     mode: BlobMode,
+    visibility: LibraryVisibility,
 ) -> Result<(Vec<WorkRecord>, Vec<i64>)> {
     if namespaces.is_empty() || window.limit == 0 {
         return Ok((Vec::new(), Vec::new()));
@@ -1337,12 +1380,14 @@ fn list_recent_records_snapshot(
            AND (?{exit_param} IS NULL OR r.exit_code = ?{exit_param})
            AND (?{min_param} IS NULL OR r.duration_ms >= ?{min_param})
            AND (?{max_param} IS NULL OR r.duration_ms <= ?{max_param})
+           {}
          ORDER BY COALESCE(r.ended_at, r.started_at) DESC,
                   s.provider ASC,
                   s.session_id ASC,
                   CAST(r.idx AS TEXT) ASC,
                   r.id ASC
-         LIMIT ?{limit_param} OFFSET ?{offset_param}"
+         LIMIT ?{limit_param} OFFSET ?{offset_param}",
+        library_visibility_sql(conn, "s", visibility)?
     );
     let mut metadata = conn
         .prepare(&metadata_statement)
@@ -1785,6 +1830,151 @@ pub fn list_session_rows(
     Ok(rows)
 }
 
+/// Library overlay state for one session. `Active` is the absence of an
+/// overlay row; only archived/trashed sessions are stored.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryState {
+    #[default]
+    Active,
+    Archived,
+    Trashed,
+}
+
+impl LibraryState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Archived => "archived",
+            Self::Trashed => "trashed",
+        }
+    }
+}
+
+/// Which library states a listing returns. `Active` mirrors the default
+/// browse view; `All` includes archived and trashed rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryVisibility {
+    #[default]
+    Active,
+    Archived,
+    Trashed,
+    All,
+}
+
+impl LibraryVisibility {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "active" => Ok(Self::Active),
+            "archived" => Ok(Self::Archived),
+            "trashed" => Ok(Self::Trashed),
+            "all" => Ok(Self::All),
+            other => anyhow::bail!(
+                "unknown library state `{other}`; use active, archived, trashed, or all"
+            ),
+        }
+    }
+}
+
+/// Table owned by the studio library module. Archive queries only read it;
+/// the module creates it on demand.
+const LIBRARY_STATE_TABLE: &str = "studio_library_state";
+
+fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1
+         )",
+        [name],
+        |row| row.get(0),
+    )
+    .with_context(|| format!("Failed to inspect the `{name}` table"))
+}
+
+/// SQL fragment restricting a session query to the requested library
+/// visibility. `alias` names the `sessions_native` reference in the query.
+/// The library state table is created lazily, so an archive that never used
+/// the studio has no overlay and every row is active.
+pub fn library_visibility_sql(
+    conn: &Connection,
+    alias: &str,
+    visibility: LibraryVisibility,
+) -> Result<String> {
+    anyhow::ensure!(
+        !alias.is_empty()
+            && alias
+                .chars()
+                .all(|value| value.is_ascii_alphanumeric() || value == '_'),
+        "invalid session table alias"
+    );
+    if !table_exists(conn, LIBRARY_STATE_TABLE)? {
+        return Ok(match visibility {
+            LibraryVisibility::Active | LibraryVisibility::All => String::new(),
+            LibraryVisibility::Archived | LibraryVisibility::Trashed => " AND 1 = 0".to_string(),
+        });
+    }
+    Ok(match visibility {
+        LibraryVisibility::Active => format!(
+            " AND NOT EXISTS (SELECT 1 FROM {LIBRARY_STATE_TABLE} l
+                              WHERE l.session_id = {alias}.global_id)"
+        ),
+        LibraryVisibility::Archived => format!(
+            " AND EXISTS (SELECT 1 FROM {LIBRARY_STATE_TABLE} l
+                          WHERE l.session_id = {alias}.global_id AND l.state = 'archived')"
+        ),
+        LibraryVisibility::Trashed => format!(
+            " AND EXISTS (SELECT 1 FROM {LIBRARY_STATE_TABLE} l
+                          WHERE l.session_id = {alias}.global_id AND l.state = 'trashed')"
+        ),
+        LibraryVisibility::All => String::new(),
+    })
+}
+
+/// Canonical ids of sessions the library hides from the default browse view.
+/// Retention callers use this so an archived or trashed session is not
+/// silently pruned as if it were active.
+pub fn library_hidden_ids(conn: &Connection) -> Result<HashSet<String>> {
+    if !table_exists(conn, LIBRARY_STATE_TABLE)? {
+        return Ok(HashSet::new());
+    }
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT session_id FROM {LIBRARY_STATE_TABLE} WHERE state IN ('archived', 'trashed')"
+        ))
+        .context("failed to prepare the hidden library session lookup")?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .context("failed to read hidden library sessions")?;
+    rows.collect::<std::result::Result<HashSet<_>, _>>()
+        .context("failed to read a hidden library session")
+}
+
+fn session_list_where(conn: &Connection, filter: &SessionListQuery<'_>) -> Result<String> {
+    let visibility = library_visibility_sql(conn, "sessions_native", filter.visibility)?;
+    Ok(format!(
+        "WHERE (?1 IS NULL OR sivtr_lower(provider) = sivtr_lower(?1))
+           AND (?2 IS NULL OR workspace_key = ?2
+                OR (?3 IS NOT NULL AND cwd = ?3))
+           AND (?4 IS NULL OR sivtr_lower(project) = sivtr_lower(?4))
+           AND (?5 IS NULL
+                OR instr(sivtr_lower(provider), ?5) > 0
+                OR instr(sivtr_lower(session_id), ?5) > 0
+                OR instr(sivtr_lower(IFNULL(title, '')), ?5) > 0
+                OR instr(sivtr_lower(project), ?5) > 0
+                OR instr(sivtr_lower(IFNULL(cwd, '')), ?5) > 0)
+           AND (?6 IS NULL OR starred = ?6)
+           AND (?7 IS NULL
+                OR EXISTS (SELECT 1 FROM session_tags t
+                           WHERE t.provider = sessions_native.provider
+                             AND t.session_id = sessions_native.session_id
+                             AND sivtr_lower(t.tag) = sivtr_lower(?7)))
+           AND (?8 IS NULL
+                OR julianday(COALESCE(ended_at, started_at)) >= julianday(?8))
+           {visibility}"
+    ))
+}
+
 /// Filters applied inside SQLite so a bounded session listing does not load
 /// every row into the caller first.
 #[derive(Debug, Clone, Default)]
@@ -1800,6 +1990,9 @@ pub struct SessionListQuery<'a> {
     pub tag: Option<&'a str>,
     /// UTC `YYYY-MM-DD HH:MM:SS.mmm`, compared against the normalized row time.
     pub since: Option<&'a str>,
+    /// Defaults to active sessions; archived/trashed rows need an explicit
+    /// library view.
+    pub visibility: LibraryVisibility,
     pub limit: usize,
 }
 
@@ -1808,28 +2001,12 @@ pub fn list_session_rows_matching(
     filter: &SessionListQuery<'_>,
 ) -> Result<Vec<SessionRow>> {
     let limit = i64::try_from(filter.limit).context("session list limit is too large")?;
+    let where_sql = session_list_where(conn, filter)?;
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {SESSION_ROW_COLUMNS}
              FROM sessions_native
-             WHERE (?1 IS NULL OR sivtr_lower(provider) = sivtr_lower(?1))
-               AND (?2 IS NULL OR workspace_key = ?2
-                    OR (?3 IS NOT NULL AND cwd = ?3))
-               AND (?4 IS NULL OR sivtr_lower(project) = sivtr_lower(?4))
-               AND (?5 IS NULL
-                    OR instr(sivtr_lower(provider), ?5) > 0
-                    OR instr(sivtr_lower(session_id), ?5) > 0
-                    OR instr(sivtr_lower(IFNULL(title, '')), ?5) > 0
-                    OR instr(sivtr_lower(project), ?5) > 0
-                    OR instr(sivtr_lower(IFNULL(cwd, '')), ?5) > 0)
-               AND (?6 IS NULL OR starred = ?6)
-               AND (?7 IS NULL
-                    OR EXISTS (SELECT 1 FROM session_tags t
-                               WHERE t.provider = sessions_native.provider
-                                 AND t.session_id = sessions_native.session_id
-                                 AND sivtr_lower(t.tag) = sivtr_lower(?7)))
-               AND (?8 IS NULL
-                    OR julianday(COALESCE(ended_at, started_at)) >= julianday(?8))
+             {where_sql}
              ORDER BY COALESCE(ended_at, started_at, synced_at) DESC, id DESC
              LIMIT ?9"
         ))
@@ -1855,6 +2032,32 @@ pub fn list_session_rows_matching(
     Ok(rows)
 }
 
+/// Count sessions matching the same filters as [`list_session_rows_matching`]
+/// without materializing them.
+pub fn count_session_rows_matching(
+    conn: &Connection,
+    filter: &SessionListQuery<'_>,
+) -> Result<usize> {
+    let where_sql = session_list_where(conn, filter)?;
+    let total: i64 = conn
+        .query_row(
+            &format!("SELECT COUNT(*) FROM sessions_native {where_sql}"),
+            params![
+                filter.provider,
+                filter.workspace_key,
+                filter.workspace_path,
+                filter.project,
+                filter.query,
+                filter.starred.map(i64::from),
+                filter.tag,
+                filter.since,
+            ],
+            |row| row.get(0),
+        )
+        .context("Failed to count filtered sessions")?;
+    usize::try_from(total).context("filtered session count is out of range")
+}
+
 pub fn session_row_by_key(
     conn: &Connection,
     provider: &str,
@@ -1869,6 +2072,17 @@ pub fn session_row_by_key(
     )
     .optional()
     .context("Failed to read archived session row")
+}
+
+/// One session row by its canonical (archive-owned) id.
+pub fn session_row_by_global_id(conn: &Connection, global_id: &str) -> Result<Option<SessionRow>> {
+    conn.query_row(
+        &format!("SELECT {SESSION_ROW_COLUMNS} FROM sessions_native WHERE global_id = ?1"),
+        [global_id],
+        session_row_from,
+    )
+    .optional()
+    .context("Failed to read archived session row by canonical id")
 }
 
 /// One archive row removed locally while its encrypted cloud copy stays in
@@ -2155,6 +2369,9 @@ pub struct CachedCloudHash {
     pub record_count: i64,
     pub content_revision: i64,
     pub content_hash: String,
+    /// Attachment mode the hash was computed with; `None` marks a cache row
+    /// written before the mode was tracked and must be recomputed.
+    pub include_attachments: Option<bool>,
 }
 
 pub type CloudHashMap = HashMap<i64, CachedCloudHash>;
@@ -2163,7 +2380,7 @@ pub fn cloud_hash_map(conn: &Connection) -> Result<CloudHashMap> {
     let mut stmt = conn
         .prepare(
             "SELECT session_row, mtime_secs, mtime_nanos, size, files_fingerprint,
-                    record_count, content_revision, content_hash
+                    record_count, content_revision, content_hash, include_attachments
              FROM cloud_session_cache",
         )
         .context("Failed to prepare cloud hash cache listing")?;
@@ -2179,6 +2396,7 @@ pub fn cloud_hash_map(conn: &Connection) -> Result<CloudHashMap> {
                     record_count: row.get(5)?,
                     content_revision: row.get(6)?,
                     content_hash: row.get(7)?,
+                    include_attachments: row.get::<_, Option<i64>>(8)?.map(|value| value != 0),
                 },
             ))
         })
@@ -2191,18 +2409,23 @@ pub fn cloud_hash_map(conn: &Connection) -> Result<CloudHashMap> {
     Ok(cache)
 }
 
-pub fn cached_cloud_hash<'a>(cache: &'a CloudHashMap, row: &SessionRow) -> Option<&'a str> {
+pub fn cached_cloud_hash<'a>(
+    cache: &'a CloudHashMap,
+    row: &SessionRow,
+    include_attachments: bool,
+) -> Option<&'a str> {
     let cached = cache.get(&row.row_id)?;
     (cached.mtime_secs == row.mtime_secs
         && cached.mtime_nanos == row.mtime_nanos
         && cached.size == row.size
         && cached.files_fingerprint == row.files_fingerprint
         && cached.record_count == row.record_count
-        && cached.content_revision == row.content_revision)
-        .then_some(cached.content_hash.as_str())
+        && cached.content_revision == row.content_revision
+        && cached.include_attachments == Some(include_attachments))
+    .then_some(cached.content_hash.as_str())
 }
 
-pub fn store_cloud_hashes(conn: &Connection, entries: &[(SessionRow, String)]) -> Result<()> {
+pub fn store_cloud_hashes(conn: &Connection, entries: &[(SessionRow, String, bool)]) -> Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
@@ -2214,8 +2437,8 @@ pub fn store_cloud_hashes(conn: &Connection, entries: &[(SessionRow, String)]) -
             .prepare(
                 "INSERT INTO cloud_session_cache (
                      session_row, mtime_secs, mtime_nanos, size, files_fingerprint,
-                     record_count, content_revision, content_hash
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     record_count, content_revision, content_hash, include_attachments
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(session_row) DO UPDATE SET
                      mtime_secs = excluded.mtime_secs,
                      mtime_nanos = excluded.mtime_nanos,
@@ -2223,10 +2446,11 @@ pub fn store_cloud_hashes(conn: &Connection, entries: &[(SessionRow, String)]) -
                      files_fingerprint = excluded.files_fingerprint,
                      record_count = excluded.record_count,
                      content_revision = excluded.content_revision,
-                     content_hash = excluded.content_hash",
+                     content_hash = excluded.content_hash,
+                     include_attachments = excluded.include_attachments",
             )
             .context("Failed to prepare cloud hash cache writes")?;
-        for (row, content_hash) in entries {
+        for (row, content_hash, include_attachments) in entries {
             let revision: Option<i64> = transaction
                 .query_row(
                     "SELECT content_revision FROM sessions_native WHERE id = ?1",
@@ -2248,6 +2472,7 @@ pub fn store_cloud_hashes(conn: &Connection, entries: &[(SessionRow, String)]) -
                     row.record_count,
                     row.content_revision,
                     content_hash,
+                    i64::from(*include_attachments),
                 ])
                 .context("Failed to cache cloud content hash")?;
         }
@@ -2258,6 +2483,27 @@ pub fn store_cloud_hashes(conn: &Connection, entries: &[(SessionRow, String)]) -
     Ok(())
 }
 
+fn set_cloud_backed(
+    transaction: &rusqlite::Transaction<'_>,
+    keys: &[(String, String, i64)],
+) -> Result<usize> {
+    let mut updated = 0usize;
+    let mut statement = transaction
+        .prepare(
+            "UPDATE sessions SET cloud_backed = 1
+             WHERE id IN (SELECT id FROM sessions_native
+                          WHERE provider = ?1 AND session_id = ?2)
+               AND content_revision = ?3 AND cloud_backed = 0",
+        )
+        .context("Failed to prepare cloud-backed marker updates")?;
+    for (provider, session_id, content_revision) in keys {
+        updated += statement
+            .execute(params![provider, session_id, content_revision])
+            .context("Failed to mark session as cloud backed")?;
+    }
+    Ok(updated)
+}
+
 pub fn mark_cloud_backed(conn: &Connection, keys: &[(String, String, i64)]) -> Result<usize> {
     if keys.is_empty() {
         return Ok(0);
@@ -2265,22 +2511,27 @@ pub fn mark_cloud_backed(conn: &Connection, keys: &[(String, String, i64)]) -> R
     let transaction = conn
         .unchecked_transaction()
         .context("Failed to begin cloud-backed marker transaction")?;
-    let mut updated = 0usize;
-    {
-        let mut statement = transaction
-            .prepare(
-                "UPDATE sessions SET cloud_backed = 1
-                 WHERE id IN (SELECT id FROM sessions_native
-                              WHERE provider = ?1 AND session_id = ?2)
-                   AND content_revision = ?3 AND cloud_backed = 0",
-            )
-            .context("Failed to prepare cloud-backed marker updates")?;
-        for (provider, session_id, content_revision) in keys {
-            updated += statement
-                .execute(params![provider, session_id, content_revision])
-                .context("Failed to mark session as cloud backed")?;
-        }
-    }
+    let updated = set_cloud_backed(&transaction, keys)?;
+    transaction
+        .commit()
+        .context("Failed to commit cloud-backed markers")?;
+    Ok(updated)
+}
+
+/// Replace every local cloud-backed marker with the verified current keys.
+/// Rows whose local content no longer matches a verified remote copy are
+/// demoted so retention never treats them as an identical cloud replica.
+pub fn replace_cloud_backed(conn: &Connection, keys: &[(String, String, i64)]) -> Result<usize> {
+    let transaction = conn
+        .unchecked_transaction()
+        .context("Failed to begin cloud-backed marker transaction")?;
+    transaction
+        .execute(
+            "UPDATE sessions SET cloud_backed = 0 WHERE cloud_backed != 0",
+            [],
+        )
+        .context("Failed to clear cloud-backed markers")?;
+    let updated = set_cloud_backed(&transaction, keys)?;
     transaction
         .commit()
         .context("Failed to commit cloud-backed markers")?;
@@ -2327,8 +2578,8 @@ pub fn remove_missing_sessions(
 ) -> Result<usize> {
     if source_paths.is_empty() {
         // An empty scan is ambiguous: the source root may be unmounted or
-        // temporarily unreadable. Keep the rows; `sivtr session prune`
-        // removes them when the removal is intentional.
+        // temporarily unreadable. Keep the rows; retention prune removes them
+        // when the removal is intentional.
         crate::diagnostics::warn(format!(
             "source scan for `{provider}` returned no files; keeping archived sessions"
         ));
@@ -2852,10 +3103,12 @@ pub fn list_scope_record_ids(
         "SELECT r.id FROM records r JOIN sessions_native s ON s.id = r.session_row
          WHERE s.provider IN ({placeholders})
            AND (?1 = 1 OR s.cwd_norm = ?2 OR (?3 != '' AND s.workspace_key = ?3))
+           {}
          ORDER BY s.provider ASC,
                   s.session_id ASC,
                   CAST(r.idx AS TEXT) ASC
          LIMIT ?{}",
+        library_visibility_sql(conn, "s", LibraryVisibility::Active)?,
         namespaces.len() + 4
     );
     let mut values = vec![

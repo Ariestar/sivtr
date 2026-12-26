@@ -12,6 +12,7 @@ pub mod output;
 pub mod pane;
 pub mod pty;
 pub mod remote;
+pub mod thread_api;
 pub mod tui;
 
 #[cfg(test)]
@@ -131,8 +132,8 @@ fn run() -> Result<()> {
         Some(Commands::Share(command)) => {
             commands::system::cloud::execute_share(&command)?;
         }
-        Some(Commands::Session(command)) => {
-            commands::system::session::execute(&command)?;
+        Some(Commands::Thread(command)) => {
+            commands::system::thread::execute(command)?;
         }
         Some(Commands::Export(command)) => {
             commands::system::export::execute(&command)?;

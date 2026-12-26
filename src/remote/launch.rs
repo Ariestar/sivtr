@@ -73,7 +73,14 @@ pub fn start(verbose: bool) -> Result<()> {
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log));
     detach(&mut command);
-    command.spawn().context("Failed to start sivtr daemon")?;
+    {
+        // A detached child on Windows inherits inheritable handles, including
+        // the parent's piped stdout/stderr from Node/Bun. Clear inheritance on
+        // our own std handles while spawning so those pipes close with us.
+        #[cfg(windows)]
+        let _inherit_guard = StdHandleInheritanceGuard::clear();
+        command.spawn().context("Failed to start sivtr daemon")?;
+    }
 
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
@@ -181,6 +188,58 @@ fn detach(command: &mut Command) {
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+}
+
+/// Temporarily clear inheritance on this process's standard handles so a
+/// detached daemon does not keep a caller's pipes open after `serve start`
+/// exits. Flags are restored when the guard drops.
+#[cfg(windows)]
+struct StdHandleInheritanceGuard(Vec<(winapi::um::winnt::HANDLE, u32)>);
+
+#[cfg(windows)]
+impl StdHandleInheritanceGuard {
+    fn clear() -> Self {
+        use winapi::um::handleapi::{GetHandleInformation, SetHandleInformation};
+        use winapi::um::processenv::GetStdHandle;
+        use winapi::um::winbase::{
+            HANDLE_FLAG_INHERIT, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        let mut saved = Vec::new();
+        for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: these calls only inspect or update inheritance flags on
+            // this process's standard handles.
+            unsafe {
+                let handle = GetStdHandle(id);
+                if handle.is_null() || handle as isize == -1 {
+                    continue;
+                }
+                let mut flags = 0_u32;
+                if GetHandleInformation(handle, &mut flags) == 0 {
+                    continue;
+                }
+                if flags & HANDLE_FLAG_INHERIT != 0
+                    && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) != 0
+                {
+                    saved.push((handle, flags));
+                }
+            }
+        }
+        Self(saved)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StdHandleInheritanceGuard {
+    fn drop(&mut self) {
+        use winapi::um::handleapi::SetHandleInformation;
+        use winapi::um::winbase::HANDLE_FLAG_INHERIT;
+        for (handle, flags) in self.0.drain(..) {
+            // SAFETY: the handle was valid when saved; restore its flag.
+            unsafe {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, flags & HANDLE_FLAG_INHERIT);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]

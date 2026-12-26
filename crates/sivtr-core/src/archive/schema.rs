@@ -195,6 +195,14 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         "content_revision",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
+    // Nullable on purpose: rows cached before the attachment mode was tracked
+    // have an unknown mode and must be recomputed instead of reused.
+    ensure_table_column(
+        conn,
+        "cloud_session_cache",
+        "include_attachments",
+        "INTEGER",
+    )?;
     ensure_table_column(
         conn,
         "ignored_sessions",
@@ -600,7 +608,8 @@ CREATE TABLE IF NOT EXISTS cloud_session_cache (
     files_fingerprint INTEGER NOT NULL,
     record_count      INTEGER NOT NULL,
     content_revision  INTEGER NOT NULL,
-    content_hash      TEXT NOT NULL
+    content_hash      TEXT NOT NULL,
+    include_attachments INTEGER
 );
 
 -- One row per WorkRecord, in ref-index order. `blob` is the full

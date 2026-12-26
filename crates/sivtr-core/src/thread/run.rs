@@ -1,0 +1,878 @@
+//! Node-local agent Runs, continuation planning and ACP execution.
+//!
+//! A Run owns one native agent session and references the Thread Versions it
+//! produced. Continuations reuse a cache-compatible Run/session when the target
+//! Version only extends the Run's prefix, send only the delta, and otherwise
+//! start a new native session without overwriting an advanced head.
+
+use std::io::{BufRead, Write};
+use std::path::Path;
+
+use anyhow::{ensure, Context, Result};
+use rusqlite::Connection;
+use serde_json::{json, Map, Value};
+
+use crate::acp::runtime::AcpClient;
+use crate::acp::AcpProcess;
+use crate::record::MessageRole;
+use crate::session::SessionEvent;
+
+use super::model::*;
+use super::ops::{self, optional_bool, optional_str, required_str};
+use super::store;
+
+/// Minimal ACP driver so real child processes and synthetic in-memory fixtures
+/// exercise the same continuation code.
+pub trait AcpDriver {
+    fn initialize(&mut self) -> Result<()>;
+    fn new_session(&mut self, cwd: &str) -> Result<String>;
+    fn load_session(&mut self, session_id: &str, cwd: &str) -> Result<()>;
+    fn prompt(&mut self, session_id: &str, text: &str) -> Result<Vec<Value>>;
+    /// Stream each notification to `on_update` as it arrives, then return all
+    /// updates. Drivers without native streaming may fall back to `prompt`.
+    fn prompt_streaming(
+        &mut self,
+        session_id: &str,
+        text: &str,
+        on_update: &mut dyn FnMut(&Value) -> Result<()>,
+    ) -> Result<Vec<Value>> {
+        let updates = self.prompt(session_id, text)?;
+        for update in &updates {
+            on_update(update)?;
+        }
+        Ok(updates)
+    }
+}
+
+impl AcpDriver for AcpProcess {
+    fn initialize(&mut self) -> Result<()> {
+        AcpProcess::initialize(self).map(|_| ())
+    }
+
+    fn new_session(&mut self, cwd: &str) -> Result<String> {
+        AcpProcess::new_session(self, cwd)
+    }
+
+    fn load_session(&mut self, session_id: &str, cwd: &str) -> Result<()> {
+        AcpProcess::load_session(self, session_id, cwd)
+    }
+
+    fn prompt(&mut self, session_id: &str, text: &str) -> Result<Vec<Value>> {
+        AcpProcess::prompt(self, session_id, text)
+    }
+
+    fn prompt_streaming(
+        &mut self,
+        session_id: &str,
+        text: &str,
+        on_update: &mut dyn FnMut(&Value) -> Result<()>,
+    ) -> Result<Vec<Value>> {
+        AcpProcess::prompt_streaming(self, session_id, text, on_update)
+    }
+}
+
+/// Adapter implementing [`AcpDriver`] over the in-memory test-friendly client.
+pub struct AcpClientDriver<'a, R: BufRead, W: Write> {
+    client: &'a mut AcpClient<R, W>,
+}
+
+impl<'a, R: BufRead, W: Write> AcpClientDriver<'a, R, W> {
+    pub fn new(client: &'a mut AcpClient<R, W>) -> Self {
+        Self { client }
+    }
+}
+
+impl<R: BufRead, W: Write> AcpDriver for AcpClientDriver<'_, R, W> {
+    fn initialize(&mut self) -> Result<()> {
+        self.client.initialize().map(|_| ())
+    }
+
+    fn new_session(&mut self, cwd: &str) -> Result<String> {
+        self.client.new_session(cwd)
+    }
+
+    fn load_session(&mut self, session_id: &str, cwd: &str) -> Result<()> {
+        self.client.load_session(session_id, cwd)
+    }
+
+    fn prompt(&mut self, session_id: &str, text: &str) -> Result<Vec<Value>> {
+        self.client.prompt(session_id, text)
+    }
+
+    fn prompt_streaming(
+        &mut self,
+        session_id: &str,
+        text: &str,
+        on_update: &mut dyn FnMut(&Value) -> Result<()>,
+    ) -> Result<Vec<Value>> {
+        self.client.prompt_streaming(session_id, text, on_update)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContinueMode {
+    /// Same native session, unchanged prefix.
+    Resume,
+    /// Same native session, append-only delta turns injected before the prompt.
+    ResumeWithDelta,
+    /// New native session seeded from a Version projection.
+    Replay,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ContinuePlan {
+    pub thread_id: String,
+    pub target_version: String,
+    pub mode: ContinueMode,
+    pub provider: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub profile_fingerprint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub cwd: String,
+    pub seed_turn_ids: Vec<String>,
+    pub seed_text: String,
+    pub delta_turn_ids: Vec<String>,
+    pub delta_text: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
+/// Enforce the execution target contract: explicit local node, absolute cwd
+/// and explicit consent. Cloud/storage replicas never spawn agents.
+pub fn validate_execution_target(fields: &Map<String, Value>) -> Result<(String, String)> {
+    let node = required_str(fields, "node")?;
+    let node_trimmed = node.trim();
+    if node_trimmed.is_empty() {
+        return Err(error(
+            ThreadErrorCode::ExecutionRejected,
+            "execution requires an explicit `node` target",
+        ));
+    }
+    let lower = node_trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "cloud" | "storage" | "s3" | "remote" | "database" | "archive"
+    ) {
+        return Err(error(
+            ThreadErrorCode::ExecutionRejected,
+            format!("node target `{node_trimmed}` is storage/cloud-only and cannot execute agents"),
+        ));
+    }
+    let local_node = std::env::var("SIVTR_NODE_ID")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| crate::cloud::device_id().ok());
+    let is_local = lower == "local"
+        || local_node
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(node_trimmed));
+    if !is_local {
+        return Err(error(
+            ThreadErrorCode::ExecutionRejected,
+            format!(
+                "node target `{node_trimmed}` is not this node; execution must target the local node explicitly"
+            ),
+        ));
+    }
+    let cwd = required_str(fields, "cwd")?;
+    let path = Path::new(&cwd);
+    if !path.is_absolute() {
+        return Err(error(
+            ThreadErrorCode::ExecutionRejected,
+            format!("execution requires an absolute `cwd`, got `{cwd}`"),
+        ));
+    }
+    let consent = optional_bool(fields, "consent", false)?;
+    if !consent {
+        return Err(error(
+            ThreadErrorCode::ExecutionRejected,
+            "execution requires explicit `consent: true` for this node target",
+        ));
+    }
+    Ok((node_trimmed.to_string(), cwd))
+}
+
+pub(crate) fn parse_command_argv(value: &Value) -> Result<Vec<String>> {
+    let argv = match value {
+        Value::Array(items) => items
+            .iter()
+            .map(|item| {
+                item.as_str().map(str::to_string).ok_or_else(|| {
+                    error(
+                        ThreadErrorCode::ExecutionRejected,
+                        "`command` entries must be strings",
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Value::String(text) => text.split_whitespace().map(str::to_string).collect(),
+        _ => {
+            return Err(error(
+                ThreadErrorCode::ExecutionRejected,
+                "`command` must be an argv array or command string",
+            ))
+        }
+    };
+    if argv.is_empty() {
+        return Err(error(
+            ThreadErrorCode::ExecutionRejected,
+            "`command` must not be empty",
+        ));
+    }
+    Ok(argv)
+}
+
+fn command_argv(fields: &Map<String, Value>) -> Result<Vec<String>> {
+    let value = fields.get("command").ok_or_else(|| {
+        error(
+            ThreadErrorCode::ExecutionRejected,
+            "execution requires an explicit `command` argv array",
+        )
+    })?;
+    parse_command_argv(value)
+}
+
+fn profile_fingerprint(provider: &str, cwd: &str, argv: &[String]) -> String {
+    let canonical = format!("{provider}\0{cwd}\0{}", argv.join("\0"));
+    store::hash_bytes(canonical.as_bytes())
+}
+
+fn lease_until_from_fields(fields: &Map<String, Value>) -> Result<Option<String>> {
+    let until = optional_str(fields, "until")?.or(optional_str(fields, "lease_until")?);
+    if let Some(until) = &until {
+        let parsed = chrono::DateTime::parse_from_rfc3339(until)
+            .with_context(|| format!("invalid lease expiry `{until}`"))?;
+        ensure!(
+            parsed > chrono::Utc::now(),
+            "lease expiry must be in the future"
+        );
+    }
+    Ok(until)
+}
+
+fn seed_turns_from_request(
+    _conn: &Connection,
+    version: &Version,
+    fields: &Map<String, Value>,
+) -> Result<Vec<String>> {
+    let turns = fields
+        .get("turns")
+        .or_else(|| fields.get("seed_turns"))
+        .or_else(|| fields.get("indices"))
+        .and_then(Value::as_array);
+    let Some(turns) = turns else {
+        return Ok(version.turns.clone());
+    };
+    let mut selected = Vec::new();
+    for item in turns {
+        if let Some(turn_id) = item.as_str() {
+            ensure!(
+                version.turns.iter().any(|candidate| candidate == turn_id),
+                "seed turn `{turn_id}` is not in version `{}`",
+                version.id
+            );
+            selected.push(turn_id.to_string());
+        } else if let Some(position) = item.as_u64() {
+            let position = usize::try_from(position).context("seed turn position")?;
+            ensure!(
+                (1..=version.turns.len()).contains(&position),
+                "seed turn position {position} is outside version `{}`",
+                version.id
+            );
+            selected.push(version.turns[position - 1].clone());
+        } else {
+            anyhow::bail!("seed turns must be turn ids or 1-based positions");
+        }
+    }
+    Ok(selected)
+}
+
+fn render_turn_text(conn: &Connection, turn_id: &str) -> Result<String> {
+    let items = store::read_turn_items(conn, turn_id)?;
+    let mut parts = Vec::with_capacity(items.len());
+    for item in items {
+        match item.reference.kind.as_str() {
+            "record" => {
+                let record: crate::record::WorkRecord =
+                    serde_json::from_value(item.value).context("decode record for replay seed")?;
+                parts.push(record.combined_text());
+            }
+            "event" => {
+                let event: SessionEvent =
+                    serde_json::from_value(item.value).context("decode event for replay seed")?;
+                parts.push(render_event(&event));
+            }
+            _ => parts.push(item.value.to_string()),
+        }
+    }
+    Ok(parts
+        .into_iter()
+        .filter(|part| !part.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+fn render_event(event: &SessionEvent) -> String {
+    match event {
+        SessionEvent::Message { role, text, .. } => {
+            let label = match role {
+                MessageRole::User => "user",
+                MessageRole::Assistant => "assistant",
+                MessageRole::System => "system",
+                MessageRole::Reasoning => "reasoning",
+            };
+            format!("{label}: {text}")
+        }
+        SessionEvent::ToolCall { name, input, .. } => format!("tool {name}: {input}"),
+        SessionEvent::ToolUpdate { output, .. } => output.clone().unwrap_or_default(),
+        SessionEvent::Usage { .. } => String::new(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn render_turns_text(conn: &Connection, turn_ids: &[String]) -> Result<String> {
+    let mut texts = Vec::new();
+    for turn_id in turn_ids {
+        let text = render_turn_text(conn, turn_id)?;
+        if !text.is_empty() {
+            texts.push(text);
+        }
+    }
+    Ok(texts.join("\n\n"))
+}
+
+fn version_belongs_to_thread(conn: &Connection, thread: &Thread, version_id: &str) -> Result<bool> {
+    if version_id == thread.head_version {
+        return Ok(true);
+    }
+    if store::version_history(conn, &thread.id)?
+        .iter()
+        .any(|version| version.id == version_id)
+    {
+        return Ok(true);
+    }
+    store::is_ancestor(conn, version_id, &thread.head_version)
+}
+
+fn prefix_delta(conn: &Connection, run: &Run, target: &Version) -> Result<Option<Vec<String>>> {
+    let last = store::read_version(conn, &run.last_version)?;
+    if target.turns.len() < last.turns.len() || target.turns[..last.turns.len()] != last.turns[..] {
+        return Ok(None);
+    }
+    Ok(Some(target.turns[last.turns.len()..].to_vec()))
+}
+
+fn profile_matches(run: &Run, provider: &str, fingerprint: &str, node: &str, cwd: &str) -> bool {
+    run.provider == provider
+        && run.profile_fingerprint == fingerprint
+        && run.node_id == node
+        && run.cwd == cwd
+        && run.session_id.is_some()
+        && matches!(run.status, RunStatus::Running | RunStatus::Idle)
+}
+
+/// Compute resume/resume-with-delta/replay semantics without launching anything.
+pub fn plan_continue(conn: &Connection, fields: &Map<String, Value>) -> Result<ContinuePlan> {
+    let (node, cwd) = validate_execution_target(fields)?;
+    let argv = command_argv(fields)?;
+    let (thread_id, _, _) = ops::resolve_thread_selector_public(fields)?;
+    let thread = store::get_thread(conn, &thread_id)?;
+    ensure!(!thread.deleted, "thread `{thread_id}` is deleted");
+    let target_version_id = match optional_str(fields, "version")? {
+        Some(selector) => ops::resolve_version_selector(conn, &selector)?,
+        None => thread.head_version.clone(),
+    };
+    let target = store::read_version(conn, &target_version_id)?;
+    ensure!(
+        version_belongs_to_thread(conn, &thread, &target_version_id)?,
+        "version `{target_version_id}` does not belong to thread `{thread_id}`"
+    );
+    let requested_provider = optional_str(fields, "provider")?;
+    let provider = match requested_provider {
+        Some(provider) => provider,
+        None => version_provider(conn, &target)?.ok_or_else(|| {
+            error(
+                ThreadErrorCode::InvalidRequest,
+                "continuing requires an explicit `provider`",
+            )
+        })?,
+    };
+    let fingerprint = profile_fingerprint(&provider, &cwd, &argv);
+    let runs = store::list_runs_for_thread(conn, &thread_id)?;
+
+    if let Some(running) = runs.iter().find(|run| run.status == RunStatus::Running) {
+        let compatible = profile_matches(running, &provider, &fingerprint, &node, &cwd)
+            && prefix_delta(conn, running, &target)?.is_some();
+        if !compatible || running.last_version != target.id {
+            return Err(error(
+                ThreadErrorCode::RunConflict,
+                format!(
+                    "thread `{thread_id}` has a running run `{}`; stop it before starting another",
+                    running.id
+                ),
+            ));
+        }
+        return resume_plan(conn, running, &target, &provider, &fingerprint, &cwd);
+    }
+
+    for run in &runs {
+        if !profile_matches(run, &provider, &fingerprint, &node, &cwd) {
+            continue;
+        }
+        let Some(delta) = prefix_delta(conn, run, &target)? else {
+            continue;
+        };
+        return resume_plan_with_delta(conn, run, &target, delta, &provider, &fingerprint, &cwd);
+    }
+
+    let seed_turn_ids = seed_turns_from_request(conn, &target, fields)?;
+    let seed_text = render_turns_text(conn, &seed_turn_ids)?;
+    Ok(ContinuePlan {
+        thread_id: thread.id.clone(),
+        target_version: target.id.clone(),
+        mode: ContinueMode::Replay,
+        provider,
+        run_id: None,
+        profile_fingerprint: fingerprint,
+        session_id: None,
+        cwd,
+        seed_turn_ids,
+        seed_text,
+        delta_turn_ids: Vec::new(),
+        delta_text: String::new(),
+        reason: "no_compatible_run".to_string(),
+    })
+}
+
+fn resume_plan(
+    conn: &Connection,
+    run: &Run,
+    target: &Version,
+    provider: &str,
+    fingerprint: &str,
+    cwd: &str,
+) -> Result<ContinuePlan> {
+    resume_plan_with_delta(conn, run, target, Vec::new(), provider, fingerprint, cwd)
+}
+
+fn resume_plan_with_delta(
+    conn: &Connection,
+    run: &Run,
+    target: &Version,
+    delta: Vec<String>,
+    provider: &str,
+    fingerprint: &str,
+    cwd: &str,
+) -> Result<ContinuePlan> {
+    let delta_text = render_turns_text(conn, &delta)?;
+    let mode = if delta.is_empty() {
+        ContinueMode::Resume
+    } else {
+        ContinueMode::ResumeWithDelta
+    };
+    Ok(ContinuePlan {
+        thread_id: run.thread_id.clone(),
+        target_version: target.id.clone(),
+        mode,
+        provider: provider.to_string(),
+        run_id: Some(run.id.clone()),
+        profile_fingerprint: fingerprint.to_string(),
+        session_id: run.session_id.clone(),
+        cwd: cwd.to_string(),
+        seed_turn_ids: Vec::new(),
+        seed_text: String::new(),
+        delta_turn_ids: delta,
+        delta_text,
+        reason: String::new(),
+    })
+}
+
+fn version_provider(conn: &Connection, version: &Version) -> Result<Option<String>> {
+    for turn_id in version.turns.iter().rev() {
+        let turn = store::read_turn(conn, turn_id)?;
+        if let Some(provider) = turn.provenance.provider {
+            if !provider.trim().is_empty() {
+                return Ok(Some(provider));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn extract_update_text(update: &Value) -> Option<String> {
+    let candidate = update
+        .get("params")
+        .and_then(|params| params.get("update"))
+        .or_else(|| update.get("update"))
+        .unwrap_or(update);
+    let kind = candidate
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !kind.is_empty()
+        && !kind.contains("chunk")
+        && !kind.contains("message")
+        && !kind.contains("thought")
+    {
+        return None;
+    }
+    let content = candidate.get("content").unwrap_or(candidate);
+    if let Some(text) = content.as_str() {
+        return Some(text.to_string());
+    }
+    if let Some(text) = content.get("text").and_then(Value::as_str) {
+        return Some(text.to_string());
+    }
+    if let Some(text) = content.get("content").and_then(Value::as_str) {
+        return Some(text.to_string());
+    }
+    None
+}
+
+pub fn events_from_acp(prompt: &str, updates: &[Value]) -> Vec<SessionEvent> {
+    let mut events = Vec::new();
+    if !prompt.trim().is_empty() {
+        events.push(SessionEvent::Message {
+            role: MessageRole::User,
+            text: prompt.to_string(),
+            at: None,
+        });
+    }
+    let mut text = String::new();
+    for update in updates {
+        if let Some(chunk) = extract_update_text(update) {
+            text.push_str(&chunk);
+        }
+    }
+    if !text.is_empty() {
+        events.push(SessionEvent::Message {
+            role: MessageRole::Assistant,
+            text,
+            at: None,
+        });
+    } else if !updates.is_empty() {
+        events.push(SessionEvent::Unknown {
+            event_kind: "acp_update".to_string(),
+            payload: json!({"updates": updates}),
+        });
+    }
+    events
+}
+
+fn turns_from_events_for_run(
+    conn: &Connection,
+    provider: &str,
+    session_id: &str,
+    events: Vec<SessionEvent>,
+) -> Result<Vec<Turn>> {
+    let mut fields = Map::new();
+    fields.insert("events".to_string(), serde_json::to_value(&events)?);
+    fields.insert("provider".to_string(), json!(provider));
+    fields.insert("session_id".to_string(), json!(session_id));
+    fields.insert("source_kind".to_string(), json!("agent"));
+    ops::turns_from_fields(conn, &fields)
+}
+
+fn mark_run_failed(conn: &Connection, run: &Run, message: String) {
+    let mut failed = run.clone();
+    failed.status = if message.to_ascii_lowercase().contains("cancelled") {
+        RunStatus::Cancelled
+    } else {
+        RunStatus::Failed
+    };
+    failed.error = Some(message);
+    failed.lease_until = None;
+    failed.updated_at = store::now();
+    let _ = store::update_run(conn, &failed);
+}
+
+/// Create a live Thread: `session/new` through an ACP driver, optional initial
+/// prompt/update Turn, initial Version and an idle Run attached to the session.
+pub fn create_live_with_driver(
+    conn: &Connection,
+    fields: &Map<String, Value>,
+    driver: &mut dyn AcpDriver,
+) -> Result<Value> {
+    create_live_with_driver_streaming(conn, fields, driver, &mut |_| Ok(()))
+}
+
+/// Like [`create_live_with_driver`], forwarding each ACP notification to
+/// `on_update` while the prompt is still running.
+pub fn create_live_with_driver_streaming(
+    conn: &Connection,
+    fields: &Map<String, Value>,
+    driver: &mut dyn AcpDriver,
+    on_update: &mut dyn FnMut(&Value) -> Result<()>,
+) -> Result<Value> {
+    store::init(conn)?;
+    let (node, cwd) = validate_execution_target(fields)?;
+    let argv = command_argv(fields)?;
+    let provider = required_str(fields, "provider")?;
+    let fingerprint = profile_fingerprint(&provider, &cwd, &argv);
+    let prompt = optional_str(fields, "prompt")?
+        .or(optional_str(fields, "text")?)
+        .unwrap_or_default();
+    let lease_until = lease_until_from_fields(fields)?;
+    driver.initialize().context("ACP initialize failed")?;
+    let session_id = driver.new_session(&cwd).context("ACP session/new failed")?;
+    let updates = if prompt.trim().is_empty() {
+        Vec::new()
+    } else {
+        driver
+            .prompt_streaming(&session_id, &prompt, on_update)
+            .context("ACP session/prompt failed")?
+    };
+    let events = events_from_acp(&prompt, &updates);
+    let turns = if events.is_empty() {
+        Vec::new()
+    } else {
+        turns_from_events_for_run(conn, &provider, &session_id, events)?
+    };
+    let title = optional_str(fields, "title")?
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| {
+            if prompt.trim().is_empty() {
+                format!("{provider} thread")
+            } else {
+                prompt.trim().chars().take(80).collect()
+            }
+        });
+    let tx = conn.unchecked_transaction()?;
+    let (thread, version) = ops::create_thread_with_turns_in_tx(
+        &tx,
+        fields,
+        title,
+        &turns,
+        Some(cwd.as_str()),
+        "live thread",
+    )?;
+    let now = store::now();
+    let run = Run {
+        id: store::new_id(),
+        thread_id: thread.id.clone(),
+        base_version: version.id.clone(),
+        last_version: version.id.clone(),
+        provider,
+        profile_fingerprint: fingerprint,
+        command: argv,
+        node_id: node,
+        cwd,
+        session_id: Some(session_id),
+        status: RunStatus::Idle,
+        lease_until,
+        error: None,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    store::insert_run(&tx, &run)?;
+    tx.commit().context("commit live thread")?;
+    let thread = store::get_thread(conn, &thread.id)?;
+    Ok(json!({
+        "thread": thread,
+        "version": version,
+        "run": run,
+        "session_id": run.session_id,
+        "mode": "created",
+        "updates": updates.len(),
+    }))
+}
+
+/// Execute continue/resume/replay through an ACP driver and commit the
+/// resulting Turn through the same immutable Version path as every other append.
+pub fn continue_with_driver(
+    conn: &Connection,
+    fields: &Map<String, Value>,
+    driver: &mut dyn AcpDriver,
+) -> Result<Value> {
+    continue_with_driver_streaming(conn, fields, driver, &mut |_| Ok(()))
+}
+
+/// Like [`continue_with_driver`], forwarding each ACP notification to
+/// `on_update` while the resumed or replayed prompt is still running.
+pub fn continue_with_driver_streaming(
+    conn: &Connection,
+    fields: &Map<String, Value>,
+    driver: &mut dyn AcpDriver,
+    on_update: &mut dyn FnMut(&Value) -> Result<()>,
+) -> Result<Value> {
+    store::init(conn)?;
+    let plan = plan_continue(conn, fields)?;
+    let argv = command_argv(fields)?;
+    let prompt = optional_str(fields, "prompt")?.unwrap_or_default();
+    ensure!(
+        !prompt.trim().is_empty() || plan.mode == ContinueMode::Replay,
+        "continue requires a non-empty `prompt`"
+    );
+    let now = store::now();
+    let mut run = match (&plan.mode, &plan.run_id) {
+        (ContinueMode::Replay, _) => {
+            let run = Run {
+                id: store::new_id(),
+                thread_id: plan.thread_id.clone(),
+                base_version: plan.target_version.clone(),
+                last_version: plan.target_version.clone(),
+                provider: plan.provider.clone(),
+                profile_fingerprint: plan.profile_fingerprint.clone(),
+                command: argv,
+                node_id: validate_execution_target(fields)?.0,
+                cwd: plan.cwd.clone(),
+                session_id: None,
+                status: RunStatus::Running,
+                lease_until: lease_until_from_fields(fields)?,
+                error: None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            };
+            store::insert_run(conn, &run)?;
+            run
+        }
+        (_, Some(run_id)) => {
+            let mut run = store::get_run(conn, run_id)?;
+            if matches!(run.status, RunStatus::Failed | RunStatus::Cancelled) {
+                return Err(error(
+                    ThreadErrorCode::RunConflict,
+                    format!("run `{}` is not resumable", run.id),
+                ));
+            }
+            run.status = RunStatus::Running;
+            run.error = None;
+            run.lease_until = lease_until_from_fields(fields)?;
+            run.updated_at = now.clone();
+            store::update_run(conn, &run)?;
+            run
+        }
+        _ => {
+            return Err(error(
+                ThreadErrorCode::InvalidRequest,
+                "resume plan is missing run id",
+            ))
+        }
+    };
+
+    let execution: Result<(String, String, Vec<Value>)> = (|| {
+        driver.initialize().context("ACP initialize failed")?;
+        match plan.mode {
+            ContinueMode::Resume => {
+                let session_id = plan
+                    .session_id
+                    .clone()
+                    .context("resume plan is missing session id")?;
+                driver
+                    .load_session(&session_id, &plan.cwd)
+                    .context("ACP session/load failed")?;
+                let updates = driver
+                    .prompt_streaming(&session_id, &prompt, on_update)
+                    .context("ACP session/prompt failed")?;
+                Ok((session_id, prompt.clone(), updates))
+            }
+            ContinueMode::ResumeWithDelta => {
+                let session_id = plan
+                    .session_id
+                    .clone()
+                    .context("delta resume plan is missing session id")?;
+                driver
+                    .load_session(&session_id, &plan.cwd)
+                    .context("ACP session/load failed")?;
+                let effective_prompt = if plan.delta_text.trim().is_empty() {
+                    prompt.clone()
+                } else if prompt.trim().is_empty() {
+                    format!(
+                        "Additional Thread Turns since your last turn:\n{}\n\nContinue from here.",
+                        plan.delta_text
+                    )
+                } else {
+                    format!(
+                        "Additional Thread Turns since your last turn:\n{}\n\nUser request:\n{prompt}",
+                        plan.delta_text
+                    )
+                };
+                let updates = driver
+                    .prompt_streaming(&session_id, &effective_prompt, on_update)
+                    .context("ACP session/prompt failed")?;
+                Ok((session_id, prompt.clone(), updates))
+            }
+            ContinueMode::Replay => {
+                let new_session = driver
+                    .new_session(&plan.cwd)
+                    .context("ACP session/new failed")?;
+                let effective_prompt = if plan.seed_text.trim().is_empty() {
+                    prompt.clone()
+                } else if prompt.trim().is_empty() {
+                    format!(
+                        "Replay context from selected turns:\n{}\n\nContinue from here.",
+                        plan.seed_text
+                    )
+                } else {
+                    format!(
+                        "Replay context from selected turns:\n{}\n\nUser request:\n{prompt}",
+                        plan.seed_text
+                    )
+                };
+                let updates = driver
+                    .prompt_streaming(&new_session, &effective_prompt, on_update)
+                    .context("ACP session/prompt failed")?;
+                Ok((new_session, prompt.clone(), updates))
+            }
+        }
+    })();
+    let (session_id, recorded_prompt, updates) = match execution {
+        Ok(value) => value,
+        Err(error) => {
+            mark_run_failed(conn, &run, format!("{error:#}"));
+            return Err(error);
+        }
+    };
+    let events = events_from_acp(&recorded_prompt, &updates);
+    let turns = turns_from_events_for_run(conn, &plan.provider, &session_id, events)?;
+    let message = match plan.mode {
+        ContinueMode::Resume => "acp resume append",
+        ContinueMode::ResumeWithDelta => "acp delta append",
+        ContinueMode::Replay => "acp replay append",
+    };
+    let tx = conn.unchecked_transaction()?;
+    let thread = store::get_thread(&tx, &plan.thread_id)?;
+    ensure!(!thread.deleted, "thread `{}` is deleted", plan.thread_id);
+    let (updated, version, branch) = ops::commit_run_output_in_tx(
+        &tx,
+        &thread.id,
+        &plan.target_version,
+        &turns,
+        message,
+        &run.id,
+    )?;
+    run.last_version = version.id.clone();
+    run.session_id = Some(session_id.clone());
+    run.status = RunStatus::Idle;
+    run.error = None;
+    run.lease_until = None;
+    run.updated_at = store::now();
+    store::update_run(&tx, &run)?;
+    tx.commit().context("commit continuation")?;
+    let thread = store::get_thread(conn, &updated.id)?;
+    Ok(json!({
+        "mode": plan.mode,
+        "reason": plan.reason,
+        "thread": thread,
+        "version": version,
+        "branch": branch,
+        "run": run,
+        "session_id": session_id,
+        "previous_session_id": plan.session_id,
+        "turn_ids": version.turns,
+        "updates": updates.len(),
+        "seed_turn_ids": plan.seed_turn_ids,
+        "delta_turn_ids": plan.delta_turn_ids,
+    }))
+}
+
+pub fn continue_plan_json(conn: &Connection, fields: &Map<String, Value>) -> Result<Value> {
+    let plan = plan_continue(conn, fields)?;
+    Ok(json!({
+        "plan": plan,
+        "mode": plan.mode,
+        "reason": plan.reason,
+    }))
+}

@@ -55,7 +55,7 @@
 
 - **MCP 优先的 Agent 记忆**：一次 `sivtr mcp install`，Agent 直接调用 search/show/zoom/filter/status/usage/stats 工具，不用你粘贴日志。
 - **保留输出的终端捕获**：记录 Bash、Zsh、Fish、PowerShell、Nushell 里的命令、stdout/stderr、退出码、目录和耗时；`pipe` 和 `run` 直接写入同一个 archive。
-- **统一本地 archive**：所有终端和 Agent session 先同步到一个 `archive.db`；provider 只负责发现和解析，搜索、筛选、导出、TUI、MCP、Web API 共用同一份记录模型。
+- **统一本地 archive**：所有终端和 Agent session 先同步到一个 `archive.db`；provider 只负责发现和解析，搜索、筛选、导出、TUI、MCP、桌面控制台共用同一份记录模型。
 - **40+ Agent provider**：Codex / Claude Code / Cursor / Dsh / Gemini / Goose / Hermes / OpenCode / OpenClaw / Grok / Pi / Qoder / Qoder-CN / Qwen，以及更多 JSONL、SQLite、目录和容器格式——同一个 registry 和查询面。
 - **精确证据，而不是摘要**：每个命中都落到稳定 ref，可 show / zoom / filter，或交给下一个 Agent。
 - **命名记忆变量**：把结果保存成 `@failures`，复用 `@last`，管道用 `@`，也可 `@failures[1,3..5]` 取子集。
@@ -341,12 +341,27 @@ bun install --frozen-lockfile
 bun run build
 ```
 
+桌面端控制台（Native Shell / NSH 0.10.1；Windows 用 `scoop install nsh` 安装）：
+
+```bash
+cd desktop
+nsh check
+nsh test
+nsh build
+nsh run
+nsh package
+```
+
+桌面端是 `desktop/` 下的原生 NSH TSX 应用 + Rust 扩展（`desktop/ext/sivtr-native`），通过本地 daemon 协议 8 读取数据；打包后的应用目前按 `SIVTR_BIN` → 可执行文件同目录 → 仓库 `target/debug|release` 祖先 → `PATH` 查找 `sivtr` CLI。公开托管分享页是独立的 Cloudflare Worker（`deploy/cloudflare-share`）。详见 [`desktop/README.md`](desktop/README.md)。
+
 仓库结构：
 
 ```text
-crates/sivtr-core/  core model、provider parsers、archive、usage、search、config
-src/                CLI commands、TUI、shell hooks、hotkey integration
-docs-site/          Astro/Starlight documentation site
-editors/vscode/     AI session picker 的 VS Code bridge
-skills/             bundled agent skills
+crates/sivtr-core/       core model、provider parsers、archive、usage、search、config
+src/                     CLI commands、TUI、shell hooks、hotkey integration
+desktop/                 原生 NSH 桌面控制台（TSX + Rust 扩展）
+deploy/cloudflare-share/ 公开托管分享 Cloudflare Worker
+docs-site/               Astro/Starlight documentation site
+editors/vscode/          AI session picker 的 VS Code bridge
+skills/                  bundled agent skills
 ```

@@ -79,8 +79,18 @@ pub struct Catalog {
 }
 
 pub fn read_catalog(backend: &dyn CloudBackend, key: &[u8; 32]) -> Result<Catalog> {
+    Ok(read_catalog_if_present(backend, key)?.unwrap_or_default())
+}
+
+/// Read and decrypt the cloud catalog, distinguishing a missing catalog from
+/// one that fails authentication under `key`. Key installation and write
+/// admission must not treat a missing catalog as an empty readable library.
+pub(crate) fn read_catalog_if_present(
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+) -> Result<Option<Catalog>> {
     let Some(envelope) = backend.get(CATALOG_KEY)? else {
-        return Ok(Catalog::default());
+        return Ok(None);
     };
     let plaintext = decrypt(&envelope, key, &manifest_aad())?;
     let json =
@@ -92,11 +102,7 @@ pub fn read_catalog(backend: &dyn CloudBackend, key: &[u8; 32]) -> Result<Catalo
         "unsupported cloud catalog schema version {}",
         manifest.schema_version
     );
-    Ok(manifest)
-}
-
-pub(crate) fn session_hash(jsonl: &[u8], usage_json: &[u8]) -> String {
-    session_hash_with(jsonl, usage_json, &[])
+    Ok(Some(manifest))
 }
 
 pub(crate) fn session_hash_with(
@@ -183,15 +189,6 @@ pub(crate) fn session_preview(records: &[WorkRecord]) -> String {
     preview
 }
 
-/// Sync serialization order. Cloud catalogs store content hashes computed from
-/// this ordering, so it must stay string-ordered for backward compatibility;
-/// changing it makes unchanged sessions look modified during pull/verify.
-pub(crate) fn canonical_jsonl(records: &[WorkRecord]) -> Result<Vec<u8>> {
-    let mut ordered: Vec<&WorkRecord> = records.iter().collect();
-    ordered.sort_by_cached_key(|record| record.work_ref.to_string());
-    write_jsonl(ordered)
-}
-
 /// Hosted share serialization order. Record indices are numeric; string
 /// ordering puts 10 before 2, so new bundles sort by the record index.
 pub(crate) fn canonical_jsonl_ordered(records: &[WorkRecord]) -> Result<Vec<u8>> {
@@ -227,7 +224,7 @@ pub(crate) fn parse_jsonl(bytes: &[u8], session_id: &str) -> Result<Vec<WorkReco
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical_jsonl, canonical_jsonl_ordered};
+    use super::canonical_jsonl_ordered;
 
     fn record_indices(bytes: Vec<u8>) -> Vec<usize> {
         String::from_utf8(bytes)
@@ -253,14 +250,5 @@ mod tests {
     fn hosted_serializer_orders_records_by_numeric_index() {
         let bytes = canonical_jsonl_ordered(&numeric_records()).expect("serialize records");
         assert_eq!(record_indices(bytes), (1..=12).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn sync_serializer_keeps_legacy_string_order() {
-        let bytes = canonical_jsonl(&numeric_records()).expect("serialize records");
-        assert_eq!(
-            record_indices(bytes),
-            vec![1, 10, 11, 12, 2, 3, 4, 5, 6, 7, 8, 9]
-        );
     }
 }
