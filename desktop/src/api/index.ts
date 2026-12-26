@@ -1,32 +1,20 @@
 /**
- * In-process replacement for the former console `/api/*` routes. Handlers keep
- * the same path/method surface, validation rules, and JSON body shapes; the
- * only transport change is that requests never leave the app process.
+ * In-process replacement for the console `/api/*` routes. The Thread workspace
+ * uses `/api/thread`; `/api/config`, `/api/cloud`, `/api/storage` and
+ * `/api/system` remain for Settings cloud/key configuration.
  */
 import { jsonResponse } from "./http";
 import { setApiTransport } from "../lib/utils";
-import { handleSessionsGet } from "./sessions-route";
-import { handleStudioPost } from "./studio-route";
-import { handleStudioCloudPost } from "./studio-cloud-route";
+import { handleThreadPost } from "./thread-route";
 import {
-  handleCloudCatalogGet,
   handleCloudGet,
   handleConfigGet,
   handleConfigPost,
   handleCredentialsDelete,
   handleCredentialsGet,
   handleCredentialsPost,
-  handleSearchGet,
-  handleSessionGet,
-  handleSessionOffloadPost,
-  handleSessionRecordsGet,
-  handleSessionRestorePost,
-  handleSharesDelete,
-  handleSharesGet,
-  handleSharesPost,
   handleStorageGet,
   handleStoragePost,
-  handleSyncPost,
   handleSystemGet,
 } from "./routes";
 
@@ -75,13 +63,8 @@ export async function apiFetch(input: string | URL | Request, init?: RequestInit
   const url = new URL(request.url);
   const method = request.method.toUpperCase();
   const path = url.pathname;
-  if (path === "/api/sessions" && method === "GET") return handleSessionsGet(request);
-  if (path === "/api/session" && method === "GET") return handleSessionGet(request);
-  if (path === "/api/session/records" && method === "GET") return handleSessionRecordsGet(request);
-  if (path === "/api/session/offload" && method === "POST") return handleSessionOffloadPost(request);
-  if (path === "/api/session/restore" && method === "POST") return handleSessionRestorePost(request);
+  if (path === "/api/thread" && method === "POST") return handleThreadPost(request);
   if (path === "/api/cloud" && method === "GET") return handleCloudGet();
-  if (path === "/api/cloud/catalog" && method === "GET") return handleCloudCatalogGet(request);
   if (path === "/api/cloud/credentials") {
     if (method === "GET") return handleCredentialsGet(request);
     if (method === "POST") return handleCredentialsPost(request);
@@ -91,20 +74,11 @@ export async function apiFetch(input: string | URL | Request, init?: RequestInit
     if (method === "GET") return handleConfigGet();
     if (method === "POST") return handleConfigPost(request);
   }
-  if (path === "/api/search" && method === "GET") return handleSearchGet(request);
-  if (path === "/api/shares") {
-    if (method === "GET") return handleSharesGet();
-    if (method === "POST") return handleSharesPost(request);
-    if (method === "DELETE") return handleSharesDelete(request);
-  }
   if (path === "/api/storage") {
     if (method === "GET") return handleStorageGet();
     if (method === "POST") return handleStoragePost(request);
   }
-  if (path === "/api/sync" && method === "POST") return handleSyncPost();
   if (path === "/api/system" && method === "GET") return handleSystemGet();
-  if (path === "/api/studio" && method === "POST") return handleStudioPost(request);
-  if (path === "/api/studio/cloud" && method === "POST") return handleStudioCloudPost(request);
   return jsonResponse({ error: "Not found" }, 404);
 }
 

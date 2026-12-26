@@ -14,11 +14,13 @@ mod cloud;
 mod mcp;
 mod pty;
 mod remote;
+mod thread;
 pub use acp::*;
 pub use cloud::*;
 pub use mcp::*;
 pub use pty::*;
 pub use remote::*;
+pub use thread::*;
 
 /// After-help for `copy`, generated once from the agent registry.
 static COPY_AFTER_HELP: LazyLock<String> = LazyLock::new(|| {
@@ -424,45 +426,17 @@ pub enum Commands {
     /// Inspect and reclaim local storage
     Storage(StorageCommand),
 
-    /// Synchronize encrypted session history with a cloud remote
+    /// Configure the cloud remote, library key and Thread sync status
     Sync(SyncCommand),
 
-    /// Share scoped session history through capabilities
+    /// Manage peer workspace shares and capability shares
     Share(ShareCommand),
 
-    /// Manage archived session labels and listings
-    Session(SessionCommand),
-
-    /// Edit frozen session revisions; read a Studio JSON request from stdin or a file
+    /// Manage Threads, Versions, Turns, bindings, shares and cloud sync
     #[command(
-        after_help = "Examples:\n  sivtr studio capture codex/my-session --name draft\n  sivtr studio views\n  sivtr studio show REVISION\n  sivtr studio fork REVISION\n  sivtr studio --file request.json\nSee docs/session-studio-tasks.md for the request protocol."
+        after_help = "Examples:\n  sivtr thread list --json\n  sivtr thread show thread/<id> --limit 20 --json\n  sivtr thread fork thread/<id> --title fork --json\n  sivtr thread versions thread/<id> --json\n  sivtr thread share thread/<id>@<version> --json"
     )]
-    Studio {
-        /// Operation (omit to read a JSON request)
-        #[arg(conflicts_with = "file")]
-        operation: Option<String>,
-        /// Session for capture, revision for show/fork, or view for history
-        #[arg(requires = "operation")]
-        target: Option<String>,
-        #[arg(long, requires = "operation")]
-        name: Option<String>,
-        #[arg(long, requires = "operation")]
-        expected: Option<String>,
-        /// For share_snapshot: confirm publishing the exact reviewed preview
-        #[arg(long, requires = "operation")]
-        confirm: bool,
-        /// For share_snapshot: preview digest returned by a preview request
-        #[arg(long, requires = "operation")]
-        preview: Option<String>,
-        /// For share_snapshot: hosted link lifetime such as 2h, 1d, 3d, 7d, 30d
-        #[arg(long, requires = "operation")]
-        expires: Option<String>,
-        /// For share_snapshot: exclude attachment payloads
-        #[arg(long = "no-attachments", requires = "operation")]
-        no_attachments: bool,
-        #[arg(long)]
-        file: Option<PathBuf>,
-    },
+    Thread(ThreadCommand),
 
     /// Export archived sessions as portable documents
     Export(ExportCommand),
@@ -1158,264 +1132,6 @@ pub enum ImportProvider {
     ClaudeAi,
     #[value(name = "chatgpt")]
     ChatGpt,
-}
-
-#[derive(Parser, Debug)]
-pub struct SessionCommand {
-    #[command(subcommand)]
-    pub action: SessionAction,
-}
-
-#[derive(Subcommand, Debug)]
-pub enum SessionAction {
-    /// Mark one archived session as starred
-    Star { source: String },
-
-    /// Remove the starred label from one archived session
-    Unstar { source: String },
-
-    /// Add a tag to one archived session
-    Tag {
-        /// Session address in provider/session form
-        source: String,
-
-        /// Tag to add; stored lowercase
-        tag: String,
-
-        /// Emit JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Remove a tag from one archived session
-    Untag {
-        /// Session address in provider/session form
-        source: String,
-
-        /// Tag to remove
-        tag: String,
-
-        /// Emit JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// List the tags on one archived session
-    Tags {
-        /// Session address in provider/session form
-        source: String,
-
-        /// Emit JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// List archived sessions
-    List {
-        /// Restrict the list to starred sessions
-        #[arg(long)]
-        starred: bool,
-
-        /// Browse the cloud catalog instead of the local archive
-        #[arg(long)]
-        cloud: bool,
-
-        /// Match provider, session id, title, project, or cwd
-        #[arg(long)]
-        query: Option<String>,
-
-        /// Restrict local sessions to one provider
-        #[arg(long)]
-        provider: Option<String>,
-
-        /// Restrict local sessions to one workspace path
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-
-        /// Restrict local sessions to one project
-        #[arg(long)]
-        project: Option<String>,
-
-        /// Restrict local sessions to those active since a date or timestamp
-        #[arg(long)]
-        since: Option<String>,
-
-        /// Restrict local sessions to one tag
-        #[arg(long)]
-        tag: Option<String>,
-
-        /// Maximum rows to print
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-
-        /// Override the saved cloud remote URL
-        #[arg(long)]
-        remote: Option<String>,
-
-        /// Override the saved library key path
-        #[arg(long)]
-        key_file: Option<PathBuf>,
-
-        /// Emit JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Remove one session from the local archive while keeping its cloud copy
-    Offload {
-        /// Session address in provider/session form
-        source: String,
-
-        /// Emit JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Restore one session from the cloud catalog
-    Restore {
-        /// Session address in provider/session form
-        source: String,
-
-        /// Emit JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// List sessions removed from the local archive but kept in the cloud
-    Offloaded {
-        /// Emit JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Compare two archived sessions by record index
-    Diff {
-        /// Left session address in provider/session form
-        left: String,
-
-        /// Right session address in provider/session form
-        right: String,
-
-        /// Emit JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Remove one session from this archive only; native source and cloud copy stay
-    Forget {
-        /// Session address in provider/session form
-        source: String,
-
-        /// Confirm hiding the session from this archive
-        #[arg(long)]
-        yes: bool,
-
-        /// Emit JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Remove old sessions from this archive only
-    Prune {
-        /// Sessions inactive for at least this many days
-        #[arg(long)]
-        days: u64,
-
-        /// Apply the prune; without this flag only report candidates
-        #[arg(long)]
-        apply: bool,
-
-        /// Keep starred sessions
-        #[arg(long)]
-        keep_starred: bool,
-
-        /// Emit JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Clear a local forget/prune marker and re-ingest the session
-    Recall {
-        /// Session address in provider/session form
-        source: String,
-
-        /// Emit JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Check archive bookkeeping and optionally repair derived state
-    Health {
-        /// Remove stale cursors and orphan embeddings, and fix record counts
-        #[arg(long)]
-        fix: bool,
-
-        /// Emit JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Delete one session locally and from the cloud catalog
-    Delete {
-        /// Session address in provider/session form
-        source: String,
-
-        /// Confirm deleting the local and remote session
-        #[arg(long)]
-        yes: bool,
-
-        /// Override the saved cloud remote URL
-        #[arg(long)]
-        remote: Option<String>,
-
-        /// Override the saved library key path
-        #[arg(long)]
-        key_file: Option<PathBuf>,
-
-        /// Emit JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Export one canonical session to a provider-native store
-    Export {
-        /// Canonical session id
-        session_id: String,
-
-        /// Provider command name (claude, codex, pi)
-        #[arg(long)]
-        provider: String,
-
-        /// Provider-native store root
-        #[arg(long)]
-        root: PathBuf,
-
-        /// Emit JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Resolve a local/remote session conflict
-    Resolve {
-        /// Session address in provider/session form
-        source: String,
-
-        /// Resolution policy: take-remote or keep-local
-        #[arg(long, default_value = "take-remote")]
-        policy: String,
-
-        /// Override the saved cloud remote URL
-        #[arg(long)]
-        remote: Option<String>,
-
-        /// Override the saved library key path
-        #[arg(long)]
-        key_file: Option<PathBuf>,
-
-        /// Emit JSON
-        #[arg(long)]
-        json: bool,
-    },
 }
 
 #[derive(Parser, Debug)]
@@ -2833,44 +2549,17 @@ mod lifecycle_cli_tests {
     use super::*;
 
     #[test]
-    fn session_cloud_list_and_resolve_parse() {
-        let cli = Cli::try_parse_from([
-            "sivtr", "session", "list", "--cloud", "--query", "panic", "--limit", "10",
-        ])
-        .expect("parse cloud session list");
+    fn thread_commands_parse_and_legacy_studio_session_removed() {
+        let cli =
+            Cli::try_parse_from(["sivtr", "thread", "list", "--json"]).expect("parse thread list");
         match cli.command {
-            Some(Commands::Session(command)) => match command.action {
-                SessionAction::List {
-                    cloud,
-                    query,
-                    limit,
-                    ..
-                } => {
-                    assert!(cloud);
-                    assert_eq!(query.as_deref(), Some("panic"));
-                    assert_eq!(limit, 10);
-                }
-                _ => panic!("expected session list"),
-            },
-            _ => panic!("expected session command"),
+            Some(Commands::Thread(command)) => {
+                assert!(matches!(command.action, ThreadAction::List(_)))
+            }
+            _ => panic!("expected thread command"),
         }
-
-        let cli = Cli::try_parse_from([
-            "sivtr",
-            "session",
-            "resolve",
-            "terminal/abc",
-            "--policy",
-            "keep-local",
-        ])
-        .expect("parse session resolve");
-        match cli.command {
-            Some(Commands::Session(command)) => match command.action {
-                SessionAction::Resolve { policy, .. } => assert_eq!(policy, "keep-local"),
-                _ => panic!("expected session resolve"),
-            },
-            _ => panic!("expected session command"),
-        }
+        assert!(Cli::try_parse_from(["sivtr", "studio", "views"]).is_err());
+        assert!(Cli::try_parse_from(["sivtr", "session", "list"]).is_err());
     }
 
     #[test]
@@ -2904,7 +2593,7 @@ mod share_cli_tests {
         match cli.command {
             Some(Commands::Share(command)) => match command.action {
                 ShareAction::Create(args) => {
-                    assert_eq!(args.to.as_deref(), Some("peer"));
+                    assert_eq!(args.to, "peer");
                     assert_eq!(args.refs, vec!["@review"]);
                     assert_eq!(args.expires.as_deref(), Some("2h"));
                 }
@@ -2928,17 +2617,5 @@ mod share_cli_tests {
             cli.command,
             Some(Commands::Share(command)) if matches!(command.action, ShareAction::Grants)
         ));
-
-        let cli =
-            Cli::try_parse_from(["sivtr", "share", "refresh", "cap-123"]).expect("parse refresh");
-        match cli.command {
-            Some(Commands::Share(command)) => match command.action {
-                ShareAction::Refresh(args) => {
-                    assert_eq!(args.capability_id.as_deref(), Some("cap-123"))
-                }
-                _ => panic!("expected share refresh"),
-            },
-            _ => panic!("expected share"),
-        }
     }
 }

@@ -25,7 +25,6 @@ use super::protocol::{
 use super::state::{MountInfo, StateStore};
 use super::transport::{LocalListener, LocalStream};
 use super::web_admin;
-use super::web_data;
 
 pub fn run() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -259,10 +258,6 @@ fn capture_once() -> Result<CaptureOutcome> {
     }
     let config = sivtr_core::config::SivtrConfig::load()?;
     let mut cloud_synced = false;
-    let mut cloud_push_active = false;
-    let mut push_incomplete = false;
-    let mut backend: Option<Box<dyn sivtr_core::cloud::CloudBackend>> = None;
-    let mut key = None;
     if let Some(settings) = sivtr_core::cloud::load_settings()? {
         match sivtr_cloud::backend_for_settings(&settings) {
             Ok(opened) => {
@@ -276,122 +271,60 @@ fn capture_once() -> Result<CaptureOutcome> {
                 if config.capture.cloud_push || config.capture.cloud_pull {
                     if let Some(library_key) = &library_key {
                         let conn = sivtr_core::archive::open()?;
-                        let mut push_completed = false;
+                        let env = sivtr_core::thread::sync::ThreadSyncEnv {
+                            backend: opened.as_ref(),
+                            key: *library_key,
+                            device_id: sivtr_core::cloud::device_id()?,
+                            remote: settings.remote.clone(),
+                        };
                         let sync_result = (|| -> anyhow::Result<()> {
-                            if config.capture.cloud_push {
-                                cloud_push_active = true;
-                                let result = sivtr_core::cloud::drive_with_conn(
-                                    &conn,
-                                    &settings,
-                                    opened.as_ref(),
-                                    library_key,
-                                    serde_json::json!({"op":"drive_push","mode":"auto"}),
-                                )?;
-                                if let Some(errors) = result["version_errors"].as_array() {
-                                    warnings.extend(
-                                        errors.iter().map(|e| format!("cloud version: {e}")),
-                                    );
-                                }
-                                push_completed = true;
-                            }
                             if config.capture.cloud_pull {
-                                let pull = sivtr_core::cloud::sync_pull(
-                                    &conn,
-                                    opened.as_ref(),
-                                    library_key,
-                                )?;
-                                warnings.extend(
-                                    pull.conflicts
-                                        .into_iter()
-                                        .map(|conflict| format!("cloud conflict: {conflict}")),
-                                );
-                                if !config.capture.cloud_push {
-                                    let org_env = sivtr_core::studio::replica::ReplicaEnv {
-                                        backend: opened.as_ref(),
-                                        key: *library_key,
-                                        device_id: sivtr_core::cloud::device_id()?,
-                                        remote: settings.remote.clone(),
-                                        include_attachments: settings.include_attachments,
-                                    };
-                                    if let Some(report) =
-                                        sivtr_core::studio::replica::org_auto_pull(&conn, &org_env)?
-                                    {
-                                        if let Some(conflicts) = report["conflicts"].as_array() {
-                                            if !conflicts.is_empty() {
-                                                warnings.push(format!(
-                                                    "organization sync has {} unresolved conflict(s)",
-                                                    conflicts.len()
-                                                ));
-                                            }
-                                        }
-                                        if let Some(blocked) = report["blocked"].as_array() {
-                                            if !blocked.is_empty() {
-                                                warnings.push(format!(
-                                                    "organization sync blocked {} item(s)",
-                                                    blocked.len()
-                                                ));
-                                            }
+                                let pull = sivtr_core::thread::sync::pull(&conn, &env)?;
+                                if let Some(threads) = pull["threads"].as_array() {
+                                    for entry in threads {
+                                        if entry["status"] == serde_json::json!("diverged") {
+                                            warnings.push(format!(
+                                                "thread divergence forked {}",
+                                                entry["thread"].as_str().unwrap_or_default()
+                                            ));
                                         }
                                     }
                                 }
+                            }
+                            if config.capture.cloud_push {
+                                sivtr_core::thread::sync::push(&conn, &env)?;
                             }
                             Ok(())
                         })();
                         match sync_result {
                             Ok(()) => {
                                 cloud_synced = true;
-                                if config.capture.cloud_push && !push_completed {
-                                    push_incomplete = true;
-                                }
                             }
                             Err(error) => {
                                 warnings.push(format!("cloud sync failed: {error:#}"));
-                                if config.capture.cloud_push {
-                                    push_incomplete = true;
-                                }
                             }
                         }
                     } else {
                         warnings.push("cloud sync skipped: library key unavailable".to_string());
-                        if config.capture.cloud_push {
-                            push_incomplete = true;
-                        }
                     }
                 }
-                backend = Some(opened);
-                key = library_key;
             }
             Err(error) => {
                 warnings.push(format!("cloud backend unavailable: {error:#}"));
-                if config.capture.cloud_push {
-                    push_incomplete = true;
-                }
             }
         }
     }
-    match sivtr_core::share::refresh_live_shares(backend.as_deref(), key.as_ref()) {
-        Ok(report) => warnings.extend(report.errors),
-        Err(error) => warnings.push(format!("share refresh failed: {error:#}")),
-    }
-    // Retention runs last: sessions from this pass must reach the cloud copy
-    // before their local rows are hidden, and a failed push keeps them.
+    // Retention runs last, only after a clean source-sync pass.
     if config.retention.enabled {
         if sync_failed {
             warnings.push("retention skipped: source sync had failures".to_string());
-        } else if push_incomplete {
-            warnings.push("retention skipped: cloud push did not complete".to_string());
         } else {
-            // With cloud push active, automatic retention may remove only
-            // rows verified identical to their cloud replica. Sessions the
-            // push skipped (auto_sync off, tombstones, over-limit, conflicts)
-            // stay local; without cloud push the local cleanup semantics hold.
             let conn = sivtr_core::archive::open()?;
-            match sivtr_core::archive::ops::session_prune_with_conn_with_cloud_copy(
+            match sivtr_core::archive::ops::session_prune_with_conn(
                 &conn,
                 config.retention.days,
                 true,
                 config.retention.keep_starred,
-                cloud_push_active,
             ) {
                 Ok(report) if report.removed > 0 => crate::output::detail(
                     "retention",
@@ -487,44 +420,11 @@ async fn process_local(
             protocol_version: PROTOCOL_VERSION,
         }),
         LocalRequest::Shutdown => return Ok((LocalResponse::Ok, true)),
-        LocalRequest::WebStats => LocalResponse::WebStats(blocking(web_data::stats).await?),
-        LocalRequest::Studio { request } => LocalResponse::WebJson(
+        LocalRequest::Thread { request } => LocalResponse::WebJson(
             blocking(move || {
-                // Local Web capability only; MCP and remote transports stay on
-                // the narrower studio::interactive allowlist.
-                sivtr_core::studio::web::execute(&sivtr_core::archive::open()?, request)
+                crate::thread_api::execute_request(&sivtr_core::archive::open()?, request)
             })
             .await?,
-        ),
-        LocalRequest::StudioCloud { request } => LocalResponse::WebJson(
-            blocking(move || {
-                crate::remote::studio_cloud::execute(&sivtr_core::archive::open()?, request)
-            })
-            .await?,
-        ),
-        LocalRequest::WebSessions(query) => {
-            LocalResponse::WebSessions(blocking(move || web_data::sessions(&query)).await?)
-        }
-        LocalRequest::WebSession {
-            provider,
-            session_id,
-        } => LocalResponse::WebSession(
-            blocking(move || web_data::session(&provider, &session_id)).await?,
-        ),
-        LocalRequest::WebSessionRecords {
-            provider,
-            session_id,
-            offset,
-            limit,
-        } => LocalResponse::WebSessionRecords(
-            blocking(move || web_data::session_records(&provider, &session_id, offset, limit))
-                .await?,
-        ),
-        LocalRequest::WebSessionAttachments {
-            provider,
-            session_id,
-        } => LocalResponse::WebJson(
-            blocking(move || web_data::attachments(&provider, &session_id)).await?,
         ),
         LocalRequest::WebConfigRead => {
             LocalResponse::WebJson(blocking(web_admin::config_read).await?)
@@ -549,30 +449,6 @@ async fn process_local(
             blocking(move || web_admin::cloud_status(remote.as_deref(), key_file.as_deref()))
                 .await?,
         ),
-        LocalRequest::WebCloudCatalog { query, limit } => LocalResponse::WebJson(
-            blocking(move || web_admin::cloud_catalog(query.as_deref(), limit)).await?,
-        ),
-        LocalRequest::WebCloudSync {
-            remote,
-            key_file,
-            prune,
-        } => LocalResponse::WebJson(
-            blocking(move || web_admin::cloud_sync(remote.as_deref(), key_file.as_deref(), prune))
-                .await?,
-        ),
-        LocalRequest::WebSessionOffload {
-            provider,
-            session_id,
-        } => LocalResponse::WebJson(
-            blocking(move || web_admin::session_offload(&provider, &session_id)).await?,
-        ),
-        LocalRequest::WebSessionRestore {
-            provider,
-            session_id,
-        } => LocalResponse::WebJson(
-            blocking(move || web_admin::session_restore(&provider, &session_id)).await?,
-        ),
-
         LocalRequest::WebCredentialsStatus { profile } => {
             LocalResponse::WebJson(blocking(move || web_admin::credentials_status(&profile)).await?)
         }
@@ -595,46 +471,6 @@ async fn process_local(
         LocalRequest::WebCredentialsDelete { profile } => {
             LocalResponse::WebJson(blocking(move || web_admin::credentials_delete(&profile)).await?)
         }
-        LocalRequest::WebCapabilities => {
-            LocalResponse::WebJson(blocking(web_admin::capabilities).await?)
-        }
-        LocalRequest::WebCapabilityCreate {
-            scope,
-            recipient,
-            id,
-            expires_at,
-            include_attachments,
-        } => LocalResponse::WebJson(
-            blocking(move || {
-                web_admin::capability_create(
-                    &scope,
-                    &recipient,
-                    id.as_deref(),
-                    expires_at.as_deref(),
-                    include_attachments,
-                )
-            })
-            .await?,
-        ),
-        LocalRequest::WebHostedShareCreate {
-            scope,
-            id,
-            expires_at,
-            include_attachments,
-        } => LocalResponse::WebJson(
-            blocking(move || {
-                web_admin::hosted_share_create(
-                    &scope,
-                    id.as_deref(),
-                    expires_at.as_deref(),
-                    include_attachments,
-                )
-            })
-            .await?,
-        ),
-        LocalRequest::WebCapabilityRevoke { id, remote } => LocalResponse::WebJson(
-            blocking(move || web_admin::capability_revoke(&id, remote.as_deref())).await?,
-        ),
         LocalRequest::ShareAdd {
             workspace_key,
             root,

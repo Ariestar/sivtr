@@ -4,12 +4,12 @@ use super::edit::Item;
 use crate::archive::session_store::SessionQuery;
 use crate::session::{attachment_hash, SessionBody};
 use anyhow::{ensure, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::Path;
 
-pub(super) fn init(conn: &Connection) -> Result<()> {
+pub(crate) fn init(conn: &Connection) -> Result<()> {
     let attached: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_database_list WHERE name='studio')",
         [],
@@ -77,7 +77,63 @@ struct AttachmentDescriptor {
     bytes: u64,
 }
 
-pub(super) fn put_blob(conn: &Connection, bytes: &[u8]) -> Result<String> {
+/// Store one JSON turn/item value in the shared content-addressed cell store.
+pub(crate) fn put_cell(conn: &Connection, value: &Value) -> Result<String> {
+    let payload = serde_json::to_vec(value)?;
+    let hash = crate::session::attachment_hash(&payload);
+    conn.execute(
+        "INSERT INTO studio.cells(hash,payload) VALUES (?1,?2) ON CONFLICT(hash) DO NOTHING",
+        params![&hash, &payload],
+    )?;
+    Ok(hash)
+}
+
+/// Read and hash-verify the raw stored cell bytes.
+pub(crate) fn cell_payload(conn: &Connection, hash: &str) -> Result<Vec<u8>> {
+    let payload: Vec<u8> = conn
+        .query_row(
+            "SELECT payload FROM studio.cells WHERE hash=?1",
+            [hash],
+            |row| row.get(0),
+        )
+        .context("missing thread turn content")?;
+    ensure!(
+        crate::session::attachment_hash(&payload) == hash,
+        "corrupt thread turn content"
+    );
+    Ok(payload)
+}
+
+/// Store already-serialized cell bytes after verifying their content hash.
+pub(crate) fn put_cell_bytes(conn: &Connection, hash: &str, payload: &[u8]) -> Result<()> {
+    ensure!(
+        crate::session::attachment_hash(payload) == hash,
+        "corrupt thread turn content for `{hash}`"
+    );
+    conn.execute(
+        "INSERT INTO studio.cells(hash,payload) VALUES (?1,?2) ON CONFLICT(hash) DO NOTHING",
+        params![hash, payload],
+    )?;
+    Ok(())
+}
+
+/// Read and hash-verify one stored cell JSON value.
+pub(crate) fn get_cell(conn: &Connection, hash: &str) -> Result<Value> {
+    let payload: Vec<u8> = conn
+        .query_row(
+            "SELECT payload FROM studio.cells WHERE hash=?1",
+            [hash],
+            |row| row.get(0),
+        )
+        .context("missing thread turn content")?;
+    ensure!(
+        crate::session::attachment_hash(&payload) == hash,
+        "corrupt thread turn content"
+    );
+    serde_json::from_slice(&payload).context("decode thread turn content")
+}
+
+pub(crate) fn put_blob(conn: &Connection, bytes: &[u8]) -> Result<String> {
     let hash = attachment_hash(bytes);
     conn.execute(
         "INSERT INTO studio.blobs(hash,data) VALUES (?1,?2) ON CONFLICT(hash) DO UPDATE SET touched=unixepoch()",
@@ -86,7 +142,7 @@ pub(super) fn put_blob(conn: &Connection, bytes: &[u8]) -> Result<String> {
     Ok(hash)
 }
 
-pub(super) fn blob(conn: &Connection, hash: &str) -> Result<Vec<u8>> {
+pub(crate) fn blob(conn: &Connection, hash: &str) -> Result<Vec<u8>> {
     let data: Vec<u8> = conn
         .query_row("SELECT data FROM studio.blobs WHERE hash=?1", [hash], |r| {
             r.get(0)
@@ -134,22 +190,9 @@ fn prepare(items: &[Item]) -> Result<Prepared> {
     })
 }
 
-pub(super) fn preview_hash(items: &[Item]) -> Result<String> {
-    Ok(prepare(items)?.hash)
-}
-
-pub(super) fn revision_exists(conn: &Connection, revision: &str) -> Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM studio.revisions WHERE hash=?1)",
-        [revision],
-        |r| r.get::<_, bool>(0),
-    )
-    .context("check revision existence")
-}
-
 /// Save a revision inside a caller-owned transaction so lineage and head moves
 /// commit or roll back with the immutable content.
-pub(super) fn save_in_tx(tx: &rusqlite::Transaction<'_>, items: &[Item]) -> Result<(String, bool)> {
+pub(crate) fn save_in_tx(tx: &rusqlite::Transaction<'_>, items: &[Item]) -> Result<(String, bool)> {
     let prepared = prepare(items)?;
     {
         let mut write =
@@ -192,34 +235,11 @@ pub(super) fn save_in_tx(tx: &rusqlite::Transaction<'_>, items: &[Item]) -> Resu
     Ok((prepared.hash, inserted > 0))
 }
 
-pub(super) fn save(conn: &Connection, items: &[Item]) -> Result<String> {
+pub(crate) fn save(conn: &Connection, items: &[Item]) -> Result<String> {
     let tx = conn.unchecked_transaction().context("begin revision")?;
     let (hash, _) = save_in_tx(&tx, items)?;
     tx.commit().context("persist revision")?;
     Ok(hash)
-}
-
-/// Verify every attachment event in a selection still has its content-addressed
-/// payload. This runs before a derived revision is persisted so a merge cannot
-/// create a manifest that points at missing or mismatched bytes.
-pub(super) fn validate_attachment_items(conn: &Connection, items: &[Item]) -> Result<()> {
-    for item in items {
-        if item.kind != "event" || item.value["kind"] != "attachment" {
-            continue;
-        }
-        let hash = item.value["hash"]
-            .as_str()
-            .context("attachment event is missing `hash`")?;
-        let bytes = item.value["bytes"]
-            .as_u64()
-            .context("attachment event is missing `bytes`")?;
-        let data = blob(conn, hash).context("revision attachment payload is missing")?;
-        ensure!(
-            data.len() as u64 == bytes,
-            "attachment length mismatch for `{hash}`"
-        );
-    }
-    Ok(())
 }
 
 /// Read and verify a revision's manifest without loading cell payloads.
@@ -238,7 +258,7 @@ pub(super) fn manifest(conn: &Connection, revision: &str) -> Result<Vec<Entry>> 
     serde_json::from_slice(&bytes).context("decode revision manifest")
 }
 
-pub(super) fn items(conn: &Connection, revision: &str) -> Result<Vec<Item>> {
+pub(crate) fn items(conn: &Connection, revision: &str) -> Result<Vec<Item>> {
     let manifest = manifest(conn, revision)?;
     let mut read = conn.prepare("SELECT payload FROM studio.cells WHERE hash=?1")?;
     manifest
@@ -310,7 +330,7 @@ pub(super) fn snapshot_revision(
     Ok(attachment_hash(&snapshot))
 }
 
-pub(super) fn capture(conn: &Connection, source: &str) -> Result<String> {
+pub(crate) fn capture(conn: &Connection, source: &str) -> Result<String> {
     let tx = conn
         .unchecked_transaction()
         .context("open archive snapshot")?;
@@ -378,120 +398,4 @@ pub(super) fn capture(conn: &Connection, source: &str) -> Result<String> {
     }
     tx.commit().context("freeze source attachments")?;
     save(conn, &entries)
-}
-
-pub(super) fn move_head(
-    conn: &Connection,
-    name: &str,
-    expected: Option<&str>,
-    next: Option<&str>,
-    op: &str,
-) -> Result<(String, Vec<Item>)> {
-    let tx = conn.unchecked_transaction()?;
-    let revision = set_head(&tx, name, expected, next, op)?;
-    // Verify the target can actually be loaded before committing the move.
-    let items = items(&tx, &revision)?;
-    tx.commit().context("advance view")?;
-    Ok((revision, items))
-}
-
-pub(super) fn validate_view_name(name: &str) -> Result<()> {
-    ensure!(
-        !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control),
-        "invalid view name"
-    );
-    Ok(())
-}
-
-pub(super) fn head_revision(conn: &Connection, name: &str) -> Result<Option<String>> {
-    conn.query_row(
-        "SELECT revision FROM studio.heads JOIN studio.timeline USING(name,position) WHERE name=?1",
-        [name],
-        |r| r.get::<_, String>(0),
-    )
-    .optional()
-    .context("resolve view head")
-}
-
-/// Validate a new empty head name without writing, and return the current head
-/// for response metadata.
-pub(super) fn check_head(
-    conn: &Connection,
-    name: &str,
-    expected: Option<&str>,
-) -> Result<Option<String>> {
-    validate_view_name(name)?;
-    let current = head_revision(conn, name)?;
-    ensure!(
-        current.as_deref() == expected,
-        "view conflict: expected head does not match {}",
-        current.as_deref().unwrap_or("<missing>")
-    );
-    Ok(current)
-}
-
-pub(super) fn set_head(
-    tx: &rusqlite::Transaction<'_>,
-    name: &str,
-    expected: Option<&str>,
-    next: Option<&str>,
-    op: &str,
-) -> Result<String> {
-    validate_view_name(name)?;
-    let old:Option<(i64,String)>=tx.query_row("SELECT position,revision FROM studio.heads JOIN studio.timeline USING(name,position) WHERE name=?1",[name],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    ensure!(
-        old.as_ref().map(|(_, r)| r.as_str()) == expected,
-        "view conflict: expected head does not match {}",
-        old.as_ref().map_or("<missing>", |(_, r)| r.as_str())
-    );
-    let position = old.map_or(0, |(p, _)| p);
-    let (target, revision) = if let Some(revision) = next {
-        if Some(revision) == expected {
-            return Ok(revision.into());
-        }
-        tx.execute(
-            "DELETE FROM studio.timeline WHERE name=?1 AND position>?2",
-            params![name, position],
-        )?;
-        tx.execute(
-            "INSERT INTO studio.timeline VALUES (?1,?2,?3)",
-            params![name, position + 1, revision],
-        )?;
-        (position + 1, revision.to_owned())
-    } else {
-        let target = position + if op == "undo" { -1 } else { 1 };
-        let revision = tx
-            .query_row(
-                "SELECT revision FROM studio.timeline WHERE name=?1 AND position=?2",
-                params![name, target],
-                |r| r.get::<_, String>(0),
-            )
-            .context("no history in this direction")?;
-        (target, revision)
-    };
-    tx.execute("INSERT INTO studio.heads VALUES (?1,?2) ON CONFLICT(name) DO UPDATE SET position=excluded.position",params![name,target])?;
-    tx.execute(
-        "INSERT INTO studio.reflog(name,op,revision) VALUES (?1,?2,?3)",
-        params![name, op, revision],
-    )?;
-    Ok(revision)
-}
-
-pub(super) fn list(conn: &Connection, op: &str, name: Option<&str>) -> Result<Value> {
-    let sql=match op {
-        "views"=>"SELECT name,revision,'head','' FROM studio.heads JOIN studio.timeline USING(name,position) ORDER BY name",
-        "checkpoints"=>"SELECT name,revision,'checkpoint','' FROM studio.checkpoints ORDER BY name",
-        _=>"SELECT name,revision,op,created FROM studio.reflog WHERE name=?1 ORDER BY id DESC",
-    };
-    let mut stmt = conn.prepare(sql)?;
-    let mut rows = if op == "history" {
-        stmt.query([name.context("missing name")?])?
-    } else {
-        stmt.query([])?
-    };
-    let mut out = vec![];
-    while let Some(row) = rows.next()? {
-        out.push(json!({"name":row.get::<_,String>(0)?,"revision":row.get::<_,String>(1)?,"op":row.get::<_,String>(2)?,"created":row.get::<_,String>(3)?}));
-    }
-    Ok(Value::Array(out))
 }

@@ -394,29 +394,13 @@ pub(crate) struct ArchiveBranch<'a> {
     pub studio_revision: Option<&'a str>,
 }
 
-/// Drive-policy target for a newly created local branch.
-pub(crate) fn local_branch_target(session: &Session) -> crate::studio::drive::policy::Target {
-    crate::studio::drive::policy::Target {
-        canonical_id: crate::record::global_session_id_for(&session.provider, session.id.as_str()),
-        provider: session.provider.clone(),
-        session_id: session.id.as_str().to_string(),
-        local: true,
-        offloaded: false,
-    }
-}
-
-/// Persist one local archive branch: reserve its local-only policy before the
-/// row can be seen by automatic sync, ingest it as `archive_fork`, copy
+/// Persist one local archive branch: ingest it as `archive_fork`, copy
 /// attachment links, record lineage and optional Studio provenance, and roll
-/// back the child and reservation if any step fails. It never launches a
-/// provider process.
+/// back the child if any step fails. It never launches a provider process.
 pub(crate) fn create_archive_branch(
     conn: &Connection,
     branch: ArchiveBranch<'_>,
 ) -> Result<SessionId> {
-    let target = local_branch_target(branch.session);
-    crate::studio::drive::policy::reserve_local(conn, &target)
-        .context("reserve local-only policy for new branch")?;
     let mut child = None;
     let outcome = (|| -> Result<SessionId> {
         let ingested = crate::archive::session_store::ingest(
@@ -447,26 +431,20 @@ pub(crate) fn create_archive_branch(
     })();
     match outcome {
         Ok(child) => Ok(child),
-        Err(error) => match rollback_archive_branch(conn, child.as_ref(), &target) {
+        Err(error) => match rollback_archive_branch(conn, child.as_ref()) {
             Ok(()) => Err(error),
             Err(cleanup) => Err(error.context(format!("fork rollback failed: {cleanup:#}"))),
         },
     }
 }
 
-/// Undo a partially created archive branch: remove its archive row and the
-/// local-only reservation made before it could become visible.
-pub(crate) fn rollback_archive_branch(
-    conn: &Connection,
-    child: Option<&SessionId>,
-    target: &crate::studio::drive::policy::Target,
-) -> Result<()> {
+/// Undo a partially created archive branch: remove its archive row.
+pub(crate) fn rollback_archive_branch(conn: &Connection, child: Option<&SessionId>) -> Result<()> {
     if let Some(child) = child {
         delete(conn, child, DeleteScope::Archive)
             .context("remove partially created fork session")?;
     }
-    crate::studio::drive::policy::release_reserved(conn, target)
-        .context("remove fork policy reservation")
+    Ok(())
 }
 
 /// Fork a session at an event boundary.
@@ -757,7 +735,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_at_copies_captured_attachments_and_reserves_local_policy() {
+    fn fork_at_copies_captured_attachments() {
         let conn = Connection::open_in_memory().unwrap();
         crate::archive::schema::init_schema(&conn).unwrap();
         let id = SessionId::new("0190f000-0000-7000-8000-000000000013").unwrap();
@@ -807,21 +785,13 @@ mod tests {
             "the parent keeps its attachment link"
         );
 
-        let sync: String = conn
-            .query_row(
-                "SELECT sync_mode FROM studio.studio_drive_policies WHERE canonical_id=?1",
-                [forked.as_str()],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(sync, "local-only");
         let copy = load(&conn, &forked).unwrap().expect("fork");
         assert_eq!(copy.provider, "terminal");
         assert!(copy.body.as_records().is_some());
     }
 
     #[test]
-    fn fork_at_rolls_back_child_and_policy_when_ingest_fails() {
+    fn fork_at_rolls_back_child_when_ingest_fails() {
         let conn = Connection::open_in_memory().unwrap();
         crate::archive::schema::init_schema(&conn).unwrap();
         let id = SessionId::new("0190f000-0000-7000-8000-000000000014").unwrap();
@@ -857,14 +827,6 @@ mod tests {
             .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
             .unwrap();
         assert_eq!(sessions, 1, "failed fork leaves no visible child");
-        let policies: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM studio.studio_drive_policies",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(policies, 0, "failed fork releases its policy reservation");
     }
 
     #[test]

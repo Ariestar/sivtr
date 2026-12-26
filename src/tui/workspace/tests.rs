@@ -449,24 +449,6 @@ fn help_action_for_key_is_focus_scoped() {
         None
     );
     for focus in [
-        WorkspaceFocus::Sessions,
-        WorkspaceFocus::Dialogues,
-        WorkspaceFocus::Content,
-    ] {
-        assert_eq!(
-            help_action_for_key(KeyCode::Char('s'), KeyModifiers::NONE, focus),
-            Some(WorkspaceHelpAction::Share)
-        );
-    }
-    assert_eq!(
-        help_action_for_key(
-            KeyCode::Char('s'),
-            KeyModifiers::NONE,
-            WorkspaceFocus::Source
-        ),
-        None
-    );
-    for focus in [
         WorkspaceFocus::Source,
         WorkspaceFocus::Sessions,
         WorkspaceFocus::Dialogues,
@@ -485,7 +467,7 @@ fn help_action_for_key_is_focus_scoped() {
     ] {
         assert_eq!(
             help_action_for_key(KeyCode::Char('V'), KeyModifiers::NONE, focus),
-            Some(WorkspaceHelpAction::OpenStudioVersions)
+            Some(WorkspaceHelpAction::OpenThreadVersions)
         );
     }
     for focus in [
@@ -495,11 +477,11 @@ fn help_action_for_key_is_focus_scoped() {
     ] {
         assert_eq!(
             help_action_for_key(KeyCode::Char('S'), KeyModifiers::NONE, focus),
-            Some(WorkspaceHelpAction::SaveWorkVersion)
+            None
         );
         assert_eq!(
             help_action_for_key(KeyCode::Char('B'), KeyModifiers::NONE, focus),
-            Some(WorkspaceHelpAction::BranchWorkVersion)
+            None
         );
     }
     for focus in [WorkspaceFocus::Dialogues, WorkspaceFocus::Content] {

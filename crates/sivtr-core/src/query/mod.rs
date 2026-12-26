@@ -522,6 +522,17 @@ pub fn load_workspace_source_window(
         if !reference.is_local() {
             anyhow::bail!("remote aliases are not valid inside a served source");
         }
+        if reference.path.thread_parts().is_some() {
+            let conn = crate::archive::open()?;
+            let (records, anchors) = crate::thread::records_for_ref(&conn, &reference)?;
+            return Ok(SourceQueryResult {
+                records,
+                anchors,
+                skipped: Vec::new(),
+                matches: Vec::new(),
+                truncated: false,
+            });
+        }
         let path = source.split_once(':').map_or(source, |(_, rest)| rest);
         let raw_session = path.split('/').nth(1).unwrap_or_default();
         let raw_provider = path.split('/').next().unwrap_or_default();
@@ -561,6 +572,43 @@ pub fn load_workspace_source_window(
     }
 
     let selector: WorkRefSelector = source.parse()?;
+    if let WorkRefSelector::Thread {
+        thread,
+        version,
+        turn,
+    } = &selector
+    {
+        let conn = crate::archive::open()?;
+        let (records, anchors) = match thread {
+            Some(thread_id) => {
+                let reference = crate::record::WorkRef::thread_turn(
+                    thread_id.clone(),
+                    version.clone(),
+                    turn.clone().unwrap_or_default(),
+                );
+                if turn.is_none() {
+                    let thread_obj = crate::thread::store::get_thread(&conn, thread_id)?;
+                    let reference = crate::record::WorkRef::thread_version(
+                        thread_id.clone(),
+                        version
+                            .clone()
+                            .unwrap_or_else(|| thread_obj.head_version.clone()),
+                    );
+                    crate::thread::records_for_ref(&conn, &reference)?
+                } else {
+                    crate::thread::records_for_ref(&conn, &reference)?
+                }
+            }
+            None => crate::thread::all_head_records(&conn)?,
+        };
+        return Ok(SourceQueryResult {
+            records,
+            anchors,
+            skipped: Vec::new(),
+            matches: Vec::new(),
+            truncated: false,
+        });
+    }
     if let WorkRefSelector::Agent {
         provider: Some(provider),
         session: Some(session),
@@ -603,7 +651,7 @@ pub fn load_workspace_source_window(
         WorkRefSelector::Terminal { session, .. }
         | WorkRefSelector::Agent { session, .. }
         | WorkRefSelector::Session { session, .. } => session.as_deref(),
-        WorkRefSelector::Memory => None,
+        WorkRefSelector::Thread { .. } | WorkRefSelector::Memory => None,
     };
     let mut loaded = result.records;
     if let Some(exact_session) = exact.take() {
@@ -1612,9 +1660,17 @@ mod tests {
             .unwrap();
         }
         crate::archive::store::mark_all_sources_synced(&conn, 3600).unwrap();
-        crate::studio::execute(
-            &conn,
-            serde_json::json!({ "op": "library_archive", "sessions": ["terminal/alpha"] }),
+        conn.execute_batch(
+            "CREATE TABLE studio_library_state (
+                 session_id TEXT PRIMARY KEY,
+                 state TEXT NOT NULL,
+                 updated_at TEXT NOT NULL DEFAULT ''
+             )",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO studio_library_state(session_id, state) VALUES (?1, 'archived')",
+            [crate::record::global_session_id_for("terminal", "alpha")],
         )
         .unwrap();
 

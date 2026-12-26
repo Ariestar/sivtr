@@ -1,36 +1,21 @@
-//! Cloud application services shared by the CLI and daemon/web adapters.
+//! Cloud settings and initialization services shared by the CLI, daemon and
+//! web adapters. Thread replication lives in `crate::thread::sync`.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
 use rusqlite::Connection;
 use serde::Serialize;
 
 use super::{
-    create_library_key, device_id, garbage_collect, load_library_key, load_settings, now_rfc3339,
-    read_catalog, recipient_public_key, reclaim_cache, register_public_key, save_settings,
-    settings_path, CapabilityScope, CloudBackend, CloudSettings, GcReport, SyncPullReport,
-    SyncPushReport, SyncStatus, CATALOG_KEY,
+    attachment_manifest_for_entry, chunk_key, chunk_scope, create_library_key,
+    create_recipient_key, decode_attachment_payload, decode_chunk, ensure_capability_active,
+    load_recipient_key, load_settings, now_rfc3339, read_capability, recipient_public_key,
+    register_public_key, save_settings, session_hash_with, settings_path, CapabilityPayload,
+    ChunkCodec, CloudBackend, CloudSettings, SessionEntry,
 };
-use crate::share::service::{load_or_create_recipient_key, recipient_key_path};
-use crate::studio::drive::syncops::{self, PushMode};
-use crate::studio::drive::{self, DriveEnv};
-
-#[derive(Debug, Serialize)]
-pub struct SyncNowReport {
-    pub pushed: SyncPushReport,
-    pub pulled: SyncPullReport,
-    pub reclaimed: Option<usize>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct SyncStatusView {
-    pub remote: String,
-    #[serde(flatten)]
-    pub status: SyncStatus,
-    pub auto_sync: AutoSyncStatus,
-}
+use crate::archive::store;
 
 /// Last automatic sync outcome written by the daemon capture loop.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -141,156 +126,169 @@ pub fn init(settings: &CloudSettings, backend: &dyn CloudBackend, device_id: &st
         settings_path().display()
     );
     create_library_key(&settings.key_file)?;
-    let library_key = load_library_key(&settings.key_file)?;
-    if backend.get(CATALOG_KEY)?.is_some() {
-        read_catalog(backend, &library_key).context(
-            "remote catalog uses a different library key; run `sivtr sync key import` with that library's key first",
-        )?;
-    }
-    let recipient_path = recipient_key_path(None);
-    let recipient_secret = load_or_create_recipient_key(&recipient_path)?;
+    let recipient_path = crate::workspace::home_dir().join("recipient.key");
+    let recipient_secret = if recipient_path.exists() {
+        load_recipient_key(&recipient_path)?
+    } else {
+        create_recipient_key(&recipient_path)?
+    };
     register_public_key(backend, device_id, &recipient_public_key(&recipient_secret))?;
     save_settings(settings)
 }
 
-pub(crate) fn drive_env<'a>(
-    backend: &'a dyn CloudBackend,
-    key: &[u8; 32],
-    device_id: &str,
-    remote: &str,
-    include_attachments: bool,
-    excluded_sessions: BTreeSet<(String, String)>,
-) -> DriveEnv<'a> {
-    DriveEnv {
-        backend,
-        key: *key,
-        device_id: device_id.to_string(),
-        remote: remote.to_string(),
-        account_attachments: crate::studio::drive::policy::Attachments::from_include(
-            include_attachments,
-        ),
-        excluded_sessions,
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SyncConflict {
+    pub provider: String,
+    pub session_id: String,
+    pub kind: &'static str,
+    pub message: String,
 }
 
-pub fn sync_now(
-    conn: &mut Connection,
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SyncPullReport {
+    pub generation: u64,
+    pub sessions_added: usize,
+    pub sessions_unchanged: usize,
+    pub records_added: usize,
+    pub conflicts: Vec<String>,
+    pub conflict_details: Vec<SyncConflict>,
+}
+
+fn download_session(
     backend: &dyn CloudBackend,
     key: &[u8; 32],
-    device_id: &str,
-    attached: &BTreeSet<(String, String)>,
-    include_attachments: bool,
-    prune: bool,
-) -> Result<SyncNowReport> {
-    // Manual sync is the explicit override of auto-sync: it pushes every
-    // session that may upload, while local-only and attachment-strip still
-    // apply through the shared drive policy decision.
-    let env = drive_env(
-        backend,
-        key,
-        device_id,
-        "",
-        include_attachments,
-        attached.clone(),
-    );
-    let result = syncops::push(conn, &env, PushMode::All)?;
-    ensure!(
-        result.version_errors.is_empty(),
-        "catalog pushed, but version publication failed: {}",
-        result.version_errors.join("; ")
-    );
-    let pushed = result.push;
-    let pulled = syncops::pull(conn, &env, PushMode::All, None)?.pull;
-    let reclaimed = if prune {
-        Some(reclaim_cache(conn, backend, key, &CapabilityScope::All)?)
-    } else {
-        None
-    };
-    Ok(SyncNowReport {
-        pushed,
-        pulled,
-        reclaimed,
-    })
+    entry: &SessionEntry,
+) -> Result<Vec<u8>> {
+    let scope = chunk_scope(key, &entry.session_id);
+    let mut output = Vec::new();
+    for chunk in &entry.chunks {
+        let object_key = chunk_key(&chunk.hash, &scope)?;
+        let envelope = backend
+            .get(&object_key)?
+            .with_context(|| format!("cloud chunk {} is missing", chunk.hash))?;
+        output.extend_from_slice(&decode_chunk(
+            &envelope,
+            key,
+            &entry.session_id,
+            &chunk.hash,
+            ChunkCodec::Zstd,
+        )?);
+    }
+    Ok(output)
 }
 
-/// Run one Studio drive request against this home's archive and a caller-owned
-/// backend. Lets CLI, daemon, and web adapters share the drive policy path
-/// instead of re-implementing offload, restore, or status.
-pub fn drive_with_conn(
+fn download_attachments(
+    backend: &dyn CloudBackend,
+    key: &[u8; 32],
+    entry: &SessionEntry,
+) -> Result<Vec<crate::archive::session_log::StoredAttachment>> {
+    let scope = chunk_scope(key, &entry.session_id);
+    let mut attachments = Vec::with_capacity(entry.attachments.len());
+    for attachment in &entry.attachments {
+        attachments.push(decode_attachment_payload(
+            key,
+            &entry.session_id,
+            attachment,
+            ChunkCodec::Zstd,
+            |hash| {
+                let object_key = chunk_key(hash, &scope)?;
+                backend.get(&object_key)
+            },
+        )?);
+    }
+    Ok(attachments)
+}
+
+/// Hydrate one scoped capability payload into the local archive as captured
+/// import records. This is the receiving side of device snapshot shares; the
+/// disclosed records are later materialized into Threads by migration.
+pub fn sync_pull_capability(
     conn: &Connection,
-    settings: &CloudSettings,
     backend: &dyn CloudBackend,
-    key: &[u8; 32],
-    request: serde_json::Value,
-) -> Result<serde_json::Value> {
-    let env = drive_env(
-        backend,
-        key,
-        &device_id()?,
-        &settings.remote,
-        settings.include_attachments,
-        crate::share::attached::load_sessions()?,
-    );
-    drive::execute_with_env(conn, &env, request)
-}
-
-#[derive(Debug, Default, Serialize)]
-pub struct RetentionReport {
-    pub candidates: usize,
-    pub offloaded: usize,
-    pub skipped: usize,
-    pub errors: Vec<String>,
-}
-
-/// Offload local sessions older than `days` after verifying their remote copy.
-/// With `apply == false`, only count candidates. The drive policy is the sole
-/// decision point: local-only, offline-pinned, non-evictable, and `forever`
-/// sessions are never reclaimed here; stripped text-only copies may be
-/// reclaimed while any local attachment keeps the session local.
-pub fn offload_older_than_days(
-    settings: &CloudSettings,
-    backend: &dyn CloudBackend,
-    days: u64,
-    apply: bool,
-) -> Result<RetentionReport> {
-    ensure!(days > 0, "retention days must be positive");
-    let days = u32::try_from(days).context("retention days are too large")?;
-    let key = load_library_key(&settings.key_file)?;
-    let conn = crate::archive::open()?;
-    let env = drive_env(
-        backend,
-        &key,
-        &device_id()?,
-        &settings.remote,
-        settings.include_attachments,
-        crate::share::attached::load_sessions()?,
-    );
-    let view = syncops::retention(&conn, &env, Some(days), apply)?;
-    if apply && view.offloaded > 0 {
-        super::audit::record_best_effort(
-            "retention.offload",
-            &settings.remote,
-            Some(format!("{} session(s) older than {days}d", view.offloaded)),
+    capability_id: &str,
+    payload: &CapabilityPayload,
+) -> Result<SyncPullReport> {
+    let capability = read_capability(backend, capability_id)?
+        .with_context(|| format!("capability `{capability_id}` was revoked"))?;
+    ensure_capability_active(&capability)?;
+    let replace: BTreeSet<(String, String)> = crate::share::attached::load_sessions()?;
+    let mut report = SyncPullReport::default();
+    for scoped in &payload.sessions {
+        let entry = &scoped.entry;
+        let map_key = (entry.provider.clone(), entry.session_id.clone());
+        if store::session_row_by_key(conn, &entry.provider, &entry.session_id)?.is_some()
+            && !replace.contains(&map_key)
+        {
+            let message = format!("{}/{} differs locally", entry.provider, entry.session_id);
+            report.conflicts.push(message.clone());
+            report.conflict_details.push(SyncConflict {
+                provider: entry.provider.clone(),
+                session_id: entry.session_id.clone(),
+                kind: "content",
+                message,
+            });
+            continue;
+        }
+        let json = download_session(backend, &scoped.session_key, entry)?;
+        let attachments = if entry.attachments.is_empty() {
+            Vec::new()
+        } else {
+            download_attachments(backend, &scoped.session_key, entry)?
+        };
+        let records: Vec<crate::record::WorkRecord> =
+            super::catalog::parse_jsonl(&json, &entry.session_id)?;
+        ensure!(
+            records.len() == entry.record_count,
+            "shared session {}/{} declares {} records but contains {}",
+            entry.provider,
+            entry.session_id,
+            entry.record_count,
+            records.len()
         );
+        ensure!(
+            session_hash_with(
+                &json,
+                &serde_json::to_vec(&entry.usage_events)?,
+                &attachment_manifest_for_entry(entry)?,
+            ) == entry.content_hash,
+            "shared session {}/{} content hash mismatch",
+            entry.provider,
+            entry.session_id
+        );
+        let workspace_key = entry.workspace_key.clone();
+        let (_, row) = store::upsert_cloud_backed(
+            conn,
+            &crate::archive::store::SessionUpsert {
+                provider: &entry.provider,
+                session_id: &entry.session_id,
+                source_path: Path::new(&entry.source_path),
+                cwd: entry.cwd.as_deref(),
+                workspace_key: &workspace_key,
+                title: entry.title.as_deref(),
+                stamp: (0, 0, 0),
+                fingerprint: 0,
+                records: &records,
+                usage_events: &entry.usage_events,
+            },
+        )
+        .with_context(|| {
+            format!(
+                "Failed to restore shared session {}/{}",
+                entry.provider, entry.session_id
+            )
+        })?;
+        if entry.starred {
+            store::set_session_starred(conn, &entry.provider, &entry.session_id, true)?;
+        }
+        if !attachments.is_empty() {
+            crate::archive::session_log::replace_session_attachments(
+                conn,
+                row.row_id,
+                &attachments,
+            )?;
+        }
+        report.sessions_added += 1;
+        report.records_added += records.len();
     }
-    Ok(RetentionReport {
-        candidates: view.candidates,
-        offloaded: view.offloaded,
-        skipped: view.skipped,
-        errors: view.errors,
-    })
-}
-
-pub fn gc(
-    backend: &dyn CloudBackend,
-    key: &[u8; 32],
-    grace_hours: u64,
-    dry_run: bool,
-) -> Result<GcReport> {
-    garbage_collect(
-        backend,
-        key,
-        std::time::Duration::from_secs(grace_hours.saturating_mul(3600)),
-        dry_run,
-    )
+    Ok(report)
 }

@@ -5,17 +5,14 @@ import { closePalette, paletteOpen } from "./shell-state";
 import { Icon, type IconName } from "../ui/icon";
 
 const COMMAND_ICONS: Record<string, IconName> = {
-  "goto-library": "LibraryBig",
-  "goto-shares": "Share2",
-  "goto-cloud": "Cloud",
+  "goto-threads": "FileStack",
+  "goto-replica": "Cloud",
+  "goto-space-settings": "Settings2",
   "goto-settings": "Settings",
   "focus-search": "Search",
   "toggle-sidebar": "PanelLeftClose",
-  "open-studio": "Clapperboard",
-  "open-selected-studio": "Clapperboard",
-  "restore-selected": "Undo2",
-  "copy-session-id": "Copy",
-  "copy-source-path": "Copy",
+  "new-thread": "Plus",
+  "continue-thread": "Play",
   "sync-now": "RefreshCw",
   "appearance-system": "Monitor",
   "appearance-light": "Sun",

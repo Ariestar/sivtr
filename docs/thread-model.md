@@ -1,0 +1,141 @@
+# Thread model implementation
+
+This document describes the shipped Thread model surface that replaces the
+session-centric product objects described in the older
+`session-lifecycle.md` / `session-studio-tasks.md` documents. The authoritative
+specification remains [thread-prd.md](thread-prd.md).
+
+## Domain and storage
+
+- `crates/sivtr-core/src/thread/` owns the canonical `Space`, `Thread`,
+  `Version`, `Turn`, `Binding` and `TurnProvenance` types (`model.rs`).
+- Immutable Turn and Version manifests live in the shared Studio database
+  (`studio.db`): `studio.thread_spaces`, `studio.threads`, `studio.thread_versions`,
+  `studio.thread_turns`, labels/annotations, history, node-local bindings,
+  legacy ref mappings and migration records.
+- Turn bodies and attachments stay content-addressed in the reused Studio
+  `cells` and `blobs` tables. Every read verifies cell, Turn manifest and
+  Version manifest SHA-256 hashes.
+- `Version.id` is the SHA-256 hash of canonical manifest bytes containing
+  ordered parents, ordered Turn ids, author, timestamp, message and relation.
+  Labels and annotations are metadata keyed by Version id and never rewrite
+  manifest bytes.
+- Bindings live in `studio.thread_bindings` only. They are never included in
+  Version manifests, shares or cloud sync payloads.
+
+## Identity and refs
+
+Thread refs use the existing `[scope:]path[/at]` grammar and `WorkPath::Thread`:
+
+```text
+thread/<thread-id>
+thread/<thread-id>@<version-id>
+thread/<thread-id>@<version-id>/<turn-id>
+thread/<thread-id>@<version-id>/<turn-id>/pN
+scope:thread/...
+```
+
+Legacy capture refs (`session/<global>/<index>`, `<provider>/<session>/<index>`)
+are no longer resolved as navigation addresses: `thread_resolve` rejects them
+with `invalid_ref`. Migration still records the lossless source mapping in
+`studio.thread_legacy_refs` and keeps capture provenance on the Turn, but there
+is no legacy-ref fallback path and no second product model.
+
+## Operations
+
+All surfaces (`sivtr thread`, daemon `LocalRequest::Thread`, desktop
+`POST /api/thread`, MCP `sivtr_thread`) call the same core envelope
+`sivtr_core::thread::execute(conn, request)`:
+
+- `space_list`, `space_set_policy`, `space_create_team`
+- `thread_list`, `thread_show`, `thread_versions`, `thread_resolve`, `thread_search`
+- `thread_create` / `thread_import`, `thread_append`, `thread_external_append`
+- `thread_fork`, `thread_merge` / `thread_cherry_pick`, `thread_compose`, `thread_split`
+- `thread_edit`, `thread_mask`, `thread_replace`, `thread_exclude`, `thread_reorder`
+- `thread_undo`, `thread_restore`, `thread_label`, `thread_update`
+- `thread_archive`, `thread_delete` (reversible tombstones)
+- `thread_bind`, `thread_unbind`, `thread_continue_plan`
+- `thread_share`, `thread_sync`, `thread_migrate`
+
+Invariants enforced by core:
+
+- Head moves are compare-and-swap; stale expected heads fail with `head_conflict`
+  and expose `current_head`.
+- Fork creates a new Thread sharing the same Version with zero body copy and no
+  inherited binding.
+- Merge/cherry-pick and compose create ordered multi-parent Versions; split
+  creates a new Thread whose head Version selects a subset of Turns.
+- Edit/mask/replace creates a derived Turn with `derived_from`; original Turn
+  bytes are immutable. Exclude/reorder/undo/restore only create new Version
+  manifests.
+- Derived heads, merge, edit, exclude, reorder, restore and undo clear the
+  binding. Fork/split/compose never inherit one.
+- External appends require a matching binding provider/session/lease. A head
+  divergence preserves the external side as a fork candidate instead of
+  overwriting the target head.
+- Continue uses the binding only when the bound session is valid and its
+  recorded head matches the Thread head; otherwise it plans replay through a
+  new ACP session seeded from selected Turns (`session/new`), never pretending
+  to be the old native session. Execution requires an explicit local node
+  target, absolute cwd and `consent: true`.
+- Unknown Thread/Version/Turn ids are errors with machine-readable
+  `ThreadErrorCode` values (`head_conflict`, `binding_conflict`,
+  `lease_conflict`, `corrupt_content`, etc.).
+
+## Migration
+
+`thread_migrate` (also run lazily by Thread entry points) is one-way and
+idempotent:
+
+- Every archived session is materialized as a Thread with an immutable initial
+  Version. Captured terminal records become one Turn per record; captured agent
+  records become logical-round Turns; native agent events are grouped by the
+  same round boundaries as the legacy projection.
+- Legacy capture refs are recorded as `(thread, version, turn)` provenance in
+  `studio.thread_legacy_refs`; source content, provenance,
+  timestamps, models and attachment blobs are preserved. Legacy refs are not
+  resolved at runtime (see Identity and refs).
+- Existing Studio revisions stay as the content store and become Version graphs;
+  views become Thread heads and Version labels, branches become forked Threads,
+  checkpoints become Version labels, marks become Version annotations, and
+  per-session drive policy maps to Thread replication policy.
+- Corrupt or hash-mismatched archive/Studio inputs fail migration explicitly.
+
+## Cloud, Spaces and shares
+
+- Default Spaces are cloud-backed; explicit `local-only` is the privacy
+  exception and skips push/pull.
+- `thread_sync` encrypts the Thread catalog and immutable Version/Turn/cell/blob
+  objects over the existing cloud backend. Sync excludes bindings, leases and
+  local paths. Heads only fast-forward or stay; offline divergence creates a
+  fork Thread plus merge candidate and never uses last-writer-wins.
+- Version snapshot shares (`thread_share`) build the existing Studio disclosure
+  projection (synthetic identity, redaction, bounded attachments) for one exact
+  Version and publish either a hosted frozen snapshot or a device capability
+  scoped as `version:<thread>@<version>`.
+
+## Surfaces and removed legacy layer
+
+- The NSH desktop console is Spaces → Threads → Thread detail with Timeline,
+  Versions/history, Studio edit mode, Share, Replica and Space settings views.
+  The old top-level Library/Studio/Cloud/Shares product silos and the duplicate
+  sidebar brand are gone. Turn numbering starts at 1 and the Thread list/Turn
+  timeline share offset-based load-more pagination.
+- All active surfaces call the Thread core envelope: `sivtr thread`, daemon
+  `LocalRequest::Thread`, desktop `POST /api/thread` and MCP `sivtr_thread`
+  (read/selection/version allowlist only; no process execution, arbitrary
+  files, cloud mutation or publishing).
+- Removed compatibility entry points and fallback paths: `sivtr studio`,
+  `sivtr session`, legacy session CLI flows (session sync/retention/rekey/gc/
+  prune, hosted session share/refresh, TUI session share/export/fork/resume),
+  MCP `sivtr_studio` and `sivtr_session_*` tools, daemon Studio/StudioCloud and
+  session web endpoints, the core `studio::execute`/`interactive` dispatchers,
+  old Studio drive/replica/library/portable command modules, and legacy-ref
+  resolution/fallback branches.
+- `sivtr sync` keeps only Thread cloud configuration/admin (init/status/doctor/
+  key/credentials); `sivtr share` keeps peer workspace invites and capability
+  admin. Version share and Thread graph sync are `sivtr thread share` and
+  `sivtr thread sync`.
+- One-way data migration remains the only legacy boundary: archive sessions and
+  existing Studio tables are migrated into Threads/Versions/Turns on demand and
+  idempotently; no resident compatibility layer or dual-write remains.

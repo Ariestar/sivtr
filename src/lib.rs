@@ -12,8 +12,7 @@ pub mod output;
 pub mod pane;
 pub mod pty;
 pub mod remote;
-mod studio_replica;
-mod studio_share;
+pub mod thread_api;
 pub mod tui;
 
 #[cfg(test)]
@@ -133,80 +132,8 @@ fn run() -> Result<()> {
         Some(Commands::Share(command)) => {
             commands::system::cloud::execute_share(&command)?;
         }
-        Some(Commands::Studio {
-            operation,
-            target,
-            name,
-            expected,
-            confirm,
-            preview,
-            expires,
-            no_attachments,
-            file,
-        }) => {
-            let request: serde_json::Value = if let Some(op) = operation {
-                let mut request = serde_json::json!({"op":op});
-                if let Some(value) = target {
-                    let key = match op.as_str() {
-                        "capture" => "source",
-                        "history" | "undo" | "redo" => "name",
-                        "restore" => "checkpoint",
-                        _ => "revision",
-                    };
-                    anyhow::ensure!(key != "name" || name.is_none(), "view name supplied twice");
-                    request[key] = value.into();
-                }
-                if let Some(name) = name {
-                    request["name"] = name.into();
-                }
-                if let Some(expected) = expected {
-                    request["expected"] = expected.into();
-                }
-                if op == "share_snapshot" {
-                    if confirm {
-                        request["confirm"] = true.into();
-                    }
-                    if let Some(preview) = preview {
-                        request["preview"] = preview.into();
-                    }
-                    if let Some(expires) = expires {
-                        request["expires"] = expires.into();
-                    }
-                    if no_attachments {
-                        request["include_attachments"] = false.into();
-                    }
-                } else {
-                    anyhow::ensure!(
-                        !confirm && preview.is_none() && expires.is_none() && !no_attachments,
-                        "--confirm, --preview, --expires, and --no-attachments are only valid for `sivtr studio share_snapshot`"
-                    );
-                }
-                request
-            } else if let Some(file) = file {
-                serde_json::from_reader(std::io::BufReader::new(
-                    std::fs::File::open(file).context("open studio request")?,
-                ))
-                .context("parse studio request file")?
-            } else {
-                anyhow::ensure!(
-                    !std::io::stdin().is_terminal(),
-                    "provide a studio operation, --file, or a JSON request on stdin"
-                );
-                serde_json::from_reader(std::io::stdin().lock())
-                    .context("parse studio request from stdin")?
-            };
-            let conn = sivtr_core::archive::open()?;
-            let result = match request["op"].as_str() {
-                Some("share_snapshot") => studio_share::execute(&conn, request)?,
-                Some(op) if op.starts_with("replica_") || op.starts_with("drive_") => {
-                    studio_replica::execute(&conn, request)?
-                }
-                _ => sivtr_core::studio::execute(&conn, request)?,
-            };
-            println!("{}", serde_json::to_string(&result)?);
-        }
-        Some(Commands::Session(command)) => {
-            commands::system::session::execute(&command)?;
+        Some(Commands::Thread(command)) => {
+            commands::system::thread::execute(command)?;
         }
         Some(Commands::Export(command)) => {
             commands::system::export::execute(&command)?;

@@ -15,8 +15,8 @@ mod panes;
 pub mod perf;
 mod picker;
 mod selection;
-mod studio;
 mod text;
+mod versions;
 mod vim;
 mod visual;
 
@@ -29,7 +29,6 @@ use anyhow::{anyhow, Context, Result};
 use sivtr_core::agents::AgentProvider;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use crate::commands::studio_selection::StudioTarget;
 use crate::tui::terminal::{
     finish as finish_tui, init as init_tui, panic_payload_message, restore as restore_tui,
     wait_for_enter,
@@ -38,33 +37,6 @@ use crate::tui::workspace::{WorkspaceFocus, WorkspaceSource};
 
 pub(crate) enum PickerResult {
     Picked(PickedContent),
-    /// Share the focused session, or the current record/part selection.
-    Share(ShareRequest),
-    /// Export, fork, or resume the focused archived session.
-    Lifecycle(LifecycleRequest),
-    /// Save or branch a named Session Studio work version.
-    Studio(StudioRequest),
-}
-
-pub(crate) enum LifecycleRequest {
-    Export(String),
-    Fork(String),
-    Resume(String),
-}
-
-/// Session Studio action on the current WorkSet selection or focused session.
-pub(crate) enum StudioRequest {
-    /// Freeze the target as a named work version.
-    Save(StudioTarget),
-    /// Save the target, then fork it into a new session.
-    Branch(StudioTarget),
-}
-
-pub(crate) enum ShareRequest {
-    /// No marks: share the whole focused session.
-    Session(String),
-    /// Marked dialogues or blocks, possibly across sessions.
-    Selection(Vec<sivtr_core::record::WorkRef>),
 }
 
 struct PickerOptions {

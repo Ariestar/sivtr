@@ -8,6 +8,11 @@ pub enum CapabilityScope {
     Provider(String),
     /// Explicit record-level selection, keyed as `provider/session_id`.
     Selection(Vec<String>),
+    /// Frozen Thread Version snapshot scope: `version:<thread>@<version>`.
+    Version {
+        thread: String,
+        version: String,
+    },
 }
 
 impl CapabilityScope {
@@ -24,7 +29,23 @@ impl CapabilityScope {
                 ensure!(!provider.is_empty(), "provider scope requires a name");
                 Ok(Self::Provider(provider.to_string()))
             }
-            _ => anyhow::bail!("scope must be all, session:<id>, or provider:<name>"),
+            value if value.starts_with("version:") => {
+                let raw = value.strip_prefix("version:").unwrap_or_default();
+                let (thread, version) = raw.split_once('@').ok_or_else(|| {
+                    anyhow::anyhow!("version scope requires `<thread>@<version>`")
+                })?;
+                ensure!(
+                    !thread.is_empty() && !version.is_empty(),
+                    "version scope requires non-empty thread and version ids"
+                );
+                Ok(Self::Version {
+                    thread: thread.to_string(),
+                    version: version.to_string(),
+                })
+            }
+            _ => anyhow::bail!(
+                "scope must be all, session:<id>, provider:<name>, or version:<thread>@<version>"
+            ),
         }
     }
 
@@ -34,6 +55,7 @@ impl CapabilityScope {
             Self::Session(id) => format!("session:{id}"),
             Self::Provider(provider) => format!("provider:{provider}"),
             Self::Selection(ids) => format!("selection:{}", ids.join(",")),
+            Self::Version { thread, version } => format!("version:{thread}@{version}"),
         }
     }
 }
@@ -349,7 +371,6 @@ pub fn unwrap_capability(
 
 pub fn revoke_capability(backend: &dyn CloudBackend, id: &str) -> Result<()> {
     let _lock = acquire_cloud_lock(backend)?;
-    ensure_no_pending_rekey(backend)?;
     backend.delete(&format!("caps/{id}.enc"))?;
     backend.delete(&capability_pin_key(id))?;
     Ok(())
@@ -366,6 +387,7 @@ pub fn sessions_in_scope(catalog: &Catalog, scope: &CapabilityScope) -> Vec<Sess
             CapabilityScope::Selection(ids) => ids
                 .iter()
                 .any(|id| id == &format!("{}/{}", entry.provider, entry.session_id)),
+            CapabilityScope::Version { .. } => false,
         })
         .cloned()
         .collect()

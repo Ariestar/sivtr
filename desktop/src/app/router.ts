@@ -1,27 +1,31 @@
 import { signal } from "nsh";
 
+export type SpaceView = "threads" | "replica" | "workspace-settings";
+export type ThreadTab = "timeline" | "versions" | "studio" | "share";
+
 export type AppRoute =
-  | { name: "library"; workspace?: string; provider?: string }
-  | { name: "session"; id: string }
-  | { name: "studio"; source?: string }
-  | { name: "shares" }
-  | { name: "cloud" }
+  | {
+      name: "space";
+      spaceId: string;
+      view?: SpaceView;
+      threadId?: string;
+      tab?: ThreadTab;
+    }
   | { name: "settings" };
 
-export type NavKey = "library" | "shares" | "cloud" | "settings";
+export type NavKey = "spaces" | "settings";
 
-export const route = signal<AppRoute>({ name: "library" });
+export const DEFAULT_SPACE_ID = "personal";
+export const DEFAULT_ROUTE: AppRoute = { name: "space", spaceId: DEFAULT_SPACE_ID };
+
+export const route = signal<AppRoute>(DEFAULT_ROUTE);
 
 const history: AppRoute[] = [];
 
 function routeKey(value: AppRoute): string {
   switch (value.name) {
-    case "library":
-      return `library:${value.workspace ?? ""}:${value.provider ?? ""}`;
-    case "session":
-      return `session:${value.id}`;
-    case "studio":
-      return `studio:${value.source ?? ""}`;
+    case "space":
+      return `space:${value.spaceId}:${value.view ?? "threads"}:${value.threadId ?? ""}:${value.tab ?? "timeline"}`;
     default:
       return value.name;
   }
@@ -39,7 +43,7 @@ export function replaceRoute(next: AppRoute): void {
   route.set(next);
 }
 
-export function goBack(fallback: AppRoute = { name: "library" }): void {
+export function goBack(fallback: AppRoute = DEFAULT_ROUTE): void {
   const previous = history.pop();
   route.set(previous ?? fallback);
 }
@@ -50,24 +54,16 @@ export function canGoBack(): boolean {
 
 export function routeTitle(current: AppRoute): string {
   switch (current.name) {
-    case "library":
-      return "Library";
-    case "session":
-      return "Session";
-    case "studio":
-      return "Studio";
-    case "shares":
-      return "Shares";
-    case "cloud":
-      return "Cloud";
+    case "space":
+      return "Spaces";
     case "settings":
       return "Settings";
   }
 }
 
 export function activeNav(current: AppRoute): NavKey {
-  if (current.name === "session" || current.name === "studio") return "library";
-  return current.name;
+  if (current.name === "settings") return "settings";
+  return "spaces";
 }
 
 export function isNavActive(current: AppRoute, key: NavKey): boolean {
@@ -76,13 +72,19 @@ export function isNavActive(current: AppRoute, key: NavKey): boolean {
 
 export function navTarget(key: NavKey): AppRoute {
   switch (key) {
-    case "library":
-      return { name: "library" };
-    case "shares":
-      return { name: "shares" };
-    case "cloud":
-      return { name: "cloud" };
+    case "spaces":
+      return DEFAULT_ROUTE;
     case "settings":
       return { name: "settings" };
   }
+}
+
+export function currentSpaceId(): string {
+  const current = route();
+  return current.name === "space" ? current.spaceId : DEFAULT_SPACE_ID;
+}
+
+export function currentThreadId(): string | undefined {
+  const current = route();
+  return current.name === "space" ? current.threadId : undefined;
 }

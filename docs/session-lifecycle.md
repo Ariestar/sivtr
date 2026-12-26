@@ -1,6 +1,6 @@
 # 会话生命周期：细粒度管理
 
-Status: draft, 2026-12-13.
+Status: draft, 2026-12-13. Superseded by [thread-model.md](thread-model.md) / [thread-prd.md](thread-prd.md); session-centric product surfaces and compatibility adapters were removed.
 
 > 这是实现前的设计草案。当前操作、验收、示例和未完成项见 [Session Studio 实施任务](session-studio-tasks.md)。下文的目标命令、双写计划和 TUI resume 不代表本次实现。
 

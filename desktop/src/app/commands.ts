@@ -1,15 +1,13 @@
 import { keymap, platform } from "nsh";
 import type { MenuItem } from "nsh/desktop";
-import { syncBusy, syncNowFromShell } from "./cloud-state";
 import {
-  activeSessionId,
-  focusLibrarySearch,
-  librarySessions,
-  selectedLibrarySession,
-  selectedLibrarySessionId,
-} from "./library-state";
-import { restoreLibrarySession } from "../console/session-actions";
-import { navigate, route } from "./router";
+  focusThreadSearch,
+  requestContinueThread,
+  requestNewThread,
+  syncBusy,
+  syncNow,
+} from "./thread-state";
+import { currentSpaceId, currentThreadId, navigate, route } from "./router";
 import {
   appearance,
   closePalette,
@@ -19,23 +17,17 @@ import {
   toggleSidebar,
   type AppearanceMode,
 } from "./shell-state";
-import { copyText } from "../console/clipboard";
-import { errorTextOr } from "../console/common";
-import { toast } from "../ui/toast";
 
 export type AppCommandId =
-  | "goto-library"
-  | "goto-shares"
-  | "goto-cloud"
+  | "goto-threads"
+  | "goto-replica"
+  | "goto-space-settings"
   | "goto-settings"
   | "focus-search"
   | "toggle-sidebar"
   | "open-command-palette"
-  | "open-studio"
-  | "open-selected-studio"
-  | "restore-selected"
-  | "copy-session-id"
-  | "copy-source-path"
+  | "new-thread"
+  | "continue-thread"
   | "sync-now"
   | "appearance-system"
   | "appearance-light"
@@ -51,85 +43,40 @@ export type PaletteCommand = {
   checked?: boolean;
 };
 
-function commandTargetSession() {
+function gotoSpaceView(view: "threads" | "replica" | "workspace-settings"): void {
   const current = route();
-  if (current.name === "session") {
-    return librarySessions().find((session) => session.id === current.id) ?? null;
-  }
-  return selectedLibrarySession();
-}
-
-function sessionActionsAvailable(): boolean {
-  return commandTargetSession() !== null || selectedLibrarySessionId() !== null;
-}
-
-function copyTargetSessionId(): string | null {
-  const current = route();
-  if (current.name === "session") return current.id;
-  if (current.name === "library") return selectedLibrarySessionId();
-  return null;
-}
-
-function goLibrary(): void {
-  if (route().name === "library") return;
-  navigate({ name: "library" });
-}
-
-function focusSearch(): void {
-  if (route().name !== "library") navigate({ name: "library" });
-  focusLibrarySearch();
-}
-
-function openSelectedInStudio(): void {
-  const id = activeSessionId();
-  if (!id) {
-    toast.info("Select a session first");
-    return;
-  }
-  navigate({ name: "studio", source: id });
-}
-
-function restoreSelected(): void {
-  const session = commandTargetSession();
-  if (!session || session.libraryState === "active") return;
-  void restoreLibrarySession(session).catch((error) => {
-    toast.error(errorTextOr(error, "Restore failed"));
+  const spaceId = currentSpaceId();
+  const threadId = current.name === "space" ? current.threadId : undefined;
+  const tab = current.name === "space" ? current.tab : undefined;
+  navigate({
+    name: "space",
+    spaceId,
+    view,
+    threadId: view === "threads" ? threadId : undefined,
+    tab: view === "threads" ? tab : undefined,
   });
 }
 
-function copySelectedId(): void {
-  const session = commandTargetSession();
-  const id = session?.id ?? copyTargetSessionId();
-  if (!id) return;
-  void copyText(id, "Session ID copied");
-}
-
-function copySelectedSourcePath(): void {
-  const session = commandTargetSession();
-  if (!session) return;
-  void copyText(session.sourcePath, "Source path copied");
-}
-
-function setAppearanceCommand(mode: AppearanceMode): void {
-  setAppearance(mode);
+function openSettings(): void {
+  if (route().name !== "settings") navigate({ name: "settings" });
 }
 
 export function runAppCommand(id: AppCommandId): void {
   switch (id) {
-    case "goto-library":
-      goLibrary();
+    case "goto-threads":
+      gotoSpaceView("threads");
       return;
-    case "goto-shares":
-      if (route().name !== "shares") navigate({ name: "shares" });
+    case "goto-replica":
+      gotoSpaceView("replica");
       return;
-    case "goto-cloud":
-      if (route().name !== "cloud") navigate({ name: "cloud" });
+    case "goto-space-settings":
+      gotoSpaceView("workspace-settings");
       return;
     case "goto-settings":
-      if (route().name !== "settings") navigate({ name: "settings" });
+      openSettings();
       return;
     case "focus-search":
-      focusSearch();
+      focusThreadSearch();
       return;
     case "toggle-sidebar":
       toggleSidebar();
@@ -137,84 +84,53 @@ export function runAppCommand(id: AppCommandId): void {
     case "open-command-palette":
       openPalette();
       return;
-    case "open-studio":
-      navigate({ name: "studio" });
+    case "new-thread":
+      requestNewThread();
       return;
-    case "open-selected-studio":
-      openSelectedInStudio();
-      return;
-    case "restore-selected":
-      restoreSelected();
-      return;
-    case "copy-session-id":
-      copySelectedId();
-      return;
-    case "copy-source-path":
-      copySelectedSourcePath();
+    case "continue-thread":
+      requestContinueThread();
       return;
     case "sync-now":
-      void syncNowFromShell();
+      void syncNow("both");
       return;
     case "appearance-system":
-      setAppearanceCommand("system");
+      setAppearance("system");
       return;
     case "appearance-light":
-      setAppearanceCommand("light");
+      setAppearance("light");
       return;
     case "appearance-dark":
-      setAppearanceCommand("dark");
+      setAppearance("dark");
       return;
   }
 }
 
 /** Commands shown in the native command palette, in section order. */
 export function paletteCommands(): PaletteCommand[] {
-  const session = commandTargetSession();
-  const canOpenStudio = activeSessionId() !== null;
-  const canSession = sessionActionsAvailable();
-  const canRestore = session !== null && session.libraryState !== "active";
+  const current = route();
+  const hasThread = current.name === "space" && Boolean(current.threadId);
   return [
-    { id: "goto-library", label: "Go to Library", group: "Go", shortcut: "mod+1", keywords: ["sessions", "home"] },
-    { id: "goto-shares", label: "Go to Shares", group: "Go", shortcut: "mod+2", keywords: ["links", "sharing"] },
-    { id: "goto-cloud", label: "Go to Cloud", group: "Go", shortcut: "mod+3", keywords: ["sync", "remote"] },
+    { id: "goto-threads", label: "Go to Threads", group: "Go", shortcut: "mod+1", keywords: ["spaces", "home"] },
+    { id: "goto-replica", label: "Go to Space Replica", group: "Go", shortcut: "mod+2", keywords: ["cloud", "sync"] },
+    { id: "goto-space-settings", label: "Go to Space Settings", group: "Go", shortcut: "mod+3", keywords: ["members", "retention", "keys"] },
     { id: "goto-settings", label: "Go to Settings", group: "Go", shortcut: "mod+,", keywords: ["preferences", "config"] },
-    { id: "focus-search", label: "Search Library", group: "Library", shortcut: "mod+f", keywords: ["find", "filter", "query"] },
+    { id: "focus-search", label: "Search Threads", group: "Threads", shortcut: "mod+f", keywords: ["find", "filter", "query"] },
+    { id: "new-thread", label: "New Thread", group: "Threads", shortcut: "mod+n", keywords: ["create", "compose"] },
+    {
+      id: "continue-thread",
+      label: "Continue Thread",
+      group: "Threads",
+      disabled: !hasThread,
+      keywords: ["resume", "replay", "run", "acp"],
+    },
     { id: "toggle-sidebar", label: "Toggle Sidebar", group: "View", shortcut: "mod+b", keywords: ["sidebar", "navigation"] },
-    { id: "open-studio", label: "Open Studio", group: "Studio", keywords: ["edit", "workbench"] },
-    {
-      id: "open-selected-studio",
-      label: "Open Selected in Studio",
-      group: "Studio",
-      shortcut: "mod+e",
-      disabled: !canOpenStudio,
-      keywords: ["edit", "session"],
-    },
-    {
-      id: "restore-selected",
-      label: "Restore Selected Session",
-      group: "Session",
-      disabled: !canRestore,
-      keywords: ["archive", "trash"],
-    },
-    {
-      id: "copy-session-id",
-      label: "Copy Session ID",
-      group: "Session",
-      disabled: !canSession,
-    },
-    {
-      id: "copy-source-path",
-      label: "Copy Source Path",
-      group: "Session",
-      disabled: !canSession,
-    },
     {
       id: "sync-now",
       label: "Sync Now",
-      group: "Cloud",
+      group: "Space",
       shortcut: "mod+shift+s",
       disabled: syncBusy(),
-      keywords: ["upload", "download"],
+      keywords: ["node", "replica", "upload", "download"],
     },
     {
       id: "appearance-system",
@@ -250,11 +166,11 @@ export const APP_SHORTCUTS: Record<string, () => void> = {
   "mod+f": () => runAppCommand("focus-search"),
   "mod+b": () => runAppCommand("toggle-sidebar"),
   "mod+,": () => runAppCommand("goto-settings"),
-  "mod+e": () => runAppCommand("open-selected-studio"),
+  "mod+n": () => runAppCommand("new-thread"),
   "mod+shift+s": () => runAppCommand("sync-now"),
-  "mod+1": () => runAppCommand("goto-library"),
-  "mod+2": () => runAppCommand("goto-shares"),
-  "mod+3": () => runAppCommand("goto-cloud"),
+  "mod+1": () => runAppCommand("goto-threads"),
+  "mod+2": () => runAppCommand("goto-replica"),
+  "mod+3": () => runAppCommand("goto-space-settings"),
 };
 
 export function shortcutLabel(keystroke: string): string {
@@ -267,12 +183,10 @@ export function shortcutLabel(keystroke: string): string {
 
 /** Native application menu; reactive values are read by the menu effect. */
 export function applicationMenuItems(): (MenuItem | null | undefined | false)[] {
-  const session = commandTargetSession();
-  const canOpenStudio = activeSessionId() !== null;
-  const canSession = session !== null || copyTargetSessionId() !== null;
-  const canRestore = session !== null && session.libraryState !== "active";
   const currentAppearance = appearance();
   const isMac = platform.os === "macos";
+  const hasThread = currentThreadId() !== undefined;
+  void currentThreadId();
 
   const appMenu: MenuItem = {
     label: "sivtr",
@@ -297,12 +211,17 @@ export function applicationMenuItems(): (MenuItem | null | undefined | false)[] 
     label: "File",
     submenu: [
       {
+        label: "New Thread",
+        shortcut: "mod+n",
+        onSelect: () => runAppCommand("new-thread"),
+      },
+      {
         label: "Command Palette…",
         shortcut: "mod+k",
         onSelect: () => runAppCommand("open-command-palette"),
       },
       {
-        label: "Search Library…",
+        label: "Search Threads…",
         shortcut: "mod+f",
         onSelect: () => runAppCommand("focus-search"),
       },
@@ -352,19 +271,19 @@ export function applicationMenuItems(): (MenuItem | null | undefined | false)[] 
       },
       { type: "separator" },
       {
-        label: "Go to Library",
+        label: "Threads",
         shortcut: "mod+1",
-        onSelect: () => runAppCommand("goto-library"),
+        onSelect: () => runAppCommand("goto-threads"),
       },
       {
-        label: "Go to Shares",
+        label: "Space Replica",
         shortcut: "mod+2",
-        onSelect: () => runAppCommand("goto-shares"),
+        onSelect: () => runAppCommand("goto-replica"),
       },
       {
-        label: "Go to Cloud",
+        label: "Space Settings",
         shortcut: "mod+3",
-        onSelect: () => runAppCommand("goto-cloud"),
+        onSelect: () => runAppCommand("goto-space-settings"),
       },
       { type: "separator" },
       {
@@ -390,35 +309,24 @@ export function applicationMenuItems(): (MenuItem | null | undefined | false)[] 
     ],
   };
 
-  const sessionMenu: MenuItem = {
-    label: "Session",
+  const threadMenu: MenuItem = {
+    label: "Thread",
     submenu: [
       {
-        label: "Open Studio",
-        onSelect: () => runAppCommand("open-studio"),
+        label: "New Thread",
+        shortcut: "mod+n",
+        onSelect: () => runAppCommand("new-thread"),
       },
       {
-        label: "Open Selected in Studio",
-        shortcut: "mod+e",
-        disabled: !canOpenStudio,
-        onSelect: () => runAppCommand("open-selected-studio"),
-      },
-      { type: "separator" },
-      {
-        label: "Restore Selected Session",
-        disabled: !canRestore,
-        onSelect: () => runAppCommand("restore-selected"),
+        label: "Continue Thread…",
+        disabled: !hasThread,
+        onSelect: () => runAppCommand("continue-thread"),
       },
       { type: "separator" },
       {
-        label: "Copy Session ID",
-        disabled: !canSession,
-        onSelect: () => runAppCommand("copy-session-id"),
-      },
-      {
-        label: "Copy Source Path",
-        disabled: !canSession,
-        onSelect: () => runAppCommand("copy-source-path"),
+        label: "Search Threads",
+        shortcut: "mod+f",
+        onSelect: () => runAppCommand("focus-search"),
       },
     ],
   };
@@ -435,6 +343,6 @@ export function applicationMenuItems(): (MenuItem | null | undefined | false)[] 
   };
 
   return isMac
-    ? [appMenu, fileMenu, editMenu, viewMenu, sessionMenu, windowMenu]
-    : [fileMenu, editMenu, viewMenu, sessionMenu, windowMenu];
+    ? [appMenu, fileMenu, editMenu, viewMenu, threadMenu, windowMenu]
+    : [fileMenu, editMenu, viewMenu, threadMenu, windowMenu];
 }

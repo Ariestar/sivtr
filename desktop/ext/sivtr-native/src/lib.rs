@@ -1,11 +1,10 @@
 //! Native bridge between the sivtr desktop console and the local sivtr daemon.
 //!
 //! The TSX UI calls `Backend.request(JSON.stringify(request))` with the
-//! externally-tagged `LocalRequest` shape used by `src/remote/protocol.rs`, and
-//! `Backend.decodeMsgpackBase64(blob)` for record payloads returned by the
-//! daemon. This crate never depends on the root `sivtr` binary crate: the
-//! daemon is reached only over its local control listener and the `sivtr`
-//! executable is invoked solely to start or restart it.
+//! externally-tagged `LocalRequest` shape used by `src/remote/protocol.rs`.
+//! This crate never depends on the root `sivtr` binary crate: the daemon is
+//! reached only over its local control listener and the `sivtr` executable is
+//! invoked solely to start or restart it.
 
 use std::env;
 #[cfg(windows)]
@@ -20,7 +19,6 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use base64::Engine as _;
 use nsh_base as _;
 use nsh_core::prelude::*;
 use serde::Deserialize;
@@ -30,13 +28,29 @@ const PROTOCOL_VERSION: u32 = 8;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const READ_TIMEOUT: Duration = Duration::from_secs(300);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const RESPONSE_KEYS: [&str; 6] = [
-    "WebStats",
-    "WebSessions",
-    "WebSession",
-    "WebSessionRecords",
+const RESPONSE_KEYS: [&str; 22] = [
+    "Ok",
+    "Status",
     "WebJson",
-    "Studio",
+    "Share",
+    "Shares",
+    "Invitation",
+    "Grants",
+    "Grant",
+    "Peers",
+    "Peer",
+    "Mount",
+    "Mounts",
+    "RemoteAdded",
+    "RemoteTested",
+    "Group",
+    "Groups",
+    "Members",
+    "GroupShares",
+    "GroupJoined",
+    "GroupQuery",
+    "Query",
+    "Error",
 ];
 
 /// Export surface imported by TSX as `import { Backend } from "sivtr-native"`.
@@ -59,17 +73,6 @@ impl Backend {
             Ok(result) => result,
             Err(error) => Err(format!("sivtr backend task failed: {error}")),
         }
-    }
-
-    /// Decodes a base64 MessagePack payload from `WebSessionRecords` into JSON.
-    pub fn decode_msgpack_base64(encoded: String) -> Result<String, String> {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(encoded.as_bytes())
-            .map_err(|_| "Record payload is not valid base64".to_owned())?;
-        let value: Value = rmp_serde::from_slice(&bytes)
-            .map_err(|_| "Record payload is not valid MessagePack".to_owned())?;
-        serde_json::to_string(&value)
-            .map_err(|_| "Record payload could not be encoded as JSON".to_owned())
     }
 }
 
@@ -664,7 +667,6 @@ fn serialize_response(value: Value) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::engine::general_purpose::STANDARD;
 
     fn info() -> DaemonInfo {
         DaemonInfo {
@@ -679,14 +681,15 @@ mod tests {
     #[test]
     fn parses_unit_and_struct_request_shapes() {
         assert_eq!(
-            parse_request("\"WebStats\"").expect("unit request"),
-            Value::String("WebStats".to_owned())
+            parse_request("\"WebSystem\"").expect("unit request"),
+            Value::String("WebSystem".to_owned())
         );
-        let value = parse_request(r#"{"Studio":{"request":{"op":"views"}}}"#)
-            .expect("studio request");
-        assert_eq!(value["Studio"]["request"]["op"], "views");
-        let sessions = parse_request(r#"{"WebSessions":{"limit":10}}"#).expect("sessions");
-        assert_eq!(sessions["WebSessions"]["limit"], 10);
+        let value = parse_request(r#"{"Thread":{"request":{"op":"thread_list"}}}"#)
+            .expect("thread request");
+        assert_eq!(value["Thread"]["request"]["op"], "thread_list");
+        let storage = parse_request(r#"{"WebStorageAction":{"action":"vacuum"}}"#)
+            .expect("storage request");
+        assert_eq!(storage["WebStorageAction"]["action"], "vacuum");
     }
 
     #[test]
@@ -696,45 +699,33 @@ mod tests {
         assert!(parse_request("42").is_err());
         assert!(parse_request("[]").is_err());
         assert!(parse_request(r#""""#).is_err());
-        assert!(parse_request(r#"{"WebStats":{},"WebSessions":{}}"#).is_err());
+        assert!(parse_request(r#"{"Thread":{},"WebStorage":{}}"#).is_err());
     }
 
     #[test]
     fn envelope_uses_current_protocol_version() {
-        let request = Value::String("WebStats".to_owned());
+        let request = Value::String("WebSystem".to_owned());
         let envelope = envelope_value(&info(), &request);
         assert_eq!(envelope["protocol_version"], PROTOCOL_VERSION);
         assert_eq!(envelope["token"], "fixture-token");
-        assert_eq!(envelope["request"], "WebStats");
+        assert_eq!(envelope["request"], "WebSystem");
     }
 
     #[test]
     fn unwraps_known_response_envelopes() {
         assert_eq!(
-            unwrap_response(json!({"WebStats": {"sessions": 3}})).expect("stats"),
-            json!({"sessions": 3})
-        );
-        assert_eq!(
-            unwrap_response(json!({"WebSessions": {"total": 0, "rows": []}})).expect("sessions"),
-            json!({"total": 0, "rows": []})
-        );
-        assert_eq!(
-            unwrap_response(json!({"WebSession": null})).expect("missing session"),
+            unwrap_response(json!({"Ok": null})).expect("ok"),
             Value::Null
         );
         assert_eq!(
-            unwrap_response(json!({"WebSessionRecords": {"total": 1, "records": []}}))
-                .expect("records"),
-            json!({"total": 1, "records": []})
+            unwrap_response(json!({"WebJson": {"threads": 3}})).expect("json"),
+            json!({"threads": 3})
         );
         assert_eq!(
-            unwrap_response(json!({"WebJson": {"text": "hello"}})).expect("json"),
-            json!({"text": "hello"})
+            unwrap_response(json!({"Shares": []})).expect("shares"),
+            json!([])
         );
-        assert_eq!(
-            unwrap_response(json!({"Studio": {"revision": "abc"}})).expect("studio"),
-            json!({"revision": "abc"})
-        );
+        assert!(unwrap_response(json!({"Query": {"records": []}})).is_ok());
     }
 
     #[test]
@@ -826,27 +817,6 @@ mod tests {
         assert!(!candidates.contains(&current));
         assert!(candidates.contains(&out.join(binary_cli_name())));
         assert!(candidates.contains(&out.join("bin").join(binary_name())));
-    }
-
-    #[test]
-    fn decodes_msgpack_base64_into_json() {
-        let value = json!({
-            "work_ref": "codex/session/0",
-            "title": "Hello",
-            "parts": [{"kind": "message", "content": "hi"}]
-        });
-        let bytes = rmp_serde::to_vec(&value).expect("encode msgpack");
-        let encoded = STANDARD.encode(bytes);
-        let decoded = Backend::decode_msgpack_base64(encoded).expect("decode payload");
-        let parsed: Value = serde_json::from_str(&decoded).expect("json");
-        assert_eq!(parsed, value);
-    }
-
-    #[test]
-    fn rejects_invalid_msgpack_and_base64() {
-        assert!(Backend::decode_msgpack_base64("not base64!!".to_owned()).is_err());
-        let garbage = STANDARD.encode([0xc1u8]);
-        assert!(Backend::decode_msgpack_base64(garbage).is_err());
     }
 
     #[cfg(windows)]
