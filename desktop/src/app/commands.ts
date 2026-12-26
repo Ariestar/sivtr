@@ -1,3 +1,4 @@
+import { interrupt, returnStack, returnToFocus } from './attention-state';
 import { keymap, platform } from "nsh";
 import type { MenuItem } from "nsh/desktop";
 import {
@@ -20,6 +21,9 @@ import {
 
 export type AppCommandId =
   | "goto-home"
+  | "goto-inbox"
+  | "goto-tasks"
+  | "return-focus"
   | "goto-threads"
   | "goto-archive"
   | "goto-replica"
@@ -50,6 +54,9 @@ function openSettings(): void {
 
 export function runAppCommand(id: AppCommandId): void {
   switch (id) {
+    case "goto-inbox": interrupt({ name: "inbox" }); return;
+    case "goto-tasks": navigate({ name: "tasks" }); return;
+    case "return-focus": if (returnStack().length) returnToFocus(); return;
     case "goto-home":
       navigate({ name: "home" });
       return;
@@ -104,7 +111,10 @@ export function paletteCommands(): PaletteCommand[] {
   const current = route();
   const hasThread = current.name === "threads" && Boolean(current.threadId);
   return [
-    { id: "goto-home", label: "Go to Home", group: "Go", shortcut: "mod+1", keywords: ["live", "shelf", "pinned"] },
+    { id: "goto-inbox", label: "Review Inbox", group: "Go", shortcut: "mod+shift+i" },
+    { id: "goto-tasks", label: "Go to Tasks", group: "Go" },
+    { id: "return-focus", label: "Return to focus", group: "Go", shortcut: "mod+shift+backspace", disabled: !returnStack().length },
+    { id: "goto-home", label: "Go to Now", group: "Go", shortcut: "mod+1", keywords: ["live", "shelf", "pinned"] },
     { id: "goto-threads", label: "Go to All Threads", group: "Go", shortcut: "mod+2", keywords: ["workspaces", "search"] },
     { id: "goto-archive", label: "Go to Archive", group: "Go", keywords: ["archived"] },
     { id: "goto-replica", label: "Go to Replica", group: "Go", shortcut: "mod+3", keywords: ["cloud", "sync"] },
@@ -157,6 +167,8 @@ export function choosePaletteCommand(id: string): void {
 }
 
 export const APP_SHORTCUTS: Record<string, () => void> = {
+  "mod+shift+i": () => interrupt({name:'inbox'}),
+  "mod+shift+backspace": () => { if (returnStack().length) returnToFocus(); },
   "mod+k": () => openPalette(),
   "mod+f": () => runAppCommand("focus-search"),
   "mod+b": () => runAppCommand("toggle-sidebar"),

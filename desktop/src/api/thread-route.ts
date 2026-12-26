@@ -17,13 +17,23 @@ import { threadRequest } from "../lib/daemon";
  * `thread_stream_poll`.
  */
 const THREAD_OPS = [
+  "attention_snapshot",
+  "attention_policy",
+  "attention_answer",
+  "attention_task",
+  "attention_task_activity",
+  "attention_preview",
+  "attention_changes",
+  "terminal_start",
+  "terminal_input",
+  "terminal_read",
+  "terminal_stop",
   "thread_list",
   "thread_show",
   "thread_versions",
   "thread_resolve",
   "thread_search",
   "thread_create",
-  "thread_new",
   "thread_import",
   "thread_append",
   "thread_fork",
@@ -31,12 +41,6 @@ const THREAD_OPS = [
   "thread_cherry_pick",
   "thread_compose",
   "thread_split",
-  "thread_edit",
-  "thread_mask",
-  "thread_replace",
-  "thread_exclude",
-  "thread_reorder",
-  "thread_undo",
   "thread_restore",
   "thread_label",
   "thread_update",
@@ -48,7 +52,6 @@ const THREAD_OPS = [
   "thread_continue_stream_start",
   "thread_continue_stream_cancel",
   "thread_stream_poll",
-  "thread_migrate",
 ] as const;
 type ThreadOp = (typeof THREAD_OPS)[number];
 
@@ -78,7 +81,6 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
   thread_resolve: ["ref"],
   thread_search: ["query", "provider", "thread", "source_kind", "offset", "limit"],
   thread_create: ["source", "title", "text", "response", "labels", "tags", "policy", "cwd"],
-  thread_new: ["source", "title", "text", "response", "labels", "tags", "policy", "cwd"],
   thread_import: ["source", "title"],
   thread_append: ["thread", "ref", "expected", "text", "response", "message", "provider", "session_id"],
   thread_fork: ["thread", "ref", "version", "title", "labels", "tags", "policy"],
@@ -86,50 +88,6 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
   thread_cherry_pick: ["thread", "base", "expected", "message", "sources"],
   thread_compose: ["sources", "title", "message", "labels", "tags", "policy"],
   thread_split: ["thread", "ref", "version", "turns", "title", "message", "labels"],
-  thread_edit: [
-    "thread",
-    "ref",
-    "expected",
-    "version",
-    "turn",
-    "turn_id",
-    "position",
-    "edits",
-    "action",
-    "index",
-    "path",
-    "value",
-    "message",
-  ],
-  thread_mask: [
-    "thread",
-    "ref",
-    "expected",
-    "version",
-    "turn",
-    "turn_id",
-    "position",
-    "index",
-    "path",
-    "value",
-    "message",
-  ],
-  thread_replace: [
-    "thread",
-    "ref",
-    "expected",
-    "version",
-    "turn",
-    "turn_id",
-    "position",
-    "index",
-    "path",
-    "value",
-    "message",
-  ],
-  thread_exclude: ["thread", "ref", "expected", "turns", "message", "version"],
-  thread_reorder: ["thread", "ref", "expected", "turns", "order", "message", "version"],
-  thread_undo: ["thread", "ref", "expected"],
   thread_restore: ["thread", "ref", "version", "expected"],
   thread_label: ["thread", "ref", "version", "label", "remove"],
   thread_update: ["thread", "ref", "title", "labels", "tags", "policy", "pinned"],
@@ -149,6 +107,11 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
   ],
   thread_sync: ["direction"],
   thread_continue_plan: [
+    "mcp_servers",
+    "references",
+    "reference_digest",
+    "participant",
+    "fresh",
     "thread",
     "ref",
     "version",
@@ -161,6 +124,11 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
     "command",
   ],
   thread_continue_stream_start: [
+    "mcp_servers",
+    "references",
+    "reference_digest",
+    "participant",
+    "fresh",
     "thread",
     "ref",
     "version",
@@ -175,7 +143,17 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
   ],
   thread_continue_stream_cancel: ["job_id"],
   thread_stream_poll: ["job_id", "cursor"],
-  thread_migrate: [],
+  attention_snapshot: ["thread"],
+  attention_policy: ["thread", "policy"],
+  attention_answer: ["request", "option"],
+  attention_task_activity: ["id"],
+  attention_preview: ["references"],
+  attention_changes: ["thread", "run_id"],
+  attention_task: ["id", "thread", "title", "done", "unlink"],
+  terminal_start: ["thread", "cwd", "command", "consent"],
+  terminal_input: ["id", "text", "consent"],
+  terminal_read: ["id"],
+  terminal_stop: ["id"],
 };
 
 const MAX_BODY = 1_000_000;
@@ -306,45 +284,6 @@ function validateSourceEntry(value: unknown, index: number): JsonObject {
   return out;
 }
 
-function validateEditEntry(value: unknown, index: number): JsonObject {
-  if (!isObject(value)) fail(`edits[${index}] must be an object`);
-  const action = typeof value.action === "string" ? value.action : "";
-  if (!["keep", "exclude", "order", "mask", "replace"].includes(action)) {
-    fail(`edits[${index}].action must be keep, exclude, order, mask, or replace`);
-  }
-  const allowed =
-    action === "keep" || action === "exclude" || action === "order"
-      ? new Set(["action", "indices"])
-      : action === "mask"
-        ? new Set(["action", "index", "path"])
-        : new Set(["action", "index", "path", "value"]);
-  for (const key of Object.keys(value)) {
-    if (!allowed.has(key)) fail(`edits[${index}] has unknown field \`${key}\``);
-  }
-  const out: JsonObject = { action };
-  if (action === "keep" || action === "exclude" || action === "order") {
-    if (!Array.isArray(value.indices) || value.indices.length > 10_000) {
-      fail(`edits[${index}].indices must be an array`);
-    }
-    out.indices = value.indices.map((item, offset) => {
-      const position = optionalInteger(item, `edits[${index}].indices[${offset}]`, 1, 100_000);
-      if (position === undefined) fail(`edits[${index}].indices[${offset}] is required`);
-      return position;
-    });
-  } else {
-    const position = optionalInteger(value.index, `edits[${index}].index`, 1, 100_000) ?? 1;
-    out.index = position;
-    const path = boundedString(value.path, `edits[${index}].path`, 512);
-    if (!path.startsWith("/")) fail(`edits[${index}].path must be a JSON pointer`);
-    out.path = path;
-    if (action === "replace") {
-      if (value.value === undefined) fail(`edits[${index}].value is required for replace`);
-      out.value = value.value;
-    }
-  }
-  return out;
-}
-
 function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
   const allowed = new Set(FIELDS[op]);
   for (const key of Object.keys(body)) {
@@ -374,6 +313,57 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
   };
 
   switch (op) {
+    case "attention_snapshot":
+      putString("thread", 256);
+      break;
+    case "attention_policy":
+      out.thread = boundedString(body.thread, "thread", 256);
+      out.policy = enumField(body.policy, "policy", ["quiet", "background", "watch"]);
+      if (!out.policy) fail("missing policy");
+      break;
+    case "attention_answer":
+      out.request = boundedString(body.request, "request", 256);
+      out.option = boundedString(body.option, "option", 512);
+      break;
+    case "attention_task_activity":
+      out.id = boundedString(body.id, "id", 128);
+      break;
+    case "attention_changes":
+      out.thread = boundedString(body.thread, "thread", 256);
+      out.run_id = boundedString(body.run_id, "run_id", 256);
+      break;
+    case "attention_preview":
+      putArray("references", 32, 1024);
+      if (!Array.isArray(out.references) || !out.references.length) fail("Select a Turn to preview");
+      break;
+    case "attention_task":
+      putString("id", 128);
+      putString("title", 512);
+      putString("thread", 256);
+      putBool("done");
+      putBool("unlink");
+      if (!out.id && !out.title) fail("task requires id or title");
+      break;
+    case "terminal_start":
+      out.thread = boundedString(body.thread, "thread", 256);
+      out.cwd = boundedString(body.cwd, "cwd", 1024);
+      if (!ABSOLUTE_PATH.test(String(out.cwd))) fail("cwd must be an absolute path");
+      if (body.consent !== true) fail("terminal requires explicit consent");
+      out.consent = true;
+      putArray("command", 128, 512);
+      if (!Array.isArray(out.command) || !out.command.length) fail("terminal requires argv");
+      break;
+    case "terminal_input":
+      out.id = boundedString(body.id, "id", 128);
+      if (body.consent !== true) fail("terminal input requires explicit consent");
+      out.consent = true;
+      putText("text");
+      if (!out.text) fail("terminal input requires text");
+      break;
+    case "terminal_read":
+    case "terminal_stop":
+      out.id = boundedString(body.id, "id", 128);
+      break;
     case "thread_list":
       putString("query", 512);
       if (body.workspaces !== undefined) {
@@ -421,14 +411,13 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       putInt("limit", 1, 200);
       break;
     case "thread_create":
-    case "thread_new":
       putString("source", 512);
       putString("title", 512);
       putText("text");
       putText("response");
       putArray("labels", 100, 128);
       putArray("tags", 100, 128);
-      out.policy = enumField(body.policy, "policy", ["inherit", "cloud-backed", "local-only"]);
+      out.policy = enumField(body.policy, "policy", ["cloud-backed", "local-only"]);
       if (out.policy === undefined) delete out.policy;
       putString("cwd", 1_024);
       if (!out.source && !out.title && !out.text && !out.response) {
@@ -459,7 +448,7 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       putString("title", 512);
       putArray("labels", 100, 128);
       putArray("tags", 100, 128);
-      out.policy = enumField(body.policy, "policy", ["inherit", "cloud-backed", "local-only"]);
+      out.policy = enumField(body.policy, "policy", ["cloud-backed", "local-only"]);
       if (out.policy === undefined) delete out.policy;
       break;
     case "thread_merge":
@@ -483,7 +472,7 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       putString("message", 512);
       putArray("labels", 100, 128);
       putArray("tags", 100, 128);
-      out.policy = enumField(body.policy, "policy", ["inherit", "cloud-backed", "local-only"]);
+      out.policy = enumField(body.policy, "policy", ["cloud-backed", "local-only"]);
       if (out.policy === undefined) delete out.policy;
       break;
     case "thread_split":
@@ -496,60 +485,6 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       putString("title", 512);
       putString("message", 512);
       putArray("labels", 100, 128);
-      break;
-    case "thread_edit":
-    case "thread_mask":
-    case "thread_replace":
-      putString("thread", 256);
-      putString("ref", 512);
-      if (!out.thread && !out.ref) fail(`${op} requires thread or ref`);
-      putString("expected", 128);
-      putString("version", 256);
-      putString("turn", 256);
-      putString("turn_id", 256);
-      putInt("position", 1, 1_000_000);
-      putString("action", 64);
-      putInt("index", 1, 100_000);
-      putString("path", 512);
-      putString("message", 512);
-      if (body.value !== undefined) {
-        if (JSON.stringify(body.value).length > MAX_TEXT) fail("value is too large");
-        out.value = body.value;
-      }
-      if (op === "thread_edit") {
-        if (!Array.isArray(body.edits) || body.edits.length === 0 || body.edits.length > 200) {
-          fail("edits must be a non-empty array of at most 200 entries");
-        }
-        out.edits = body.edits.map(validateEditEntry);
-      } else if (!out.path) {
-        fail(`${op} requires path`);
-      }
-      break;
-    case "thread_exclude":
-      putString("thread", 256);
-      putString("ref", 512);
-      if (!out.thread && !out.ref) fail("thread_exclude requires thread or ref");
-      putString("expected", 128);
-      putString("version", 256);
-      putArray("turns", 512, 256);
-      if (!out.turns) fail("thread_exclude requires turns");
-      putString("message", 512);
-      break;
-    case "thread_reorder":
-      putString("thread", 256);
-      putString("ref", 512);
-      if (!out.thread && !out.ref) fail("thread_reorder requires thread or ref");
-      putString("expected", 128);
-      putString("version", 256);
-      putArray("turns", 512, 256);
-      if (!out.turns) fail("thread_reorder requires turns");
-      putString("message", 512);
-      break;
-    case "thread_undo":
-      putString("thread", 256);
-      putString("ref", 512);
-      if (!out.thread && !out.ref) fail("thread_undo requires thread or ref");
-      putString("expected", 128);
       break;
     case "thread_restore":
       putString("thread", 256);
@@ -574,7 +509,7 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       putArray("labels", 100, 128);
       putArray("tags", 100, 128);
       if (body.policy !== undefined) {
-        out.policy = enumField(body.policy, "policy", ["inherit", "cloud-backed", "local-only"]);
+        out.policy = enumField(body.policy, "policy", ["cloud-backed", "local-only"]);
       }
       putBool("pinned");
       break;
@@ -620,29 +555,12 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       ]) ?? "both";
       break;
     case "thread_continue_plan":
-      putString("thread", 256);
-      putString("ref", 512);
-      if (!out.thread && !out.ref) fail("thread_continue_plan requires thread or ref");
-      putString("version", 256);
-      out.node = boundedString(body.node, "node", 128);
-      out.cwd = boundedString(body.cwd, "cwd", 1_024);
-      if (!ABSOLUTE_PATH.test(String(out.cwd))) fail("cwd must be an absolute path");
-      if (body.consent !== true) fail("consent: true is required for execution planning");
-      out.consent = true;
-      putString("provider", 128);
-      putArray("turns", 512, 256);
-      putText("prompt");
-      putArray("command", 128, 512);
-      if (!Array.isArray(out.command) || out.command.length === 0) {
-        fail("command must be a non-empty argv array");
-      }
-      break;
     case "thread_continue_stream_start":
+      putString("participant", 128);
+      putBool("fresh");
       putString("thread", 256);
       putString("ref", 512);
-      if (!out.thread && !out.ref) {
-        fail("thread_continue_stream_start requires thread or ref");
-      }
+      if (!out.thread && !out.ref) fail(`${op} requires thread or ref`);
       putString("version", 256);
       out.node = boundedString(body.node, "node", 128);
       out.cwd = boundedString(body.cwd, "cwd", 1_024);
@@ -653,10 +571,25 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       putArray("turns", 512, 256);
       putText("prompt");
       putArray("command", 128, 512);
-      if (!Array.isArray(out.command) || out.command.length === 0) {
-        fail("command must be a non-empty argv array");
+      if (!Array.isArray(out.command) || !out.command.length) fail("command must be a non-empty argv array");
+      if (body.mcp_servers !== undefined) {
+        if (!Array.isArray(body.mcp_servers) || body.mcp_servers.length > 16) fail("Invalid MCP server list");
+        const names = new Set<string>();
+        out.mcp_servers = body.mcp_servers.map(item => {
+          if (!isObject(item) || Object.keys(item).some(key => !["name", "command", "args"].includes(key))) fail("Expected local stdio MCP server");
+          const name = boundedString(item.name, "name", 64);
+          if (names.has(name)) fail("Duplicate MCP server");
+          names.add(name);
+          if (!Array.isArray(item.args) || item.args.length > 128 || item.args.some(arg => typeof arg !== "string" || arg.length > 4096 || CONTROL.test(arg))) fail("Invalid MCP arguments");
+          return { name, command: boundedString(item.command, "command", 1024), args: item.args };
+        });
       }
-      putString("until", 64);
+      if (body.references !== undefined || body.reference_digest !== undefined) {
+        putArray("references", 32, 1024);
+        out.reference_digest = boundedString(body.reference_digest, "reference_digest", 64);
+        if (!Array.isArray(out.references) || !out.references.length || !SHA256.test(String(out.reference_digest)) || !out.fresh || out.turns || !out.thread || out.ref) fail("References require a reviewed preview and an independent session");
+      }
+      if (op === "thread_continue_stream_start") putString("until", 64);
       break;
     case "thread_stream_poll":
       out.job_id = boundedString(body.job_id, "job_id", 128);

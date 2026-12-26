@@ -27,6 +27,8 @@ pub fn hash_bytes(bytes: &[u8]) -> String {
 
 /// Initialize the Thread schema on the shared Studio database.
 pub fn init(conn: &Connection) -> Result<()> {
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .context("configure thread database busy timeout")?;
     crate::studio::store::init(conn).context("open shared revision store for threads")?;
     conn.execute_batch(
         "
@@ -92,6 +94,7 @@ pub fn init(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS studio.thread_runs(
             id                  TEXT PRIMARY KEY,
             thread_id           TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+            participant         TEXT NOT NULL DEFAULT 'main',
             base_version        TEXT NOT NULL,
             last_version        TEXT NOT NULL,
             provider            TEXT NOT NULL,
@@ -108,8 +111,12 @@ pub fn init(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS studio.thread_runs_thread
             ON thread_runs(thread_id, updated_at DESC);
-        CREATE UNIQUE INDEX IF NOT EXISTS studio.thread_runs_one_running
-            ON thread_runs(thread_id) WHERE status='running';
+        CREATE TABLE IF NOT EXISTS studio.thread_cwd_reservations(
+            id         TEXT PRIMARY KEY,
+            node_id    TEXT NOT NULL,
+            cwd        TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
         DROP TABLE IF EXISTS studio.thread_bindings;
         CREATE TABLE IF NOT EXISTS studio.thread_legacy_refs(
             session_id   TEXT NOT NULL,
@@ -142,8 +149,89 @@ pub fn init(conn: &Connection) -> Result<()> {
     .context("initialize thread schema")?;
     ensure_studio_column(conn, "threads", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_studio_column(conn, "thread_versions", "run_id", "TEXT")?;
+    ensure_studio_column(
+        conn,
+        "thread_runs",
+        "participant",
+        "TEXT NOT NULL DEFAULT 'main'",
+    )?;
+    migrate_run_running_index(conn)?;
     migrate_drop_thread_space(conn)?;
     Ok(())
+}
+
+/// Ensure exactly one active Run exists per Thread+participant. Databases
+/// created before named participants have the old thread-only unique index and
+/// no `participant` column; `init` adds the column (defaulting existing Runs to
+/// `main`) before this rebuilds the index, preserving every existing Run.
+fn migrate_run_running_index(conn: &Connection) -> Result<()> {
+    let columns: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_index_info('thread_runs_one_running', 'studio') ORDER BY seqno")
+            .context("inspect thread run active index")?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .context("query thread run active index")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("read thread run active index")?;
+        rows
+    };
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM studio.sqlite_master WHERE type='index' AND name='thread_runs_one_running'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("read thread run active index sql")?;
+    let partial_running = sql.as_deref().is_some_and(|sql| {
+        sql.to_ascii_lowercase()
+            .split_whitespace()
+            .collect::<String>()
+            .contains("wherestatus='running'")
+    });
+    let expected_columns = columns.len() == 2
+        && columns[0].eq_ignore_ascii_case("thread_id")
+        && columns[1].eq_ignore_ascii_case("participant");
+    if expected_columns && partial_running {
+        return Ok(());
+    }
+    with_immediate_tx(conn, |tx| {
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS studio.thread_runs_one_running;
+             CREATE UNIQUE INDEX IF NOT EXISTS studio.thread_runs_one_running
+                 ON thread_runs(thread_id, participant) WHERE status='running';",
+        )
+        .context("migrate thread run active index")?;
+        Ok(())
+    })
+}
+
+/// Run `f` inside an immediate write transaction so concurrent processes on
+/// the same SQLite database serialize their conflict checks and writes. When
+/// the connection already has a transaction open, `f` joins it.
+pub(crate) fn with_immediate_tx<T>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    if !conn.is_autocommit() {
+        return f(conn);
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .context("begin immediate thread transaction")?;
+    match f(conn) {
+        Ok(value) => {
+            if let Err(err) = conn.execute_batch("COMMIT") {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(err).context("commit immediate thread transaction");
+            }
+            Ok(value)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
 }
 
 fn studio_column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
@@ -624,34 +712,35 @@ pub fn update_thread_metadata(
 }
 
 fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
-    let status_text: String = row.get(10)?;
+    let status_text: String = row.get("status")?;
     let status = RunStatus::parse(&status_text).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Text, error.into())
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, error.into())
     })?;
-    let command_text: String = row.get(4)?;
+    let command_text: String = row.get("command")?;
     let command: Vec<String> = serde_json::from_str(&command_text).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, error.into())
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, error.into())
     })?;
     Ok(Run {
-        id: row.get(0)?,
-        thread_id: row.get(1)?,
-        base_version: row.get(2)?,
-        last_version: row.get(3)?,
+        id: row.get("id")?,
+        thread_id: row.get("thread_id")?,
+        participant: row.get("participant")?,
+        base_version: row.get("base_version")?,
+        last_version: row.get("last_version")?,
         command,
-        provider: row.get(5)?,
-        profile_fingerprint: row.get(6)?,
-        node_id: row.get(7)?,
-        cwd: row.get(8)?,
-        session_id: row.get(9)?,
+        provider: row.get("provider")?,
+        profile_fingerprint: row.get("profile_fingerprint")?,
+        node_id: row.get("node_id")?,
+        cwd: row.get("cwd")?,
+        session_id: row.get("session_id")?,
         status,
-        lease_until: row.get(11)?,
-        error: row.get(12)?,
-        created_at: row.get(13)?,
-        updated_at: row.get(14)?,
+        lease_until: row.get("lease_until")?,
+        error: row.get("error")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
     })
 }
 
-const RUN_COLUMNS: &str = "id,thread_id,base_version,last_version,command,provider,profile_fingerprint,node_id,cwd,session_id,status,lease_until,error,created_at,updated_at";
+const RUN_COLUMNS: &str = "id,thread_id,participant,base_version,last_version,command,provider,profile_fingerprint,node_id,cwd,session_id,status,lease_until,error,created_at,updated_at";
 
 pub fn get_run(conn: &Connection, id: &str) -> Result<Run> {
     conn.query_row(
@@ -677,10 +766,50 @@ pub fn list_runs_for_thread(conn: &Connection, thread_id: &str) -> Result<Vec<Ru
         .context("read thread runs")
 }
 
-pub fn active_runs_for_threads(
+/// Runs for one Thread and participant, most recently updated first.
+pub fn list_runs_for_thread_participant(
+    conn: &Connection,
+    thread_id: &str,
+    participant: &str,
+) -> Result<Vec<Run>> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {RUN_COLUMNS} FROM studio.thread_runs
+             WHERE thread_id=?1 AND participant=?2 ORDER BY updated_at DESC, id DESC"
+        ))
+        .context("prepare participant thread runs")?;
+    let rows = stmt
+        .query_map(params![thread_id, participant], run_from_row)
+        .context("query participant thread runs")?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("read participant thread runs")
+}
+
+/// Active Run for one Thread+participant, if any.
+pub fn active_run_for_thread_participant(
+    conn: &Connection,
+    thread_id: &str,
+    participant: &str,
+) -> Result<Option<Run>> {
+    conn.query_row(
+        &format!(
+            "SELECT {RUN_COLUMNS} FROM studio.thread_runs
+             WHERE thread_id=?1 AND participant=?2 AND status='running'
+             ORDER BY updated_at DESC, id DESC LIMIT 1"
+        ),
+        params![thread_id, participant],
+        run_from_row,
+    )
+    .optional()
+    .context("read active participant run")
+}
+
+/// Active Runs grouped by Thread. Each Thread+participant contributes at most
+/// one active Run enforced by the composite unique index.
+pub fn active_runs_grouped_by_thread(
     conn: &Connection,
     thread_ids: &[String],
-) -> Result<std::collections::HashMap<String, Run>> {
+) -> Result<std::collections::HashMap<String, Vec<Run>>> {
     if thread_ids.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
@@ -690,45 +819,101 @@ pub fn active_runs_for_threads(
     let sql = format!(
         "SELECT {RUN_COLUMNS} FROM studio.thread_runs
          WHERE status='running' AND thread_id IN ({placeholders})
-         ORDER BY updated_at DESC, id DESC"
+         ORDER BY thread_id, updated_at DESC, id DESC"
     );
     let mut stmt = conn.prepare(&sql).context("prepare active runs")?;
     let rows = stmt
         .query_map(rusqlite::params_from_iter(thread_ids.iter()), run_from_row)
         .context("query active runs")?;
-    let mut map = std::collections::HashMap::new();
+    let mut map: std::collections::HashMap<String, Vec<Run>> = std::collections::HashMap::new();
     for row in rows {
         let run = row.context("read active run")?;
-        map.entry(run.thread_id.clone()).or_insert(run);
+        map.entry(run.thread_id.clone()).or_default().push(run);
     }
     Ok(map)
 }
 
-/// Mark Runs left in `running` by a previous process as failed so a restart
-/// cannot leave a Thread permanently blocked by an orphaned Run.
+/// First active Run per Thread, retained for callers that need one Run per
+/// Thread; use [`active_runs_grouped_by_thread`] to see every participant.
+pub fn active_runs_for_threads(
+    conn: &Connection,
+    thread_ids: &[String],
+) -> Result<std::collections::HashMap<String, Run>> {
+    Ok(active_runs_grouped_by_thread(conn, thread_ids)?
+        .into_iter()
+        .filter_map(|(thread_id, runs)| runs.into_iter().next().map(|run| (thread_id, run)))
+        .collect())
+}
+
+pub(crate) fn running_runs_excluding(
+    conn: &Connection,
+    exclude_run_id: Option<&str>,
+) -> Result<Vec<Run>> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {RUN_COLUMNS} FROM studio.thread_runs
+             WHERE status='running' ORDER BY updated_at DESC, id DESC"
+        ))
+        .context("prepare running runs")?;
+    let rows = stmt
+        .query_map([], run_from_row)
+        .context("query running runs")?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .context("read running runs")?;
+    Ok(rows
+        .into_iter()
+        .filter(|run| Some(run.id.as_str()) != exclude_run_id)
+        .collect())
+}
+
+/// Mark Runs left in `running` by a previous process as failed and drop any
+/// cwd reservations held by that process so a restart cannot leave a Thread or
+/// working directory permanently blocked.
 pub fn recover_interrupted_runs(conn: &Connection) -> Result<usize> {
     init(conn)?;
-    let changed = conn
-        .execute(
-            "UPDATE studio.thread_runs
-             SET status='failed', error=COALESCE(error, 'interrupted by daemon restart'),
-                 lease_until=NULL, updated_at=?1
-             WHERE status='running'",
-            params![now()],
-        )
-        .context("recover interrupted thread runs")?;
-    Ok(changed)
+    with_immediate_tx(conn, |tx| {
+        tx.execute("DELETE FROM studio.thread_cwd_reservations", [])
+            .context("clear cwd reservations on recovery")?;
+        let changed = tx
+            .execute(
+                "UPDATE studio.thread_runs
+                 SET status='failed', error=COALESCE(error, 'interrupted by daemon restart'),
+                     lease_until=NULL, updated_at=?1
+                 WHERE status='running'",
+                params![now()],
+            )
+            .context("recover interrupted thread runs")?;
+        Ok(changed)
+    })
+}
+
+fn map_run_write_error(err: rusqlite::Error, action: &str) -> anyhow::Error {
+    if let rusqlite::Error::SqliteFailure(db_err, ref message) = err {
+        if db_err.code == rusqlite::ErrorCode::ConstraintViolation {
+            let detail = message.as_deref().unwrap_or("constraint violation");
+            if detail.contains("thread_runs.thread_id")
+                || detail.contains("thread_runs_one_running")
+            {
+                return error(
+                    ThreadErrorCode::RunConflict,
+                    format!("an active run already exists for this thread participant ({action}: {detail})"),
+                );
+            }
+        }
+    }
+    anyhow::Error::new(err).context(format!("{action} thread run"))
 }
 
 pub fn insert_run(conn: &Connection, run: &Run) -> Result<()> {
     conn.execute(
         "INSERT INTO studio.thread_runs(
-            id,thread_id,base_version,last_version,provider,profile_fingerprint,command,
+            id,thread_id,participant,base_version,last_version,provider,profile_fingerprint,command,
             node_id,cwd,session_id,status,lease_until,error,created_at,updated_at
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
         params![
             run.id,
             run.thread_id,
+            run.participant,
             run.base_version,
             run.last_version,
             run.provider,
@@ -744,18 +929,19 @@ pub fn insert_run(conn: &Connection, run: &Run) -> Result<()> {
             run.updated_at,
         ],
     )
-    .context("insert thread run")?;
+    .map_err(|err| map_run_write_error(err, "insert"))?;
     Ok(())
 }
 
 pub fn update_run(conn: &Connection, run: &Run) -> Result<()> {
     conn.execute(
         "UPDATE studio.thread_runs SET
-            base_version=?2, last_version=?3, provider=?4, profile_fingerprint=?5, command=?6,
-            node_id=?7, cwd=?8, session_id=?9, status=?10, lease_until=?11, error=?12, updated_at=?13
+            participant=?2, base_version=?3, last_version=?4, provider=?5, profile_fingerprint=?6, command=?7,
+            node_id=?8, cwd=?9, session_id=?10, status=?11, lease_until=?12, error=?13, updated_at=?14
          WHERE id=?1",
         params![
             run.id,
+            run.participant,
             run.base_version,
             run.last_version,
             run.provider,
@@ -770,7 +956,162 @@ pub fn update_run(conn: &Connection, run: &Run) -> Result<()> {
             run.updated_at,
         ],
     )
-    .context("update thread run")?;
+    .map_err(|err| map_run_write_error(err, "update"))?;
+    Ok(())
+}
+
+/// Canonical comparison key for an absolute cwd: symlinks and `..` resolved
+/// when the path exists, lexical normalization otherwise. Windows components
+/// are case-folded because its filesystems are case-insensitive.
+pub(crate) fn canonical_cwd_key(cwd: &str) -> Vec<String> {
+    use std::path::{Component, Path, PathBuf};
+    let raw = Path::new(cwd);
+    let resolved = match std::fs::canonicalize(raw) {
+        Ok(path) => path,
+        Err(_) => {
+            let absolute = if raw.is_absolute() {
+                raw.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map(|dir| dir.join(raw))
+                    .unwrap_or_else(|_| raw.to_path_buf())
+            };
+            let mut normalized = PathBuf::new();
+            for component in absolute.components() {
+                match component {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        if normalized
+                            .components()
+                            .next_back()
+                            .is_some_and(|last| matches!(last, Component::Normal(_)))
+                        {
+                            normalized.pop();
+                        }
+                    }
+                    other => normalized.push(other.as_os_str()),
+                }
+            }
+            normalized
+        }
+    };
+    let text = resolved.to_string_lossy();
+    let simplified = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        text.into_owned()
+    };
+    Path::new(&simplified)
+        .components()
+        .map(|component| {
+            let text = component.as_os_str().to_string_lossy();
+            if cfg!(windows) {
+                text.to_lowercase()
+            } else {
+                text.into_owned()
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn cwd_keys_overlap(left: &[String], right: &[String]) -> bool {
+    let common = left.len().min(right.len());
+    left[..common] == right[..common]
+}
+
+/// Durable working-directory reservation for an agent execution that has not
+/// committed its Thread/Run rows yet (live create).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CwdReservation {
+    pub id: String,
+    pub node_id: String,
+    pub cwd: String,
+    pub created_at: String,
+}
+
+pub fn list_cwd_reservations(conn: &Connection) -> Result<Vec<CwdReservation>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id,node_id,cwd,created_at FROM studio.thread_cwd_reservations
+             ORDER BY created_at, id",
+        )
+        .context("prepare cwd reservations")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(CwdReservation {
+                id: row.get(0)?,
+                node_id: row.get(1)?,
+                cwd: row.get(2)?,
+                created_at: row.get(3)?,
+            })
+        })
+        .context("query cwd reservations")?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("read cwd reservations")
+}
+
+/// Atomically reserve a working directory before launching an agent. The
+/// overlap check and insert share one immediate transaction, so concurrent
+/// writers on the same database serialize and only one can hold the cwd.
+pub fn reserve_cwd(conn: &Connection, node_id: &str, cwd: &str) -> Result<String> {
+    let id = new_id();
+    with_immediate_tx(conn, |tx| {
+        ensure_cwd_available(tx, cwd, None)?;
+        tx.execute(
+            "INSERT INTO studio.thread_cwd_reservations(id,node_id,cwd,created_at)
+             VALUES (?1,?2,?3,?4)",
+            params![id, node_id, cwd, now()],
+        )
+        .context("insert cwd reservation")?;
+        Ok(())
+    })?;
+    Ok(id)
+}
+
+pub fn release_cwd_reservation(conn: &Connection, id: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM studio.thread_cwd_reservations WHERE id=?1",
+        [id],
+    )
+    .context("release cwd reservation")?;
+    Ok(())
+}
+
+/// Reject a new active writer when another running Run or live-create
+/// reservation on this node uses the same or an ancestor/descendant canonical
+/// cwd.
+pub fn ensure_cwd_available(
+    conn: &Connection,
+    cwd: &str,
+    exclude_run_id: Option<&str>,
+) -> Result<()> {
+    let requested = canonical_cwd_key(cwd);
+    for running in running_runs_excluding(conn, exclude_run_id)? {
+        let existing = canonical_cwd_key(&running.cwd);
+        if cwd_keys_overlap(&requested, &existing) {
+            return Err(error(
+                ThreadErrorCode::RunConflict,
+                format!(
+                    "cwd `{cwd}` conflicts with active run `{}` (thread `{}`, participant `{}`) at `{}`",
+                    running.id, running.thread_id, running.participant, running.cwd
+                ),
+            ));
+        }
+    }
+    for reservation in list_cwd_reservations(conn)? {
+        let existing = canonical_cwd_key(&reservation.cwd);
+        if cwd_keys_overlap(&requested, &existing) {
+            return Err(error(
+                ThreadErrorCode::RunConflict,
+                format!(
+                    "cwd `{cwd}` conflicts with active agent reservation `{}` at `{}` (node `{}`)",
+                    reservation.id, reservation.cwd, reservation.node_id
+                ),
+            ));
+        }
+    }
     Ok(())
 }
 

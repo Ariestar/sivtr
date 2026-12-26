@@ -4,8 +4,13 @@
 //! node ACP execution is handled inside the core envelope with node/cwd/consent
 //! validation, so CLI, daemon and direct callers share one implementation.
 
+pub(crate) mod attention;
+mod changes;
+mod references;
+mod terminal;
+
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,6 +25,7 @@ const STREAM_JOB_TTL: Duration = Duration::from_secs(600);
 
 struct StreamJobState {
     thread_id: String,
+    participant: String,
     updates: VecDeque<Value>,
     dropped: u64,
     result: Option<Value>,
@@ -32,7 +38,6 @@ struct StreamJobState {
 type StreamJob = Arc<Mutex<StreamJobState>>;
 static STREAM_JOBS: LazyLock<Mutex<HashMap<String, StreamJob>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static STREAM_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn prune_stream_jobs(jobs: &mut HashMap<String, StreamJob>, now: Instant) {
     jobs.retain(|_, job| {
@@ -78,8 +83,25 @@ pub fn execute_request(conn: &Connection, request: Value) -> Result<Value> {
         .as_object()
         .context("thread request must be a JSON object")?;
     let op = string_field(map, "op").context("thread request is missing `op`")?;
-    let fields = map.clone();
+    let mut fields = map.clone();
+    if matches!(
+        op.as_str(),
+        "thread_continue_plan" | "thread_continue_stream_start"
+    ) && (fields.contains_key("references") || fields.contains_key("reference_digest"))
+    {
+        references::prepare(conn, &mut fields)?;
+    }
     match op.as_str() {
+        "attention_preview" => references::preview(conn, &fields),
+        "attention_changes" => changes::execute(conn, &fields),
+        "attention_task_activity" => attention::task_activity(conn, &fields),
+        "thread_continue_plan" => thread::execute(conn, Value::Object(fields)),
+        "attention_snapshot" | "attention_answer" | "attention_policy" | "attention_task" => {
+            attention::execute(conn, &op, &fields)
+        }
+        "terminal_start" | "terminal_read" | "terminal_input" | "terminal_stop" => {
+            terminal::execute(conn, &op, &fields)
+        }
         "thread_continue_stream_start" => start_continue_stream(conn, &fields),
         "thread_stream_poll" => poll_stream(&fields),
         "thread_continue_stream_cancel" => cancel_stream(&fields),
@@ -132,10 +154,12 @@ fn start_continue_stream(conn: &Connection, fields: &Map<String, Value>) -> Resu
         bail!("`command` is required to start a streaming ACP continuation");
     }
     let plan = thread::plan_continue(conn, fields)?;
-    let job_id = format!("stream-{}", STREAM_SEQ.fetch_add(1, Ordering::Relaxed));
+    let participant = plan.participant.clone();
+    let job_id;
     let cancel = Arc::new(AtomicBool::new(false));
     let state: StreamJob = Arc::new(Mutex::new(StreamJobState {
         thread_id: plan.thread_id.clone(),
+        participant: participant.clone(),
         updates: VecDeque::new(),
         dropped: 0,
         result: None,
@@ -153,35 +177,94 @@ fn start_continue_stream(conn: &Connection, fields: &Map<String, Value>) -> Resu
             let existing = job
                 .lock()
                 .map_err(|_| anyhow::anyhow!("stream job state lock poisoned"))?;
-            if !existing.done && existing.thread_id == plan.thread_id {
+            if !existing.done
+                && existing.thread_id == plan.thread_id
+                && existing.participant == participant
+            {
                 bail!(
                     "a streaming continuation is already running for thread `{}` (job {existing_id})",
                     plan.thread_id
                 );
             }
         }
+        let title = format!("{} · {}", plan.provider, participant);
+        job_id = attention::start_root(conn, &plan.thread_id, "agent", &title, &participant)?;
         jobs.insert(job_id.clone(), Arc::clone(&state));
     }
-    let job_fields = fields.clone();
+    let mut job_fields = fields.clone();
+    job_fields.insert("version".into(), json!(plan.target_version));
+    let root = job_id.clone();
+    let thread_id = plan.thread_id.clone();
     let worker_state = Arc::clone(&state);
     std::thread::spawn(move || {
         let outcome = (|| -> Result<Value> {
             let conn = sivtr_core::archive::open()
                 .context("failed to open archive for streaming continuation")?;
-            thread::continue_streaming(&conn, &job_fields, &mut |update| {
-                let mut state = worker_state
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("stream job state lock poisoned"))?;
-                if state.cancel.load(Ordering::SeqCst) {
-                    bail!("stream continuation cancelled");
-                }
-                if state.updates.len() >= MAX_STREAM_UPDATES {
-                    state.updates.pop_front();
-                    state.dropped += 1;
-                }
-                state.updates.push_back(update.clone());
-                Ok(())
-            })
+            let prompt_root = root.clone();
+            let prompt_cancel = cancel.clone();
+            let mut observation_error = None;
+            let result = sivtr_core::acp::with_interaction(
+                cancel.clone(),
+                move |params| {
+                    attention::permission(&prompt_root, &thread_id, &prompt_cancel, params)
+                },
+                || {
+                    thread::continue_streaming(&conn, &job_fields, &mut |update| {
+                        // A derived activity view must not abort an in-flight prompt.
+                        if observation_error.is_none() {
+                            observation_error = attention::observe(&conn, &root, update).err();
+                        }
+                        let mut state = worker_state
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("stream job state lock poisoned"))?;
+                        if state.cancel.load(Ordering::SeqCst) {
+                            bail!("stream continuation cancelled");
+                        }
+                        if state.updates.len() >= MAX_STREAM_UPDATES {
+                            state.updates.pop_front();
+                            state.dropped += 1;
+                        }
+                        state.updates.push_back(update.clone());
+                        Ok(())
+                    })
+                },
+            );
+            let finish = match &result {
+                Ok(value) => attention::finish(
+                    &conn,
+                    &root,
+                    "completed",
+                    if value["branch"] == true {
+                        "Saved to a separate version"
+                    } else {
+                        ""
+                    },
+                    value.pointer("/version/id").and_then(Value::as_str),
+                ),
+                Err(error) => attention::finish(
+                    &conn,
+                    &root,
+                    if cancel.load(Ordering::Acquire) {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    },
+                    &format!("{error:#}"),
+                    None,
+                ),
+            };
+            if let Err(error) = finish {
+                observation_error = Some(error.context("could not finish activity"));
+            }
+            if let Some(error) = observation_error {
+                crate::output::warning(format!("Activity history incomplete: {error:#}"));
+                return result.map(|mut value| {
+                    value["activity_warning"] =
+                        json!("Activity history incomplete; check daemon diagnostics");
+                    value
+                });
+            }
+            result
         })();
         if let Ok(mut state) = worker_state.lock() {
             match outcome {

@@ -17,44 +17,43 @@ function InlineNodes(props: { nodes: MarkdownInline[] }) {
 }
 
 function InlineNode(props: { node: MarkdownInline }) {
-  const node = props.node;
-  switch (node.type) {
+  switch (props.node.type) {
     case "text":
-      return <Text>{node.text}</Text>;
+      return <Text>{props.node.text}</Text>;
     case "strong":
       return (
         <Text class="font-semibold text-ink">
-          <InlineNodes nodes={node.children} />
+          <InlineNodes nodes={props.node.children} />
         </Text>
       );
     case "em":
       return (
         <Text style={{ fontStyle: "italic" }}>
-          <InlineNodes nodes={node.children} />
+          <InlineNodes nodes={props.node.children} />
         </Text>
       );
     case "del":
       return (
         <Text style={{ textDecorationLine: "line-through" }}>
-          <InlineNodes nodes={node.children} />
+          <InlineNodes nodes={props.node.children} />
         </Text>
       );
     case "code":
       return (
         <Text class="rounded bg-surface px-1 font-mono text-[12px] text-ink">
-          {node.text}
+          {props.node.text}
         </Text>
       );
     case "link":
       return (
-        <Link href={node.href} openWith="system" class="text-ink underline">
-          <InlineNodes nodes={node.children} />
+        <Link href={props.node.href} openWith="system" class="text-ink underline">
+          <InlineNodes nodes={props.node.children} />
         </Link>
       );
     case "math":
       return (
         <Text class="font-mono text-[12px] text-ink">
-          {mathToUnicode(node.text)}
+          {mathToUnicode(props.node.text)}
         </Text>
       );
     case "break":
@@ -84,53 +83,52 @@ function headingClass(level: number): string {
 }
 
 function BlockView(props: { block: MarkdownBlock }) {
-  const block = props.block;
-  switch (block.type) {
+  switch (props.block.type) {
     case "paragraph":
       return (
         <Text class="text-[13px] leading-5 text-ink">
-          <InlineNodes nodes={block.children} />
+          <InlineNodes nodes={props.block.children} />
         </Text>
       );
     case "heading":
       return (
-        <Text class={headingClass(block.level)}>
-          <InlineNodes nodes={block.children} />
+        <Text class={headingClass(props.block.level)}>
+          <InlineNodes nodes={props.block.children} />
         </Text>
       );
     case "math":
       return (
         <View class="items-center gap-1 rounded-md border border-rule bg-surface px-3 py-2">
           <Text class="text-center font-mono text-[13px] leading-6 text-ink">
-            {mathToUnicode(block.text)}
+            {mathToUnicode(props.block.text)}
           </Text>
         </View>
       );
     case "code":
       return (
         <View class="gap-1 rounded-md border border-rule bg-surface px-2.5 py-2">
-          <If when={block.lang.length > 0}>
+          <If when={props.block.lang.length > 0}>
             <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
-              {block.lang}
+              {props.block.lang}
             </Text>
           </If>
-          <Text class="font-mono text-[11px] leading-4 text-ink">{block.text}</Text>
+          <Text class="font-mono text-[11px] leading-4 text-ink">{props.block.text}</Text>
         </View>
       );
     case "blockquote":
       return (
         <View class="gap-1 border-l-2 border-rule pl-3">
-          <Blocks blocks={block.children} />
+          <Blocks blocks={props.block.children} />
         </View>
       );
     case "list":
       return (
         <View class="gap-1">
-          <Each of={block.items} key="index">
+          <Each of={props.block.items} key="index">
             {(item, index) => (
               <View class="flex-row items-start gap-2">
                 <Text class="mt-0.5 w-5 shrink-0 text-right font-mono text-[11px] text-muted">
-                  {block.ordered ? `${block.start + index()}.` : "•"}
+                  {props.block.type === "list" && props.block.ordered ? `${props.block.start + index()}.` : "•"}
                 </Text>
                 <View class="min-w-0 flex-1 gap-1">
                   <Blocks blocks={item()} />
@@ -146,9 +144,9 @@ function BlockView(props: { block: MarkdownBlock }) {
       return (
         <View class="rounded-md border border-rule">
           <View class="flex-row bg-surface">
-            <Each of={block.header} key="index">
+            <Each of={props.block.header} key="index">
               {(cell, index) => {
-                const align = () => block.align[index()] ?? null;
+                const align = () => props.block.type === "table" ? props.block.align[index()] ?? null : null;
                 return (
                   <View class="min-w-0 flex-1 border-r border-rule/60 px-2 py-1.5 last:border-r-0">
                     <Text
@@ -162,12 +160,12 @@ function BlockView(props: { block: MarkdownBlock }) {
               }}
             </Each>
           </View>
-          <Each of={block.rows} key="index">
+          <Each of={props.block.rows} key="index">
             {(row) => (
               <View class="flex-row border-t border-rule">
                 <Each of={row()} key="index">
                   {(cell, cellIndex) => {
-                    const align = () => block.align[cellIndex()] ?? null;
+                    const align = () => props.block.type === "table" ? props.block.align[cellIndex()] ?? null : null;
                     return (
                       <View class="min-w-0 flex-1 border-r border-rule/60 px-2 py-1.5 last:border-r-0">
                         <Text

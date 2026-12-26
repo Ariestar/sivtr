@@ -196,6 +196,7 @@ export type ThreadContinuePlan = {
     thread_id: string;
     target_version: string;
     provider: string;
+    participant?: string;
     run_id?: string | null;
     profile_fingerprint: string;
     session_id?: string | null;
@@ -207,9 +208,24 @@ export type ThreadContinuePlan = {
   };
   mode?: ContinueMode;
   reason?: string;
+  participant?: string;
   execution?: string;
   note?: string;
 };
+
+export type ThreadContinueStartResult = {
+  op?: string;
+  job_id?: string;
+  plan?: ThreadContinuePlan["plan"];
+  mode?: ContinueMode | string;
+  reason?: string;
+  participant?: string;
+};
+
+export type TerminalStartResult = { id: string };
+export type TerminalReadResult = { text: string; done: boolean };
+export type TerminalInputResult = { id: string };
+export type TerminalStopResult = { id: string; done: boolean };
 
 export type ThreadStreamPoll = {
   op?: string;
@@ -217,6 +233,7 @@ export type ThreadStreamPoll = {
   status: "running" | "done" | "error" | string;
   updates?: unknown[];
   next_cursor?: number;
+  dropped?: number;
   result?: unknown;
   error?: string;
 };

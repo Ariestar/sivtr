@@ -3,6 +3,9 @@ import { effect, keymap, resource, Scroll, signal, Text, View, windowSize } from
 import { Menu } from "nsh/desktop";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { APP_SHORTCUTS, applicationMenuItems, shortcutLabel } from "./commands";
+import { AttentionScreen, ReturnButton } from '../screens/attention';
+import { desk, deskError, focusMode, inspectId, interrupt, refreshDesk, returnStack } from './attention-state';
+import { currentThreadId } from './router';
 import { CommandPalette } from "./command-palette";
 import { ThreadSelectionBar } from "./selection-bar";
 import { activeNav, navigate, navTarget, route, routeTitle, type NavKey } from "./router";
@@ -29,6 +32,9 @@ const FOOTER_ITEMS: { key: NavKey; label: string; icon: IconName }[] = [
 ];
 
 const MOBILE_ITEMS: { key: NavKey; label: string; icon: IconName }[] = [
+  { key: "home", label: "Now", icon: "Focus" },
+  { key: "inbox", label: "Inbox", icon: "Activity" },
+  { key: "tasks", label: "Tasks", icon: "CheckCircle2" },
   { key: "threads", label: "Threads", icon: "Layers" },
   { key: "replica", label: "Replica", icon: "Cloud" },
   { key: "settings", label: "Settings", icon: "Settings" },
@@ -103,15 +109,26 @@ function Sidebar() {
 
       <Scroll class="min-h-0 flex-1" contentClass="px-2 pb-3 gap-0.5">
         <View class="flex-row items-center justify-between px-2 pb-1 pt-2">
-          <Text class="text-[11px] font-medium text-muted">Workspace</Text>
+          <Text class="text-[11px] font-medium text-muted">Focus</Text>
         </View>
         <SidebarItem
           testID="nav-home"
-          label="Home"
-          icon="LayoutDashboard"
+          label="Now"
+          icon="Focus"
           selected={activeNav(route()) === "home"}
           onPress={() => navigate(navTarget("home"))}
         />
+        <SidebarItem label="Inbox" testID="nav-inbox" icon="Activity" count={desk().requests.filter(r => desk().policies[r.thread] !== 'quiet').length || undefined} selected={route().name === 'inbox'} onPress={() => interrupt({name: 'inbox'})} />
+        <SidebarItem label="Tasks" testID="nav-tasks" icon="CheckCircle2" selected={route().name === 'tasks'} onPress={() => navigate({name: 'tasks'})} />
+        <If when={!!deskError()}><Text class="px-2 py-1 text-[11px] text-danger">{deskError()}</Text></If>
+        <If when={returnStack().length > 0 && route().name !== 'inbox'}><ReturnButton /></If>
+        <If when={desk().activities.some(a => !a.parent && (a.state === 'running' || a.state === 'waiting'))}>
+          <Text class="px-2 pb-1 pt-4 text-[11px] font-medium text-muted">Background</Text>
+          <Each of={desk().activities.filter(a => !a.parent && (a.state === 'running' || a.state === 'waiting'))} key={a => a.id}>
+            {a => <SidebarItem testID={`live-${a().id}`} label={a().title} icon={a().kind === 'terminal' ? 'Terminal' : 'Bot'} selected={inspectId() === a().id} meta={a().state} onPress={() => interrupt({name:'threads',threadId:a().thread},a().id)} />}
+          </Each>
+        </If>
+        <Text class="px-2 pb-1 pt-4 text-[11px] font-medium text-muted">Browse</Text>
         <SidebarItem
           testID="nav-threads"
           label="All Threads"
@@ -140,7 +157,7 @@ function Sidebar() {
               label={item().label}
               icon={item().icon}
               selected={activeNav(route()) === item().key}
-              onPress={() => navigate(navTarget(item().key))}
+              onPress={() => item().key === 'inbox' ? interrupt({ name: 'inbox' }) : navigate(navTarget(item().key))}
             />
           )}
         </Each>
@@ -164,7 +181,7 @@ function MobileNav() {
             role="button"
             accessibilityLabel={item().label}
             accessibilityState={{ selected: activeNav(route()) === item().key }}
-            onPress={() => navigate(navTarget(item().key))}
+            onPress={() => item().key === 'inbox' ? interrupt({ name: 'inbox' }) : navigate(navTarget(item().key))}
             class={cn(
               "h-10 flex-1 flex-row items-center justify-center gap-1.5 rounded-md active:opacity-70",
               activeNav(route()) === item().key ? "bg-selection text-ink" : "text-muted",
@@ -203,16 +220,28 @@ function ScreenRouter() {
         </View>
       );
     }
-    if (current.name === "replica" || current.name === "threads") {
-      return <ThreadsScreen />;
-    }
-    // Legacy route values are not navigable from the Thread shell; return home.
+    if (current.name === 'inbox' || current.name === 'tasks') return <AttentionScreen />;
     return <ThreadsScreen />;
   };
   return <View class="flex-1 min-h-0 min-w-0 flex-col bg-background">{screen()}</View>;
 }
 
 export function AppShell() {
+  effect(() => {
+    const thread = currentThreadId();
+    if (!thread) queueMicrotask(() => { if (!currentThreadId()) focusMode.set(false); });
+    let closed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function tick() {
+      await refreshDesk();
+      if (!closed) {
+        const busy = desk().activities.some(a => a.thread === thread && a.state === 'running');
+        timer = setTimeout(() => { void tick(); }, busy ? 750 : 2300);
+      }
+    }
+    void tick();
+    return () => { closed = true; if (timer !== undefined) clearTimeout(timer); };
+  });
   resource(async () => {
     await Promise.all([refreshCloudStatus(), refreshWorkspaceFacets()]);
     return true;
@@ -252,7 +281,7 @@ export function AppShell() {
               minSize={190}
               maxSize={320}
               fixed
-              visible={sidebarOpen()}
+              visible={sidebarOpen() && !focusMode()}
               onResize={({ size }) => sidebarWidth.set(size)}
             >
               <Sidebar />
@@ -264,7 +293,7 @@ export function AppShell() {
         </If>
         <If when={!wide()}>
           <ScreenRouter />
-          <MobileNav />
+          <If when={!focusMode()}><MobileNav /></If>
         </If>
       </View>
       <ThreadSelectionBar />

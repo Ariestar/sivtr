@@ -1,3 +1,4 @@
+import { desk, deskError, interrupt } from '../app/attention-state';
 import type { InputRef } from "nsh";
 import {
   computed,
@@ -725,15 +726,15 @@ function HomeScreen() {
       ? "*"
       : [...(workspaceSelection() ?? [])].sort().join("\u001f"),
   );
-  const workspaces =
-    workspaceSelection() === null ? undefined : (workspaceSelection() ?? []);
+  const workspaces = () => workspaceSelection() ?? undefined;
+  const pending = computed(() => desk().requests.filter(r => desk().policies[r.thread] !== 'quiet'));
   const activeResource = resource(
     () => `home-active:${workspaceKey()}:${threadRefreshVersion()}`,
-    async () => listThreads({ active: true, workspaces, offset: 0, limit: 12 }),
+    async () => listThreads({ active: true, workspaces: workspaces(), offset: 0, limit: 12 }),
   );
   const recentResource = resource(
     () => `home-recent:${workspaceKey()}:${threadRefreshVersion()}`,
-    async () => listThreads({ active: false, workspaces, offset: 0, limit: 8 }),
+    async () => listThreads({ active: false, workspaces: workspaces(), offset: 0, limit: 8 }),
   );
   const shelf = computed(() => activeResource()?.threads ?? []);
   const recent = computed(() => recentResource()?.threads ?? []);
@@ -757,8 +758,17 @@ function HomeScreen() {
   }
   return (
     <View class="flex-1 min-h-0 min-w-0 flex-col bg-background" testID="home-screen">
-      <PageToolbar title="Home" subtitle="Live work" />
-      <ScrollArea class="min-h-0 flex-1" contentClass="gap-4 p-4" testID="home-scroll">
+      <PageToolbar title="Now" subtitle="Focus" />
+      <ScrollArea class="min-h-0 flex-1" contentClass="gap-4 p-5" testID="home-scroll">
+        <View class="flex-row items-center gap-3 pb-2">
+          <View class="flex-1 min-w-0 gap-1">
+            <Text class="text-[19px] font-semibold text-ink">{deskError() ? 'Activity unavailable' : pending().length ? 'Needs your attention' : 'Continue your work'}</Text>
+            <Text class="text-[12px] text-muted">{deskError() || (pending().length ? pending()[0]?.question : 'No new decisions to make.')}</Text>
+          </View>
+          <Button testID="home-inbox" size="sm" variant="outline" onPress={() => interrupt({name:'inbox'})}>
+            <Text class="text-[12px]">Inbox{pending().length ? ' · ' + pending().length : ''}</Text>
+          </Button>
+        </View>
         <View class="flex-row flex-wrap items-center gap-1.5">
           <View
             testID="home-filter-all"
@@ -806,7 +816,7 @@ function HomeScreen() {
 
         <View class="flex-row items-center justify-between">
           <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
-            Live Shelf
+            In progress
           </Text>
           <Text class="text-[11px] text-muted">pinned · running</Text>
         </View>
@@ -820,7 +830,7 @@ function HomeScreen() {
             </View>
           }
         >
-          <View class="grid grid-cols-1 gap-3 lg:grid-cols-3" testID="home-shelf">
+          <View class="gap-0.5" testID="home-shelf">
             <Each of={shelf()} key={(thread) => thread.id}>
               {(thread) => (
                 <View
@@ -834,17 +844,17 @@ function HomeScreen() {
                       tab: "workline",
                     })
                   }
-                  class="gap-2 rounded-lg border border-rule bg-card p-3 hover:bg-surface active:opacity-90"
+                  class="flex-row flex-wrap items-center gap-3 border-b border-rule py-3 hover:bg-surface active:opacity-90"
                 >
-                  <Text class="min-w-0 shrink truncate text-[13px] font-semibold text-ink">
+                  <Text class="min-w-0 flex-1 shrink truncate text-[13px] font-semibold text-ink">
                     {thread().title || "Untitled Thread"}
                   </Text>
                   <Text class="min-w-0 shrink truncate text-[11px] text-muted">
-                    {workspaceLabel(thread())} · Version {thread().version_count ?? 1}
+                    {workspaceLabel(thread())}
                   </Text>
                   <View class="flex-row items-center gap-1.5">
                     <If when={thread().active_run?.status === "running"}>
-                      <Icon name="LoaderCircle" size={12} tone="verified" class="animate-spin" />
+                      <Icon name="Activity" size={12} tone="muted" />
                       <Text class="text-[11px] text-ink">
                         {thread().active_run?.provider} running
                       </Text>
@@ -866,9 +876,9 @@ function HomeScreen() {
 
         <View class="flex-row items-center justify-between">
           <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
-            Recent Threads
+            Pick up where you left off
           </Text>
-          <Text class="text-[11px] text-muted">workspace is just a tag</Text>
+          <Text class="text-[11px] text-muted">recent threads</Text>
         </View>
         <View testID="home-recent">
           <Each of={recent()} key={(thread) => thread.id}>

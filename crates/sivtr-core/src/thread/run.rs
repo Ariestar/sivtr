@@ -12,8 +12,9 @@ use anyhow::{ensure, Context, Result};
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 
+use crate::acp::mcp::{fingerprint_material, parse_mcp_servers};
 use crate::acp::runtime::AcpClient;
-use crate::acp::AcpProcess;
+use crate::acp::{AcpProcess, McpServerStdio};
 use crate::record::MessageRole;
 use crate::session::SessionEvent;
 
@@ -27,6 +28,31 @@ pub trait AcpDriver {
     fn initialize(&mut self) -> Result<()>;
     fn new_session(&mut self, cwd: &str) -> Result<String>;
     fn load_session(&mut self, session_id: &str, cwd: &str) -> Result<()>;
+    /// Create a session carrying validated local stdio MCP servers.
+    fn new_session_with_mcp(
+        &mut self,
+        cwd: &str,
+        mcp_servers: &[McpServerStdio],
+    ) -> Result<String> {
+        ensure!(
+            mcp_servers.is_empty(),
+            "this ACP driver cannot attach MCP servers"
+        );
+        self.new_session(cwd)
+    }
+    /// Load a session carrying validated local stdio MCP servers.
+    fn load_session_with_mcp(
+        &mut self,
+        session_id: &str,
+        cwd: &str,
+        mcp_servers: &[McpServerStdio],
+    ) -> Result<()> {
+        ensure!(
+            mcp_servers.is_empty(),
+            "this ACP driver cannot attach MCP servers"
+        );
+        self.load_session(session_id, cwd)
+    }
     fn prompt(&mut self, session_id: &str, text: &str) -> Result<Vec<Value>>;
     /// Stream each notification to `on_update` as it arrives, then return all
     /// updates. Drivers without native streaming may fall back to `prompt`.
@@ -55,6 +81,23 @@ impl AcpDriver for AcpProcess {
 
     fn load_session(&mut self, session_id: &str, cwd: &str) -> Result<()> {
         AcpProcess::load_session(self, session_id, cwd)
+    }
+
+    fn new_session_with_mcp(
+        &mut self,
+        cwd: &str,
+        mcp_servers: &[McpServerStdio],
+    ) -> Result<String> {
+        AcpProcess::new_session_with_mcp(self, cwd, mcp_servers)
+    }
+
+    fn load_session_with_mcp(
+        &mut self,
+        session_id: &str,
+        cwd: &str,
+        mcp_servers: &[McpServerStdio],
+    ) -> Result<()> {
+        AcpProcess::load_session_with_mcp(self, session_id, cwd, mcp_servers)
     }
 
     fn prompt(&mut self, session_id: &str, text: &str) -> Result<Vec<Value>> {
@@ -95,6 +138,24 @@ impl<R: BufRead, W: Write> AcpDriver for AcpClientDriver<'_, R, W> {
         self.client.load_session(session_id, cwd)
     }
 
+    fn new_session_with_mcp(
+        &mut self,
+        cwd: &str,
+        mcp_servers: &[McpServerStdio],
+    ) -> Result<String> {
+        self.client.new_session_with_mcp(cwd, mcp_servers)
+    }
+
+    fn load_session_with_mcp(
+        &mut self,
+        session_id: &str,
+        cwd: &str,
+        mcp_servers: &[McpServerStdio],
+    ) -> Result<()> {
+        self.client
+            .load_session_with_mcp(session_id, cwd, mcp_servers)
+    }
+
     fn prompt(&mut self, session_id: &str, text: &str) -> Result<Vec<Value>> {
         self.client.prompt(session_id, text)
     }
@@ -123,6 +184,7 @@ pub enum ContinueMode {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ContinuePlan {
     pub thread_id: String,
+    pub participant: String,
     pub target_version: String,
     pub mode: ContinueMode,
     pub provider: String,
@@ -235,8 +297,27 @@ fn command_argv(fields: &Map<String, Value>) -> Result<Vec<String>> {
     parse_command_argv(value)
 }
 
-fn profile_fingerprint(provider: &str, cwd: &str, argv: &[String]) -> String {
-    let canonical = format!("{provider}\0{cwd}\0{}", argv.join("\0"));
+fn mcp_servers_from_fields(fields: &Map<String, Value>) -> Result<Vec<McpServerStdio>> {
+    parse_mcp_servers(fields).map_err(|failure| {
+        error(
+            ThreadErrorCode::ExecutionRejected,
+            format!("invalid `mcp_servers`: {failure:#}"),
+        )
+    })
+}
+
+fn profile_fingerprint(
+    provider: &str,
+    cwd: &str,
+    argv: &[String],
+    mcp_servers: &[McpServerStdio],
+) -> String {
+    let mut canonical = format!("{provider}\0{cwd}\0{}", argv.join("\0"));
+    let mcp_material = fingerprint_material(mcp_servers);
+    if !mcp_material.is_empty() {
+        canonical.push_str("\0mcp");
+        canonical.push_str(&mcp_material);
+    }
     store::hash_bytes(canonical.as_bytes())
 }
 
@@ -253,19 +334,68 @@ fn lease_until_from_fields(fields: &Map<String, Value>) -> Result<Option<String>
     Ok(until)
 }
 
+fn participant_from_fields(fields: &Map<String, Value>) -> Result<String> {
+    let raw = match fields.get("participant") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.as_str()),
+        Some(_) => {
+            return Err(error(
+                ThreadErrorCode::InvalidRequest,
+                "`participant` must be a string",
+            ))
+        }
+    };
+    let participant = match raw {
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err(error(
+                    ThreadErrorCode::InvalidRequest,
+                    "`participant` must not be empty",
+                ));
+            }
+            trimmed.to_string()
+        }
+        None => DEFAULT_PARTICIPANT.to_string(),
+    };
+    if participant.chars().any(char::is_control) {
+        return Err(error(
+            ThreadErrorCode::InvalidRequest,
+            "`participant` must not contain control characters",
+        ));
+    }
+    if participant.chars().count() > 128 {
+        return Err(error(
+            ThreadErrorCode::InvalidRequest,
+            "`participant` must be at most 128 characters",
+        ));
+    }
+    Ok(participant)
+}
+
 fn seed_turns_from_request(
     _conn: &Connection,
     version: &Version,
     fields: &Map<String, Value>,
 ) -> Result<Vec<String>> {
-    let turns = fields
+    let raw = fields
         .get("turns")
         .or_else(|| fields.get("seed_turns"))
-        .or_else(|| fields.get("indices"))
-        .and_then(Value::as_array);
-    let Some(turns) = turns else {
-        return Ok(version.turns.clone());
+        .or_else(|| fields.get("indices"));
+    let Some(raw) = raw else {
+        // A new session never inherits unrequested history; callers opt in by
+        // passing explicit seed turns.
+        return Ok(Vec::new());
     };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let turns = raw.as_array().ok_or_else(|| {
+        error(
+            ThreadErrorCode::InvalidRequest,
+            "seed `turns` must be an array of turn ids or 1-based positions",
+        )
+    })?;
     let mut selected = Vec::new();
     for item in turns {
         if let Some(turn_id) = item.as_str() {
@@ -344,7 +474,12 @@ fn render_turns_text(conn: &Connection, turn_ids: &[String]) -> Result<String> {
     Ok(texts.join("\n\n"))
 }
 
-fn version_belongs_to_thread(conn: &Connection, thread: &Thread, version_id: &str) -> Result<bool> {
+/// Validate a pinned local reference against the exact Thread, including branch history.
+pub fn version_belongs_to_thread(
+    conn: &Connection,
+    thread: &Thread,
+    version_id: &str,
+) -> Result<bool> {
     if version_id == thread.head_version {
         return Ok(true);
     }
@@ -365,6 +500,55 @@ fn prefix_delta(conn: &Connection, run: &Run, target: &Version) -> Result<Option
     Ok(Some(target.turns[last.turns.len()..].to_vec()))
 }
 
+/// Whether every Turn added after a Run's `last_version` was authored by the
+/// same participant. Unattributed appends belong to the default `main`
+/// participant, preserving `main`'s own append continuation. Foreign Turns
+/// must never be injected implicitly into another participant's native
+/// session; callers can still select them explicitly through replay seeds.
+fn delta_belongs_to_participant(
+    conn: &Connection,
+    participant: &str,
+    target: &Version,
+    delta: &[String],
+) -> Result<bool> {
+    if delta.is_empty() {
+        return Ok(true);
+    }
+    let versions = store::reachable_versions(conn, &target.id)?;
+    for turn_id in delta {
+        let mut introduced = false;
+        for version in &versions {
+            if !version.turns.iter().any(|turn| turn == turn_id) {
+                continue;
+            }
+            let mut adds_turn = true;
+            for parent_id in &version.parents {
+                let parent_has_turn = store::read_version_optional(conn, parent_id)?
+                    .is_some_and(|parent| parent.turns.iter().any(|turn| turn == turn_id));
+                if parent_has_turn {
+                    adds_turn = false;
+                    break;
+                }
+            }
+            if !adds_turn {
+                continue;
+            }
+            introduced = true;
+            let owner = match &version.run_id {
+                Some(run_id) => store::get_run(conn, run_id)?.participant,
+                None => DEFAULT_PARTICIPANT.to_string(),
+            };
+            if owner != participant {
+                return Ok(false);
+            }
+        }
+        if !introduced {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn profile_matches(run: &Run, provider: &str, fingerprint: &str, node: &str, cwd: &str) -> bool {
     run.provider == provider
         && run.profile_fingerprint == fingerprint
@@ -378,6 +562,18 @@ fn profile_matches(run: &Run, provider: &str, fingerprint: &str, node: &str, cwd
 pub fn plan_continue(conn: &Connection, fields: &Map<String, Value>) -> Result<ContinuePlan> {
     let (node, cwd) = validate_execution_target(fields)?;
     let argv = command_argv(fields)?;
+    let mcp_servers = mcp_servers_from_fields(fields)?;
+    let participant = participant_from_fields(fields)?;
+    let fresh = match fields.get("fresh") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(error(
+                ThreadErrorCode::InvalidRequest,
+                "`fresh` must be a boolean",
+            ))
+        }
+    };
     let (thread_id, _, _) = ops::resolve_thread_selector_public(fields)?;
     let thread = store::get_thread(conn, &thread_id)?;
     ensure!(!thread.deleted, "thread `{thread_id}` is deleted");
@@ -400,38 +596,52 @@ pub fn plan_continue(conn: &Connection, fields: &Map<String, Value>) -> Result<C
             )
         })?,
     };
-    let fingerprint = profile_fingerprint(&provider, &cwd, &argv);
-    let runs = store::list_runs_for_thread(conn, &thread_id)?;
+    let fingerprint = profile_fingerprint(&provider, &cwd, &argv, &mcp_servers);
+    let participant_runs = store::list_runs_for_thread_participant(conn, &thread_id, &participant)?;
 
-    if let Some(running) = runs.iter().find(|run| run.status == RunStatus::Running) {
-        let compatible = profile_matches(running, &provider, &fingerprint, &node, &cwd)
-            && prefix_delta(conn, running, &target)?.is_some();
-        if !compatible || running.last_version != target.id {
-            return Err(error(
-                ThreadErrorCode::RunConflict,
-                format!(
-                    "thread `{thread_id}` has a running run `{}`; stop it before starting another",
-                    running.id
-                ),
-            ));
-        }
-        return resume_plan(conn, running, &target, &provider, &fingerprint, &cwd);
+    if let Some(running) = participant_runs
+        .iter()
+        .find(|run| run.status == RunStatus::Running)
+    {
+        return Err(error(
+            ThreadErrorCode::RunConflict,
+            format!(
+                "thread `{thread_id}` participant `{participant}` has a running run `{}`; stop it before starting another",
+                running.id
+            ),
+        ));
     }
 
-    for run in &runs {
-        if !profile_matches(run, &provider, &fingerprint, &node, &cwd) {
-            continue;
+    if !fresh {
+        for run in &participant_runs {
+            if !profile_matches(run, &provider, &fingerprint, &node, &cwd) {
+                continue;
+            }
+            let Some(delta) = prefix_delta(conn, run, &target)? else {
+                continue;
+            };
+            if !delta_belongs_to_participant(conn, &participant, &target, &delta)? {
+                continue;
+            }
+            store::ensure_cwd_available(conn, &cwd, None)?;
+            return resume_plan_with_delta(
+                conn,
+                run,
+                &target,
+                delta,
+                &provider,
+                &fingerprint,
+                &cwd,
+            );
         }
-        let Some(delta) = prefix_delta(conn, run, &target)? else {
-            continue;
-        };
-        return resume_plan_with_delta(conn, run, &target, delta, &provider, &fingerprint, &cwd);
     }
 
+    store::ensure_cwd_available(conn, &cwd, None)?;
     let seed_turn_ids = seed_turns_from_request(conn, &target, fields)?;
     let seed_text = render_turns_text(conn, &seed_turn_ids)?;
     Ok(ContinuePlan {
         thread_id: thread.id.clone(),
+        participant,
         target_version: target.id.clone(),
         mode: ContinueMode::Replay,
         provider,
@@ -443,19 +653,12 @@ pub fn plan_continue(conn: &Connection, fields: &Map<String, Value>) -> Result<C
         seed_text,
         delta_turn_ids: Vec::new(),
         delta_text: String::new(),
-        reason: "no_compatible_run".to_string(),
+        reason: if fresh {
+            "fresh".to_string()
+        } else {
+            "no_compatible_run".to_string()
+        },
     })
-}
-
-fn resume_plan(
-    conn: &Connection,
-    run: &Run,
-    target: &Version,
-    provider: &str,
-    fingerprint: &str,
-    cwd: &str,
-) -> Result<ContinuePlan> {
-    resume_plan_with_delta(conn, run, target, Vec::new(), provider, fingerprint, cwd)
 }
 
 fn resume_plan_with_delta(
@@ -475,6 +678,7 @@ fn resume_plan_with_delta(
     };
     Ok(ContinuePlan {
         thread_id: run.thread_id.clone(),
+        participant: run.participant.clone(),
         target_version: target.id.clone(),
         mode,
         provider: provider.to_string(),
@@ -589,6 +793,28 @@ fn mark_run_failed(conn: &Connection, run: &Run, message: String) {
     let _ = store::update_run(conn, &failed);
 }
 
+/// Releases a durable cwd reservation when a live create unwinds without
+/// committing, including early returns, driver failures and panics.
+struct CwdReservationGuard<'a> {
+    conn: &'a Connection,
+    id: String,
+    active: bool,
+}
+
+impl Drop for CwdReservationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Err(error) = store::release_cwd_reservation(self.conn, &self.id) {
+            crate::diagnostics::warn(format!(
+                "failed to release cwd reservation `{}`: {error:#}",
+                self.id
+            ));
+        }
+    }
+}
+
 /// Create a live Thread: `session/new` through an ACP driver, optional initial
 /// prompt/update Turn, initial Version and an idle Run attached to the session.
 pub fn create_live_with_driver(
@@ -610,27 +836,14 @@ pub fn create_live_with_driver_streaming(
     store::init(conn)?;
     let (node, cwd) = validate_execution_target(fields)?;
     let argv = command_argv(fields)?;
+    let mcp_servers = mcp_servers_from_fields(fields)?;
+    let participant = participant_from_fields(fields)?;
     let provider = required_str(fields, "provider")?;
-    let fingerprint = profile_fingerprint(&provider, &cwd, &argv);
+    let fingerprint = profile_fingerprint(&provider, &cwd, &argv, &mcp_servers);
     let prompt = optional_str(fields, "prompt")?
         .or(optional_str(fields, "text")?)
         .unwrap_or_default();
     let lease_until = lease_until_from_fields(fields)?;
-    driver.initialize().context("ACP initialize failed")?;
-    let session_id = driver.new_session(&cwd).context("ACP session/new failed")?;
-    let updates = if prompt.trim().is_empty() {
-        Vec::new()
-    } else {
-        driver
-            .prompt_streaming(&session_id, &prompt, on_update)
-            .context("ACP session/prompt failed")?
-    };
-    let events = events_from_acp(&prompt, &updates);
-    let turns = if events.is_empty() {
-        Vec::new()
-    } else {
-        turns_from_events_for_run(conn, &provider, &session_id, events)?
-    };
     let title = optional_str(fields, "title")?
         .filter(|title| !title.trim().is_empty())
         .unwrap_or_else(|| {
@@ -640,44 +853,78 @@ pub fn create_live_with_driver_streaming(
                 prompt.trim().chars().take(80).collect()
             }
         });
-    let tx = conn.unchecked_transaction()?;
-    let (thread, version) = ops::create_thread_with_turns_in_tx(
-        &tx,
-        fields,
-        title,
-        &turns,
-        Some(cwd.as_str()),
-        "live thread",
-    )?;
-    let now = store::now();
-    let run = Run {
-        id: store::new_id(),
-        thread_id: thread.id.clone(),
-        base_version: version.id.clone(),
-        last_version: version.id.clone(),
-        provider,
-        profile_fingerprint: fingerprint,
-        command: argv,
-        node_id: node,
-        cwd,
-        session_id: Some(session_id),
-        status: RunStatus::Idle,
-        lease_until,
-        error: None,
-        created_at: now.clone(),
-        updated_at: now,
+    let mut reservation = CwdReservationGuard {
+        conn,
+        id: store::reserve_cwd(conn, &node, &cwd)?,
+        active: true,
     };
-    store::insert_run(&tx, &run)?;
-    tx.commit().context("commit live thread")?;
-    let thread = store::get_thread(conn, &thread.id)?;
-    Ok(json!({
-        "thread": thread,
-        "version": version,
-        "run": run,
-        "session_id": run.session_id,
-        "mode": "created",
-        "updates": updates.len(),
-    }))
+    let committed_reservation = reservation.id.clone();
+    let result = (|| -> Result<Value> {
+        driver.initialize().context("ACP initialize failed")?;
+        let session_id = driver
+            .new_session_with_mcp(&cwd, &mcp_servers)
+            .context("ACP session/new failed")?;
+        let updates = if prompt.trim().is_empty() {
+            Vec::new()
+        } else {
+            driver
+                .prompt_streaming(&session_id, &prompt, on_update)
+                .context("ACP session/prompt failed")?
+        };
+        let events = events_from_acp(&prompt, &updates);
+        let turns = if events.is_empty() {
+            Vec::new()
+        } else {
+            turns_from_events_for_run(conn, &provider, &session_id, events)?
+        };
+        let run_id = store::new_id();
+        let (thread, version, run) = store::with_immediate_tx(conn, move |tx| {
+            let (thread, version) = ops::create_thread_with_turns_in_tx(
+                tx,
+                fields,
+                title,
+                &turns,
+                Some(cwd.as_str()),
+                "live thread",
+            )?;
+            let now = store::now();
+            let run = Run {
+                id: run_id,
+                thread_id: thread.id.clone(),
+                participant,
+                base_version: version.id.clone(),
+                last_version: version.id.clone(),
+                provider,
+                profile_fingerprint: fingerprint,
+                command: argv,
+                node_id: node,
+                cwd,
+                session_id: Some(session_id),
+                status: RunStatus::Idle,
+                lease_until,
+                error: None,
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            store::insert_run(tx, &run)?;
+            store::release_cwd_reservation(tx, &committed_reservation)?;
+            Ok((thread, version, run))
+        })?;
+        let thread = store::get_thread(conn, &thread.id)?;
+        let participant = run.participant.clone();
+        Ok(json!({
+            "thread": thread,
+            "version": version,
+            "run": run,
+            "participant": participant,
+            "session_id": run.session_id,
+            "mode": "created",
+            "updates": updates.len(),
+        }))
+    })();
+    let value = result?;
+    reservation.active = false;
+    Ok(value)
 }
 
 /// Execute continue/resume/replay through an ACP driver and commit the
@@ -701,48 +948,75 @@ pub fn continue_with_driver_streaming(
     store::init(conn)?;
     let plan = plan_continue(conn, fields)?;
     let argv = command_argv(fields)?;
+    let mcp_servers = mcp_servers_from_fields(fields)?;
     let prompt = optional_str(fields, "prompt")?.unwrap_or_default();
     ensure!(
         !prompt.trim().is_empty() || plan.mode == ContinueMode::Replay,
         "continue requires a non-empty `prompt`"
     );
     let now = store::now();
+    let (node, _) = validate_execution_target(fields)?;
+    let lease_until = lease_until_from_fields(fields)?;
     let mut run = match (&plan.mode, &plan.run_id) {
         (ContinueMode::Replay, _) => {
-            let run = Run {
+            let candidate = Run {
                 id: store::new_id(),
                 thread_id: plan.thread_id.clone(),
+                participant: plan.participant.clone(),
                 base_version: plan.target_version.clone(),
                 last_version: plan.target_version.clone(),
                 provider: plan.provider.clone(),
                 profile_fingerprint: plan.profile_fingerprint.clone(),
                 command: argv,
-                node_id: validate_execution_target(fields)?.0,
+                node_id: node,
                 cwd: plan.cwd.clone(),
                 session_id: None,
                 status: RunStatus::Running,
-                lease_until: lease_until_from_fields(fields)?,
+                lease_until: lease_until.clone(),
                 error: None,
                 created_at: now.clone(),
                 updated_at: now.clone(),
             };
-            store::insert_run(conn, &run)?;
-            run
+            store::with_immediate_tx(conn, |tx| {
+                store::ensure_cwd_available(tx, &candidate.cwd, None)?;
+                store::insert_run(tx, &candidate)?;
+                Ok(candidate.clone())
+            })?
         }
         (_, Some(run_id)) => {
-            let mut run = store::get_run(conn, run_id)?;
-            if matches!(run.status, RunStatus::Failed | RunStatus::Cancelled) {
-                return Err(error(
-                    ThreadErrorCode::RunConflict,
-                    format!("run `{}` is not resumable", run.id),
-                ));
-            }
-            run.status = RunStatus::Running;
-            run.error = None;
-            run.lease_until = lease_until_from_fields(fields)?;
-            run.updated_at = now.clone();
-            store::update_run(conn, &run)?;
-            run
+            let participant = plan.participant.clone();
+            let cwd = plan.cwd.clone();
+            store::with_immediate_tx(conn, |tx| {
+                let mut run = store::get_run(tx, run_id)?;
+                if run.participant != participant {
+                    return Err(error(
+                        ThreadErrorCode::RunConflict,
+                        format!(
+                            "run `{}` belongs to participant `{}`, not `{participant}`",
+                            run.id, run.participant
+                        ),
+                    ));
+                }
+                if run.status == RunStatus::Running {
+                    return Err(error(
+                        ThreadErrorCode::RunConflict,
+                        format!("run `{}` is already running", run.id),
+                    ));
+                }
+                if matches!(run.status, RunStatus::Failed | RunStatus::Cancelled) {
+                    return Err(error(
+                        ThreadErrorCode::RunConflict,
+                        format!("run `{}` is not resumable", run.id),
+                    ));
+                }
+                store::ensure_cwd_available(tx, &cwd, Some(&run.id))?;
+                run.status = RunStatus::Running;
+                run.error = None;
+                run.lease_until = lease_until.clone();
+                run.updated_at = now.clone();
+                store::update_run(tx, &run)?;
+                Ok(run)
+            })?
         }
         _ => {
             return Err(error(
@@ -761,7 +1035,7 @@ pub fn continue_with_driver_streaming(
                     .clone()
                     .context("resume plan is missing session id")?;
                 driver
-                    .load_session(&session_id, &plan.cwd)
+                    .load_session_with_mcp(&session_id, &plan.cwd, &mcp_servers)
                     .context("ACP session/load failed")?;
                 let updates = driver
                     .prompt_streaming(&session_id, &prompt, on_update)
@@ -774,7 +1048,7 @@ pub fn continue_with_driver_streaming(
                     .clone()
                     .context("delta resume plan is missing session id")?;
                 driver
-                    .load_session(&session_id, &plan.cwd)
+                    .load_session_with_mcp(&session_id, &plan.cwd, &mcp_servers)
                     .context("ACP session/load failed")?;
                 let effective_prompt = if plan.delta_text.trim().is_empty() {
                     prompt.clone()
@@ -796,7 +1070,7 @@ pub fn continue_with_driver_streaming(
             }
             ContinueMode::Replay => {
                 let new_session = driver
-                    .new_session(&plan.cwd)
+                    .new_session_with_mcp(&plan.cwd, &mcp_servers)
                     .context("ACP session/new failed")?;
                 let effective_prompt = if plan.seed_text.trim().is_empty() {
                     prompt.clone()
@@ -832,29 +1106,39 @@ pub fn continue_with_driver_streaming(
         ContinueMode::ResumeWithDelta => "acp delta append",
         ContinueMode::Replay => "acp replay append",
     };
-    let tx = conn.unchecked_transaction()?;
-    let thread = store::get_thread(&tx, &plan.thread_id)?;
-    ensure!(!thread.deleted, "thread `{}` is deleted", plan.thread_id);
-    let (updated, version, branch) = ops::commit_run_output_in_tx(
-        &tx,
-        &thread.id,
-        &plan.target_version,
-        &turns,
-        message,
-        &run.id,
-    )?;
-    run.last_version = version.id.clone();
-    run.session_id = Some(session_id.clone());
-    run.status = RunStatus::Idle;
-    run.error = None;
-    run.lease_until = None;
-    run.updated_at = store::now();
-    store::update_run(&tx, &run)?;
-    tx.commit().context("commit continuation")?;
+    let commit_result = store::with_immediate_tx(conn, |tx| {
+        let thread = store::get_thread(tx, &plan.thread_id)?;
+        ensure!(!thread.deleted, "thread `{}` is deleted", plan.thread_id);
+        let (updated, version, branch) = ops::commit_run_output_in_tx(
+            tx,
+            &thread.id,
+            &plan.target_version,
+            &turns,
+            message,
+            &run.id,
+        )?;
+        run.last_version = version.id.clone();
+        run.session_id = Some(session_id.clone());
+        run.status = RunStatus::Idle;
+        run.error = None;
+        run.lease_until = None;
+        run.updated_at = store::now();
+        store::update_run(tx, &run)?;
+        Ok((updated, version, branch))
+    });
+    let (updated, version, branch) = match commit_result {
+        Ok(value) => value,
+        Err(error) => {
+            mark_run_failed(conn, &run, format!("{error:#}"));
+            return Err(error);
+        }
+    };
     let thread = store::get_thread(conn, &updated.id)?;
+    let participant = plan.participant.clone();
     Ok(json!({
         "mode": plan.mode,
         "reason": plan.reason,
+        "participant": participant,
         "thread": thread,
         "version": version,
         "branch": branch,
@@ -870,9 +1154,11 @@ pub fn continue_with_driver_streaming(
 
 pub fn continue_plan_json(conn: &Connection, fields: &Map<String, Value>) -> Result<Value> {
     let plan = plan_continue(conn, fields)?;
+    let participant = plan.participant.clone();
     Ok(json!({
         "plan": plan,
         "mode": plan.mode,
         "reason": plan.reason,
+        "participant": participant,
     }))
 }
