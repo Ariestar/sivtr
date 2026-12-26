@@ -189,6 +189,7 @@ fn start_continue_stream(conn: &Connection, fields: &Map<String, Value>) -> Resu
                 .context("failed to open archive for streaming continuation")?;
             let prompt_root = root.clone();
             let prompt_cancel = cancel.clone();
+            let mut observation_error = None;
             let result = sivtr_core::acp::with_interaction(
                 cancel.clone(),
                 move |params| {
@@ -196,7 +197,10 @@ fn start_continue_stream(conn: &Connection, fields: &Map<String, Value>) -> Resu
                 },
                 || {
                     thread::continue_streaming(&conn, &job_fields, &mut |update| {
-                        attention::observe(&conn, &root, update)?;
+                        // A derived activity view must not abort an in-flight prompt.
+                        if observation_error.is_none() {
+                            observation_error = attention::observe(&conn, &root, update).err();
+                        }
                         let mut state = worker_state
                             .lock()
                             .map_err(|_| anyhow::anyhow!("stream job state lock poisoned"))?;
@@ -212,7 +216,7 @@ fn start_continue_stream(conn: &Connection, fields: &Map<String, Value>) -> Resu
                     })
                 },
             );
-            match &result {
+            let finish = match &result {
                 Ok(value) => attention::finish(
                     &conn,
                     &root,
@@ -223,7 +227,7 @@ fn start_continue_stream(conn: &Connection, fields: &Map<String, Value>) -> Resu
                         ""
                     },
                     value.pointer("/version/id").and_then(Value::as_str),
-                )?,
+                ),
                 Err(error) => attention::finish(
                     &conn,
                     &root,
@@ -234,7 +238,18 @@ fn start_continue_stream(conn: &Connection, fields: &Map<String, Value>) -> Resu
                     },
                     &format!("{error:#}"),
                     None,
-                )?,
+                ),
+            };
+            if let Err(error) = finish {
+                observation_error = Some(error.context("could not finish activity"));
+            }
+            if let Some(error) = observation_error {
+                crate::output::warning(format!("Activity history incomplete: {error:#}"));
+                return result.map(|mut value| {
+                    value["activity_warning"] =
+                        json!("Activity history incomplete; check daemon diagnostics");
+                    value
+                });
             }
             result
         })();

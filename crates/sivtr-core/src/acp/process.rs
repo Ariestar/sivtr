@@ -109,12 +109,16 @@ impl AcpProcess {
         let timeout_flag = Arc::clone(&timed_out);
         let cancel_flag_result = Arc::clone(&cancelled);
         let cancel_watch = cancel.clone();
+        let ended = super::interaction::end_flag();
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let watchdog = std::thread::spawn(move || {
             let deadline = Instant::now() + timeout;
             loop {
                 let now = Instant::now();
                 if now >= deadline {
+                    if let Some(flag) = &ended {
+                        flag.store(true, Ordering::Release);
+                    }
                     kill_and_reap(&child);
                     timeout_flag.store(true, Ordering::SeqCst);
                     return;
@@ -127,6 +131,26 @@ impl AcpProcess {
                 match done_rx.recv_timeout(wait) {
                     Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                if let Some(flag) = &ended {
+                    let exited = match child.lock() {
+                        Ok(mut process) => match process.child.try_wait() {
+                            Ok(Some(_)) => {
+                                process.reaped = true;
+                                true
+                            }
+                            Ok(None) => false,
+                            Err(_) => {
+                                process.kill_and_reap();
+                                true
+                            }
+                        },
+                        Err(_) => true,
+                    };
+                    if exited {
+                        flag.store(true, Ordering::Release);
+                        return;
+                    }
                 }
                 if cancel_watch
                     .as_ref()
@@ -218,6 +242,34 @@ mod tests {
             "-Command".to_string(),
             "Start-Sleep -Seconds 30".to_string(),
         ]
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn timeout_releases_an_unanswered_permission_without_user_cancellation() {
+        let mut process = AcpProcess::spawn(&blocking_agent_argv(), None).expect("spawn agent");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result = with_interaction(
+            cancel.clone(),
+            |_| {
+                let limit = Instant::now() + Duration::from_secs(3);
+                while !crate::acp::interaction_ended() {
+                    assert!(Instant::now() < limit, "permission outlived agent timeout");
+                    std::thread::park_timeout(Duration::from_millis(10));
+                }
+                Ok(None)
+            },
+            || {
+                process.with_timeout(Duration::from_millis(80), |_| {
+                    crate::acp::interaction::permission_result(&serde_json::json!({"options":[]}))
+                })
+            },
+        );
+        assert!(result
+            .expect_err("timed out")
+            .to_string()
+            .contains("timed out"));
+        assert!(!cancel.load(Ordering::Acquire));
     }
 
     #[test]

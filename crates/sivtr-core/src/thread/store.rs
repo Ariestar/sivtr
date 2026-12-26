@@ -111,6 +111,12 @@ pub fn init(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS studio.thread_runs_thread
             ON thread_runs(thread_id, updated_at DESC);
+        CREATE TABLE IF NOT EXISTS studio.thread_cwd_reservations(
+            id         TEXT PRIMARY KEY,
+            node_id    TEXT NOT NULL,
+            cwd        TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
         DROP TABLE IF EXISTS studio.thread_bindings;
         CREATE TABLE IF NOT EXISTS studio.thread_legacy_refs(
             session_id   TEXT NOT NULL,
@@ -860,20 +866,25 @@ pub(crate) fn running_runs_excluding(
         .collect())
 }
 
-/// Mark Runs left in `running` by a previous process as failed so a restart
-/// cannot leave a Thread permanently blocked by an orphaned Run.
+/// Mark Runs left in `running` by a previous process as failed and drop any
+/// cwd reservations held by that process so a restart cannot leave a Thread or
+/// working directory permanently blocked.
 pub fn recover_interrupted_runs(conn: &Connection) -> Result<usize> {
     init(conn)?;
-    let changed = conn
-        .execute(
-            "UPDATE studio.thread_runs
-             SET status='failed', error=COALESCE(error, 'interrupted by daemon restart'),
-                 lease_until=NULL, updated_at=?1
-             WHERE status='running'",
-            params![now()],
-        )
-        .context("recover interrupted thread runs")?;
-    Ok(changed)
+    with_immediate_tx(conn, |tx| {
+        tx.execute("DELETE FROM studio.thread_cwd_reservations", [])
+            .context("clear cwd reservations on recovery")?;
+        let changed = tx
+            .execute(
+                "UPDATE studio.thread_runs
+                 SET status='failed', error=COALESCE(error, 'interrupted by daemon restart'),
+                     lease_until=NULL, updated_at=?1
+                 WHERE status='running'",
+                params![now()],
+            )
+            .context("recover interrupted thread runs")?;
+        Ok(changed)
+    })
 }
 
 fn map_run_write_error(err: rusqlite::Error, action: &str) -> anyhow::Error {
@@ -1010,8 +1021,67 @@ pub(crate) fn cwd_keys_overlap(left: &[String], right: &[String]) -> bool {
     left[..common] == right[..common]
 }
 
-/// Reject a new active writer when another running Run on this node uses the
-/// same or an ancestor/descendant canonical cwd.
+/// Durable working-directory reservation for an agent execution that has not
+/// committed its Thread/Run rows yet (live create).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CwdReservation {
+    pub id: String,
+    pub node_id: String,
+    pub cwd: String,
+    pub created_at: String,
+}
+
+pub fn list_cwd_reservations(conn: &Connection) -> Result<Vec<CwdReservation>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id,node_id,cwd,created_at FROM studio.thread_cwd_reservations
+             ORDER BY created_at, id",
+        )
+        .context("prepare cwd reservations")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(CwdReservation {
+                id: row.get(0)?,
+                node_id: row.get(1)?,
+                cwd: row.get(2)?,
+                created_at: row.get(3)?,
+            })
+        })
+        .context("query cwd reservations")?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("read cwd reservations")
+}
+
+/// Atomically reserve a working directory before launching an agent. The
+/// overlap check and insert share one immediate transaction, so concurrent
+/// writers on the same database serialize and only one can hold the cwd.
+pub fn reserve_cwd(conn: &Connection, node_id: &str, cwd: &str) -> Result<String> {
+    let id = new_id();
+    with_immediate_tx(conn, |tx| {
+        ensure_cwd_available(tx, cwd, None)?;
+        tx.execute(
+            "INSERT INTO studio.thread_cwd_reservations(id,node_id,cwd,created_at)
+             VALUES (?1,?2,?3,?4)",
+            params![id, node_id, cwd, now()],
+        )
+        .context("insert cwd reservation")?;
+        Ok(())
+    })?;
+    Ok(id)
+}
+
+pub fn release_cwd_reservation(conn: &Connection, id: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM studio.thread_cwd_reservations WHERE id=?1",
+        [id],
+    )
+    .context("release cwd reservation")?;
+    Ok(())
+}
+
+/// Reject a new active writer when another running Run or live-create
+/// reservation on this node uses the same or an ancestor/descendant canonical
+/// cwd.
 pub fn ensure_cwd_available(
     conn: &Connection,
     cwd: &str,
@@ -1026,6 +1096,18 @@ pub fn ensure_cwd_available(
                 format!(
                     "cwd `{cwd}` conflicts with active run `{}` (thread `{}`, participant `{}`) at `{}`",
                     running.id, running.thread_id, running.participant, running.cwd
+                ),
+            ));
+        }
+    }
+    for reservation in list_cwd_reservations(conn)? {
+        let existing = canonical_cwd_key(&reservation.cwd);
+        if cwd_keys_overlap(&requested, &existing) {
+            return Err(error(
+                ThreadErrorCode::RunConflict,
+                format!(
+                    "cwd `{cwd}` conflicts with active agent reservation `{}` at `{}` (node `{}`)",
+                    reservation.id, reservation.cwd, reservation.node_id
                 ),
             ));
         }

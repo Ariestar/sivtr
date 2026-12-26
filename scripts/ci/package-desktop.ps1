@@ -157,9 +157,12 @@ try {
     }
     Invoke-Native -FilePath nsh -Arguments $packageArgs -WorkingDirectory $desktop
 
-    # NSH builds the runner with the app's Rust nshm (ext/sivtr-native). Confirm
-    # the generated host manifest links it instead of taking the package on faith.
-    $hostManifest = Join-Path (Join-Path (Join-Path (Join-Path $desktop ".nsh") "rust") "$Target-app") "Cargo.toml"
+    # NSH 0.11.0 writes the workspace `nsh check` and `nsh package` describe
+    # and package the app from to `.nsh/rust-describe` (`.nsh/rust` is only
+    # the unified dev/test workspace). That workspace builds the runner with
+    # the app's Rust nshm (ext/sivtr-native); confirm the generated host
+    # manifest links it instead of taking the package on faith.
+    $hostManifest = Join-Path (Join-Path (Join-Path (Join-Path $desktop ".nsh") "rust-describe") "$Target-app") "Cargo.toml"
     if (-not (Test-Path -PathType Leaf $hostManifest)) {
         throw "NSH did not generate the $Target host manifest: $hostManifest"
     }

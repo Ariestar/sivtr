@@ -1,3 +1,4 @@
+import { glanceActivities } from "../console/activity-layout";
 import { computed, effect, signal, Text, untracked, View } from "nsh";
 import { desk, inspectId, refreshDesk } from "../app/attention-state";
 import {
@@ -399,6 +400,7 @@ function RoomInspector(props: {
     return streamJobs()[job];
   });
   const cancelBusy = signal(false);
+  const cancelError = signal("");
 
   const edges = computed(() => activity().edges ?? []);
   const detail = computed(() => activity().detail?.trim() ?? "");
@@ -410,9 +412,12 @@ function RoomInspector(props: {
   async function cancelJob(job: string) {
     if (!job || cancelBusy()) return;
     cancelBusy.set(true);
+    cancelError.set("");
     try {
       await cancelThreadStream(job);
       await refreshDesk();
+    } catch (error) {
+      cancelError.set(shortError(error, "Could not cancel activity"));
     } finally {
       cancelBusy.set(false);
     }
@@ -533,6 +538,7 @@ function RoomInspector(props: {
                   >
                     <Text class="text-[10px] font-medium">Cancel run</Text>
                   </Button>
+                  <If when={!!cancelError()}><Text class="text-[12px] text-danger">{cancelError()}</Text></If>
                 </If>
               </View>
             </If>
@@ -790,10 +796,14 @@ export function RoomRail(props: RoomRailProps) {
     () => desk().policies[props.threadId] ?? "background",
   );
   const requestCount = computed(
-    () => desk().requests.filter((request) => request.thread === props.threadId).length,
+    () => policy() === "quiet" ? 0 : desk().requests.filter((request) => request.thread === props.threadId).length,
   );
   const gitGraphOpen = signal(true);
   const compact = signal(false);
+  const expanded = signal(false);
+  const summary = computed(() => glanceActivities(
+    threadActivities(), desk().requests.filter(r => r.thread === props.threadId).map(r => r.activity),
+  ));
   const policyBusy = signal("");
   const policyError = signal("");
 
@@ -929,12 +939,17 @@ export function RoomRail(props: RoomRailProps) {
                 contentClass="gap-0"
               >
                 <ActivityGraph
-                  activities={threadActivities()}
+                  activities={expanded() ? threadActivities() : summary()}
                   selected={inspectId() || undefined}
                   onSelect={(id) => inspectId.set(id)}
                   compact={compact()}
                 />
               </ScrollArea>
+              <If when={summary().length < threadActivities().length}>
+                <Button size="sm" variant="ghost" testID="activity-show-resolved" onPress={() => expanded.set(!expanded())}>
+                  <Text class="text-[11px] text-muted">{expanded() ? "Collapse finished paths" : `Show ${threadActivities().length - summary().length} finished calls`}</Text>
+                </Button>
+              </If>
             </View>
             <View
               testID="room-git-toggle"

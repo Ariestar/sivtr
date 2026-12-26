@@ -245,7 +245,7 @@ pub(super) fn permission(
     let (reply, rx) = mpsc::channel();
     pending()?.insert(request_id.clone(), Pending { request, reply });
     let choice = loop {
-        if cancel.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire) || sivtr_core::acp::interaction_ended() {
             break None;
         }
         match rx.recv_timeout(Duration::from_millis(150)) {

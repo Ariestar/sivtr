@@ -1967,6 +1967,9 @@ test("Glance activity graph inspects parent and child calls, Version results and
   await app.waitFor("id:activity-graph");
   await app.waitFor("id:activity-row-act-root");
   await app.waitFor("id:activity-row-act-tool");
+  await app.waitFor("id:activity-show-resolved");
+  expect(app.shows("id:activity-row-act-check")).toBe(false);
+  await app.press("id:activity-show-resolved");
   await app.waitFor("id:activity-row-act-check");
   expect(app.shows("id:activity-graph-canvas")).toBe(true);
   expect(app.texts("id:room-mode-label").join(" ")).toContain("GLANCE");

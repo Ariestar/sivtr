@@ -13,6 +13,7 @@ import {
   activityState,
   activityStateTone,
   layoutActivities,
+  glanceActivities,
   maxIndentForWidth,
   maxLanesForWidth,
 } from "./activity-layout";
@@ -535,4 +536,17 @@ test("returns an empty graph for no activities", () => {
   expect(layout.clamped).toBe(false);
   expect(layout.mode).toBe("graph");
   expect(layout.rowHeight).toBe(ACTIVITY_ROW_HEIGHT);
+});
+
+
+test("Glance keeps live and actionable paths without replaying resolved branches", () => {
+  const items = [
+    act("a", 1), act("b", 2, {parent:"a",state:"completed"}),
+    act("c", 3, {parent:"b",state:"failed"}),
+    act("d", 4, {parent:"a",state:"completed"}),
+    act("e", 5, {parent:"d",state:"running"}),
+    act("f", 6, {parent:"missing",state:"completed"}),
+  ];
+  expect(glanceActivities(items, []).map(a => a.id)).toEqual(["a", "d", "e", "f"]);
+  expect(glanceActivities(items, ["c"]).map(a => a.id)).toEqual(["a", "b", "c", "d", "e", "f"]);
 });

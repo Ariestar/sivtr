@@ -32,6 +32,7 @@ export async function refreshDesk(): Promise<void> {
 export function interrupt(next: AppRoute, activity = '') {
   const current = route();
   if (current.name === 'inbox' && next.name === 'inbox') return;
+  if (next.name === 'threads' && current.name === 'threads' && next.threadId === current.threadId && activity === inspectId()) return;
   returnStack.update((stack) => [...stack.slice(-31), {
     route: current, activity: inspectId(), focus: focusMode(), selection: selectedTurns(),
   }]);
@@ -46,8 +47,8 @@ export function returnToFocus() {
   const saved = stack[stack.length - 1];
   if (!saved) { navigate({ name: 'home' }); return; }
   returnStack.set(stack.slice(0, -1));
+  replaceRoute(saved.route);
   inspectId.set(saved.activity);
   focusMode.set(saved.focus);
   selectedTurns.set(saved.selection);
-  replaceRoute(saved.route);
 }

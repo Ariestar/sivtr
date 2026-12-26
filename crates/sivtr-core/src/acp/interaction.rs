@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 type PermissionHook = dyn Fn(&Value) -> Result<Option<String>>;
 
 struct Interaction {
+    ended: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     permission: Rc<PermissionHook>,
 }
@@ -49,6 +50,7 @@ pub fn with_interaction<T>(
     work: impl FnOnce() -> T,
 ) -> T {
     let interaction = Interaction {
+        ended: Arc::new(AtomicBool::new(false)),
         cancel,
         permission: Rc::new(permission),
     };
@@ -66,6 +68,15 @@ fn current() -> Option<(Arc<AtomicBool>, Rc<PermissionHook>)> {
             )
         })
     })
+}
+
+pub(super) fn end_flag() -> Option<Arc<AtomicBool>> {
+    INTERACTION.with(|slot| slot.borrow().as_ref().map(|scope| scope.ended.clone()))
+}
+
+/// A blocking permission hook must return when the requesting process exits or times out.
+pub fn interaction_ended() -> bool {
+    end_flag().is_some_and(|flag| flag.load(Ordering::Acquire))
 }
 
 /// Cancellation flag of the current thread's interaction scope, if any.

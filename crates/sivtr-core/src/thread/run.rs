@@ -655,6 +655,28 @@ fn mark_run_failed(conn: &Connection, run: &Run, message: String) {
     let _ = store::update_run(conn, &failed);
 }
 
+/// Releases a durable cwd reservation when a live create unwinds without
+/// committing, including early returns, driver failures and panics.
+struct CwdReservationGuard<'a> {
+    conn: &'a Connection,
+    id: String,
+    active: bool,
+}
+
+impl Drop for CwdReservationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Err(error) = store::release_cwd_reservation(self.conn, &self.id) {
+            crate::diagnostics::warn(format!(
+                "failed to release cwd reservation `{}`: {error:#}",
+                self.id
+            ));
+        }
+    }
+}
+
 /// Create a live Thread: `session/new` through an ACP driver, optional initial
 /// prompt/update Turn, initial Version and an idle Run attached to the session.
 pub fn create_live_with_driver(
@@ -683,22 +705,6 @@ pub fn create_live_with_driver_streaming(
         .or(optional_str(fields, "text")?)
         .unwrap_or_default();
     let lease_until = lease_until_from_fields(fields)?;
-    store::ensure_cwd_available(conn, &cwd, None)?;
-    driver.initialize().context("ACP initialize failed")?;
-    let session_id = driver.new_session(&cwd).context("ACP session/new failed")?;
-    let updates = if prompt.trim().is_empty() {
-        Vec::new()
-    } else {
-        driver
-            .prompt_streaming(&session_id, &prompt, on_update)
-            .context("ACP session/prompt failed")?
-    };
-    let events = events_from_acp(&prompt, &updates);
-    let turns = if events.is_empty() {
-        Vec::new()
-    } else {
-        turns_from_events_for_run(conn, &provider, &session_id, events)?
-    };
     let title = optional_str(fields, "title")?
         .filter(|title| !title.trim().is_empty())
         .unwrap_or_else(|| {
@@ -708,49 +714,76 @@ pub fn create_live_with_driver_streaming(
                 prompt.trim().chars().take(80).collect()
             }
         });
-    let run_id = store::new_id();
-    let (thread, version, run) = store::with_immediate_tx(conn, move |tx| {
-        let (thread, version) = ops::create_thread_with_turns_in_tx(
-            tx,
-            fields,
-            title,
-            &turns,
-            Some(cwd.as_str()),
-            "live thread",
-        )?;
-        let now = store::now();
-        let run = Run {
-            id: run_id,
-            thread_id: thread.id.clone(),
-            participant,
-            base_version: version.id.clone(),
-            last_version: version.id.clone(),
-            provider,
-            profile_fingerprint: fingerprint,
-            command: argv,
-            node_id: node,
-            cwd,
-            session_id: Some(session_id),
-            status: RunStatus::Idle,
-            lease_until,
-            error: None,
-            created_at: now.clone(),
-            updated_at: now,
+    let mut reservation = CwdReservationGuard {
+        conn,
+        id: store::reserve_cwd(conn, &node, &cwd)?,
+        active: true,
+    };
+    let committed_reservation = reservation.id.clone();
+    let result = (|| -> Result<Value> {
+        driver.initialize().context("ACP initialize failed")?;
+        let session_id = driver.new_session(&cwd).context("ACP session/new failed")?;
+        let updates = if prompt.trim().is_empty() {
+            Vec::new()
+        } else {
+            driver
+                .prompt_streaming(&session_id, &prompt, on_update)
+                .context("ACP session/prompt failed")?
         };
-        store::insert_run(tx, &run)?;
-        Ok((thread, version, run))
-    })?;
-    let thread = store::get_thread(conn, &thread.id)?;
-    let participant = run.participant.clone();
-    Ok(json!({
-        "thread": thread,
-        "version": version,
-        "run": run,
-        "participant": participant,
-        "session_id": run.session_id,
-        "mode": "created",
-        "updates": updates.len(),
-    }))
+        let events = events_from_acp(&prompt, &updates);
+        let turns = if events.is_empty() {
+            Vec::new()
+        } else {
+            turns_from_events_for_run(conn, &provider, &session_id, events)?
+        };
+        let run_id = store::new_id();
+        let (thread, version, run) = store::with_immediate_tx(conn, move |tx| {
+            let (thread, version) = ops::create_thread_with_turns_in_tx(
+                tx,
+                fields,
+                title,
+                &turns,
+                Some(cwd.as_str()),
+                "live thread",
+            )?;
+            let now = store::now();
+            let run = Run {
+                id: run_id,
+                thread_id: thread.id.clone(),
+                participant,
+                base_version: version.id.clone(),
+                last_version: version.id.clone(),
+                provider,
+                profile_fingerprint: fingerprint,
+                command: argv,
+                node_id: node,
+                cwd,
+                session_id: Some(session_id),
+                status: RunStatus::Idle,
+                lease_until,
+                error: None,
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            store::insert_run(tx, &run)?;
+            store::release_cwd_reservation(tx, &committed_reservation)?;
+            Ok((thread, version, run))
+        })?;
+        let thread = store::get_thread(conn, &thread.id)?;
+        let participant = run.participant.clone();
+        Ok(json!({
+            "thread": thread,
+            "version": version,
+            "run": run,
+            "participant": participant,
+            "session_id": run.session_id,
+            "mode": "created",
+            "updates": updates.len(),
+        }))
+    })();
+    let value = result?;
+    reservation.active = false;
+    Ok(value)
 }
 
 /// Execute continue/resume/replay through an ACP driver and commit the

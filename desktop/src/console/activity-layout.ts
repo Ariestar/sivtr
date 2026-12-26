@@ -801,3 +801,27 @@ export function layoutActivities(
     clamped,
   };
 }
+
+/** Keep roots, active paths and anything the user must decide. An orphan is a
+ * visible entry point, not evidence that two unrelated calls belong together. */
+export function glanceActivities(items: Activity[], requested: string[]): Activity[] {
+  const byId = new Map(items.map(a => [a.id, a]));
+  const visible = new Set<string>();
+  const paths = [...requested];
+  for (const a of items) {
+    if (!a.parent || !byId.has(a.parent) || a.state === "running" || a.state === "waiting") {
+      paths.push(a.id);
+    }
+    if (a.state === "running" || a.state === "waiting") {
+      for (const edge of a.edges ?? []) if (edge.kind === "awaits") paths.push(edge.target);
+    }
+  }
+  for (const id of paths) {
+    let cursor = byId.get(id);
+    while (cursor && !visible.has(cursor.id)) {
+      visible.add(cursor.id);
+      cursor = cursor.parent ? byId.get(cursor.parent) : undefined;
+    }
+  }
+  return items.filter(a => visible.has(a.id));
+}

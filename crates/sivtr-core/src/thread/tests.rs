@@ -27,6 +27,15 @@ fn open() -> Connection {
     conn
 }
 
+fn open_file(path: &std::path::Path) -> Connection {
+    let conn = Connection::open(path).expect("file archive");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    crate::archive::schema::init_schema(&conn).expect("archive schema");
+    store::init(&conn).expect("thread schema");
+    conn
+}
+
 fn turn_ids(conn: &Connection, thread_id: &str) -> Vec<String> {
     let thread = store::get_thread(conn, thread_id).expect("thread");
     store::read_version(conn, &thread.head_version)
@@ -2502,6 +2511,328 @@ fn participant_continue_reuses_only_own_session_and_seeds_only_explicit_turns() 
         Some(ThreadErrorCode::InvalidRequest),
         "{invalid:#}"
     );
+}
+
+struct FailDriver {
+    message: &'static str,
+}
+
+impl AcpDriver for FailDriver {
+    fn initialize(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn new_session(&mut self, _cwd: &str) -> anyhow::Result<String> {
+        Ok("sess-failing".to_string())
+    }
+
+    fn load_session(&mut self, _session_id: &str, _cwd: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn prompt(&mut self, _session_id: &str, _text: &str) -> anyhow::Result<Vec<Value>> {
+        anyhow::bail!("{}", self.message)
+    }
+}
+
+#[test]
+fn live_create_reserves_cwd_before_agent_starts_until_commit() {
+    let root = tempfile::tempdir().expect("temp");
+    let db_path = root.path().join("archive.db");
+    let parent = root.path().join("repo");
+    let child = parent.join("sub");
+    std::fs::create_dir_all(&child).expect("child dir");
+    let parent_s = parent.display().to_string();
+    let child_s = child.display().to_string();
+    let main_conn = open_file(&db_path);
+    let (seed_thread, _) = create_seed_thread(&main_conn, "Reservation seed");
+
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let (reached_tx, reached_rx) = mpsc::channel::<String>();
+    let worker_db = db_path.clone();
+    let worker_cwd = parent_s.clone();
+    let worker_release = Arc::clone(&release);
+    let handle = std::thread::spawn(move || -> anyhow::Result<Value> {
+        let conn = open_file(&worker_db);
+        let fields = json!({
+            "node": "local",
+            "cwd": worker_cwd,
+            "consent": true,
+            "provider": "codex",
+            "prompt": "slow live request",
+            "command": ["codex-acp"],
+        });
+        let mut driver = GateDriver {
+            session_id: "sess-reserved".to_string(),
+            response: "reserved answer".to_string(),
+            reached: reached_tx,
+            release: worker_release,
+        };
+        create_live_with_driver(&conn, fields.as_object().expect("fields"), &mut driver)
+    });
+    reached_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("live create reached prompt");
+
+    // The reservation is durable and visible before any Thread/Run is committed.
+    let reservations = store::list_cwd_reservations(&main_conn).expect("reservations");
+    assert_eq!(reservations.len(), 1);
+    assert_eq!(reservations[0].cwd, parent_s);
+    assert_eq!(reservations[0].node_id, "local");
+    let listed = execute(&main_conn, json!({"op": "thread_list"})).expect("list");
+    assert_eq!(
+        listed["total"],
+        json!(1),
+        "only the seed thread is visible while live create is in flight"
+    );
+
+    for cwd in [&parent_s, &child_s] {
+        let live_fields = json!({
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "prompt": "blocked",
+            "command": ["codex-acp"],
+        });
+        let error = create_live_with_driver(
+            &main_conn,
+            live_fields.as_object().expect("fields"),
+            &mut PanicDriver,
+        )
+        .expect_err("overlapping live create must fail");
+        assert_eq!(
+            code_of(&error),
+            Some(ThreadErrorCode::RunConflict),
+            "{error:#}"
+        );
+
+        let continue_fields = json!({
+            "thread": seed_thread,
+            "participant": "bob",
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+            "prompt": "blocked",
+        });
+        let error = continue_with_driver(
+            &main_conn,
+            continue_fields.as_object().expect("fields"),
+            &mut PanicDriver,
+        )
+        .expect_err("overlapping continue must fail");
+        assert_eq!(
+            code_of(&error),
+            Some(ThreadErrorCode::RunConflict),
+            "{error:#}"
+        );
+
+        let plan = execute(
+            &main_conn,
+            json!({
+                "op": "thread_continue_plan",
+                "thread": seed_thread,
+                "participant": "bob",
+                "node": "local",
+                "cwd": cwd,
+                "consent": true,
+                "provider": "codex",
+                "command": ["codex-acp"],
+            }),
+        )
+        .expect_err("overlapping plan must fail");
+        assert_eq!(
+            code_of(&plan),
+            Some(ThreadErrorCode::RunConflict),
+            "{plan:#}"
+        );
+    }
+
+    {
+        let (lock, condvar) = &*release;
+        *lock.lock().expect("release lock") = true;
+        condvar.notify_all();
+    }
+    let created = handle
+        .join()
+        .expect("worker join")
+        .expect("live create result");
+    assert_eq!(created["mode"], json!("created"));
+    assert_eq!(created["participant"], json!("main"));
+    assert_eq!(created["session_id"], json!("sess-reserved"));
+    assert_eq!(created["run"]["status"], json!("idle"));
+    assert_eq!(created["updates"], json!(1));
+    assert!(created["thread"]["id"].is_string());
+    assert!(created["version"]["id"].is_string());
+    assert!(store::list_cwd_reservations(&main_conn)
+        .expect("reservations")
+        .is_empty());
+    assert_eq!(
+        execute(&main_conn, json!({"op": "thread_list"})).expect("list")["total"],
+        json!(2)
+    );
+
+    // Once committed, the cwd is reusable.
+    let mut follow = acp_client(acp_new_session_script("sess-follow", "follow answer"));
+    let followed = create_live_with_driver(
+        &main_conn,
+        &json!({
+            "node": "local",
+            "cwd": parent_s,
+            "consent": true,
+            "provider": "codex",
+            "prompt": "follow up create",
+            "command": ["codex-acp"],
+        })
+        .as_object()
+        .expect("fields")
+        .clone(),
+        &mut AcpClientDriver::new(&mut follow),
+    )
+    .expect("live create after commit");
+    assert_eq!(followed["mode"], json!("created"));
+    assert_eq!(followed["run"]["status"], json!("idle"));
+    assert!(store::list_cwd_reservations(&main_conn)
+        .expect("reservations")
+        .is_empty());
+}
+
+#[test]
+fn live_create_releases_cwd_reservation_on_failure_cancel_and_daemon_restart() {
+    let root = tempfile::tempdir().expect("temp");
+    let db_path = root.path().join("archive.db");
+    let repo = root.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    let cwd = repo.display().to_string();
+    let conn = open_file(&db_path);
+
+    for message in ["agent failed", "cancelled by user"] {
+        let fields = json!({
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "prompt": "failing request",
+            "command": ["codex-acp"],
+        });
+        let error = create_live_with_driver(
+            &conn,
+            fields.as_object().expect("fields"),
+            &mut FailDriver { message },
+        )
+        .expect_err("failing live create must return an error");
+        assert!(format!("{error:#}").contains(message), "{error:#}");
+        assert!(store::list_cwd_reservations(&conn)
+            .expect("reservations")
+            .is_empty());
+        assert_eq!(
+            execute(&conn, json!({"op": "thread_list"})).expect("list")["total"],
+            json!(0),
+            "failed live create must not expose partial Threads"
+        );
+    }
+
+    let mut live = acp_client(acp_new_session_script("sess-after-failure", "ok"));
+    let created = create_live_with_driver(
+        &conn,
+        &json!({
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "prompt": "after failure",
+            "command": ["codex-acp"],
+        })
+        .as_object()
+        .expect("fields")
+        .clone(),
+        &mut AcpClientDriver::new(&mut live),
+    )
+    .expect("live create after failure");
+    assert_eq!(created["mode"], json!("created"));
+    assert_eq!(created["run"]["status"], json!("idle"));
+    let thread_id = created["thread"]["id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    // A cancelled continuation releases its Running claim as well.
+    let mut cancel_driver = FailDriver {
+        message: "cancelled by user",
+    };
+    let cancel_fields = json!({
+        "thread": thread_id,
+        "node": "local",
+        "cwd": cwd,
+        "consent": true,
+        "provider": "codex",
+        "command": ["codex-acp"],
+        "prompt": "cancel this run",
+    });
+    continue_with_driver(
+        &conn,
+        cancel_fields.as_object().expect("fields"),
+        &mut cancel_driver,
+    )
+    .expect_err("cancelled continue must return an error");
+    let runs = store::list_runs_for_thread(&conn, &thread_id).expect("runs");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, RunStatus::Cancelled);
+    assert!(store::list_cwd_reservations(&conn)
+        .expect("reservations")
+        .is_empty());
+    let mut after_cancel = acp_client(acp_new_session_script("sess-after-cancel", "ok"));
+    create_live_with_driver(
+        &conn,
+        &json!({
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "prompt": "after cancel",
+            "command": ["codex-acp"],
+        })
+        .as_object()
+        .expect("fields")
+        .clone(),
+        &mut AcpClientDriver::new(&mut after_cancel),
+    )
+    .expect("live create after cancelled continue");
+
+    // A daemon restart reclaims a reservation left by a previous process.
+    let stale_id = store::reserve_cwd(&conn, "local", &cwd).expect("reserve stale cwd");
+    let reservations = store::list_cwd_reservations(&conn).expect("reservations");
+    assert_eq!(reservations.len(), 1);
+    assert_eq!(reservations[0].id, stale_id);
+    let restarted = open_file(&db_path);
+    store::recover_interrupted_runs(&restarted).expect("recover interrupted runs");
+    assert!(store::list_cwd_reservations(&restarted)
+        .expect("reservations")
+        .is_empty());
+    let mut post_restart = acp_client(acp_new_session_script("sess-restarted", "ok"));
+    let recovered = create_live_with_driver(
+        &restarted,
+        &json!({
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "prompt": "after restart",
+            "command": ["codex-acp"],
+        })
+        .as_object()
+        .expect("fields")
+        .clone(),
+        &mut AcpClientDriver::new(&mut post_restart),
+    )
+    .expect("live create after restart");
+    assert_eq!(recovered["mode"], json!("created"));
+    assert_eq!(recovered["run"]["status"], json!("idle"));
+    assert!(store::list_cwd_reservations(&restarted)
+        .expect("reservations")
+        .is_empty());
 }
 
 #[test]

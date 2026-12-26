@@ -31,6 +31,7 @@ export const workspaceFacets = signal<WorkspaceFacet[]>([]);
 export const threadPoolTotal = signal(0);
 
 export type ThreadStreamResult = {
+  activity_warning?: string;
   mode?: string;
   participant?: string;
   version?: { id?: string; turns?: string[] } | null;
@@ -145,17 +146,16 @@ export async function cancelThreadStream(jobId: string): Promise<void> {
       job_id: jobId,
     });
   } catch (error) {
-    if (current) {
-      const message = errorTextOr(error, "Could not cancel stream").replace(
-        /^Request failed \(\d+\):?\s*/,
-        "",
-      );
-      setStreamJob(jobId, (job) =>
-        job.status === "running"
-          ? { ...job, error: message, cancelRequested: false }
-          : job,
-      );
-    }
+    if (!current) throw error;
+    const message = errorTextOr(error, "Could not cancel stream").replace(
+      /^Request failed \(\d+\):?\s*/,
+      "",
+    );
+    setStreamJob(jobId, (job) =>
+      job.status === "running"
+        ? { ...job, error: message, cancelRequested: false }
+        : job,
+    );
   }
 }
 
@@ -199,7 +199,7 @@ async function pollThreadStream(
         page.result && typeof page.result === "object"
           ? (page.result as ThreadStreamResult)
           : null;
-      setStreamJob(jobId, (job) => ({ ...job, status: "done", text, error: "", result }));
+      setStreamJob(jobId, (job) => ({ ...job, status: "done", text, error: result?.activity_warning ?? "", result }));
       requestThreadRefresh();
       return;
     }
@@ -215,7 +215,7 @@ async function pollThreadStream(
       requestThreadRefresh();
       return;
     }
-    setStreamJob(jobId, (job) => ({ ...job, text, error: "" }));
+    setStreamJob(jobId, (job) => ({ ...job, text }));
     setTimeout(() => {
       void pollThreadStream(jobId, next, generation);
     }, 150);
