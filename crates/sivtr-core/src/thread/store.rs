@@ -401,6 +401,7 @@ pub(crate) fn meta_set(conn: &Connection, key: &str, value: &str) -> Result<()> 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn list_threads_query(
     conn: &Connection,
     space_id: Option<&str>,
@@ -409,6 +410,7 @@ pub fn list_threads_query(
     query: Option<&str>,
     offset: u32,
     limit: u32,
+    origin: Option<&str>,
 ) -> Result<(usize, Vec<Thread>)> {
     let needle = query
         .map(|value| value.trim().to_ascii_lowercase())
@@ -420,11 +422,22 @@ pub fn list_threads_query(
             OR instr(lower(title), ?4) > 0
             OR instr(lower(tags), ?4) > 0
             OR instr(lower(project), ?4) > 0
-            OR instr(lower(workspace_key), ?4) > 0)";
+            OR instr(lower(workspace_key), ?4) > 0)
+       AND (?7 IS NULL
+            OR (?7 = 'imported' AND created_by = 'migration')
+            OR (?7 = 'authored' AND created_by <> 'migration'))";
     let total: i64 = conn
         .query_row(
             &format!("SELECT COUNT(*) FROM studio.threads {filter}"),
-            params![space_id, include_archived, include_deleted, needle],
+            params![
+                space_id,
+                include_archived,
+                include_deleted,
+                needle,
+                0i64,
+                0i64,
+                origin
+            ],
             |row| row.get(0),
         )
         .context("count threads")?;
@@ -442,7 +455,8 @@ pub fn list_threads_query(
             include_deleted,
             needle,
             limit,
-            i64::from(offset)
+            i64::from(offset),
+            origin
         ])
         .context("query threads")?;
     let mut threads = Vec::new();

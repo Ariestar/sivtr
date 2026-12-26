@@ -49,6 +49,8 @@ All surfaces (`sivtr thread`, daemon `LocalRequest::Thread`, desktop
 
 - `space_list`, `space_set_policy`, `space_create_team`
 - `thread_list`, `thread_show`, `thread_versions`, `thread_resolve`, `thread_search`
+  (`thread_list` accepts `origin=authored|imported|all` so the desktop can keep
+  migrated capture sessions out of the authored workline list)
 - `thread_create` / `thread_import`, `thread_append`, `thread_external_append`
 - `thread_fork`, `thread_merge` / `thread_cherry_pick`, `thread_compose`, `thread_split`
 - `thread_edit`, `thread_mask`, `thread_replace`, `thread_exclude`, `thread_reorder`
@@ -74,10 +76,13 @@ Invariants enforced by core:
   divergence preserves the external side as a fork candidate instead of
   overwriting the target head.
 - Continue uses the binding only when the bound session is valid and its
-  recorded head matches the Thread head; otherwise it plans replay through a
-  new ACP session seeded from selected Turns (`session/new`), never pretending
-  to be the old native session. Execution requires an explicit local node
-  target, absolute cwd and `consent: true`.
+  recorded head matches the Thread head (`resume` via ACP `session/load`);
+  otherwise it plans `replay` through a new ACP session seeded from selected
+  Turns (`session/new`), never pretending to be the old native session. Context
+  edits, forks, composes, provider/device changes and expired bindings require
+  replay; unchanged live heads and parked matching bindings can resume.
+  Execution requires an explicit local node target, absolute cwd and
+  `consent: true`.
 - Unknown Thread/Version/Turn ids are errors with machine-readable
   `ThreadErrorCode` values (`head_conflict`, `binding_conflict`,
   `lease_conflict`, `corrupt_content`, etc.).
