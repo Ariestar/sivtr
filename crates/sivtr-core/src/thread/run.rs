@@ -12,8 +12,9 @@ use anyhow::{ensure, Context, Result};
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 
+use crate::acp::mcp::{fingerprint_material, parse_mcp_servers};
 use crate::acp::runtime::AcpClient;
-use crate::acp::AcpProcess;
+use crate::acp::{AcpProcess, McpServerStdio};
 use crate::record::MessageRole;
 use crate::session::SessionEvent;
 
@@ -27,6 +28,31 @@ pub trait AcpDriver {
     fn initialize(&mut self) -> Result<()>;
     fn new_session(&mut self, cwd: &str) -> Result<String>;
     fn load_session(&mut self, session_id: &str, cwd: &str) -> Result<()>;
+    /// Create a session carrying validated local stdio MCP servers.
+    fn new_session_with_mcp(
+        &mut self,
+        cwd: &str,
+        mcp_servers: &[McpServerStdio],
+    ) -> Result<String> {
+        ensure!(
+            mcp_servers.is_empty(),
+            "this ACP driver cannot attach MCP servers"
+        );
+        self.new_session(cwd)
+    }
+    /// Load a session carrying validated local stdio MCP servers.
+    fn load_session_with_mcp(
+        &mut self,
+        session_id: &str,
+        cwd: &str,
+        mcp_servers: &[McpServerStdio],
+    ) -> Result<()> {
+        ensure!(
+            mcp_servers.is_empty(),
+            "this ACP driver cannot attach MCP servers"
+        );
+        self.load_session(session_id, cwd)
+    }
     fn prompt(&mut self, session_id: &str, text: &str) -> Result<Vec<Value>>;
     /// Stream each notification to `on_update` as it arrives, then return all
     /// updates. Drivers without native streaming may fall back to `prompt`.
@@ -55,6 +81,23 @@ impl AcpDriver for AcpProcess {
 
     fn load_session(&mut self, session_id: &str, cwd: &str) -> Result<()> {
         AcpProcess::load_session(self, session_id, cwd)
+    }
+
+    fn new_session_with_mcp(
+        &mut self,
+        cwd: &str,
+        mcp_servers: &[McpServerStdio],
+    ) -> Result<String> {
+        AcpProcess::new_session_with_mcp(self, cwd, mcp_servers)
+    }
+
+    fn load_session_with_mcp(
+        &mut self,
+        session_id: &str,
+        cwd: &str,
+        mcp_servers: &[McpServerStdio],
+    ) -> Result<()> {
+        AcpProcess::load_session_with_mcp(self, session_id, cwd, mcp_servers)
     }
 
     fn prompt(&mut self, session_id: &str, text: &str) -> Result<Vec<Value>> {
@@ -93,6 +136,24 @@ impl<R: BufRead, W: Write> AcpDriver for AcpClientDriver<'_, R, W> {
 
     fn load_session(&mut self, session_id: &str, cwd: &str) -> Result<()> {
         self.client.load_session(session_id, cwd)
+    }
+
+    fn new_session_with_mcp(
+        &mut self,
+        cwd: &str,
+        mcp_servers: &[McpServerStdio],
+    ) -> Result<String> {
+        self.client.new_session_with_mcp(cwd, mcp_servers)
+    }
+
+    fn load_session_with_mcp(
+        &mut self,
+        session_id: &str,
+        cwd: &str,
+        mcp_servers: &[McpServerStdio],
+    ) -> Result<()> {
+        self.client
+            .load_session_with_mcp(session_id, cwd, mcp_servers)
     }
 
     fn prompt(&mut self, session_id: &str, text: &str) -> Result<Vec<Value>> {
@@ -236,8 +297,27 @@ fn command_argv(fields: &Map<String, Value>) -> Result<Vec<String>> {
     parse_command_argv(value)
 }
 
-fn profile_fingerprint(provider: &str, cwd: &str, argv: &[String]) -> String {
-    let canonical = format!("{provider}\0{cwd}\0{}", argv.join("\0"));
+fn mcp_servers_from_fields(fields: &Map<String, Value>) -> Result<Vec<McpServerStdio>> {
+    parse_mcp_servers(fields).map_err(|failure| {
+        error(
+            ThreadErrorCode::ExecutionRejected,
+            format!("invalid `mcp_servers`: {failure:#}"),
+        )
+    })
+}
+
+fn profile_fingerprint(
+    provider: &str,
+    cwd: &str,
+    argv: &[String],
+    mcp_servers: &[McpServerStdio],
+) -> String {
+    let mut canonical = format!("{provider}\0{cwd}\0{}", argv.join("\0"));
+    let mcp_material = fingerprint_material(mcp_servers);
+    if !mcp_material.is_empty() {
+        canonical.push_str("\0mcp");
+        canonical.push_str(&mcp_material);
+    }
     store::hash_bytes(canonical.as_bytes())
 }
 
@@ -394,7 +474,12 @@ fn render_turns_text(conn: &Connection, turn_ids: &[String]) -> Result<String> {
     Ok(texts.join("\n\n"))
 }
 
-fn version_belongs_to_thread(conn: &Connection, thread: &Thread, version_id: &str) -> Result<bool> {
+/// Validate a pinned local reference against the exact Thread, including branch history.
+pub fn version_belongs_to_thread(
+    conn: &Connection,
+    thread: &Thread,
+    version_id: &str,
+) -> Result<bool> {
     if version_id == thread.head_version {
         return Ok(true);
     }
@@ -415,6 +500,55 @@ fn prefix_delta(conn: &Connection, run: &Run, target: &Version) -> Result<Option
     Ok(Some(target.turns[last.turns.len()..].to_vec()))
 }
 
+/// Whether every Turn added after a Run's `last_version` was authored by the
+/// same participant. Unattributed appends belong to the default `main`
+/// participant, preserving `main`'s own append continuation. Foreign Turns
+/// must never be injected implicitly into another participant's native
+/// session; callers can still select them explicitly through replay seeds.
+fn delta_belongs_to_participant(
+    conn: &Connection,
+    participant: &str,
+    target: &Version,
+    delta: &[String],
+) -> Result<bool> {
+    if delta.is_empty() {
+        return Ok(true);
+    }
+    let versions = store::reachable_versions(conn, &target.id)?;
+    for turn_id in delta {
+        let mut introduced = false;
+        for version in &versions {
+            if !version.turns.iter().any(|turn| turn == turn_id) {
+                continue;
+            }
+            let mut adds_turn = true;
+            for parent_id in &version.parents {
+                let parent_has_turn = store::read_version_optional(conn, parent_id)?
+                    .is_some_and(|parent| parent.turns.iter().any(|turn| turn == turn_id));
+                if parent_has_turn {
+                    adds_turn = false;
+                    break;
+                }
+            }
+            if !adds_turn {
+                continue;
+            }
+            introduced = true;
+            let owner = match &version.run_id {
+                Some(run_id) => store::get_run(conn, run_id)?.participant,
+                None => DEFAULT_PARTICIPANT.to_string(),
+            };
+            if owner != participant {
+                return Ok(false);
+            }
+        }
+        if !introduced {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn profile_matches(run: &Run, provider: &str, fingerprint: &str, node: &str, cwd: &str) -> bool {
     run.provider == provider
         && run.profile_fingerprint == fingerprint
@@ -428,6 +562,7 @@ fn profile_matches(run: &Run, provider: &str, fingerprint: &str, node: &str, cwd
 pub fn plan_continue(conn: &Connection, fields: &Map<String, Value>) -> Result<ContinuePlan> {
     let (node, cwd) = validate_execution_target(fields)?;
     let argv = command_argv(fields)?;
+    let mcp_servers = mcp_servers_from_fields(fields)?;
     let participant = participant_from_fields(fields)?;
     let fresh = match fields.get("fresh") {
         None | Some(Value::Null) => false,
@@ -461,7 +596,7 @@ pub fn plan_continue(conn: &Connection, fields: &Map<String, Value>) -> Result<C
             )
         })?,
     };
-    let fingerprint = profile_fingerprint(&provider, &cwd, &argv);
+    let fingerprint = profile_fingerprint(&provider, &cwd, &argv, &mcp_servers);
     let participant_runs = store::list_runs_for_thread_participant(conn, &thread_id, &participant)?;
 
     if let Some(running) = participant_runs
@@ -485,6 +620,9 @@ pub fn plan_continue(conn: &Connection, fields: &Map<String, Value>) -> Result<C
             let Some(delta) = prefix_delta(conn, run, &target)? else {
                 continue;
             };
+            if !delta_belongs_to_participant(conn, &participant, &target, &delta)? {
+                continue;
+            }
             store::ensure_cwd_available(conn, &cwd, None)?;
             return resume_plan_with_delta(
                 conn,
@@ -698,9 +836,10 @@ pub fn create_live_with_driver_streaming(
     store::init(conn)?;
     let (node, cwd) = validate_execution_target(fields)?;
     let argv = command_argv(fields)?;
+    let mcp_servers = mcp_servers_from_fields(fields)?;
     let participant = participant_from_fields(fields)?;
     let provider = required_str(fields, "provider")?;
-    let fingerprint = profile_fingerprint(&provider, &cwd, &argv);
+    let fingerprint = profile_fingerprint(&provider, &cwd, &argv, &mcp_servers);
     let prompt = optional_str(fields, "prompt")?
         .or(optional_str(fields, "text")?)
         .unwrap_or_default();
@@ -722,7 +861,9 @@ pub fn create_live_with_driver_streaming(
     let committed_reservation = reservation.id.clone();
     let result = (|| -> Result<Value> {
         driver.initialize().context("ACP initialize failed")?;
-        let session_id = driver.new_session(&cwd).context("ACP session/new failed")?;
+        let session_id = driver
+            .new_session_with_mcp(&cwd, &mcp_servers)
+            .context("ACP session/new failed")?;
         let updates = if prompt.trim().is_empty() {
             Vec::new()
         } else {
@@ -807,6 +948,7 @@ pub fn continue_with_driver_streaming(
     store::init(conn)?;
     let plan = plan_continue(conn, fields)?;
     let argv = command_argv(fields)?;
+    let mcp_servers = mcp_servers_from_fields(fields)?;
     let prompt = optional_str(fields, "prompt")?.unwrap_or_default();
     ensure!(
         !prompt.trim().is_empty() || plan.mode == ContinueMode::Replay,
@@ -893,7 +1035,7 @@ pub fn continue_with_driver_streaming(
                     .clone()
                     .context("resume plan is missing session id")?;
                 driver
-                    .load_session(&session_id, &plan.cwd)
+                    .load_session_with_mcp(&session_id, &plan.cwd, &mcp_servers)
                     .context("ACP session/load failed")?;
                 let updates = driver
                     .prompt_streaming(&session_id, &prompt, on_update)
@@ -906,7 +1048,7 @@ pub fn continue_with_driver_streaming(
                     .clone()
                     .context("delta resume plan is missing session id")?;
                 driver
-                    .load_session(&session_id, &plan.cwd)
+                    .load_session_with_mcp(&session_id, &plan.cwd, &mcp_servers)
                     .context("ACP session/load failed")?;
                 let effective_prompt = if plan.delta_text.trim().is_empty() {
                     prompt.clone()
@@ -928,7 +1070,7 @@ pub fn continue_with_driver_streaming(
             }
             ContinueMode::Replay => {
                 let new_session = driver
-                    .new_session(&plan.cwd)
+                    .new_session_with_mcp(&plan.cwd, &mcp_servers)
                     .context("ACP session/new failed")?;
                 let effective_prompt = if plan.seed_text.trim().is_empty() {
                     prompt.clone()

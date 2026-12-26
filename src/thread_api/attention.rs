@@ -258,6 +258,61 @@ pub(super) fn permission(
     Ok(choice.filter(|_| !cancel.load(Ordering::Acquire)))
 }
 
+fn activity_rows(
+    conn: &Connection,
+    selected: Option<&str>,
+    task: Option<&str>,
+    requests: &[Value],
+) -> Result<Vec<Value>> {
+    let mut stmt=conn.prepare("SELECT a.id,a.thread,a.parent,a.kind,a.title,a.state,a.seq,a.detail,a.participant,a.version,a.edges,a.root FROM studio.activities a JOIN studio.threads t ON a.thread=t.id
+        WHERE t.deleted=0 AND (
+            (?2 IS NULL AND (a.ended_at IS NULL OR a.attention IS NOT NULL OR a.seq IN (SELECT seq FROM studio.activities WHERE thread=?1 ORDER BY seq DESC LIMIT 300)))
+            OR (?2 IS NOT NULL AND a.seq IN (SELECT seq FROM studio.activities WHERE thread IN (SELECT thread FROM studio.task_threads WHERE task=?2) ORDER BY seq DESC LIMIT 300))
+        ) ORDER BY a.seq")?;
+    let mut rows = stmt.query([selected, task])?;
+    let mut activities = Vec::new();
+    while let Some(r) = rows.next()? {
+        let id: String = r.get(0)?;
+        let thread: String = r.get(1)?;
+        let state: String = r.get(5)?;
+        let root: String = r.get(11)?;
+        let waiting = requests
+            .iter()
+            .any(|req| req["root"] == id || req["activity"] == id && req.get("root").is_some());
+        let mut a = json!({"id":id,"thread":thread,"kind":r.get::<_,String>(3)?,"title":r.get::<_,String>(4)?,"state":if waiting{"waiting"}else{&state},"seq":r.get::<_,i64>(6)?,"participant":r.get::<_,String>(8)?,"edges":serde_json::from_str::<Value>(&r.get::<_,String>(10)?)?});
+        if let Some(p) = r.get::<_, Option<String>>(2)? {
+            a["parent"] = json!(p);
+        }
+        if let Some(v) = r.get::<_, Option<String>>(9)? {
+            a["version"] = json!(v);
+        }
+        if task.is_some() || selected == Some(thread.as_str()) {
+            a["detail"] = json!(r.get::<_, String>(7)?);
+        }
+        if id == root && matches!(state.as_str(), "running" | "waiting") && a["kind"] == "agent" {
+            a["job"] = json!(root);
+        }
+        activities.push(a);
+    }
+    Ok(activities)
+}
+
+pub(super) fn task_activity(conn: &Connection, fields: &Map<String, Value>) -> Result<Value> {
+    init(conn)?;
+    let task = fields
+        .get("id")
+        .and_then(Value::as_str)
+        .context("invalid_request: task id required")?;
+    ensure!(
+        conn.query_row("SELECT 1 FROM studio.tasks WHERE id=?1", [task], |_| Ok(()))
+            .optional()?
+            .is_some(),
+        "not_found: task"
+    );
+    let requests: Vec<_> = pending()?.values().map(|p| p.request.clone()).collect();
+    Ok(json!({"activities":activity_rows(conn,None,Some(task),&requests)?}))
+}
+
 fn snapshot(conn: &Connection, selected: Option<&str>) -> Result<Value> {
     let mut requests: Vec<_> = pending()?.values().map(|p| p.request.clone()).collect();
     requests.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
@@ -279,33 +334,7 @@ fn snapshot(conn: &Connection, selected: Option<&str>) -> Result<Value> {
         };
         requests.push(json!({"id":id,"thread":thread,"activity":id,"kind":kind,"question":format!("{action}: {title}"),"detail":detail,"options":[{"id":"resolve","name":"Resolve","kind":"resolve"}]}));
     }
-    let mut stmt=conn.prepare("SELECT a.id,a.thread,a.parent,a.kind,a.title,a.state,a.seq,a.detail,a.participant,a.version,a.edges,a.root FROM studio.activities a JOIN studio.threads t ON a.thread=t.id
-        WHERE t.deleted=0 AND (a.ended_at IS NULL OR a.attention IS NOT NULL OR a.seq IN (SELECT seq FROM studio.activities WHERE thread=?1 ORDER BY seq DESC LIMIT 300)) ORDER BY a.seq")?;
-    let mut rows = stmt.query([selected])?;
-    let mut activities = Vec::new();
-    while let Some(r) = rows.next()? {
-        let id: String = r.get(0)?;
-        let thread: String = r.get(1)?;
-        let state: String = r.get(5)?;
-        let root: String = r.get(11)?;
-        let waiting = requests
-            .iter()
-            .any(|req| req["root"] == id || req["activity"] == id && req.get("root").is_some());
-        let mut a = json!({"id":id,"thread":thread,"kind":r.get::<_,String>(3)?,"title":r.get::<_,String>(4)?,"state":if waiting{"waiting"}else{&state},"seq":r.get::<_,i64>(6)?,"participant":r.get::<_,String>(8)?,"edges":serde_json::from_str::<Value>(&r.get::<_,String>(10)?)?});
-        if let Some(p) = r.get::<_, Option<String>>(2)? {
-            a["parent"] = json!(p);
-        }
-        if let Some(v) = r.get::<_, Option<String>>(9)? {
-            a["version"] = json!(v);
-        }
-        if selected == Some(thread.as_str()) {
-            a["detail"] = json!(r.get::<_, String>(7)?);
-        }
-        if id == root && matches!(state.as_str(), "running" | "waiting") && a["kind"] == "agent" {
-            a["job"] = json!(root);
-        }
-        activities.push(a);
-    }
+    let activities = activity_rows(conn, selected, None, &requests)?;
     // Some providers ask before reporting the first tool_call. The parent is
     // still inspectable; never direct the user to a nonexistent child.
     for request in &mut requests {
@@ -537,6 +566,9 @@ mod tests {
         recover(&conn)?;
         let view = snapshot(&conn, Some(&t))?;
         assert_eq!(view["tasks"][0]["threads"][0], t);
+        let timeline = json!({"op":"attention_task_activity", "id":response["id"]});
+        let linked = super::super::execute_request(&conn, timeline.clone())?;
+        assert_eq!(linked["activities"][0]["id"], job);
         assert_eq!(view["activities"][0]["id"], job);
         assert_eq!(view["activities"][0]["state"], "failed");
         super::super::execute_request(
@@ -544,6 +576,12 @@ mod tests {
             json!({"op":"attention_task","id":response["id"],"thread":t,"unlink":true,"done":true}),
         )?;
         assert_eq!(snapshot(&conn, None)?["tasks"][0]["threads"], json!([]));
+        assert!(
+            super::super::execute_request(&conn, timeline)?["activities"]
+                .as_array()
+                .expect("timeline")
+                .is_empty()
+        );
         assert!(!thread::store::get_thread(&conn, &t)?.deleted);
         Ok(())
     }

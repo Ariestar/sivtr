@@ -3,11 +3,21 @@ import { computed, effect, signal, Text, untracked, View } from "nsh";
 import { focusMode, refreshDesk } from "../app/attention-state";
 import { selectedTurns } from "../app/selection-state";
 import {
+  continueRequestFields,
+  deleteExecutionProfile,
+  draftPatchFromProfile,
   emptyRoomDraft,
+  ensureExecutionProfilesLoaded,
+  executionProfiles,
+  readMcpServers,
   requestThreadRefresh,
   roomDrafts,
+  saveExecutionProfile,
   startThreadStream,
+  turnReferenceAddress,
   updateRoomDraft,
+  type ExecutionProfile,
+  type McpServerDraft,
   type RoomComposerMode,
   type RoomDraft,
 } from "../app/thread-state";
@@ -26,6 +36,7 @@ import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Icon } from "../ui/icon";
 import { TextInput } from "../ui/input";
+import { ScrollArea } from "../ui/scroll";
 
 function shortError(error: unknown, fallback: string): string {
   return errorTextOr(error, fallback).replace(/^Request failed \(\d+\):?\s*/, "");
@@ -46,6 +57,14 @@ export type RoomComposerProps = {
   focusRequest: number;
 };
 
+type ReferencePreviewState = {
+  signature: string;
+  references: string[];
+  text: string;
+  digest: string;
+  confirmed: boolean;
+};
+
 /**
  * Persistent Thread Room composer. Drafts are retained per Thread in
  * app/thread-state; independent stream jobs stay keyed by jobId and never
@@ -63,11 +82,44 @@ export function RoomComposer(props: RoomComposerProps) {
     return { ...base, ...(stored ?? {}) };
   });
 
+  const planBusy = signal(false);
+  const streamBusy = signal(false);
+  const terminalBusy = signal(false);
+  const error = signal("");
+  const planResult = signal<ThreadContinuePlan | null>(null);
+  const settingsOpen = signal(untracked(() => !draft().command.trim()));
+  const configure = signal(false);
+  const selectedProfileId = signal("");
+  const profileName = signal("");
+  const profileBusy = signal(false);
+  const previewBusy = signal(false);
+  const previewState = signal<ReferencePreviewState | null>(null);
+  let previewEpoch = 0;
+  let previewSignatureSeen = "";
+
+  void ensureExecutionProfilesLoaded();
+
   function patch(next: Partial<RoomDraft>) {
     const threadId = props.threadId;
-    const executionChanged = ["node", "mode", "command", "provider", "cwd", "participant", "terminalCommand"].some(key => key in next);
-    updateRoomDraft(threadId, { ...draft(), ...next, ...(executionChanged ? { consent: false } : {}) });
-    if (executionChanged || 'fresh' in next) planResult.set(null);
+    const executionChanged = [
+      "node",
+      "mode",
+      "command",
+      "provider",
+      "cwd",
+      "participant",
+      "terminalCommand",
+      "mcpServers",
+    ].some((key) => key in next);
+    if (["provider", "command", "mcpServers"].some((key) => key in next)) {
+      selectedProfileId.set("");
+    }
+    updateRoomDraft(threadId, {
+      ...draft(),
+      ...next,
+      ...(executionChanged ? { consent: false } : {}),
+    });
+    if (executionChanged || "fresh" in next) planResult.set(null);
   }
 
   function setMode(mode: RoomComposerMode) {
@@ -95,14 +147,107 @@ export function RoomComposer(props: RoomComposerProps) {
     return result;
   });
 
-  const planBusy = signal(false);
-  const streamBusy = signal(false);
-  const terminalBusy = signal(false);
-  const error = signal("");
-  const planResult = signal<ThreadContinuePlan | null>(null);
+  const referenceTargets = computed(() => {
+    const threadId = props.threadId;
+    const selected = selectedTurns();
+    return selected.some((item) => item.threadId !== threadId) ? selected : [];
+  });
+
+  const referenceAddresses = computed<string[] | null>(() => {
+    const targets = referenceTargets();
+    if (targets.length === 0) return [];
+    const addresses: string[] = [];
+    const seen = new Set<string>();
+    for (const item of targets) {
+      const address = turnReferenceAddress(item);
+      if (!address) return null;
+      if (seen.has(address)) continue;
+      seen.add(address);
+      addresses.push(address);
+    }
+    return addresses;
+  });
+
+  const referenceSignature = computed(() => {
+    const addresses = referenceAddresses();
+    if (addresses === null) {
+      return `invalid\n${props.threadId}\n${props.viewingVersion ?? ""}\n${props.versionId}\n${props.headVersion}`;
+    }
+    if (addresses.length === 0) return "";
+    return [
+      props.threadId,
+      props.viewingVersion ?? "",
+      props.versionId,
+      props.headVersion,
+      ...addresses,
+    ].join("\n");
+  });
+
+  const visiblePreview = computed<ReferencePreviewState | null>(() => {
+    const current = previewState();
+    const addresses = referenceAddresses();
+    if (!current || !addresses || current.signature !== referenceSignature()) {
+      return null;
+    }
+    if (
+      current.references.length !== addresses.length ||
+      current.references.some((reference, index) => reference !== addresses[index])
+    ) {
+      return null;
+    }
+    return current;
+  });
+
+  const configExpanded = computed(() => (focusMode() ? configure() : settingsOpen()));
+  const details = () => configExpanded();
+  const profileLabel = (profile: ExecutionProfile) =>
+    profile.provider ? `${profile.name} · ${profile.provider}` : profile.name;
+  const configSummary = computed(() => {
+    const current = draft();
+    const provider = current.provider.trim() || props.activeRun?.provider || "provider auto";
+    const profile = executionProfiles().find((item) => item.id === selectedProfileId());
+    const mcpCount = readMcpServers(current.mcpServers).servers.length;
+    return `${profile ? `${profile.name} · ` : ""}${provider} · ${current.participant.trim() || "main"} · node ${current.node.trim() || "local"} · cwd ${current.cwd.trim() || "(none)"} · argv ${current.command.trim() || "(no command)"}${mcpCount > 0 ? ` · ${mcpCount} MCP` : ""}`;
+  });
+  const selectionBadge = computed(() => {
+    const references = referenceAddresses()?.length ?? 0;
+    if (references > 0) return `${references} referenced Turn(s) · fresh`;
+    if (sameThreadSelection().length > 0) {
+      const seeds = seedTurnIds().length;
+      return `${seeds > 0 ? seeds : sameThreadSelection().length} selected Turn(s) · fresh`;
+    }
+    return "";
+  });
 
   let promptInput: InputRef | undefined;
   let handledFocusRequest = untracked(() => props.focusRequest);
+
+  effect(() => {
+    // Any selection or Version change invalidates an existing reference preview.
+    const signature = referenceSignature();
+    if (signature === previewSignatureSeen) return;
+    previewSignatureSeen = signature;
+    previewEpoch += 1;
+    untracked(() => {
+      previewBusy.set(false);
+      previewState.set(null);
+      planResult.set(null);
+    });
+  });
+
+  let settingsThread = untracked(() => props.threadId);
+  effect(() => {
+    const threadId = props.threadId;
+    if (threadId === settingsThread) return;
+    settingsThread = threadId;
+    const hasCommand = untracked(() => draft().command.trim().length > 0);
+    untracked(() => {
+      settingsOpen.set(!hasCommand);
+      configure.set(false);
+      selectedProfileId.set("");
+      profileName.set("");
+    });
+  });
 
   effect(() => {
     const request = props.focusRequest;
@@ -111,7 +256,7 @@ export function RoomComposer(props: RoomComposerProps) {
     const threadId = untracked(() => props.threadId);
     queueMicrotask(() => {
       if (untracked(() => draft().mode) !== "agent") {
-        updateRoomDraft(threadId, { mode: "agent" });
+        updateRoomDraft(threadId, { mode: "agent", consent: false });
       }
       setTimeout(() => {
         promptInput?.focus();
@@ -140,6 +285,48 @@ export function RoomComposer(props: RoomComposerProps) {
       error.set("Participant must be 1–128 characters without control characters");
       return null;
     }
+    const mcp = readMcpServers(current.mcpServers);
+    if (mcp.error) {
+      error.set(mcp.error);
+      return null;
+    }
+    const addresses = referenceAddresses();
+    if (addresses === null) {
+      error.set("Selected Turn references need a Thread, Version and Turn id");
+      return null;
+    }
+    if (addresses.length > 32) {
+      error.set("Select at most 32 referenced Turns");
+      return null;
+    }
+    const provider = current.provider.trim() || props.activeRun?.provider || undefined;
+    const base = {
+      threadId: props.threadId,
+      version: props.viewingVersion ?? undefined,
+      node: current.node.trim() || "local",
+      cwd,
+      command,
+      provider,
+      participant,
+      mcpServers: mcp.servers,
+    };
+    if (addresses.length > 0) {
+      const approved = visiblePreview();
+      if (!approved) {
+        error.set("Preview the selected cross-Thread references before planning or sending");
+        return null;
+      }
+      if (!approved.confirmed) {
+        error.set("Confirm the reference preview before planning or sending");
+        return null;
+      }
+      return continueRequestFields({
+        ...base,
+        fresh: true,
+        references: addresses,
+        referenceDigest: approved.digest,
+      });
+    }
     const seeds = seedTurnIds();
     if (sameThreadSelection().length !== seeds.length) {
       error.set("Selected turns must belong to the version being sent. Review the selection first.");
@@ -147,19 +334,146 @@ export function RoomComposer(props: RoomComposerProps) {
     }
     const fresh =
       sameThreadSelection().length > 0 || seeds.length > 0 ? true : current.fresh;
-    const provider = current.provider.trim() || props.activeRun?.provider || undefined;
-    return {
-      thread: props.threadId,
-      version: props.viewingVersion ?? undefined,
-      node: current.node.trim() || "local",
-      cwd,
-      command,
-      consent: true,
-      provider,
-      participant,
+    return continueRequestFields({
+      ...base,
       fresh,
-      turns: seeds.length > 0 ? seeds : undefined,
-    };
+      seeds,
+    });
+  }
+
+  function toggleSettings() {
+    if (focusMode()) configure.set(!configure());
+    else settingsOpen.set(!settingsOpen());
+  }
+
+  function applyProfile(profile: ExecutionProfile) {
+    error.set("");
+    patch(draftPatchFromProfile(profile));
+    selectedProfileId.set(profile.id);
+    settingsOpen.set(false);
+    configure.set(false);
+  }
+
+  async function saveCurrentProfile() {
+    if (profileBusy()) return;
+    error.set("");
+    const mcp = readMcpServers(draft().mcpServers);
+    if (mcp.error) {
+      error.set(mcp.error);
+      return;
+    }
+    const provider = draft().provider.trim() || props.activeRun?.provider || "";
+    profileBusy.set(true);
+    try {
+      const result = await saveExecutionProfile({
+        name: profileName(),
+        provider,
+        argv: splitCommandLine(draft().command),
+        mcpServers: mcp.servers,
+      });
+      if (!result.ok) {
+        error.set(result.error);
+        return;
+      }
+      profileName.set("");
+      selectedProfileId.set(result.profile.id);
+    } catch (caught) {
+      error.set(shortError(caught, "Could not save execution profile"));
+    } finally {
+      profileBusy.set(false);
+    }
+  }
+
+  async function removeProfile(id: string) {
+    if (!id || profileBusy()) return;
+    error.set("");
+    profileBusy.set(true);
+    try {
+      const result = await deleteExecutionProfile(id);
+      if (!result.ok) {
+        error.set(result.error);
+        return;
+      }
+      if (selectedProfileId() === id) selectedProfileId.set("");
+    } catch (caught) {
+      error.set(shortError(caught, "Could not delete execution profile"));
+    } finally {
+      profileBusy.set(false);
+    }
+  }
+
+  function addMcpServer() {
+    patch({
+      mcpServers: [...draft().mcpServers, { name: "", command: "", args: "" }],
+    });
+  }
+
+  function updateMcpServer(index: number, update: Partial<McpServerDraft>) {
+    patch({
+      mcpServers: draft().mcpServers.map((row, rowIndex) =>
+        rowIndex === index ? { ...row, ...update } : row,
+      ),
+    });
+  }
+
+  function removeMcpServer(index: number) {
+    patch({
+      mcpServers: draft().mcpServers.filter((_, rowIndex) => rowIndex !== index),
+    });
+  }
+
+  async function previewReferences() {
+    if (previewBusy()) return;
+    error.set("");
+    const addresses = referenceAddresses();
+    if (addresses === null) {
+      error.set("Selected Turn references need a Thread, Version and Turn id");
+      return;
+    }
+    if (addresses.length === 0) {
+      error.set("Select Turns from another Thread to preview references");
+      return;
+    }
+    if (addresses.length > 32) {
+      error.set("Select at most 32 referenced Turns");
+      return;
+    }
+    const signature = referenceSignature();
+    const epoch = ++previewEpoch;
+    previewBusy.set(true);
+    try {
+      const result = await threadCall<{ text: string; digest: string }>({
+        op: "attention_preview",
+        references: addresses,
+      });
+      if (epoch !== previewEpoch || signature !== referenceSignature()) return;
+      const digest = typeof result?.digest === "string" ? result.digest.trim() : "";
+      if (typeof result?.text !== "string" || !digest) {
+        throw new Error("Reference preview returned an incomplete response");
+      }
+      previewState.set({
+        signature,
+        references: addresses,
+        text: result.text,
+        digest,
+        confirmed: false,
+      });
+      planResult.set(null);
+    } catch (caught) {
+      if (epoch === previewEpoch && signature === referenceSignature()) {
+        previewState.set(null);
+        error.set(shortError(caught, "Reference preview failed"));
+      }
+    } finally {
+      if (epoch === previewEpoch) previewBusy.set(false);
+    }
+  }
+
+  function confirmPreview(checked: boolean) {
+    const current = previewState();
+    if (!current || current.signature !== referenceSignature()) return;
+    previewState.set({ ...current, confirmed: checked });
+    planResult.set(null);
   }
 
   async function planContinue() {
@@ -212,6 +526,11 @@ export function RoomComposer(props: RoomComposerProps) {
       startThreadStream(owner, jobId, mode, { participant });
       if (roomDrafts()[owner]?.prompt.trim() === prompt) updateRoomDraft(owner, { prompt: "", consent: false });
       planResult.set(null);
+      previewEpoch += 1;
+      previewState.set(null);
+      previewBusy.set(false);
+      settingsOpen.set(false);
+      configure.set(false);
       requestThreadRefresh();
       void refreshDesk();
     } catch (caught) {
@@ -260,12 +579,9 @@ export function RoomComposer(props: RoomComposerProps) {
     }
   }
 
-  const freshForced = () =>
-    sameThreadSelection().length > 0 || seedTurnIds().length > 0;
+  const freshForced = () => selectedTurns().length > 0;
   const freshChecked = () => freshForced() || draft().fresh;
   const activeRun = () => props.activeRun;
-  const configure = signal(false);
-  const details = () => !focusMode() || configure();
   const planMode = () => planResult()?.plan?.mode ?? planResult()?.mode ?? "";
   const planSession = () => planResult()?.plan?.session_id ?? "";
 
@@ -316,11 +632,8 @@ export function RoomComposer(props: RoomComposerProps) {
               : "Start new session from Version"
             : "Terminal session"}
         </Text>
-        <If when={sameThreadSelection().length > 0}>
-          <Badge
-            variant="warning"
-            label={`${seedTurnIds().length > 0 ? seedTurnIds().length : sameThreadSelection().length} selected Turn(s) · fresh`}
-          />
+        <If when={selectionBadge().length > 0}>
+          <Badge variant="warning" label={selectionBadge()} />
         </If>
         <View class="flex-1" />
         <Text class="font-mono text-[10px] text-muted">
@@ -329,12 +642,22 @@ export function RoomComposer(props: RoomComposerProps) {
       </View>
 
       <If when={draft().mode === "agent"}>
-        <If when={focusMode()}>
-          <Button variant="ghost" size="sm" testID="focus-run-settings" onPress={() => configure.set(!configure())}>
-            <Text class="text-[12px] text-muted">{configure() ? "Hide settings" : "Execution settings"}</Text>
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Button variant="ghost" size="sm" testID="focus-run-settings" onPress={toggleSettings}>
+            <Text class="text-[12px] text-muted">
+              {configExpanded() ? "Hide settings" : "Execution settings"}
+            </Text>
           </Button>
-        </If>
-        <If when={details()}>
+          <If when={!configExpanded()}>
+            <Text
+              testID="room-config-summary"
+              class="min-w-0 flex-1 truncate font-mono text-[10px] text-muted"
+            >
+              {configSummary()}
+            </Text>
+          </If>
+        </View>
+        <If when={!focusMode()}>
         <View
           testID="run-banner"
           class={cn(
@@ -459,6 +782,234 @@ export function RoomComposer(props: RoomComposerProps) {
           />
         </View>
 
+        <View class="gap-1.5 rounded-md border border-rule bg-surface px-2.5 py-2">
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Text class="text-[11px] font-semibold text-ink">Execution profiles</Text>
+            <Text class="text-[10px] leading-4 text-muted">
+              Local to this device. Do not store API keys, tokens or other secrets;
+              one-time consent is never saved.
+            </Text>
+          </View>
+          <View class="flex-row flex-wrap items-center gap-2">
+            <If
+              when={executionProfiles().length > 0}
+              else={
+                <Text class="text-[11px] text-muted">
+                  No saved profiles yet — save the current provider, argv and MCP servers.
+                </Text>
+              }
+            >
+              <Each of={executionProfiles()} key={(profile) => profile.id}>
+                {(profile) => (
+                  <View class="flex-row items-center gap-0.5 rounded-md border border-rule bg-card px-1 py-0.5">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      testID={`room-profile-apply-${profile().id}`}
+                      accessibilityLabel={`Use profile ${profile().name}`}
+                      disabled={profileBusy()}
+                      onPress={() => applyProfile(profile())}
+                    >
+                      <Text class="text-[11px] font-medium text-ink">
+                        {profileLabel(profile())}
+                      </Text>
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      testID={`room-profile-delete-${profile().id}`}
+                      accessibilityLabel={`Delete profile ${profile().name}`}
+                      disabled={profileBusy()}
+                      onPress={() => {
+                        void removeProfile(profile().id);
+                      }}
+                    >
+                      <Icon name="Trash2" size={11} tone="muted" />
+                      <Text class="text-[10px] text-muted">Delete</Text>
+                    </Button>
+                  </View>
+                )}
+              </Each>
+            </If>
+          </View>
+          <View class="flex-row flex-wrap items-center gap-2">
+            <View class="min-w-[140px] flex-1">
+              <TextInput
+                testID="room-profile-name"
+                accessibilityLabel="Profile name"
+                placeholder="Profile name"
+                maxLength={128}
+                value={profileName()}
+                onChange={(value) => profileName.set(value)}
+              />
+            </View>
+            <Button
+              variant="outline"
+              size="sm"
+              testID="room-profile-save"
+              disabled={profileBusy()}
+              busy={profileBusy()}
+              onPress={() => {
+                void saveCurrentProfile();
+              }}
+            >
+              <Text class="text-[12px] font-medium">Save profile</Text>
+            </Button>
+          </View>
+        </View>
+
+        <View class="gap-1.5">
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Text class="text-[10px] text-muted">MCP stdio servers (optional)</Text>
+            <Button
+              variant="outline"
+              size="sm"
+              testID="room-mcp-add"
+              onPress={addMcpServer}
+            >
+              <Icon name="Plus" size={11} tone="ink" />
+              <Text class="text-[11px] font-medium">Add server</Text>
+            </Button>
+          </View>
+          <If when={draft().mcpServers.length > 0}>
+            <Each of={draft().mcpServers} key="index">
+              {(row, index) => (
+                <View class="grid grid-cols-1 gap-2 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_auto] md:items-end">
+                  <View class="gap-0.5">
+                    <Text class="text-[10px] text-muted">MCP name</Text>
+                    <TextInput
+                      testID={`room-mcp-name-${index()}`}
+                      accessibilityLabel={`MCP server ${index() + 1} name`}
+                      placeholder="context7"
+                      value={row().name}
+                      onChange={(value) => updateMcpServer(index(), { name: value })}
+                    />
+                  </View>
+                  <View class="gap-0.5">
+                    <Text class="text-[10px] text-muted">MCP command</Text>
+                    <TextInput
+                      testID={`room-mcp-command-${index()}`}
+                      accessibilityLabel={`MCP server ${index() + 1} command`}
+                      placeholder="npx"
+                      value={row().command}
+                      onChange={(value) => updateMcpServer(index(), { command: value })}
+                    />
+                  </View>
+                  <View class="gap-0.5">
+                    <Text class="text-[10px] text-muted">MCP args</Text>
+                    <TextInput
+                      testID={`room-mcp-args-${index()}`}
+                      accessibilityLabel={`MCP server ${index() + 1} args`}
+                      placeholder="-y @upstash/context7-mcp"
+                      value={row().args}
+                      onChange={(value) => updateMcpServer(index(), { args: value })}
+                    />
+                  </View>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    testID={`room-mcp-remove-${index()}`}
+                    accessibilityLabel={`Remove MCP server ${index() + 1}`}
+                    onPress={() => removeMcpServer(index())}
+                  >
+                    <Icon name="Trash2" size={12} tone="muted" />
+                  </Button>
+                </View>
+              )}
+            </Each>
+          </If>
+        </View>
+
+        </If>
+        <If when={referenceTargets().length > 0}>
+          <View
+            testID="room-reference-panel"
+            class="gap-1.5 rounded-md border border-warn/30 bg-warn/10 px-2.5 py-1.5"
+          >
+            <View class="flex-row flex-wrap items-center gap-2">
+              <Icon name="Link2" size={12} tone="warn" />
+              <Text class="text-[11px] font-semibold text-ink">
+                Explicit cross-Thread references
+              </Text>
+              <Badge
+                variant="warning"
+                label={`${referenceAddresses()?.length ?? 0} reference(s) · fresh`}
+              />
+              <View class="flex-1" />
+              <Button
+                variant="outline"
+                size="sm"
+                testID="room-reference-preview"
+                disabled={previewBusy() || referenceAddresses() === null}
+                busy={previewBusy()}
+                onPress={() => {
+                  void previewReferences();
+                }}
+              >
+                <Icon name="Eye" size={11} tone="ink" />
+                <Text class="text-[12px] font-medium">
+                  {visiblePreview() ? "Preview again" : "Preview references"}
+                </Text>
+              </Button>
+            </View>
+            <Text class="text-[10px] leading-4 text-muted">
+              Only these selected Turns are read for the preview. Nothing unselected is
+              included; Plan and Send send references + reference_digest + fresh: true
+              with no replay seed.
+            </Text>
+            <If
+              when={referenceAddresses() !== null}
+              else={
+                <Text class="text-[10px] text-danger">
+                  Selected Turns need Thread, Version and Turn ids before previewing.
+                </Text>
+              }
+            >
+              <Each of={referenceAddresses() ?? []} key={(reference) => reference}>
+                {(reference) => (
+                  <Text class="min-w-0 font-mono text-[10px] leading-4 text-ink">
+                    {reference()}
+                  </Text>
+                )}
+              </Each>
+            </If>
+            <If when={visiblePreview()}>
+              {(preview) => (
+                <View class="gap-1.5">
+                  <ScrollArea class="max-h-[140px] border border-rule rounded-md bg-card px-2 py-1.5">
+                    <Text
+                      testID="room-reference-preview-text"
+                      class="text-[11px] leading-4 text-ink"
+                    >
+                      {preview().text}
+                    </Text>
+                  </ScrollArea>
+                  <Text
+                    testID="room-reference-digest"
+                    class="font-mono text-[10px] leading-4 text-muted"
+                  >
+                    digest {preview().digest}
+                  </Text>
+                  <CheckRow
+                    testID="room-reference-confirm"
+                    checked={preview().confirmed}
+                    onChange={(checked) => confirmPreview(checked)}
+                    label="Confirm these referenced Turns for planning and sending"
+                  />
+                </View>
+              )}
+            </If>
+            <If
+              when={
+                visiblePreview() === null &&
+                (referenceAddresses()?.length ?? 0) > 0
+              }
+            >
+              <Text class="text-[10px] leading-4 text-warn">
+                Preview and confirm the selected references before Plan or Send.
+              </Text>
+            </If>
+          </View>
         </If>
         <View class="flex-row flex-wrap items-center gap-3">
           <CheckRow
@@ -503,7 +1054,12 @@ export function RoomComposer(props: RoomComposerProps) {
           </Button>
         </View>
 
-        <If when={sameThreadSelection().length > 0}>
+        <If
+          when={
+            referenceTargets().length === 0 &&
+            sameThreadSelection().length > 0
+          }
+        >
           <Text testID="room-seed-info" class="text-[10px] leading-4 text-warn">
             Independent reference: {sameThreadSelection().length} selected Turn(s) from
             this Thread — fresh: true is sent

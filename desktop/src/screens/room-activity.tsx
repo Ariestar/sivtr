@@ -1,3 +1,4 @@
+import { RoomChanges } from "./room-changes";
 import { glanceActivities } from "../console/activity-layout";
 import { computed, effect, signal, Text, untracked, View } from "nsh";
 import { desk, inspectId, refreshDesk } from "../app/attention-state";
@@ -21,6 +22,7 @@ import {
 import {
   threadCall,
   type TerminalReadResult,
+  type Run,
   type ThreadVersion,
 } from "../lib/thread";
 import { cn } from "../lib/utils";
@@ -768,6 +770,7 @@ function RoomInspector(props: {
 }
 
 export type RoomRailProps = {
+  runs: Run[];
   threadId: string;
   versions: ThreadVersion[];
   versionsLoading: boolean;
@@ -1004,6 +1007,7 @@ export function RoomRail(props: RoomRailProps) {
         </If>
       </View>
 
+      <RoomChanges threadId={props.threadId} runs={props.runs} />
       <View testID="room-policy" class="shrink-0 gap-1 border-t border-rule px-3 py-2">
         <View class="flex-row items-center justify-between">
           <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">

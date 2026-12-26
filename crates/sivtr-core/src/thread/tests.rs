@@ -550,6 +550,18 @@ fn acp_client(lines: Vec<Value>) -> AcpClient<BufReader<Cursor<Vec<u8>>>, Cursor
     )
 }
 
+fn acp_request_with_method(
+    client: &AcpClient<BufReader<Cursor<Vec<u8>>>, Cursor<Vec<u8>>>,
+    method: &str,
+) -> Value {
+    let written = String::from_utf8(client.writer().get_ref().clone()).expect("utf8");
+    written
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|value| value["method"] == json!(method))
+        .unwrap_or_else(|| panic!("missing ACP request {method}: {written}"))
+}
+
 #[test]
 fn live_create_resume_and_derived_replay_with_synthetic_acp() {
     let conn = open();
@@ -2268,7 +2280,6 @@ fn participant_continue_reuses_only_own_session_and_seeds_only_explicit_turns() 
     )
     .expect("live create");
     let thread_id = created["thread"]["id"].as_str().expect("id").to_string();
-    let alice_run_id = created["run"]["id"].as_str().expect("run id").to_string();
     assert_eq!(created["run"]["participant"], json!("alice"));
     assert_eq!(created["participant"], json!("alice"));
     let first_turn = turn_ids(&conn, &thread_id)[0].clone();
@@ -2356,7 +2367,7 @@ fn participant_continue_reuses_only_own_session_and_seeds_only_explicit_turns() 
     assert_eq!(bob_resume["plan"]["session_id"], json!("acp-bob-1"));
     assert_eq!(bob_resume["plan"]["participant"], json!("bob"));
 
-    // Alice keeps her own session; Bob's committed Version is an append-only delta.
+    // Alice must not implicitly inherit Bob's Turn into her native session.
     let alice_resume = execute(
         &conn,
         json!({
@@ -2370,11 +2381,35 @@ fn participant_continue_reuses_only_own_session_and_seeds_only_explicit_turns() 
             "command": ["codex-acp"],
         }),
     )
-    .expect("alice resume plan");
-    assert_eq!(alice_resume["plan"]["mode"], json!("resume_with_delta"));
-    assert_eq!(alice_resume["plan"]["run_id"], json!(alice_run_id));
-    assert_eq!(alice_resume["plan"]["session_id"], json!("acp-alice-1"));
+    .expect("alice plan after bob append");
+    assert_eq!(alice_resume["plan"]["mode"], json!("replay"));
+    assert_eq!(alice_resume["plan"]["run_id"], Value::Null);
+    assert_eq!(alice_resume["plan"]["session_id"], Value::Null);
     assert_eq!(alice_resume["plan"]["participant"], json!("alice"));
+    assert_eq!(alice_resume["plan"]["delta_turn_ids"], json!([]));
+    assert_eq!(alice_resume["plan"]["seed_turn_ids"], json!([]));
+    let bob_turn = turn_ids(&conn, &thread_id)[1].clone();
+    let alice_explicit = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": thread_id,
+            "participant": "alice",
+            "turns": [bob_turn],
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect("alice explicit seed plan");
+    assert_eq!(alice_explicit["plan"]["mode"], json!("replay"));
+    assert_eq!(alice_explicit["plan"]["seed_turn_ids"], json!([bob_turn]));
+    assert!(alice_explicit["plan"]["seed_text"]
+        .as_str()
+        .expect("seed text")
+        .contains("bob answer"));
 
     // Omitting participant defaults to `main`, an independent new participant.
     let main_plan = execute(
@@ -2511,6 +2546,342 @@ fn participant_continue_reuses_only_own_session_and_seeds_only_explicit_turns() 
         Some(ThreadErrorCode::InvalidRequest),
         "{invalid:#}"
     );
+}
+
+#[test]
+fn mcp_servers_are_injected_into_acp_sessions_and_fingerprinted() {
+    let conn = open();
+    let cwd = std::env::current_dir().expect("cwd").display().to_string();
+    let servers = json!([
+        { "name": "sivtr", "command": "sivtr-agent-secret", "args": ["mcp", "serve"] }
+    ]);
+    let expected = json!([{
+        "name": "sivtr",
+        "command": "sivtr-agent-secret",
+        "args": ["mcp", "serve"],
+        "env": []
+    }]);
+    let mut live = acp_client(acp_new_session_script("acp-mcp-1", "mcp answer"));
+    let created = create_live_with_driver(
+        &conn,
+        &json!({
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "prompt": "use mcp",
+            "command": ["codex-acp"],
+            "mcp_servers": servers,
+        })
+        .as_object()
+        .expect("fields")
+        .clone(),
+        &mut AcpClientDriver::new(&mut live),
+    )
+    .expect("live create with mcp");
+    assert_eq!(
+        acp_request_with_method(&live, "session/new")["params"]["mcpServers"],
+        expected
+    );
+    assert!(!created.to_string().contains("sivtr-agent-secret"));
+    assert!(!created.to_string().contains("mcp_servers"));
+    let thread_id = created["thread"]["id"].as_str().expect("id").to_string();
+    let fingerprint = created["run"]["profile_fingerprint"]
+        .as_str()
+        .expect("fingerprint")
+        .to_string();
+    let shown = execute(&conn, json!({"op": "thread_show", "thread": thread_id})).expect("show");
+    assert!(!shown.to_string().contains("sivtr-agent-secret"));
+
+    // Same normalized config resumes through session/load with the MCP list.
+    let same_plan = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": thread_id,
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+            "mcp_servers": servers,
+        }),
+    )
+    .expect("same mcp plan");
+    assert_eq!(same_plan["plan"]["mode"], json!("resume"));
+    assert_eq!(same_plan["plan"]["profile_fingerprint"], json!(fingerprint));
+    assert!(!same_plan.to_string().contains("sivtr-agent-secret"));
+    let mut resume = acp_client(vec![
+        json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}),
+        json!({"jsonrpc": "2.0", "id": 2, "result": {}}),
+        json!({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}}),
+    ]);
+    let resumed = continue_with_driver(
+        &conn,
+        &json!({
+            "thread": thread_id,
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+            "prompt": "follow up",
+            "mcp_servers": servers,
+        })
+        .as_object()
+        .expect("fields")
+        .clone(),
+        &mut AcpClientDriver::new(&mut resume),
+    )
+    .expect("resume with mcp");
+    assert_eq!(resumed["mode"], json!("resume"));
+    assert_eq!(
+        acp_request_with_method(&resume, "session/load")["params"]["mcpServers"],
+        expected
+    );
+
+    // Changed MCP config never reuses the old session.
+    let changed = json!([
+        { "name": "sivtr", "command": "sivtr-agent-secret", "args": ["mcp", "serve", "--new"] }
+    ]);
+    let changed_plan = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": thread_id,
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+            "mcp_servers": changed,
+        }),
+    )
+    .expect("changed mcp plan");
+    assert_eq!(changed_plan["plan"]["mode"], json!("replay"));
+    assert_eq!(changed_plan["plan"]["run_id"], Value::Null);
+    assert_ne!(
+        changed_plan["plan"]["profile_fingerprint"],
+        json!(fingerprint)
+    );
+    let mut replay = acp_client(acp_new_session_script("acp-mcp-2", "changed answer"));
+    let replayed = continue_with_driver(
+        &conn,
+        &json!({
+            "thread": thread_id,
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+            "prompt": "replay with changed mcp",
+            "mcp_servers": changed,
+        })
+        .as_object()
+        .expect("fields")
+        .clone(),
+        &mut AcpClientDriver::new(&mut replay),
+    )
+    .expect("replay with changed mcp");
+    assert_eq!(replayed["mode"], json!("replay"));
+    assert_eq!(replayed["session_id"], json!("acp-mcp-2"));
+    assert_eq!(
+        acp_request_with_method(&replay, "session/new")["params"]["mcpServers"],
+        json!([{
+            "name": "sivtr",
+            "command": "sivtr-agent-secret",
+            "args": ["mcp", "serve", "--new"],
+            "env": []
+        }])
+    );
+}
+
+#[test]
+fn invalid_mcp_servers_are_rejected_and_target_consent_remains_required() {
+    let conn = open();
+    let (thread_id, _) = create_seed_thread(&conn, "MCP validation");
+    let cwd = std::env::current_dir().expect("cwd").display().to_string();
+    let mut too_many = Vec::new();
+    for index in 0..17 {
+        too_many.push(json!({
+            "name": format!("server-{index}"),
+            "command": "cmd",
+            "args": []
+        }));
+    }
+    let invalid = [
+        json!("not-an-array"),
+        json!([{ "name": "s", "command": "c", "args": [], "url": "https://example.test" }]),
+        json!([{ "name": "s", "command": "c", "args": [], "env": [{"name": "K", "value": "V"}] }]),
+        json!([{ "name": "s", "command": "c" }]),
+        json!([{ "name": "s", "command": "c", "args": [1] }]),
+        json!([
+            { "name": "s", "command": "c", "args": [] },
+            { "name": "s", "command": "d", "args": [] }
+        ]),
+        json!([{ "name": "bad\nname", "command": "c", "args": [] }]),
+        json!([{ "name": "s", "command": "c", "args": ["ok", "bad\u{7}"] }]),
+        json!([{ "name": "x".repeat(65), "command": "c", "args": [] }]),
+        json!([{ "name": "s", "command": "c", "args": ["x".repeat(4097)] }]),
+        json!(too_many),
+    ];
+    for mcp in invalid {
+        let error = execute(
+            &conn,
+            json!({
+                "op": "thread_continue_plan",
+                "thread": thread_id,
+                "node": "local",
+                "cwd": cwd,
+                "consent": true,
+                "provider": "codex",
+                "command": ["codex-acp"],
+                "mcp_servers": mcp,
+            }),
+        )
+        .expect_err("invalid mcp_servers must be rejected");
+        assert_eq!(
+            code_of(&error),
+            Some(ThreadErrorCode::ExecutionRejected),
+            "{error:#}"
+        );
+        assert!(format!("{error:#}").contains("mcp_servers"), "{error:#}");
+    }
+    let error = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": thread_id,
+            "node": "local",
+            "cwd": cwd,
+            "consent": false,
+            "provider": "codex",
+            "command": ["codex-acp"],
+            "mcp_servers": [{ "name": "s", "command": "c", "args": [] }],
+        }),
+    )
+    .expect_err("consent is still required with mcp servers");
+    assert_eq!(
+        code_of(&error),
+        Some(ThreadErrorCode::ExecutionRejected),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn foreign_participant_turns_are_not_inherited_but_main_appends_stay_resumable() {
+    let conn = open();
+    let cwd = std::env::current_dir().expect("cwd").display().to_string();
+    let fields = |participant: &str, prompt: &str| {
+        json!({
+            "participant": participant,
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+            "prompt": prompt,
+        })
+        .as_object()
+        .expect("fields")
+        .clone()
+    };
+    let mut alice_live = acp_client(acp_new_session_script("acp-alice-x", "alice answer"));
+    let created = create_live_with_driver(
+        &conn,
+        &fields("alice", "alice first"),
+        &mut AcpClientDriver::new(&mut alice_live),
+    )
+    .expect("alice live create");
+    let thread_id = created["thread"]["id"].as_str().expect("id").to_string();
+    let mut bob_client = acp_client(acp_new_session_script("acp-bob-x", "bob answer"));
+    let mut bob_fields = fields("bob", "bob request");
+    bob_fields.insert("thread".into(), json!(thread_id));
+    continue_with_driver(
+        &conn,
+        &bob_fields,
+        &mut AcpClientDriver::new(&mut bob_client),
+    )
+    .expect("bob continue");
+
+    let alice_plan = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": thread_id,
+            "participant": "alice",
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect("alice plan");
+    assert_eq!(alice_plan["plan"]["mode"], json!("replay"));
+    assert_eq!(alice_plan["plan"]["delta_turn_ids"], json!([]));
+    assert_eq!(alice_plan["plan"]["delta_text"], json!(""));
+    let mut alice_client = acp_client(acp_new_session_script("acp-alice-y", "alice next"));
+    let mut alice_fields = fields("alice", "alice follow up");
+    alice_fields.insert("thread".into(), json!(thread_id));
+    let alice_result = continue_with_driver(
+        &conn,
+        &alice_fields,
+        &mut AcpClientDriver::new(&mut alice_client),
+    )
+    .expect("alice continue");
+    assert_eq!(alice_result["mode"], json!("replay"));
+    let alice_requests = String::from_utf8(alice_client.writer().get_ref().clone()).expect("utf8");
+    assert!(alice_requests.contains("session/new"), "{alice_requests}");
+    assert!(!alice_requests.contains("session/load"), "{alice_requests}");
+    assert!(!alice_requests.contains("bob answer"), "{alice_requests}");
+    assert!(!alice_requests.contains("bob request"), "{alice_requests}");
+
+    // Default `main` continues from its own unattributed appends.
+    let mut main_live = acp_client(acp_new_session_script("acp-main-x", "main answer"));
+    let main_created = create_live_with_driver(
+        &conn,
+        &json!({
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+            "prompt": "main first",
+        })
+        .as_object()
+        .expect("fields")
+        .clone(),
+        &mut AcpClientDriver::new(&mut main_live),
+    )
+    .expect("main live create");
+    let main_thread = main_created["thread"]["id"]
+        .as_str()
+        .expect("main thread")
+        .to_string();
+    append(&conn, &main_thread, "main human note");
+    let main_plan = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": main_thread,
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect("main plan");
+    assert_eq!(main_plan["plan"]["mode"], json!("resume_with_delta"));
+    assert_eq!(
+        main_plan["plan"]["delta_turn_ids"]
+            .as_array()
+            .expect("delta")
+            .len(),
+        1
+    );
+    assert_eq!(main_plan["plan"]["participant"], json!("main"));
 }
 
 struct FailDriver {

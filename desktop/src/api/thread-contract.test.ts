@@ -525,4 +525,21 @@ describe("Thread desktop API contract", () => {
     );
     expect(crossOrigin.status).toBe(403);
   });
+
+  test("validates immutable handoff, local MCP configuration and scoped changes", async () => {
+    const command = {op:"thread_continue_stream_start", node:"local", thread:"t", cwd:"/repo", consent:true, command:["agent"]};
+    const source = {references:["thread/t@v/turn"],reference_digest:"a".repeat(64),fresh:true};
+    const tool = {name:"local",command:"tool",args:["--stdio"]};
+    for (const invalid of [
+      {...command,...source, fresh:false}, {...command,...source, reference_digest:"bad"},
+      {...command,...source, turns:["other"]}, {...command,mcp_servers:[tool,tool]},
+      {...command,mcp_servers:[{...tool,env:{}}]}, {...command,mcp_servers:[{...tool,args:[2]}]},
+      {op:"attention_changes",thread:"t",run_id:"r",cwd:"/other"},
+      {op:"attention_task_activity"},{op:"attention_preview",references:[]},
+    ]) expect((await call(invalid)).status).toBe(400);
+    expect(requests).toHaveLength(0);
+    const valid={...command,...source,mcp_servers:[tool]};
+    expect((await call(valid)).status).toBe(200);
+    expect(requests[0]).toEqual(valid);
+  });
 });

@@ -1547,6 +1547,7 @@ export function ThreadDetailScreen(props: { threadId: string }) {
         </If>
         <If when={showRail()}>
           <RoomRail
+            runs={showForThread()?.runs ?? []}
             threadId={props.threadId}
             versions={versions()}
             versionsLoading={versionsLoading()}

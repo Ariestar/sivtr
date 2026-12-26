@@ -229,7 +229,7 @@ function ScreenRouter() {
 export function AppShell() {
   effect(() => {
     const thread = currentThreadId();
-    if (!thread) focusMode.set(false);
+    if (!thread) queueMicrotask(() => { if (!currentThreadId()) focusMode.set(false); });
     let closed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function tick() {

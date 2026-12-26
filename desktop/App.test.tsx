@@ -462,6 +462,16 @@ function fixture(options: {
     calls.push(payload);
     const op = payload.op;
     if (op === 'attention_snapshot') return {activities, requests, policies, tasks};
+    if (op === 'attention_task_activity') {
+      const task = tasks.find(item => item.id === payload.id);
+      return { activities: activities.filter(a => task?.threads.includes(String(a.thread))) };
+    }
+    if (op === 'attention_preview') return {text:'Only the selected turn',digest:'a'.repeat(64)};
+    if (op === 'attention_changes') return {
+      branch:{name:'feature/search', detached:false, unborn:false},
+      staged:[], unstaged:[{path:'query.rs', label:'Modified', code:'M'}], untracked:[],
+      diff:{unstaged:{text:'- before\n+ after',truncated:false}},
+    };
     if (op === 'attention_answer') {
       const requestId = String(payload.request ?? '');
       const index = requests.findIndex((item) => item.id === requestId);
@@ -2160,4 +2170,47 @@ test("Terminal composer starts a consent-gated session and Inspect reads, inputs
   await app.waitFor("text:Terminal session ended.");
   expect(app.shows("id:room-terminal-stop")).toBe(false);
   expect(app.shows("id:room-terminal-input")).toBe(false);
+});
+
+
+test("Git is read on demand and scoped to the selected Thread's local Run", async () => {
+  const { calls, modules } = fixture();
+  const app = await open("./App.tsx", { width: 1280, height: 900, modules });
+  await openThreadRoom(app);
+  await app.waitFor("id:room-changes-toggle");
+  expect(calls.some(c => c.op === "attention_changes")).toBe(false);
+  await app.press("id:room-changes-toggle");
+  await app.waitFor("id:room-changes-branch");
+  expect(app.texts("id:room-changes-branch").join(' ')).toContain('feature/search');
+  const query = calls.find(c => c.op === "attention_changes");
+  expect(query?.thread).toBe("thread-live");
+  expect(typeof query?.run_id).toBe("string");
+  expect(query?.cwd).toBe(undefined);
+  await app.press("id:room-changes-diff-open");
+  await app.waitFor("id:room-changes-unstaged-diff");
+});
+
+test("Review handoff previews selected pinned turns and never continues the target session", async () => {
+  const {calls,modules} = fixture();
+  const app = await open("./App.tsx",{width:1320,height:960,modules});
+  await openThreadRoom(app,"thread-fork");
+  await app.press("id:turn-select-turn-file");
+  await app.press("id:thread-back");
+  await app.press("id:home-thread-thread-live");
+  await app.waitFor("id:room-reference-preview");
+  await app.type("id:continue-command", "codex-acp --stdio");
+  await app.type("id:continue-prompt", "review this");
+  await app.press("id:continue-consent");
+  await app.press("id:room-reference-preview");
+  await app.waitFor("id:room-reference-preview-text");
+  await app.press("id:continue-plan");
+  expect(calls.some(c => c.op === "thread_continue_plan")).toBe(false);
+  await app.press("id:room-reference-confirm");
+  await app.press("id:continue-plan");
+  await app.waitUntil(() => calls.some(c => c.op === "thread_continue_plan"));
+  const plan=calls.find(c=>c.op === "thread_continue_plan");
+  expect(plan?.references).toEqual(["thread/thread-fork@"+HASH(3)+"/turn-file"]);
+  expect(plan?.reference_digest).toBe("a".repeat(64));
+  expect(plan?.fresh).toBe(true);
+  expect(plan?.turns).toBe(undefined);
 });

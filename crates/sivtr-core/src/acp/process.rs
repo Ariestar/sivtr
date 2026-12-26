@@ -10,6 +10,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::interaction::cancel_flag;
+use super::mcp::McpServerStdio;
 use super::runtime::AcpClient;
 
 /// Owned agent child plus whether it has already been terminated and reaped.
@@ -189,13 +190,34 @@ impl AcpProcess {
     }
 
     pub fn new_session(&mut self, cwd: &str) -> Result<String> {
+        self.new_session_with_mcp(cwd, &[])
+    }
+
+    pub fn new_session_with_mcp(
+        &mut self,
+        cwd: &str,
+        mcp_servers: &[McpServerStdio],
+    ) -> Result<String> {
         let timeout = timeout_secs("SIVTR_ACP_INIT_TIMEOUT_SECS", 60);
-        self.with_timeout(timeout, |client| client.new_session(cwd))
+        self.with_timeout(timeout, |client| {
+            client.new_session_with_mcp(cwd, mcp_servers)
+        })
     }
 
     pub fn load_session(&mut self, session_id: &str, cwd: &str) -> Result<()> {
+        self.load_session_with_mcp(session_id, cwd, &[])
+    }
+
+    pub fn load_session_with_mcp(
+        &mut self,
+        session_id: &str,
+        cwd: &str,
+        mcp_servers: &[McpServerStdio],
+    ) -> Result<()> {
         let timeout = timeout_secs("SIVTR_ACP_INIT_TIMEOUT_SECS", 60);
-        self.with_timeout(timeout, |client| client.load_session(session_id, cwd))
+        self.with_timeout(timeout, |client| {
+            client.load_session_with_mcp(session_id, cwd, mcp_servers)
+        })
     }
 
     pub fn prompt(&mut self, session_id: &str, text: &str) -> Result<Vec<Value>> {

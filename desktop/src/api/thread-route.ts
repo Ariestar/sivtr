@@ -21,6 +21,9 @@ const THREAD_OPS = [
   "attention_policy",
   "attention_answer",
   "attention_task",
+  "attention_task_activity",
+  "attention_preview",
+  "attention_changes",
   "terminal_start",
   "terminal_input",
   "terminal_read",
@@ -104,6 +107,9 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
   ],
   thread_sync: ["direction"],
   thread_continue_plan: [
+    "mcp_servers",
+    "references",
+    "reference_digest",
     "participant",
     "fresh",
     "thread",
@@ -118,6 +124,9 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
     "command",
   ],
   thread_continue_stream_start: [
+    "mcp_servers",
+    "references",
+    "reference_digest",
     "participant",
     "fresh",
     "thread",
@@ -137,6 +146,9 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
   attention_snapshot: ["thread"],
   attention_policy: ["thread", "policy"],
   attention_answer: ["request", "option"],
+  attention_task_activity: ["id"],
+  attention_preview: ["references"],
+  attention_changes: ["thread", "run_id"],
   attention_task: ["id", "thread", "title", "done", "unlink"],
   terminal_start: ["thread", "cwd", "command", "consent"],
   terminal_input: ["id", "text", "consent"],
@@ -312,6 +324,17 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
     case "attention_answer":
       out.request = boundedString(body.request, "request", 256);
       out.option = boundedString(body.option, "option", 512);
+      break;
+    case "attention_task_activity":
+      out.id = boundedString(body.id, "id", 128);
+      break;
+    case "attention_changes":
+      out.thread = boundedString(body.thread, "thread", 256);
+      out.run_id = boundedString(body.run_id, "run_id", 256);
+      break;
+    case "attention_preview":
+      putArray("references", 32, 1024);
+      if (!Array.isArray(out.references) || !out.references.length) fail("Select a Turn to preview");
       break;
     case "attention_task":
       putString("id", 128);
@@ -532,33 +555,12 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       ]) ?? "both";
       break;
     case "thread_continue_plan":
-      putString("participant", 128);
-      putBool("fresh");
-      putString("thread", 256);
-      putString("ref", 512);
-      if (!out.thread && !out.ref) fail("thread_continue_plan requires thread or ref");
-      putString("version", 256);
-      out.node = boundedString(body.node, "node", 128);
-      out.cwd = boundedString(body.cwd, "cwd", 1_024);
-      if (!ABSOLUTE_PATH.test(String(out.cwd))) fail("cwd must be an absolute path");
-      if (body.consent !== true) fail("consent: true is required for execution planning");
-      out.consent = true;
-      putString("provider", 128);
-      putArray("turns", 512, 256);
-      putText("prompt");
-      putArray("command", 128, 512);
-      if (!Array.isArray(out.command) || out.command.length === 0) {
-        fail("command must be a non-empty argv array");
-      }
-      break;
     case "thread_continue_stream_start":
       putString("participant", 128);
       putBool("fresh");
       putString("thread", 256);
       putString("ref", 512);
-      if (!out.thread && !out.ref) {
-        fail("thread_continue_stream_start requires thread or ref");
-      }
+      if (!out.thread && !out.ref) fail(`${op} requires thread or ref`);
       putString("version", 256);
       out.node = boundedString(body.node, "node", 128);
       out.cwd = boundedString(body.cwd, "cwd", 1_024);
@@ -569,10 +571,25 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       putArray("turns", 512, 256);
       putText("prompt");
       putArray("command", 128, 512);
-      if (!Array.isArray(out.command) || out.command.length === 0) {
-        fail("command must be a non-empty argv array");
+      if (!Array.isArray(out.command) || !out.command.length) fail("command must be a non-empty argv array");
+      if (body.mcp_servers !== undefined) {
+        if (!Array.isArray(body.mcp_servers) || body.mcp_servers.length > 16) fail("Invalid MCP server list");
+        const names = new Set<string>();
+        out.mcp_servers = body.mcp_servers.map(item => {
+          if (!isObject(item) || Object.keys(item).some(key => !["name", "command", "args"].includes(key))) fail("Expected local stdio MCP server");
+          const name = boundedString(item.name, "name", 64);
+          if (names.has(name)) fail("Duplicate MCP server");
+          names.add(name);
+          if (!Array.isArray(item.args) || item.args.length > 128 || item.args.some(arg => typeof arg !== "string" || arg.length > 4096 || CONTROL.test(arg))) fail("Invalid MCP arguments");
+          return { name, command: boundedString(item.command, "command", 1024), args: item.args };
+        });
       }
-      putString("until", 64);
+      if (body.references !== undefined || body.reference_digest !== undefined) {
+        putArray("references", 32, 1024);
+        out.reference_digest = boundedString(body.reference_digest, "reference_digest", 64);
+        if (!Array.isArray(out.references) || !out.references.length || !SHA256.test(String(out.reference_digest)) || !out.fresh || out.turns || !out.thread || out.ref) fail("References require a reviewed preview and an independent session");
+      }
+      if (op === "thread_continue_stream_start") putString("until", 64);
       break;
     case "thread_stream_poll":
       out.job_id = boundedString(body.job_id, "job_id", 128);

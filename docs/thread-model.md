@@ -114,6 +114,12 @@ The daemon accepts `attention_snapshot` (optional Thread id), `attention_task`, 
 
 ACP tools that need a product choice can issue the optional JSON-RPC request `_sivtr/request_decision` with `{question, context?, toolCallId?, options:[{kind:"choice",optionId,name}]}`. The selected option returns on that request's own id in the ACP selected/cancelled outcome shape. This is not a permission grant. Use standard `session/request_permission` for permissions. Ordinary prose is never parsed as a blocker. Provider-specific nested tool events can supply `parentToolCallId` or `_meta.parentToolCallId`, and optional arrays of tool call ids in `_meta.awaits`, `_meta.returns` or `_meta.references`. IDs are scoped to one root execution. The live view includes all open activities and the most recent 300 items of the selected Thread.
 
+### Handoff and local tools
+
+- `attention_preview` accepts 1–32 distinct local, fully pinned Turn addresses, not whole Threads or named remote scopes. The rendered, redacted text must fit in 128 KiB. Plan/start require the identical list and `reference_digest`, `fresh: true` and consent. A local-only source requires a local-only destination. The text is included in the new Turn; no original body or unselected Turns are copied.
+- `mcp_servers` is an optional list of local stdio servers (name, command, args). Normalized configuration affects the Run profile fingerprint. Another participant's new content does not silently extend a participant's session. Inspect the seed and supply any desired Turns explicitly.
+- `attention_task_activity` queries the most recent 300 activities of explicitly linked Threads. `attention_changes` is a local, on-demand read of a Run's own working directory. Neither interface starts an agent.
+
 ## Migration
 
 `thread_migrate` is one-way and idempotent. Ordinary Thread reads call a

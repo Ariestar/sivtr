@@ -5,6 +5,8 @@
 //! validation, so CLI, daemon and direct callers share one implementation.
 
 pub(crate) mod attention;
+mod changes;
+mod references;
 mod terminal;
 
 use std::collections::{HashMap, VecDeque};
@@ -81,8 +83,19 @@ pub fn execute_request(conn: &Connection, request: Value) -> Result<Value> {
         .as_object()
         .context("thread request must be a JSON object")?;
     let op = string_field(map, "op").context("thread request is missing `op`")?;
-    let fields = map.clone();
+    let mut fields = map.clone();
+    if matches!(
+        op.as_str(),
+        "thread_continue_plan" | "thread_continue_stream_start"
+    ) && (fields.contains_key("references") || fields.contains_key("reference_digest"))
+    {
+        references::prepare(conn, &mut fields)?;
+    }
     match op.as_str() {
+        "attention_preview" => references::preview(conn, &fields),
+        "attention_changes" => changes::execute(conn, &fields),
+        "attention_task_activity" => attention::task_activity(conn, &fields),
+        "thread_continue_plan" => thread::execute(conn, Value::Object(fields)),
         "attention_snapshot" | "attention_answer" | "attention_policy" | "attention_task" => {
             attention::execute(conn, &op, &fields)
         }

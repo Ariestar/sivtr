@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
 use super::interaction::{self, permission_result};
+use super::mcp::{acp_mcp_servers, McpServerStdio};
 
 /// One JSON-RPC response plus notifications observed while waiting for it.
 #[derive(Debug, Clone, PartialEq)]
@@ -169,7 +170,18 @@ impl<R: BufRead, W: Write> AcpClient<R, W> {
     }
 
     pub fn new_session(&mut self, cwd: &str) -> Result<String> {
-        let response = self.request("session/new", json!({ "cwd": cwd, "mcpServers": [] }))?;
+        self.new_session_with_mcp(cwd, &[])
+    }
+
+    pub fn new_session_with_mcp(
+        &mut self,
+        cwd: &str,
+        mcp_servers: &[McpServerStdio],
+    ) -> Result<String> {
+        let response = self.request(
+            "session/new",
+            json!({ "cwd": cwd, "mcpServers": acp_mcp_servers(mcp_servers) }),
+        )?;
         response
             .result
             .get("sessionId")
@@ -179,9 +191,22 @@ impl<R: BufRead, W: Write> AcpClient<R, W> {
     }
 
     pub fn load_session(&mut self, session_id: &str, cwd: &str) -> Result<()> {
+        self.load_session_with_mcp(session_id, cwd, &[])
+    }
+
+    pub fn load_session_with_mcp(
+        &mut self,
+        session_id: &str,
+        cwd: &str,
+        mcp_servers: &[McpServerStdio],
+    ) -> Result<()> {
         self.request(
             "session/load",
-            json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": [] }),
+            json!({
+                "sessionId": session_id,
+                "cwd": cwd,
+                "mcpServers": acp_mcp_servers(mcp_servers),
+            }),
         )?;
         Ok(())
     }
@@ -276,6 +301,46 @@ mod tests {
         let requests = String::from_utf8(client.writer().get_ref().clone()).unwrap();
         assert!(requests.contains("\"method\":\"initialize\""));
         assert!(requests.contains("\"method\":\"session/new\""));
+    }
+
+    #[test]
+    fn mcp_servers_are_passed_to_session_new_and_load() {
+        let servers = vec![McpServerStdio {
+            name: "sivtr".to_string(),
+            command: "sivtr".to_string(),
+            args: vec!["mcp".to_string(), "serve".to_string()],
+        }];
+        let expected = json!([{
+            "name": "sivtr",
+            "command": "sivtr",
+            "args": ["mcp", "serve"],
+            "env": []
+        }]);
+        let mut new_client = client(vec![
+            json!({ "jsonrpc": "2.0", "id": 1, "result": { "sessionId": "s1" } }),
+        ]);
+        assert_eq!(
+            new_client
+                .new_session_with_mcp("/repo", &servers)
+                .expect("new session"),
+            "s1"
+        );
+        let mut load_client = client(vec![json!({ "jsonrpc": "2.0", "id": 1, "result": {} })]);
+        load_client
+            .load_session_with_mcp("s1", "/repo", &servers)
+            .expect("load session");
+        for (written, method) in [
+            (new_client.writer().get_ref(), "session/new"),
+            (load_client.writer().get_ref(), "session/load"),
+        ] {
+            let request = String::from_utf8(written.clone())
+                .expect("utf8")
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|value| value["method"] == json!(method))
+                .expect("session request");
+            assert_eq!(request["params"]["mcpServers"], expected, "{method}");
+        }
     }
 
     #[test]
