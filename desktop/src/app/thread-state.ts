@@ -1,30 +1,69 @@
-import { signal } from "nsh";
+import { computed, signal } from "nsh";
 import { errorTextOr } from "../console/common";
 import {
   listSpaces,
+  syncStateLabel,
   threadCall,
   type Space,
+  type SyncState,
   type ThreadSyncResult,
 } from "../lib/thread";
+import { getCloudStatus, type CloudStatus } from "../lib/sivtr";
 import { toast } from "../ui/toast";
 import { navigate, route } from "./router";
 
-/** Shared Spaces, thread list refresh and replica/sync state. */
+/** Shared Spaces, thread list refresh, cloud state and replica/sync state. */
 export const spaces = signal<Space[]>([]);
 export const spacesError = signal<string | null>(null);
 export const spacesLoaded = signal(false);
+export const cloudStatus = signal<CloudStatus | null | undefined>(undefined);
+export const cloudReady = computed(
+  () => cloudStatus() !== null && cloudStatus() !== undefined,
+);
+export const cloudLoaded = computed(() => cloudStatus() !== undefined);
 export const threadRefreshVersion = signal(0);
 export const threadSearchFocusRequest = signal(0);
 export const newThreadRequested = signal(0);
 export const continueDialogRequested = signal(0);
 
 export const syncBusy = signal(false);
-export const syncSummary = signal<string>("Local replica");
+export const syncSummary = signal<string>("Local");
 export const syncError = signal<string | null>(null);
 export const syncResult = signal<ThreadSyncResult | null>(null);
 
 export function requestThreadRefresh(): void {
   threadRefreshVersion.update((value) => value + 1);
+}
+
+export function effectiveBackendLabel(policy: string): string {
+  if (policy === "local-only") return "local-only";
+  if (!cloudLoaded()) return "checking cloud…";
+  return cloudReady() ? "cloud-backed" : "local";
+}
+
+export function effectiveThreadSyncLabel(
+  state: SyncState,
+  policy: string,
+  spacePolicy?: string,
+): string {
+  if (policy === "local-only" || spacePolicy === "local-only") return "local-only";
+  if (!cloudLoaded()) return "checking cloud…";
+  return cloudReady() ? syncStateLabel(state) : "local";
+}
+
+export async function refreshCloudStatus(): Promise<void> {
+  try {
+    const status = await getCloudStatus();
+    cloudStatus.set(status);
+    if (!syncResult() && !syncError() && !syncBusy()) {
+      syncSummary.set(status ? "Cloud configured" : "Local");
+    }
+  } catch {
+    cloudStatus.set(null);
+    if (!syncResult() && !syncError() && !syncBusy()) {
+      syncSummary.set("Local");
+    }
+  }
 }
 
 export async function refreshSpaces(): Promise<void> {
@@ -68,6 +107,13 @@ export function requestContinueThread(): void {
 
 export async function syncNow(direction: "both" | "push" | "pull" = "both"): Promise<ThreadSyncResult | null> {
   if (syncBusy()) return null;
+  if (cloudStatus() === null) {
+    const message = "Cloud sync is not configured. Add a remote in Settings first.";
+    syncError.set(message);
+    syncSummary.set("Local");
+    toast.error(message);
+    return null;
+  }
   syncBusy.set(true);
   syncError.set(null);
   try {
@@ -90,7 +136,7 @@ export async function syncNow(direction: "both" | "push" | "pull" = "both"): Pro
     toast.success(
       `Synced Thread graph · ${added} added, ${forwarded} updated, ${forked} forked`,
     );
-    await refreshSpaces();
+    await Promise.all([refreshSpaces(), refreshCloudStatus()]);
     requestThreadRefresh();
     return result;
   } catch (error) {
@@ -107,5 +153,5 @@ export async function syncNow(direction: "both" | "push" | "pull" = "both"): Pro
 export function resetSyncStatus(): void {
   syncResult.set(null);
   syncError.set(null);
-  syncSummary.set("Local replica");
+  syncSummary.set(cloudReady() ? "Cloud configured" : "Local");
 }

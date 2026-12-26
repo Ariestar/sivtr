@@ -59,13 +59,19 @@ src/
 ## Native shell behavior
 
 - **Spaces → Threads:** sidebar lists Spaces (personal/team, cloud/local policy);
-  the workspace shows the Thread list with offset-based load-more pagination and
-  a Thread detail workspace with Timeline, Versions/history, Studio edit mode
-  and Share tabs. Turn numbering starts at 1. Fork, merge/cherry-pick, continue,
-  restore, labels, archive/delete and Version snapshot share call the Thread
-  core through `POST /api/thread`.
+  the workspace shows the Thread list with Prev/Next offset pagination and a
+  Thread detail workspace with Timeline, Versions/history, Studio edit mode and
+  Share tabs. Turn numbering starts at 1; the Turn timeline also uses Prev/Next
+  pages. The binding banner supports node-local Bind/Unbind metadata and
+  Continue planning with node target, absolute cwd, provider, prompt and
+  consent (no agent process launches from the desktop route). Fork,
+  merge/cherry-pick, continue, restore, labels, archive/delete and Version
+  snapshot share call the Thread core through `POST /api/thread`.
 - **Space Replica/Settings:** cloud sync status/direction controls, Space policy
-  and team/space settings; sync calls `{"op":"thread_sync",...}`.
+  and team/space settings; sync calls `{"op":"thread_sync",...}`. The screen
+  reads actual cloud status from `/api/cloud`: unconfigured Spaces and Threads
+  show `local` instead of `cloud-backed`/`pending`, and sync controls are
+  disabled until a remote is configured.
 - **Settings:** native preferences with a category navigation column and flat
   sections (Cloud, Object storage, Credentials, Capture & sync, Editor & hotkey,
   MCP & embedding, Local archive), a sticky status/save bar, native inputs,

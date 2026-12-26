@@ -11,8 +11,9 @@ import { threadRequest } from "../lib/daemon";
  * Thread model endpoint for the native desktop console. Every request is
  * validated and rebuilt from allowlisted fields; local execution commands,
  * cloud URL/key overrides, arbitrary file paths and unknown fields are never
- * forwarded. ACP execution is represented only by the explicit planning
- * request (`thread_continue_plan`) with node/cwd/consent.
+ * forwarded. Binding is node-local metadata only; ACP execution is represented
+ * only by the explicit planning request (`thread_continue_plan`) with
+ * node/cwd/consent.
  */
 const THREAD_OPS = [
   "space_list",
@@ -45,6 +46,8 @@ const THREAD_OPS = [
   "thread_delete",
   "thread_share",
   "thread_sync",
+  "thread_bind",
+  "thread_unbind",
   "thread_continue_plan",
   "thread_migrate",
 ] as const;
@@ -140,6 +143,20 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
     "id",
   ],
   thread_sync: ["direction"],
+  thread_bind: [
+    "thread",
+    "ref",
+    "provider",
+    "session_id",
+    "cwd",
+    "transport",
+    "capabilities",
+    "lease_holder",
+    "until",
+    "expected",
+    "replace",
+  ],
+  thread_unbind: ["thread", "ref"],
   thread_continue_plan: [
     "thread",
     "ref",
@@ -150,6 +167,7 @@ const FIELDS: Record<ThreadOp, readonly string[]> = {
     "transport",
     "capabilities",
     "turns",
+    "prompt",
   ],
   thread_migrate: [],
 };
@@ -597,6 +615,28 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
         "status",
       ]) ?? "both";
       break;
+    case "thread_bind":
+      putString("thread", 256);
+      putString("ref", 512);
+      if (!out.thread && !out.ref) fail("thread_bind requires thread or ref");
+      out.provider = boundedString(body.provider, "provider", 128);
+      out.session_id = boundedString(body.session_id, "session_id", 256);
+      out.cwd = boundedString(body.cwd, "cwd", 1_024);
+      if (!ABSOLUTE_PATH.test(String(out.cwd))) fail("cwd must be an absolute path");
+      if (body.transport !== undefined) {
+        out.transport = enumField(body.transport, "transport", ["acp", "native"]);
+      }
+      putArray("capabilities", 32, 64);
+      putString("lease_holder", 128);
+      putString("until", 64);
+      putString("expected", 128);
+      putBool("replace");
+      break;
+    case "thread_unbind":
+      putString("thread", 256);
+      putString("ref", 512);
+      if (!out.thread && !out.ref) fail("thread_unbind requires thread or ref");
+      break;
     case "thread_continue_plan":
       putString("thread", 256);
       putString("ref", 512);
@@ -612,6 +652,7 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       }
       putArray("capabilities", 32, 64);
       putArray("turns", 512, 256);
+      putText("prompt");
       break;
   }
   return out;

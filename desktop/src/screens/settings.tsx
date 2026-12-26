@@ -1,6 +1,10 @@
 import type { JSX, ScrollRef } from "nsh";
 import { computed, resource, Scroll, signal, Text, untracked, View } from "nsh";
-import { requestThreadRefresh, threadRefreshVersion } from "../app/thread-state";
+import {
+  cloudStatus,
+  requestThreadRefresh,
+  threadRefreshVersion,
+} from "../app/thread-state";
 import { currentSpaceId, navigate } from "../app/router";
 import { errorTextOr } from "../console/common";
 import {
@@ -115,7 +119,11 @@ export function SettingsScreen() {
   );
   const cloud = resource(
     () => `settings-cloud:${threadRefreshVersion()}`,
-    async () => fetchJson<{ cloudStatus: CloudStatus | null }>("/api/cloud"),
+    async () => {
+      const data = await fetchJson<{ cloudStatus: CloudStatus | null }>("/api/cloud");
+      cloudStatus.set(data.cloudStatus);
+      return data;
+    },
   );
 
   const credentialForm = signal<CredentialForm>({ ...DEFAULT_CREDENTIAL_FORM });

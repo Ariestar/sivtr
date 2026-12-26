@@ -89,7 +89,6 @@ describe("Thread desktop API contract", () => {
     for (const body of [
       { op: "thread_continue", thread: "t", node: "local", cwd: "/repo", consent: true },
       { op: "thread_live_create", provider: "codex" },
-      { op: "thread_bind", thread: "t", provider: "codex", session_id: "s", cwd: "/repo" },
       { op: "thread_sync", direction: "both", remote: "s3://bucket" },
       { op: "thread_share", thread: "t", confirm: true },
       { op: "thread_create", title: "x", command: ["ls"] },
@@ -166,6 +165,57 @@ describe("Thread desktop API contract", () => {
       cwd: "/repo",
       consent: true,
     });
+  });
+
+  test("forwards node-local binding metadata and validates its fields", async () => {
+    const bind = await call({
+      op: "thread_bind",
+      thread: "t",
+      provider: "codex",
+      session_id: "sess-1",
+      cwd: "/repo",
+      transport: "acp",
+      capabilities: ["resume", "replay"],
+      lease_holder: "node-a",
+      until: "2027-01-01T00:00:00Z",
+      expected: "a".repeat(64),
+      replace: true,
+    });
+    expect(bind.status).toBe(200);
+    expect(requests.at(-1)).toEqual({
+      op: "thread_bind",
+      thread: "t",
+      provider: "codex",
+      session_id: "sess-1",
+      cwd: "/repo",
+      transport: "acp",
+      capabilities: ["resume", "replay"],
+      lease_holder: "node-a",
+      until: "2027-01-01T00:00:00Z",
+      expected: "a".repeat(64),
+      replace: true,
+    });
+
+    const relative = await call({
+      op: "thread_bind",
+      thread: "t",
+      provider: "codex",
+      session_id: "sess-1",
+      cwd: "repo",
+    });
+    expect(relative.status).toBe(400);
+    const unknown = await call({
+      op: "thread_bind",
+      thread: "t",
+      provider: "codex",
+      session_id: "sess-1",
+      cwd: "/repo",
+      command: ["ls"],
+    });
+    expect(unknown.status).toBe(400);
+    const unbind = await call({ op: "thread_unbind", thread: "t" });
+    expect(unbind.status).toBe(200);
+    expect(requests.at(-1)).toEqual({ op: "thread_unbind", thread: "t" });
   });
 
   test("maps Thread error codes to HTTP statuses and rejects cross-origin mutations", async () => {

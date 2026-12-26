@@ -109,7 +109,9 @@ migrate without thousands of per-session commits.
 ## Cloud, Spaces and shares
 
 - Default Spaces are cloud-backed; explicit `local-only` is the privacy
-  exception and skips push/pull.
+  exception and skips push/pull. Desktop reads the actual cloud status and
+  labels unconfigured Spaces/Threads as local instead of claiming cloud-backed
+  or pending sync.
 - `thread_sync` encrypts the Thread catalog and immutable Version/Turn/cell/blob
   objects over the existing cloud backend. Sync excludes bindings, leases and
   local paths. Heads only fast-forward or stay; offline divergence creates a
@@ -124,8 +126,11 @@ migrate without thousands of per-session commits.
 - The NSH desktop console is Spaces → Threads → Thread detail with Timeline,
   Versions/history, Studio edit mode, Share, Replica and Space settings views.
   The old top-level Library/Studio/Cloud/Shares product silos and the duplicate
-  sidebar brand are gone. Turn numbering starts at 1 and the Thread list/Turn
-  timeline share offset-based load-more pagination.
+  sidebar brand are gone. Turn numbering starts at 1 and both the Thread list
+  and Turn timeline use offset-based Prev/Next pages with page counters.
+  The binding banner supports node-local Bind/Unbind (metadata only); Continue
+  planning sends the explicit node target, absolute cwd, provider, prompt and
+  consent without launching an agent process from the desktop route.
 - All active surfaces call the Thread core envelope: `sivtr thread`, daemon
   `LocalRequest::Thread`, desktop `POST /api/thread` and MCP `sivtr_thread`
   (read/selection/version allowlist only; no process execution, arbitrary

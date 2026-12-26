@@ -52,6 +52,7 @@ export function ConfirmDialog(props: {
   title: string;
   description: string;
   confirmLabel: string;
+  confirmTestID?: string;
   pendingLabel?: string;
   cancelLabel?: string;
   destructive?: boolean;
@@ -78,6 +79,7 @@ export function ConfirmDialog(props: {
             variant={props.destructive ? "danger-outline" : "primary"}
             disabled={props.pending}
             busy={props.pending}
+            testID={props.confirmTestID}
             onPress={props.onConfirm}
           >
             <Text class="text-[13px] font-medium">

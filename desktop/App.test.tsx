@@ -272,7 +272,7 @@ function baseFixture(options: { extraThreads?: number; manyTurns?: boolean } = {
   return { spaces, threads };
 }
 
-function fixture(options: { extraThreads?: number; manyTurns?: boolean } = {}) {
+function fixture(options: { extraThreads?: number; manyTurns?: boolean; cloudConfigured?: boolean } = {}) {
   const state = baseFixture(options);
   const calls: JsonObject[] = [];
   let forkSequence = 1;
@@ -547,6 +547,27 @@ function fixture(options: { extraThreads?: number; manyTurns?: boolean } = {}) {
       thread.archived = payload.archived !== false;
       return { thread, archived: thread.archived };
     }
+    if (op === "thread_bind") {
+      const thread = findThread(String(payload.thread));
+      if (!thread) throw new Error("not_found: unknown thread");
+      thread.binding = {
+        provider: String(payload.provider),
+        session_id: String(payload.session_id),
+        cwd: String(payload.cwd),
+        transport: payload.transport ?? "acp",
+        capabilities: Array.isArray(payload.capabilities) ? payload.capabilities : [],
+        ...(typeof payload.lease_holder === "string" ? { lease_holder: payload.lease_holder } : {}),
+        ...(typeof payload.until === "string" ? { until: payload.until } : {}),
+        bound_version: thread.head_version,
+      };
+      return { thread, binding: thread.binding };
+    }
+    if (op === "thread_unbind") {
+      const thread = findThread(String(payload.thread));
+      if (!thread) throw new Error("not_found: unknown thread");
+      thread.binding = null;
+      return { thread, binding: null };
+    }
     if (op === "thread_delete") {
       const thread = findThread(String(payload.thread));
       if (!thread) throw new Error("not_found: unknown thread");
@@ -648,6 +669,23 @@ function fixture(options: { extraThreads?: number; manyTurns?: boolean } = {}) {
     throw new Error(`unexpected thread op ${String(op)}`);
   }
 
+  const cloudStatusJson = () =>
+    options.cloudConfigured === false
+      ? JSON.stringify(null)
+      : JSON.stringify({
+          generation: 7,
+          local_sessions: 2,
+          remote_sessions: 2,
+          missing: [],
+          changed: [],
+          remote: "file:///tmp/sivtr-cloud",
+          device_id: "device-1",
+          created_at: "2026-12-19T10:00:00Z",
+          logical_bytes: 4096,
+          stored_bytes: 2048,
+          unique_chunks: 3,
+        });
+
   const backend = async (requestJson: string): Promise<string> => {
     const request = JSON.parse(requestJson) as unknown;
     if (typeof request === "string") {
@@ -678,19 +716,7 @@ function fixture(options: { extraThreads?: number; manyTurns?: boolean } = {}) {
         });
       }
       if (request === "WebCloudStatus") {
-        return JSON.stringify({
-          generation: 7,
-          local_sessions: 2,
-          remote_sessions: 2,
-          missing: [],
-          changed: [],
-          remote: "file:///tmp/sivtr-cloud",
-          device_id: "device-1",
-          created_at: "2026-12-19T10:00:00Z",
-          logical_bytes: 4096,
-          stored_bytes: 2048,
-          unique_chunks: 3,
-        });
+        return cloudStatusJson();
       }
       throw new Error(`unexpected daemon request ${request}`);
     }
@@ -700,6 +726,7 @@ function fixture(options: { extraThreads?: number; manyTurns?: boolean } = {}) {
     }
     if (typeof request === "object" && request !== null) {
       const record = request as JsonObject;
+      if ("WebCloudStatus" in record) return cloudStatusJson();
       if ("WebCredentialsStatus" in record) {
         const status = record.WebCredentialsStatus as { profile: string };
         return JSON.stringify({ profile: status.profile, configured: false });
@@ -767,12 +794,14 @@ test("opens on Spaces with Threads list/detail, no duplicate brand or legacy sil
   expect(unbound.indexOf("#1")).toBeLessThan(unbound.indexOf("#2"));
 });
 
-test("Thread list and Turn timeline paginate consistently with load more", async () => {
+test("Thread list and Turn timeline switch pages with Prev/Next controls", async () => {
   const { calls, modules } = fixture({ extraThreads: 30, manyTurns: true });
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
   await app.waitFor("id:thread-list-count");
-  await app.waitFor("text:Showing 25 of 32 Thread(s)");
-  expect(app.texts().join("\n")).toContain("Showing 20 of 25 Turn(s)");
+  await app.waitFor("text:Showing 1–25 of 32 Thread(s)");
+  await app.waitFor("text:Page 1 of 2");
+  expect(app.texts().join("\n")).toContain("Showing 1–20 of 25 Turn(s)");
+  expect(app.texts().join("\n")).toContain("Page 1 of 2");
   expect(
     calls.some(
       (call) =>
@@ -781,13 +810,13 @@ test("Thread list and Turn timeline paginate consistently with load more", async
         Number(call.limit) === 25,
     ),
   ).toBe(true);
+  expect(app.shows("id:load-more-threads")).toBe(false);
+  expect(app.shows("id:load-more-turns")).toBe(false);
 
-  await app.press("id:load-more-threads");
-  await app.waitFor("text:Showing 32 of 32 Thread(s)");
-  expect(calls.some((call) => call.op === "thread_list" && Number(call.offset) === 25)).toBe(true);
-
-  await app.press("id:load-more-turns");
-  await app.waitFor("text:Showing 25 of 25 Turn(s)");
+  await app.press("id:turn-page-next");
+  await app.waitFor("text:Showing 21–25 of 25 Turn(s)");
+  await app.waitFor("id:turn-page-info");
+  expect(app.texts().join("\n")).toContain("Page 2 of 2");
   expect(
     calls.some(
       (call) =>
@@ -797,8 +826,92 @@ test("Thread list and Turn timeline paginate consistently with load more", async
     ),
   ).toBe(true);
   const texts = app.texts();
+  expect(texts).toContain("#21");
   expect(texts).toContain("#25");
-  expect(texts.indexOf("#1")).toBeLessThan(texts.indexOf("#2"));
+  expect(texts).not.toContain("#1");
+
+  await app.press("id:thread-page-next");
+  await app.waitFor("text:Showing 26–32 of 32 Thread(s)");
+  expect(calls.some((call) => call.op === "thread_list" && Number(call.offset) === 25)).toBe(true);
+});
+
+test("binding actions and continue planning include node, cwd, provider and prompt", async () => {
+  const { calls, modules } = fixture();
+  const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await app.waitFor("id:binding-banner");
+  await app.waitFor("text:Live binding");
+
+  await app.press("id:thread-unbind");
+  await app.waitFor("text:Clear live binding?");
+  await app.press("id:unbind-confirm");
+  await app.waitUntil(() => calls.some((call) => call.op === "thread_unbind"));
+  await app.waitFor("text:No live binding");
+
+  await app.press("id:thread-bind");
+  await app.waitFor("text:Bind live session");
+  await app.type("id:bind-provider", "codex");
+  await app.type("id:bind-session-id", "acp-sess-2");
+  await app.type("id:bind-cwd", "/home/dev/demo/app");
+  await app.type("id:bind-capabilities", "resume, replay");
+  await app.type("id:bind-lease-holder", "node-b");
+  await app.press("id:bind-confirm");
+  await app.waitUntil(() => calls.some((call) => call.op === "thread_bind"));
+  const bindCall = calls.find((call) => call.op === "thread_bind");
+  expect(bindCall?.provider).toBe("codex");
+  expect(bindCall?.session_id).toBe("acp-sess-2");
+  expect(bindCall?.cwd).toBe("/home/dev/demo/app");
+  expect(bindCall?.transport).toBe("acp");
+  expect(bindCall?.capabilities).toEqual(["resume", "replay"]);
+  expect(bindCall?.lease_holder).toBe("node-b");
+  expect(typeof bindCall?.expected).toBe("string");
+  await app.waitFor("text:Live binding");
+  const boundTexts = app.texts().join("\n");
+  expect(boundTexts).toContain("acp-sess-2");
+  expect(boundTexts).toContain("node-b");
+
+  await app.press("id:thread-continue");
+  await app.waitFor("text:Continue bound Thread");
+  expect(app.texts().join("\n")).toContain("Bound session: codex / acp-sess-2");
+  await app.type("id:continue-prompt", "continue with the next patch");
+  await app.press("id:continue-consent");
+  await app.press("id:continue-plan");
+  await app.waitUntil(() => calls.some((call) => call.op === "thread_continue_plan"));
+  const planCall = calls.find((call) => call.op === "thread_continue_plan");
+  expect(planCall?.provider).toBe("codex");
+  expect(planCall?.prompt).toBe("continue with the next patch");
+  expect(planCall?.node).toBe("local");
+  expect(planCall?.cwd).toBe("/home/dev/demo/app");
+  await app.waitFor("id:continue-plan-result");
+});
+
+test("narrow desktop width keeps Thread detail reachable with a back button", async () => {
+  const { modules } = fixture();
+  const app = await open("./App.tsx", { width: 1000, height: 820, modules });
+  await app.waitFor("id:thread-list");
+  await app.press("id:thread-row-thread-live");
+  await app.waitFor("id:thread-detail");
+  expect(app.shows("id:thread-back")).toBe(true);
+  expect(app.texts().join("\n")).toContain("Inspect the patch");
+  await app.press("id:thread-back");
+  await app.waitFor("id:thread-list");
+});
+
+test("unconfigured cloud shows local state without cloud-backed or pending labels", async () => {
+  const { modules } = fixture({ cloudConfigured: false });
+  const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await app.waitFor("id:space-screen");
+  await app.waitFor("id:thread-detail");
+  await app.waitFor("id:binding-banner");
+  const texts = app.texts().join("\n");
+  expect(texts).toContain("Personal Space · local");
+  expect(texts).not.toContain("Personal Space · cloud-backed");
+  expect(texts).not.toContain("cloud-backed");
+  expect(texts).not.toContain("pending");
+  await app.press("text:Replica");
+  await app.waitFor("id:replica-no-cloud");
+  const replicaTexts = app.texts().join("\n");
+  expect(replicaTexts).toContain("Cloud sync not configured");
+  expect(replicaTexts).toContain("local only");
 });
 
 test("fork, versions/history, restore, merge and Studio edits call the Thread core", async () => {
