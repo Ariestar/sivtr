@@ -116,9 +116,6 @@ pub fn search(conn: &Connection, fields: &Map<String, Value>) -> Result<Value> {
     let limit = optional_u32(fields, "limit")?.unwrap_or(20) as usize;
     let offset = optional_u32(fields, "offset")?.unwrap_or(0) as usize;
     let query_terms = terms(&query);
-    if query_terms.is_empty() && query.trim().is_empty() {
-        // Empty query browses recent Threads/Turns rather than returning nothing.
-    }
     let (_, threads) =
         store::list_threads_query(conn, include_archived, false, None, 0, 0, None, None, None)?;
     let mut hits = Vec::new();
@@ -210,19 +207,30 @@ pub fn search(conn: &Connection, fields: &Map<String, Value>) -> Result<Value> {
             }));
         }
     }
-    hits.sort_by(|left, right| {
-        right["score"]
-            .as_f64()
-            .unwrap_or_default()
-            .partial_cmp(&left["score"].as_f64().unwrap_or_default())
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                left["ref"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .cmp(right["ref"].as_str().unwrap_or_default())
-            })
-    });
+    // Terminal history is a reverse timeline, not a lexicographic list of content ids.
+    if source_kind_filter.as_deref() == Some("terminal") && query_terms.is_empty() {
+        hits.sort_by_cached_key(|hit| {
+            let time = hit["provenance"]["started_at"]
+                .as_str()
+                .or_else(|| hit["provenance"]["ended_at"].as_str())
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+            std::cmp::Reverse((time, hit["position"].as_u64()))
+        });
+    } else {
+        hits.sort_by(|left, right| {
+            right["score"]
+                .as_f64()
+                .unwrap_or_default()
+                .partial_cmp(&left["score"].as_f64().unwrap_or_default())
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    left["ref"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .cmp(right["ref"].as_str().unwrap_or_default())
+                })
+        });
+    }
     let total = hits.len();
     let page: Vec<Value> = hits.into_iter().skip(offset).take(limit).collect();
     let facet = |map: BTreeMap<String, usize>| -> Value {

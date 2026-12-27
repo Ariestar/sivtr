@@ -1,7 +1,7 @@
 import { computed, effect, resource, signal, Text, untracked, View } from 'nsh';
 import { desk, deskError, interrupt, refreshDesk, returnStack, returnToFocus } from '../app/attention-state';
 import { navigate, route } from '../app/router';
-import { requestContinueThread, streamJobs, threadRefreshVersion } from '../app/thread-state';
+import { requestContinueThread, requestThreadRefresh, streamJobs, threadRefreshVersion, updateRoomDraft } from '../app/thread-state';
 import { RouteToolbar } from '../app/toolbar';
 import { errorTextOr } from '../console/common';
 import { shortHash } from '../console/thread-model';
@@ -429,8 +429,7 @@ export function AttentionScreen() {
   }
 
   function inspectActivity(activity: Activity) {
-    const fallback = desk().tasks.find((item) => item.id === selectedTaskId())?.threads[0] ?? '';
-    const threadId = activity.thread || fallback;
+    const threadId = activity.thread;
     if (!threadId) return;
     interrupt({ name: 'threads', threadId }, activity.id);
   }
@@ -445,17 +444,19 @@ export function AttentionScreen() {
       const result = await threadCall<{ thread: ThreadSummary }>({
         op: 'thread_create',
         title: titleText,
-        text: prompt || titleText,
+        text: titleText,
       });
       const created = result.thread;
       if (!created?.id) throw new Error('Thread creation returned no Thread');
+      updateRoomDraft(created.id, { prompt: prompt || titleText });
+      requestThreadRefresh();
       await editTask({ id: taskId, thread: created.id });
       rememberThreadTitle(created.id, created.title || titleText);
       if (selectedTaskId() === taskId && newThreadPrompt().trim() === prompt) {
         newThreadPrompt.set('');
       }
       await refreshDesk();
-      if (untracked(() => selectedTaskId()) !== taskId) return;
+      if (route().name !== "tasks" || selectedTaskId() !== taskId) return;
       interrupt({ name: 'threads', threadId: created.id });
       const focusComposer = () => {
         const current = route();

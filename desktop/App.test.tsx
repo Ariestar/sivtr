@@ -466,6 +466,12 @@ function fixture(options: {
       const task = tasks.find(item => item.id === payload.id);
       return { activities: activities.filter(a => task?.threads.includes(String(a.thread))) };
     }
+    if (op === 'thread_search' && payload.source_kind === 'terminal') {
+      const hit={thread_id:'thread-fork',thread_title:'Demo shell',version_id:HASH(3),turn_id:'turn-file',position:2,
+        ref:'thread/thread-fork@'+HASH(3)+'/turn-file',title:'cargo test --workspace',snippet:'failure in search',
+        provenance:{source_kind:'terminal',source_id:'session-1',started_at:'2026-12-01T10:12:00Z'}};
+      return {total:1,limit:20,offset:0,hits:[hit],refs:[hit.ref]};
+    }
     if (op === 'attention_preview') return {text:'Only the selected turn',digest:'a'.repeat(64)};
     if (op === 'attention_changes') return {
       branch:{name:'feature/search', detached:false, unborn:false},
@@ -2213,4 +2219,73 @@ test("Review handoff previews selected pinned turns and never continues the targ
   expect(plan?.reference_digest).toBe("a".repeat(64));
   expect(plan?.fresh).toBe(true);
   expect(plan?.turns).toBe(undefined);
+});
+
+
+test("A task follows explicitly linked work and returns from Inspect without taking unrelated results", async () => {
+  const {modules, calls} = fixture({attention:{activities:[
+    { id:'linked',thread:'thread-live',seq:1,title:'Check scope',state:'completed',kind:'check',detail:'Tests passed' },
+    { id:'other',thread:'thread-fork',seq:2,title:'Unrelated output',state:'completed',kind:'terminal' },
+  ]}});
+  const app=await open("./App.tsx",{width:1260,height:850,modules});
+  await app.waitFor("id:home-screen");
+  await app.press("id:nav-tasks");
+  await app.type("id:task-title", "Scope fix");
+  await app.press("id:task-create");
+  await app.waitFor("id:task-add-1");
+  await app.press("id:task-add-1");
+  await app.waitFor("id:task-link-1-thread-live");
+  await app.press("id:task-link-1-thread-live");
+  await app.waitFor("id:task-thread-1-thread-live");
+  await app.press("id:task-open-1");
+  await app.waitFor("id:task-activity-linked");
+  expect(app.shows("id:task-activity-other")).toBe(false);
+  expect(calls.some(c => c.op === "attention_task_activity" && c.id === "1")).toBe(true);
+  await app.press("id:task-inspect-linked");
+  await app.waitFor("id:room-inspector");
+  await app.press("id:attention-return");
+  await app.waitFor("id:task-detail-1");
+});
+
+
+test("Terminal history selects a pinned command without starting a session", async () => {
+  const {modules,calls} = fixture();
+  const app = await open("./App.tsx", {width:1260,height:880,modules});
+  await app.waitFor("id:nav-terminal");
+  await app.press("id:nav-terminal");
+  await app.waitFor("id:terminal-hit-turn-file");
+  await app.press("id:terminal-select-turn-file");
+  await app.waitFor("id:terminal-history-selection");
+  expect(calls.some(c => c.op === "thread_search" && c.source_kind === "terminal")).toBe(true);
+  expect(calls.some(c => c.op === "terminal_start" || c.op === "thread_continue_stream_start")).toBe(false);
+  await app.press("id:terminal-send-current");
+  await app.waitFor("id:thread-detail");
+  await app.waitFor("id:room-seed-info");
+  expect(calls.some(c => c.op === "terminal_start" || c.op === "thread_continue_stream_start")).toBe(false);
+});
+
+
+test("700x600 keeps the timeline and Send visible even with execution settings open", async () => {
+  const {modules} = fixture();
+  const app = await open("./App.tsx", {width:700, height:600, modules});
+  await openThreadRoom(app);
+  const checkRoom = () => {
+    const timeline = app.layout("id:thread-timeline");
+    const send = app.layout("id:continue-stream-start");
+    const settings = app.layout("id:room-settings-scroll");
+    expect(timeline?.height ?? 0).toBeGreaterThan(48);
+    expect(settings?.height ?? 0).toBeGreaterThan(0);
+    expect(send?.height ?? 0).toBeGreaterThan(16);
+    expect((send?.y ?? 600) + (send?.height ?? 0)).toBeLessThanOrEqual(600);
+  };
+  await app.waitFor("id:continue-stream-start");
+  checkRoom();
+  await app.press("id:room-focus-toggle");
+  await app.press("id:focus-run-settings");
+  await app.waitFor("id:room-settings-scroll");
+  checkRoom();
+  await app.press("id:room-focus-toggle");
+  await app.press("id:room-narrow-graph");
+  await app.waitFor("id:room-rail");
+  expect(app.layout("id:room-rail")?.width ?? 0).toBeGreaterThan(650);
 });

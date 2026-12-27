@@ -837,6 +837,30 @@ fn execution_target_requires_node_absolute_cwd_and_consent() {
 }
 
 #[test]
+fn terminal_history_orders_by_capture_time_before_paging() {
+    let conn = open();
+    for (title, at) in [
+        ("newer", "2026-02-20T12:00:00Z"),
+        ("older", "2026-02-20T14:00:00+04:00"),
+    ] {
+        execute(
+            &conn,
+            json!({"op":"thread_create", "title":title,"text":title,
+                "provenance":{"source_kind":"terminal","started_at":at}
+            }),
+        )
+        .expect("terminal turn");
+    }
+    let results = execute(
+        &conn,
+        json!({"op":"thread_search","source_kind":"terminal","limit":1}),
+    )
+    .expect("terminal history");
+    assert_eq!(results["total"], 2);
+    assert_eq!(results["hits"][0]["thread_title"], "newer");
+}
+
+#[test]
 fn search_returns_thread_version_turn_refs_and_facets() {
     let conn = open();
     let created = execute(

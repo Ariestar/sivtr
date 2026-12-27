@@ -3,6 +3,7 @@ import { effect, keymap, resource, Scroll, signal, Text, View, windowSize } from
 import { Menu } from "nsh/desktop";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { APP_SHORTCUTS, applicationMenuItems, shortcutLabel } from "./commands";
+import { TerminalHistoryScreen } from '../screens/terminal-history';
 import { AttentionScreen, ReturnButton } from '../screens/attention';
 import { desk, deskError, focusMode, inspectId, interrupt, refreshDesk, returnStack } from './attention-state';
 import { currentThreadId } from './router';
@@ -35,6 +36,7 @@ const MOBILE_ITEMS: { key: NavKey; label: string; icon: IconName }[] = [
   { key: "home", label: "Now", icon: "Focus" },
   { key: "inbox", label: "Inbox", icon: "Activity" },
   { key: "tasks", label: "Tasks", icon: "CheckCircle2" },
+  { key: "terminal", label: "Terminal", icon: "Terminal" },
   { key: "threads", label: "Threads", icon: "Layers" },
   { key: "replica", label: "Replica", icon: "Cloud" },
   { key: "settings", label: "Settings", icon: "Settings" },
@@ -140,6 +142,7 @@ function Sidebar() {
             navigate(navTarget("threads"));
           }}
         />
+        <SidebarItem label="Terminal history" testID="nav-terminal" icon="Terminal" selected={route().name === 'terminal'} onPress={() => navigate({name:'terminal'})} />
         <SidebarItem
           testID="nav-archive"
           label="Archive"
@@ -220,6 +223,7 @@ function ScreenRouter() {
         </View>
       );
     }
+    if (current.name === 'terminal') return <TerminalHistoryScreen />;
     if (current.name === 'inbox' || current.name === 'tasks') return <AttentionScreen />;
     return <ThreadsScreen />;
   };

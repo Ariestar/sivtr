@@ -10,6 +10,7 @@ export type RunStatus = "running" | "idle" | "failed" | "cancelled";
 
 export type Run = {
   id: string;
+  participant: string;
   thread_id: string;
   base_version: string;
   last_version: string;

@@ -350,7 +350,9 @@ bun install --frozen-lockfile
 bun run build
 ```
 
-Desktop console (Native Shell / NSH 0.10.1; on Windows install with `scoop install nsh`):
+Open **Now** to continue working, or select a captured command in **Terminal history**. In a Thread, focus on the conversation or inspect the activity graph for delegation and terminal output. The Inbox holds pending decisions and follow-ups. Return restores your draft, selection and reading position. Parallel participants need non-overlapping working directories.
+
+Desktop console (Native Shell / NSH 0.11.0; on Windows install with `scoop install nsh`):
 
 ```bash
 cd desktop

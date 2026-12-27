@@ -105,13 +105,13 @@ $arch = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitect
 }
 
 $outBase = Join-Path (Join-Path $desktop ".nsh") "out"
-$packageRoot = Join-Path $outBase "package"
 $artifactDir = Join-Path $outBase "dist"
 $cliName = if ($Target -eq "windows") { "sivtr.exe" } else { "sivtr" }
 $cliPath = Join-Path (Join-Path (Join-Path $repoRoot "target") "release") $cliName
 
 $tempHome = Join-Path ([System.IO.Path]::GetTempPath()) ("sivtr-desktop-home-" + [guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Force $tempHome | Out-Null
+$packageRoot = Join-Path $tempHome "package"
+New-Item -ItemType Directory -Path $tempHome -ErrorAction Stop | Out-Null
 $previousHome = $env:SIVTR_HOME
 $previousOffline = $env:SIVTR_DAEMON_OFFLINE
 $env:SIVTR_HOME = $tempHome
@@ -131,12 +131,10 @@ try {
         throw "Expected NSH $NshVersion, got: $nshVersionText"
     }
 
-    foreach ($dir in @($packageRoot, $artifactDir)) {
-        if (Test-Path $dir) {
-            Remove-Item -Recurse -Force $dir
-        }
-        New-Item -ItemType Directory -Force $dir | Out-Null
-    }
+    # Never delete a developer's previous builds. Stage the unpacked runner in
+    # this invocation's private scratch directory; only copy finished archives out.
+    New-Item -ItemType Directory -Path $packageRoot -ErrorAction Stop | Out-Null
+    New-Item -ItemType Directory -Path $artifactDir -Force -ErrorAction Stop | Out-Null
 
     Write-Host "Building the sivtr CLI..."
     Invoke-Native -FilePath cargo -Arguments @("build", "--release", "--locked", "--bin", "sivtr") -WorkingDirectory $repoRoot
@@ -182,7 +180,7 @@ try {
         $packagedCli = Join-Path $sidecarDir $cliName
         Copy-Item -Path $cliPath -Destination $packagedCli -Force
         $artifact = Join-Path $artifactDir "$appName-$version-$Target-$arch.zip"
-        Compress-Archive -Path $appDir -DestinationPath $artifact -CompressionLevel Optimal
+        Compress-Archive -Path $appDir -DestinationPath $artifact -CompressionLevel Optimal -Force
         Copy-Item -Path $artifact -Destination (Join-Path $packageRoot "$appName.zip") -Force
         $archiveEntry = "$appName/bin/$cliName"
 
@@ -294,12 +292,14 @@ try {
     } else {
         $env:SIVTR_DAEMON_OFFLINE = $previousOffline
     }
-    $tempRootFull = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath())
-    $tempHomeFull = [System.IO.Path]::GetFullPath($tempHome)
-    if (
-        (Split-Path -Leaf $tempHomeFull).StartsWith("sivtr-desktop-home-", [StringComparison]::Ordinal) -and
-        $tempHomeFull.StartsWith($tempRootFull, [StringComparison]::OrdinalIgnoreCase)
-    ) {
-        Remove-Item -Recurse -Force $tempHome -ErrorAction SilentlyContinue
+    $tempRoot = (Resolve-Path -LiteralPath ([System.IO.Path]::GetTempPath())).Path
+    $scratch = Get-Item -LiteralPath $tempHome -Force -ErrorAction Stop
+    $profile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+    if ($scratch.Name -notmatch '^sivtr-desktop-home-[0-9a-f]{32}$' -or
+        $scratch.FullName -eq $profile -or $scratch.FullName -eq $scratch.Root.FullName -or
+        $scratch.Parent.FullName -ne [IO.Path]::TrimEndingDirectorySeparator($tempRoot) -or
+        ($scratch.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Refusing to remove unsafe package scratch path: $tempHome"
     }
+    Remove-Item -LiteralPath $scratch.FullName -Recurse -Force -ErrorAction Stop
 }

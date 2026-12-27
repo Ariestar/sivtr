@@ -23,6 +23,7 @@ export type AppCommandId =
   | "goto-home"
   | "goto-inbox"
   | "goto-tasks"
+  | "goto-terminal"
   | "return-focus"
   | "goto-threads"
   | "goto-archive"
@@ -55,6 +56,7 @@ function openSettings(): void {
 export function runAppCommand(id: AppCommandId): void {
   switch (id) {
     case "goto-inbox": interrupt({ name: "inbox" }); return;
+    case "goto-terminal": navigate({ name: "terminal" }); return;
     case "goto-tasks": navigate({ name: "tasks" }); return;
     case "return-focus": if (returnStack().length) returnToFocus(); return;
     case "goto-home":
@@ -112,9 +114,10 @@ export function paletteCommands(): PaletteCommand[] {
   const hasThread = current.name === "threads" && Boolean(current.threadId);
   return [
     { id: "goto-inbox", label: "Review Inbox", group: "Go", shortcut: "mod+shift+i" },
+    { id: "goto-terminal", label: "Search terminal history", group: "Go", keywords: ["commands", "output", "shell"] },
     { id: "goto-tasks", label: "Go to Tasks", group: "Go" },
     { id: "return-focus", label: "Return to focus", group: "Go", shortcut: "mod+shift+backspace", disabled: !returnStack().length },
-    { id: "goto-home", label: "Go to Now", group: "Go", shortcut: "mod+1", keywords: ["live", "shelf", "pinned"] },
+    { id: "goto-home", label: "Go to Now", group: "Go", shortcut: "mod+1", keywords: ["live", "home", "pinned"] },
     { id: "goto-threads", label: "Go to All Threads", group: "Go", shortcut: "mod+2", keywords: ["workspaces", "search"] },
     { id: "goto-archive", label: "Go to Archive", group: "Go", keywords: ["archived"] },
     { id: "goto-replica", label: "Go to Replica", group: "Go", shortcut: "mod+3", keywords: ["cloud", "sync"] },
@@ -278,7 +281,7 @@ export function applicationMenuItems(): (MenuItem | null | undefined | false)[] 
       },
       { type: "separator" },
       {
-        label: "Home",
+        label: "Now",
         shortcut: "mod+1",
         onSelect: () => runAppCommand("goto-home"),
       },

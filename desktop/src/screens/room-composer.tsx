@@ -1,5 +1,5 @@
 import type { InputRef } from "nsh";
-import { computed, effect, signal, Text, untracked, View } from "nsh";
+import { computed, effect, signal, Text, untracked, View, windowSize } from "nsh";
 import { focusMode, refreshDesk } from "../app/attention-state";
 import { selectedTurns } from "../app/selection-state";
 import {
@@ -657,63 +657,6 @@ export function RoomComposer(props: RoomComposerProps) {
             </Text>
           </If>
         </View>
-        <If when={!focusMode()}>
-        <View
-          testID="run-banner"
-          class={cn(
-            "gap-1 rounded-md border px-2.5 py-1.5",
-            activeRun()?.status === "running"
-              ? "border-verified/30 bg-verified/10"
-              : "border-rule bg-surface",
-          )}
-        >
-          <If
-            when={activeRun() !== null && activeRun() !== undefined}
-            else={
-              <View class="gap-0.5">
-                <View class="flex-row flex-wrap items-center gap-2">
-                  <Icon name="Bot" size={12} tone="muted" />
-                  <Text class="text-[11px] font-semibold text-ink">No agent Run yet</Text>
-                  <Text class="text-[10px] text-muted">
-                    Continuing starts a new agent session seeded from explicit Turns.
-                  </Text>
-                </View>
-              </View>
-            }
-          >
-            <View class="flex-row flex-wrap items-center gap-2">
-              <Icon
-                name={activeRun()?.status === "running" ? "LoaderCircle" : "Bot"}
-                size={12}
-                tone={activeRun()?.status === "running" ? "verified" : "muted"}
-                class={activeRun()?.status === "running" ? "animate-spin" : undefined}
-              />
-              <Text class="text-[11px] font-semibold text-ink">Agent Run</Text>
-              <Badge
-                variant={
-                  activeRun()?.status === "failed"
-                    ? "danger"
-                    : activeRun()?.status === "cancelled"
-                      ? "warning"
-                      : activeRun()?.status === "running"
-                        ? "verified"
-                        : "default"
-                }
-                label={activeRun()?.status ?? "idle"}
-              />
-              <Text class="font-mono text-[10px] text-ink">
-                {activeRun()?.provider} · session {activeRun()?.session_id ?? "starting"}
-              </Text>
-            </View>
-            <Text class="font-mono text-[10px] text-muted">
-              node {activeRun()?.node_id} · cwd {activeRun()?.cwd} · base{" "}
-              {shortHash(activeRun()?.base_version, 10)} · last{" "}
-              {shortHash(activeRun()?.last_version, 10)}
-            </Text>
-          </If>
-        </View>
-
-        </If>
         <TextInput
           ref={(node) => {
             promptInput = node;
@@ -721,295 +664,356 @@ export function RoomComposer(props: RoomComposerProps) {
           testID="continue-prompt"
           accessibilityLabel="Continue prompt"
           multiline
-          class="min-h-[60px]"
+          class="min-h-[60px] max-h-[90px]"
           placeholder="Ask the agent to continue this Thread…"
           value={draft().prompt}
           onChange={(value) => patch({ prompt: value })}
         />
 
-        <If when={details()}>
-        <View class="grid grid-cols-2 gap-2 md:grid-cols-4">
-          <View class="gap-0.5">
-            <Text class="text-[10px] text-muted">Participant</Text>
-            <TextInput
-              testID="room-participant"
-              accessibilityLabel="Participant"
-              placeholder="main"
-              value={draft().participant}
-              onChange={(value) => patch({ participant: value })}
-            />
-          </View>
-          <View class="gap-0.5">
-            <Text class="text-[10px] text-muted">Node target</Text>
-            <TextInput
-              testID="continue-node"
-              accessibilityLabel="Node target"
-              placeholder="local"
-              value={draft().node}
-              onChange={(value) => patch({ node: value })}
-            />
-          </View>
-          <View class="gap-0.5">
-            <Text class="text-[10px] text-muted">Provider</Text>
-            <TextInput
-              testID="continue-provider"
-              accessibilityLabel="Continue provider"
-              placeholder="codex"
-              value={draft().provider}
-              onChange={(value) => patch({ provider: value })}
-            />
-          </View>
-          <View class="gap-0.5">
-            <Text class="text-[10px] text-muted">Absolute cwd</Text>
-            <TextInput
-              testID="continue-cwd"
-              accessibilityLabel="Absolute cwd"
-              placeholder="/absolute/path"
-              value={draft().cwd}
-              onChange={(value) => patch({ cwd: value })}
-            />
-          </View>
-        </View>
-
-        <View class="gap-0.5">
-          <Text class="text-[10px] text-muted">ACP agent command (argv)</Text>
-          <TextInput
-            testID="continue-command"
-            accessibilityLabel="ACP agent command"
-            placeholder="codex-acp --stdio"
-            value={draft().command}
-            onChange={(value) => patch({ command: value })}
-          />
-        </View>
-
-        <View class="gap-1.5 rounded-md border border-rule bg-surface px-2.5 py-2">
-          <View class="flex-row flex-wrap items-center gap-2">
-            <Text class="text-[11px] font-semibold text-ink">Execution profiles</Text>
-            <Text class="text-[10px] leading-4 text-muted">
-              Local to this device. Do not store API keys, tokens or other secrets;
-              one-time consent is never saved.
-            </Text>
-          </View>
-          <View class="flex-row flex-wrap items-center gap-2">
-            <If
-              when={executionProfiles().length > 0}
-              else={
-                <Text class="text-[11px] text-muted">
-                  No saved profiles yet — save the current provider, argv and MCP servers.
-                </Text>
-              }
-            >
-              <Each of={executionProfiles()} key={(profile) => profile.id}>
-                {(profile) => (
-                  <View class="flex-row items-center gap-0.5 rounded-md border border-rule bg-card px-1 py-0.5">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      testID={`room-profile-apply-${profile().id}`}
-                      accessibilityLabel={`Use profile ${profile().name}`}
-                      disabled={profileBusy()}
-                      onPress={() => applyProfile(profile())}
-                    >
-                      <Text class="text-[11px] font-medium text-ink">
-                        {profileLabel(profile())}
-                      </Text>
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      testID={`room-profile-delete-${profile().id}`}
-                      accessibilityLabel={`Delete profile ${profile().name}`}
-                      disabled={profileBusy()}
-                      onPress={() => {
-                        void removeProfile(profile().id);
-                      }}
-                    >
-                      <Icon name="Trash2" size={11} tone="muted" />
-                      <Text class="text-[10px] text-muted">Delete</Text>
-                    </Button>
-                  </View>
-                )}
-              </Each>
-            </If>
-          </View>
-          <View class="flex-row flex-wrap items-center gap-2">
-            <View class="min-w-[140px] flex-1">
-              <TextInput
-                testID="room-profile-name"
-                accessibilityLabel="Profile name"
-                placeholder="Profile name"
-                maxLength={128}
-                value={profileName()}
-                onChange={(value) => profileName.set(value)}
-              />
-            </View>
-            <Button
-              variant="outline"
-              size="sm"
-              testID="room-profile-save"
-              disabled={profileBusy()}
-              busy={profileBusy()}
-              onPress={() => {
-                void saveCurrentProfile();
-              }}
-            >
-              <Text class="text-[12px] font-medium">Save profile</Text>
-            </Button>
-          </View>
-        </View>
-
-        <View class="gap-1.5">
-          <View class="flex-row flex-wrap items-center gap-2">
-            <Text class="text-[10px] text-muted">MCP stdio servers (optional)</Text>
-            <Button
-              variant="outline"
-              size="sm"
-              testID="room-mcp-add"
-              onPress={addMcpServer}
-            >
-              <Icon name="Plus" size={11} tone="ink" />
-              <Text class="text-[11px] font-medium">Add server</Text>
-            </Button>
-          </View>
-          <If when={draft().mcpServers.length > 0}>
-            <Each of={draft().mcpServers} key="index">
-              {(row, index) => (
-                <View class="grid grid-cols-1 gap-2 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_auto] md:items-end">
-                  <View class="gap-0.5">
-                    <Text class="text-[10px] text-muted">MCP name</Text>
-                    <TextInput
-                      testID={`room-mcp-name-${index()}`}
-                      accessibilityLabel={`MCP server ${index() + 1} name`}
-                      placeholder="context7"
-                      value={row().name}
-                      onChange={(value) => updateMcpServer(index(), { name: value })}
-                    />
-                  </View>
-                  <View class="gap-0.5">
-                    <Text class="text-[10px] text-muted">MCP command</Text>
-                    <TextInput
-                      testID={`room-mcp-command-${index()}`}
-                      accessibilityLabel={`MCP server ${index() + 1} command`}
-                      placeholder="npx"
-                      value={row().command}
-                      onChange={(value) => updateMcpServer(index(), { command: value })}
-                    />
-                  </View>
-                  <View class="gap-0.5">
-                    <Text class="text-[10px] text-muted">MCP args</Text>
-                    <TextInput
-                      testID={`room-mcp-args-${index()}`}
-                      accessibilityLabel={`MCP server ${index() + 1} args`}
-                      placeholder="-y @upstash/context7-mcp"
-                      value={row().args}
-                      onChange={(value) => updateMcpServer(index(), { args: value })}
-                    />
-                  </View>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    testID={`room-mcp-remove-${index()}`}
-                    accessibilityLabel={`Remove MCP server ${index() + 1}`}
-                    onPress={() => removeMcpServer(index())}
-                  >
-                    <Icon name="Trash2" size={12} tone="muted" />
-                  </Button>
-                </View>
+        <If when={!focusMode() || details() || referenceTargets().length > 0}>
+          <ScrollArea testID="room-settings-scroll"
+            class={windowSize().height < 720 ? "max-h-[126px] shrink-0" : "max-h-[216px] shrink-0"}
+            contentClass="gap-2 pr-1">
+            <If when={!focusMode()}>
+            <View
+              testID="run-banner"
+              class={cn(
+                "gap-1 rounded-md border px-2.5 py-1.5",
+                activeRun()?.status === "running"
+                  ? "border-verified/30 bg-verified/10"
+                  : "border-rule bg-surface",
               )}
-            </Each>
-          </If>
-        </View>
-
-        </If>
-        <If when={referenceTargets().length > 0}>
-          <View
-            testID="room-reference-panel"
-            class="gap-1.5 rounded-md border border-warn/30 bg-warn/10 px-2.5 py-1.5"
-          >
-            <View class="flex-row flex-wrap items-center gap-2">
-              <Icon name="Link2" size={12} tone="warn" />
-              <Text class="text-[11px] font-semibold text-ink">
-                Explicit cross-Thread references
-              </Text>
-              <Badge
-                variant="warning"
-                label={`${referenceAddresses()?.length ?? 0} reference(s) · fresh`}
-              />
-              <View class="flex-1" />
-              <Button
-                variant="outline"
-                size="sm"
-                testID="room-reference-preview"
-                disabled={previewBusy() || referenceAddresses() === null}
-                busy={previewBusy()}
-                onPress={() => {
-                  void previewReferences();
-                }}
-              >
-                <Icon name="Eye" size={11} tone="ink" />
-                <Text class="text-[12px] font-medium">
-                  {visiblePreview() ? "Preview again" : "Preview references"}
-                </Text>
-              </Button>
-            </View>
-            <Text class="text-[10px] leading-4 text-muted">
-              Only these selected Turns are read for the preview. Nothing unselected is
-              included; Plan and Send send references + reference_digest + fresh: true
-              with no replay seed.
-            </Text>
-            <If
-              when={referenceAddresses() !== null}
-              else={
-                <Text class="text-[10px] text-danger">
-                  Selected Turns need Thread, Version and Turn ids before previewing.
-                </Text>
-              }
             >
-              <Each of={referenceAddresses() ?? []} key={(reference) => reference}>
-                {(reference) => (
-                  <Text class="min-w-0 font-mono text-[10px] leading-4 text-ink">
-                    {reference()}
+              <If
+                when={activeRun() !== null && activeRun() !== undefined}
+                else={
+                  <View class="gap-0.5">
+                    <View class="flex-row flex-wrap items-center gap-2">
+                      <Icon name="Bot" size={12} tone="muted" />
+                      <Text class="text-[11px] font-semibold text-ink">No agent Run yet</Text>
+                      <Text class="text-[10px] text-muted">
+                        Continuing starts a new agent session seeded from explicit Turns.
+                      </Text>
+                    </View>
+                  </View>
+                }
+              >
+                <View class="flex-row flex-wrap items-center gap-2">
+                  <Icon
+                    name={activeRun()?.status === "running" ? "LoaderCircle" : "Bot"}
+                    size={12}
+                    tone={activeRun()?.status === "running" ? "verified" : "muted"}
+                    class={activeRun()?.status === "running" ? "animate-spin" : undefined}
+                  />
+                  <Text class="text-[11px] font-semibold text-ink">Agent Run</Text>
+                  <Badge
+                    variant={
+                      activeRun()?.status === "failed"
+                        ? "danger"
+                        : activeRun()?.status === "cancelled"
+                          ? "warning"
+                          : activeRun()?.status === "running"
+                            ? "verified"
+                            : "default"
+                    }
+                    label={activeRun()?.status ?? "idle"}
+                  />
+                  <Text class="font-mono text-[10px] text-ink">
+                    {activeRun()?.provider} · session {activeRun()?.session_id ?? "starting"}
                   </Text>
-                )}
-              </Each>
+                </View>
+                <Text class="font-mono text-[10px] text-muted">
+                  node {activeRun()?.node_id} · cwd {activeRun()?.cwd} · base{" "}
+                  {shortHash(activeRun()?.base_version, 10)} · last{" "}
+                  {shortHash(activeRun()?.last_version, 10)}
+                </Text>
+              </If>
+            </View>
+
             </If>
-            <If when={visiblePreview()}>
-              {(preview) => (
-                <View class="gap-1.5">
-                  <ScrollArea class="max-h-[140px] border border-rule rounded-md bg-card px-2 py-1.5">
-                    <Text
-                      testID="room-reference-preview-text"
-                      class="text-[11px] leading-4 text-ink"
-                    >
-                      {preview().text}
+            <If when={details()}>
+            <View class="grid grid-cols-2 gap-2 md:grid-cols-4">
+              <View class="gap-0.5">
+                <Text class="text-[10px] text-muted">Participant</Text>
+                <TextInput
+                  testID="room-participant"
+                  accessibilityLabel="Participant"
+                  placeholder="main"
+                  value={draft().participant}
+                  onChange={(value) => patch({ participant: value })}
+                />
+              </View>
+              <View class="gap-0.5">
+                <Text class="text-[10px] text-muted">Node target</Text>
+                <TextInput
+                  testID="continue-node"
+                  accessibilityLabel="Node target"
+                  placeholder="local"
+                  value={draft().node}
+                  onChange={(value) => patch({ node: value })}
+                />
+              </View>
+              <View class="gap-0.5">
+                <Text class="text-[10px] text-muted">Provider</Text>
+                <TextInput
+                  testID="continue-provider"
+                  accessibilityLabel="Continue provider"
+                  placeholder="codex"
+                  value={draft().provider}
+                  onChange={(value) => patch({ provider: value })}
+                />
+              </View>
+              <View class="gap-0.5">
+                <Text class="text-[10px] text-muted">Absolute cwd</Text>
+                <TextInput
+                  testID="continue-cwd"
+                  accessibilityLabel="Absolute cwd"
+                  placeholder="/absolute/path"
+                  value={draft().cwd}
+                  onChange={(value) => patch({ cwd: value })}
+                />
+              </View>
+            </View>
+
+            <View class="gap-0.5">
+              <Text class="text-[10px] text-muted">ACP agent command (argv)</Text>
+              <TextInput
+                testID="continue-command"
+                accessibilityLabel="ACP agent command"
+                placeholder="codex-acp --stdio"
+                value={draft().command}
+                onChange={(value) => patch({ command: value })}
+              />
+            </View>
+
+            <View class="gap-1.5 rounded-md border border-rule bg-surface px-2.5 py-2">
+              <View class="flex-row flex-wrap items-center gap-2">
+                <Text class="text-[11px] font-semibold text-ink">Execution profiles</Text>
+                <Text class="text-[10px] leading-4 text-muted">
+                  Local to this device. Do not store API keys, tokens or other secrets;
+                  one-time consent is never saved.
+                </Text>
+              </View>
+              <View class="flex-row flex-wrap items-center gap-2">
+                <If
+                  when={executionProfiles().length > 0}
+                  else={
+                    <Text class="text-[11px] text-muted">
+                      No saved profiles yet — save the current provider, argv and MCP servers.
                     </Text>
-                  </ScrollArea>
-                  <Text
-                    testID="room-reference-digest"
-                    class="font-mono text-[10px] leading-4 text-muted"
-                  >
-                    digest {preview().digest}
-                  </Text>
-                  <CheckRow
-                    testID="room-reference-confirm"
-                    checked={preview().confirmed}
-                    onChange={(checked) => confirmPreview(checked)}
-                    label="Confirm these referenced Turns for planning and sending"
+                  }
+                >
+                  <Each of={executionProfiles()} key={(profile) => profile.id}>
+                    {(profile) => (
+                      <View class="flex-row items-center gap-0.5 rounded-md border border-rule bg-card px-1 py-0.5">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          testID={`room-profile-apply-${profile().id}`}
+                          accessibilityLabel={`Use profile ${profile().name}`}
+                          disabled={profileBusy()}
+                          onPress={() => applyProfile(profile())}
+                        >
+                          <Text class="text-[11px] font-medium text-ink">
+                            {profileLabel(profile())}
+                          </Text>
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          testID={`room-profile-delete-${profile().id}`}
+                          accessibilityLabel={`Delete profile ${profile().name}`}
+                          disabled={profileBusy()}
+                          onPress={() => {
+                            void removeProfile(profile().id);
+                          }}
+                        >
+                          <Icon name="Trash2" size={11} tone="muted" />
+                          <Text class="text-[10px] text-muted">Delete</Text>
+                        </Button>
+                      </View>
+                    )}
+                  </Each>
+                </If>
+              </View>
+              <View class="flex-row flex-wrap items-center gap-2">
+                <View class="min-w-[140px] flex-1">
+                  <TextInput
+                    testID="room-profile-name"
+                    accessibilityLabel="Profile name"
+                    placeholder="Profile name"
+                    maxLength={128}
+                    value={profileName()}
+                    onChange={(value) => profileName.set(value)}
                   />
                 </View>
-              )}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  testID="room-profile-save"
+                  disabled={profileBusy()}
+                  busy={profileBusy()}
+                  onPress={() => {
+                    void saveCurrentProfile();
+                  }}
+                >
+                  <Text class="text-[12px] font-medium">Save profile</Text>
+                </Button>
+              </View>
+            </View>
+
+            <View class="gap-1.5">
+              <View class="flex-row flex-wrap items-center gap-2">
+                <Text class="text-[10px] text-muted">MCP stdio servers (optional)</Text>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  testID="room-mcp-add"
+                  onPress={addMcpServer}
+                >
+                  <Icon name="Plus" size={11} tone="ink" />
+                  <Text class="text-[11px] font-medium">Add server</Text>
+                </Button>
+              </View>
+              <If when={draft().mcpServers.length > 0}>
+                <Each of={draft().mcpServers} key="index">
+                  {(row, index) => (
+                    <View class="grid grid-cols-1 gap-2 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_auto] md:items-end">
+                      <View class="gap-0.5">
+                        <Text class="text-[10px] text-muted">MCP name</Text>
+                        <TextInput
+                          testID={`room-mcp-name-${index()}`}
+                          accessibilityLabel={`MCP server ${index() + 1} name`}
+                          placeholder="context7"
+                          value={row().name}
+                          onChange={(value) => updateMcpServer(index(), { name: value })}
+                        />
+                      </View>
+                      <View class="gap-0.5">
+                        <Text class="text-[10px] text-muted">MCP command</Text>
+                        <TextInput
+                          testID={`room-mcp-command-${index()}`}
+                          accessibilityLabel={`MCP server ${index() + 1} command`}
+                          placeholder="npx"
+                          value={row().command}
+                          onChange={(value) => updateMcpServer(index(), { command: value })}
+                        />
+                      </View>
+                      <View class="gap-0.5">
+                        <Text class="text-[10px] text-muted">MCP args</Text>
+                        <TextInput
+                          testID={`room-mcp-args-${index()}`}
+                          accessibilityLabel={`MCP server ${index() + 1} args`}
+                          placeholder="-y @upstash/context7-mcp"
+                          value={row().args}
+                          onChange={(value) => updateMcpServer(index(), { args: value })}
+                        />
+                      </View>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        testID={`room-mcp-remove-${index()}`}
+                        accessibilityLabel={`Remove MCP server ${index() + 1}`}
+                        onPress={() => removeMcpServer(index())}
+                      >
+                        <Icon name="Trash2" size={12} tone="muted" />
+                      </Button>
+                    </View>
+                  )}
+                </Each>
+              </If>
+            </View>
+
             </If>
-            <If
-              when={
-                visiblePreview() === null &&
-                (referenceAddresses()?.length ?? 0) > 0
-              }
-            >
-              <Text class="text-[10px] leading-4 text-warn">
-                Preview and confirm the selected references before Plan or Send.
-              </Text>
+            <If when={referenceTargets().length > 0}>
+              <View
+                testID="room-reference-panel"
+                class="gap-1.5 rounded-md border border-warn/30 bg-warn/10 px-2.5 py-1.5"
+              >
+                <View class="flex-row flex-wrap items-center gap-2">
+                  <Icon name="Link2" size={12} tone="warn" />
+                  <Text class="text-[11px] font-semibold text-ink">
+                    Explicit cross-Thread references
+                  </Text>
+                  <Badge
+                    variant="warning"
+                    label={`${referenceAddresses()?.length ?? 0} reference(s) · fresh`}
+                  />
+                  <View class="flex-1" />
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    testID="room-reference-preview"
+                    disabled={previewBusy() || referenceAddresses() === null}
+                    busy={previewBusy()}
+                    onPress={() => {
+                      void previewReferences();
+                    }}
+                  >
+                    <Icon name="Eye" size={11} tone="ink" />
+                    <Text class="text-[12px] font-medium">
+                      {visiblePreview() ? "Preview again" : "Preview references"}
+                    </Text>
+                  </Button>
+                </View>
+                <Text class="text-[10px] leading-4 text-muted">
+                  Review the text below. Sending starts a new session and saves this text in the destination Thread.
+                </Text>
+                <If
+                  when={referenceAddresses() !== null}
+                  else={
+                    <Text class="text-[10px] text-danger">
+                      Selected Turns need Thread, Version and Turn ids before previewing.
+                    </Text>
+                  }
+                >
+                  <Each of={referenceAddresses() ?? []} key={(reference) => reference}>
+                    {(reference) => (
+                      <Text class="min-w-0 font-mono text-[10px] leading-4 text-ink">
+                        {reference()}
+                      </Text>
+                    )}
+                  </Each>
+                </If>
+                <If when={visiblePreview()}>
+                  {(preview) => (
+                    <View class="gap-1.5">
+                      <ScrollArea class="max-h-[140px] border border-rule rounded-md bg-card px-2 py-1.5">
+                        <Text
+                          testID="room-reference-preview-text"
+                          class="text-[11px] leading-4 text-ink"
+                        >
+                          {preview().text}
+                        </Text>
+                      </ScrollArea>
+                      <Text
+                        testID="room-reference-digest"
+                        class="font-mono text-[10px] leading-4 text-muted"
+                      >
+                        digest {preview().digest}
+                      </Text>
+                      <CheckRow
+                        testID="room-reference-confirm"
+                        checked={preview().confirmed}
+                        onChange={(checked) => confirmPreview(checked)}
+                        label="Confirm these referenced Turns for planning and sending"
+                      />
+                    </View>
+                  )}
+                </If>
+                <If
+                  when={
+                    visiblePreview() === null &&
+                    (referenceAddresses()?.length ?? 0) > 0
+                  }
+                >
+                  <Text class="text-[10px] leading-4 text-warn">
+                    Preview and confirm the selected references before Plan or Send.
+                  </Text>
+                </If>
+              </View>
             </If>
-          </View>
+          </ScrollArea>
         </If>
         <View class="flex-row flex-wrap items-center gap-3">
           <CheckRow

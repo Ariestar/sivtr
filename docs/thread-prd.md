@@ -120,13 +120,16 @@ run {
 - Threads exist without any Run; all 955 migrated Threads have zero Runs.
 - Runs are node-local, never synced to cloud or shared. `Version.run_id` links
   an output Version to the Run that produced it.
-- At most one `running` Run per Thread (partial unique index). Old idle/failed
+- At most one `running` Run per (Thread, participant) on this node. Parallel
+  writers require distinct, non-overlapping directories. Old idle/failed
   Runs are retained so returning to a provider/Version can reuse a warm session.
 - `Main` is not binding-based: it shows pinned Threads plus Threads with a
   `running` Run. Pin is Thread metadata; Run state is node-local.
-- Resume happens only when provider, profile fingerprint, node, cwd and native
+- Resume happens only when participant, provider, profile fingerprint (including
+  the set of stdio MCP servers), node, cwd and native
   session match and the Run's `last_version` Turn list is a prefix of the target
-  Version. Append-only continuation is `resume_with_delta`: `session/load` on
+  Version. Other participants’ additions require a fresh session and explicit
+  selection. Compatible append-only continuation is `resume_with_delta`: `session/load` on
   the same session, sending only new Turns so provider token prefix cache stays
   warm. Prefix-breaking edits (mask/replace/exclude/reorder/restore/merge/
   compose/fork), or provider/model/command changes, start a new native session

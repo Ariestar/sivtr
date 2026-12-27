@@ -1,6 +1,6 @@
 import { RoomChanges } from "./room-changes";
 import { glanceActivities } from "../console/activity-layout";
-import { computed, effect, signal, Text, untracked, View } from "nsh";
+import { computed, effect, signal, Text, untracked, View, windowSize } from "nsh";
 import { desk, inspectId, refreshDesk } from "../app/attention-state";
 import {
   cancelThreadStream,
@@ -872,7 +872,7 @@ export function RoomRail(props: RoomRailProps) {
   return (
     <View
       testID="room-rail"
-      class="w-[290px] shrink-0 flex-col border-l border-rule bg-background"
+      class={cn("flex-col border-l border-rule bg-background", windowSize().width < 820 ? "flex-1 min-w-0" : "w-[290px] shrink-0")}
     >
       <View class="h-10 shrink-0 flex-row items-center gap-1.5 border-b border-rule px-3">
         <If

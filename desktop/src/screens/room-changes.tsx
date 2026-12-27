@@ -253,7 +253,13 @@ export function RoomChanges(props: { threadId: string; runs: Run[] }) {
   const data = signal<RoomChangesData | null>(null);
   const diffOpen = signal(false);
 
-  const activeRun = computed(() => runForChanges(props.threadId, props.runs));
+  // Freeze the chosen directory while inspecting it: a different participant
+  // finishing in the background must not replace the diff under the cursor.
+  const chosenId = signal("");
+  const candidates = computed(() => props.runs.filter(run => run.thread_id === props.threadId && !!run.cwd?.trim()));
+  const activeRun = computed(() => chosenId()
+    ? candidates().find(run => run.id === chosenId()) ?? null
+    : runForChanges(props.threadId, candidates()));
   const activeRunId = computed(() => activeRun()?.id ?? "");
   const requestKey = computed(() => {
     const runId = activeRunId();
@@ -352,7 +358,10 @@ export function RoomChanges(props: { threadId: string; runs: Run[] }) {
         role="button"
         accessibilityLabel={open() ? "Collapse Changes" : "Expand Changes"}
         accessibilityState={{ expanded: open() }}
-        onPress={() => open.set(!open())}
+        onPress={() => {
+          chosenId.set(open() ? "" : (activeRun()?.id ?? ""));
+          open.set(!open());
+        }}
         class="flex-row items-center justify-between px-3 py-2 active:opacity-80"
       >
         <View class="flex-row items-center gap-1.5">
@@ -405,6 +414,17 @@ export function RoomChanges(props: { threadId: string; runs: Run[] }) {
               </Button>
             </View>
 
+            <If when={candidates().length > 1}>
+              <Each of={candidates()} key={run => run.id}>
+                {run => <View role="button" testID={`changes-run-${run().id}`}
+                  accessibilityLabel={`Inspect ${run().participant} in ${run().cwd}`}
+                  accessibilityState={{ selected: run().id === activeRunId() }}
+                  onPress={() => chosenId.set(run().id)}
+                  class={cn("px-2 py-1 rounded-sm hover:bg-surface", run().id === activeRunId() && "bg-selection")}>
+                  <Text class="text-[11px] text-ink truncate">{run().participant} · {run().cwd}</Text>
+                </View>}
+              </Each>
+            </If>
             <If when={activeRun() === null}>
               <Text
                 testID="room-changes-no-run"
