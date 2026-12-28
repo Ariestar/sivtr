@@ -341,7 +341,7 @@ bun install --frozen-lockfile
 bun run build
 ```
 
-桌面端将工作按注意力组织。打开 **Now** 继续一条工作线，或从 **Terminal history** 引用已捕获的命令。在 Thread 内用 Focus 专注当前对话，展开活动图追踪委派和终端。Inbox 只保留待决事项；处理后可以回到刚才的草稿、选区和阅读位置。相同 Thread 下并行写入的参与者须使用互不重叠的工作目录。
+桌面端是注意力优先的 ADE：左侧 **Navigator** 常驻项目与 Thread，顶部只显示需要你介入的事项；中间 **Conversation** 是当前工作的主线，不再有 Conversation / Terminal / Changes 平行标签；右侧唯一的 **Live graph** 统一展示 agent、subagent、terminal 与工具调用拓扑，Changes 作为紧凑侧栏摘要，点击任意节点仅在 Peek 中查看，需要时临时聚焦到中央并可一键返回。Focus 可只保留中央工作面，返回栈会恢复草稿、选区、版本与阅读位置。Composer 的 **Connect agent** 会发现本机真实 CLI/ACP 适配器并保存本地 Execution profile。相同 Thread 下并行写入的参与者须使用互不重叠的工作目录。
 
 桌面端控制台（Native Shell / NSH 0.11.0；Windows 用 `scoop install nsh` 安装）：
 

@@ -389,6 +389,81 @@ export function toolCount(turn: Turn): number {
   return turnSegments(turn).filter((segment) => segment.kind === "action").length;
 }
 
+type ActionCategory = "command" | "edit" | "read" | "search" | "mcp" | "agent" | "tool";
+
+function actionCategory(target: string): ActionCategory {
+  const normalized = target.trim().toLowerCase();
+  if (normalized.startsWith("mcp:")) return "mcp";
+  if (normalized.startsWith("agent:")) return "agent";
+  const name = normalized.replace(/^tool:\s*/, "");
+  if (
+    normalized === "shell" ||
+    /(^|[^a-z])(bash|shell|exec|terminal|command|run|cmd)([^a-z]|$)/.test(name)
+  ) {
+    return "command";
+  }
+  if (/(^|[^a-z])(edit|write|patch|apply|create|delete|remove|move|rename)([^a-z]|$)/.test(name)) {
+    return "edit";
+  }
+  if (/(^|[^a-z])(read|cat|view|open|inspect)([^a-z]|$)/.test(name)) {
+    return "read";
+  }
+  if (/(^|[^a-z])(grep|glob|search|find|query)([^a-z]|$)/.test(name)) {
+    return "search";
+  }
+  return "tool";
+}
+
+const ACTION_SUMMARY_ORDER: ActionCategory[] = [
+  "command",
+  "edit",
+  "read",
+  "search",
+  "mcp",
+  "agent",
+  "tool",
+];
+
+function actionSummaryPhrase(category: ActionCategory, count: number): string {
+  switch (category) {
+    case "command":
+      return count === 1 ? "Ran 1 command" : `Ran ${count} commands`;
+    case "edit":
+      return count === 1 ? "Edited 1 file" : `Edited ${count} files`;
+    case "read":
+      return count === 1 ? "Read 1 file" : `Read ${count} files`;
+    case "search":
+      return count === 1 ? "Searched once" : `Searched ${count} times`;
+    case "mcp":
+      return count === 1 ? "Called 1 MCP tool" : `Called ${count} MCP tools`;
+    case "agent":
+      return count === 1 ? "Delegated 1 agent" : `Delegated ${count} agents`;
+    default:
+      return count === 1 ? "Used 1 tool" : `Used ${count} tools`;
+  }
+}
+
+/** T3-style one-line activity summary: commands, edits, reads, searches, MCP and agents. */
+export function actionSummary(segments: TurnSegment[]): string {
+  const actions = segments.filter(
+    (segment): segment is Extract<TurnSegment, { kind: "action" }> => segment.kind === "action",
+  );
+  if (actions.length === 0) return "No activity";
+  const counts = new Map<ActionCategory, number>();
+  let failed = 0;
+  for (const action of actions) {
+    const category = actionCategory(action.target);
+    counts.set(category, (counts.get(category) ?? 0) + 1);
+    if ((action.status ?? "").toLowerCase() === "failed") failed += 1;
+  }
+  const parts = ACTION_SUMMARY_ORDER.flatMap((category) => {
+    const count = counts.get(category) ?? 0;
+    return count > 0 ? [actionSummaryPhrase(category, count)] : [];
+  });
+  if (failed > 0) parts.push(failed === 1 ? "1 failed" : `${failed} failed`);
+  return parts.join(" · ");
+}
+
 export function versionParentsText(parents: string[]): string {
   if (parents.length === 0) return "root version";
   if (parents.length === 1) return `parent ${shortHash(parents[0])}`;

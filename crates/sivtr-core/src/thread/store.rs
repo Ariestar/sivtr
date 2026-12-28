@@ -455,6 +455,18 @@ pub fn get_thread_optional(conn: &Connection, id: &str) -> Result<Option<Thread>
     query_thread(conn, &sql, &[&id])
 }
 
+pub fn thread_workspace_path(conn: &Connection, id: &str) -> Result<String> {
+    let path: Option<String> = conn
+        .query_row(
+            "SELECT workspace_path FROM studio.threads WHERE id=?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("read thread workspace path")?;
+    Ok(path.unwrap_or_default())
+}
+
 pub fn get_thread(conn: &Connection, id: &str) -> Result<Thread> {
     get_thread_optional(conn, id)?.ok_or_else(|| {
         error(

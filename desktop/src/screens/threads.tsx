@@ -30,6 +30,7 @@ import {
   workspaceFacets,
   workspaceSelection,
 } from "../app/thread-state";
+import { focusThread } from "../app/attention-controller";
 import { goBack, navigate, route } from "../app/router";
 import { SidebarToggle } from "../app/toolbar";
 import { errorTextOr } from "../console/common";
@@ -191,6 +192,7 @@ function ThreadsListScreen(props: { archived?: boolean }) {
   const newModal = signal(false);
   const newTitle = signal("");
   const newText = signal("");
+  const newCwd = signal("");
   const newBusy = signal(false);
   let handledNewRequest = 0;
 
@@ -310,6 +312,7 @@ function ThreadsListScreen(props: { archived?: boolean }) {
     handledNewRequest = request;
     newTitle.set("");
     newText.set("");
+    newCwd.set("");
     newModal.set(true);
   });
 
@@ -337,15 +340,17 @@ function ThreadsListScreen(props: { archived?: boolean }) {
         op: "thread_create",
         title: title || undefined,
         text: text || undefined,
+        cwd: newCwd().trim() || undefined,
       });
       const created = result.thread;
       newModal.set(false);
       newTitle.set("");
       newText.set("");
+      newCwd.set("");
       toast.success("Thread created with initial Version");
       requestThreadRefresh();
       if (created?.id) {
-        navigate({ name: "threads", threadId: created.id, tab: "workline" });
+        focusThread(created.id);
       }
     } catch (error) {
       toast.error(shortError(error, "Could not create Thread"));
@@ -366,7 +371,7 @@ function ThreadsListScreen(props: { archived?: boolean }) {
           (threadStreams()[thread.id]?.status === "running") ||
           thread.active_run?.status === "running"
         }
-        onPress={() => navigate({ name: "threads", threadId: thread.id, tab: "workline" })}
+        onPress={() => focusThread(thread.id)}
       />
     );
   }
@@ -377,7 +382,7 @@ function ThreadsListScreen(props: { archived?: boolean }) {
         thread={thread}
         selected={false}
         showWorkspace={showWorkspace}
-        onPress={() => navigate({ name: "threads", threadId: thread.id, tab: "workline" })}
+        onPress={() => focusThread(thread.id)}
       />
     );
   }
@@ -711,6 +716,19 @@ function ThreadsListScreen(props: { archived?: boolean }) {
               onChange={newText.set}
             />
           </View>
+          <View class="gap-1">
+            <Text class="text-[12px] font-medium text-ink">Project folder (optional)</Text>
+            <TextInput
+              testID="new-thread-cwd"
+              accessibilityLabel="Project folder"
+              placeholder="C:\path\to\project or /path/to/project"
+              value={newCwd()}
+              onChange={newCwd.set}
+            />
+            <Text class="text-[10px] leading-4 text-muted">
+              The absolute working directory a connected agent will use for this Thread.
+            </Text>
+          </View>
         </View>
       </Modal>
     </View>
@@ -837,13 +855,7 @@ function HomeScreen() {
                   testID={`home-thread-${thread().id}`}
                   role="button"
                   accessibilityLabel={thread().title}
-                  onPress={() =>
-                    navigate({
-                      name: "threads",
-                      threadId: thread().id,
-                      tab: "workline",
-                    })
-                  }
+                  onPress={() => focusThread(thread().id)}
                   class="flex-row flex-wrap items-center gap-3 border-b border-rule py-3 hover:bg-surface active:opacity-90"
                 >
                   <Text class="min-w-0 flex-1 shrink truncate text-[13px] font-semibold text-ink">
@@ -887,13 +899,7 @@ function HomeScreen() {
                 testID={`home-recent-${thread().id}`}
                 role="button"
                 accessibilityLabel={thread().title}
-                onPress={() =>
-                  navigate({
-                    name: "threads",
-                    threadId: thread().id,
-                    tab: "workline",
-                  })
-                }
+                onPress={() => focusThread(thread().id)}
                 class="h-10 flex-row items-center gap-2 border-b border-rule px-1 hover:bg-surface active:opacity-80"
               >
                 <View class="h-1.5 w-1.5 rounded-full bg-muted" />

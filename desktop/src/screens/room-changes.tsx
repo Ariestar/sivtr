@@ -245,8 +245,14 @@ function DiffBlock(props: {
  * read until the rail section is opened; changes are local state, never
  * attributed to an agent.
  */
-export function RoomChanges(props: { threadId: string; runs: Run[] }) {
-  const open = signal(false);
+export function RoomChanges(props: {
+  threadId: string;
+  runs: Run[];
+  mode?: "rail" | "surface";
+  onOpen?: () => void;
+}) {
+  const surface = () => props.mode === "surface";
+  const open = signal(props.mode === "surface");
   const reloadVersion = signal(0);
   const loading = signal(false);
   const error = signal("");
@@ -263,7 +269,7 @@ export function RoomChanges(props: { threadId: string; runs: Run[] }) {
   const activeRunId = computed(() => activeRun()?.id ?? "");
   const requestKey = computed(() => {
     const runId = activeRunId();
-    if (!open() || !runId) return "";
+    if ((!open() && !surface()) || !runId) return "";
     return `${props.threadId}\n${runId}\n${reloadVersion()}`;
   });
 
@@ -350,8 +356,8 @@ export function RoomChanges(props: { threadId: string; runs: Run[] }) {
 
   return (
     <View
-      testID="room-changes"
-      class="min-w-0 w-full shrink-0 flex-col border-t border-rule"
+      testID={surface() ? "surface-changes" : "room-changes"}
+      class={cn("min-w-0 w-full flex-col", surface() ? "min-h-0 flex-1" : "shrink-0 border-t border-rule")}
     >
       <View
         testID="room-changes-toggle"
@@ -359,6 +365,7 @@ export function RoomChanges(props: { threadId: string; runs: Run[] }) {
         accessibilityLabel={open() ? "Collapse Changes" : "Expand Changes"}
         accessibilityState={{ expanded: open() }}
         onPress={() => {
+          if (surface()) return;
           chosenId.set(open() ? "" : (activeRun()?.id ?? ""));
           open.set(!open());
         }}
@@ -387,14 +394,14 @@ export function RoomChanges(props: { threadId: string; runs: Run[] }) {
         </View>
       </View>
 
-      <If when={open()}>
+      <If when={open() || surface()}>
         <View
           testID="room-changes-body"
-          class="min-w-0 flex-col border-t border-rule/70"
+          class={surface() ? "min-h-0 flex-1 min-w-0 flex-col" : "min-w-0 flex-col border-t border-rule/70"}
         >
           <ScrollArea
             testID="room-changes-scroll"
-            class="max-h-[240px] w-full"
+            class={surface() ? "min-h-0 flex-1" : "max-h-[240px] w-full"}
             contentClass="gap-2 px-3 py-2"
           >
             <View class="min-w-0 flex-row items-center justify-between gap-2">
@@ -406,12 +413,25 @@ export function RoomChanges(props: { threadId: string; runs: Run[] }) {
                 size="sm"
                 class="h-6 px-1.5"
                 accessibilityLabel="Refresh local Git state"
-                testID="room-changes-refresh"
+                testID={surface() ? "surface-changes-refresh" : "room-changes-refresh"}
                 disabled={loading() || activeRun() === null}
                 onPress={refresh}
               >
                 <Icon name="RefreshCw" size={11} tone="muted" />
               </Button>
+              <If when={!surface() && props.onOpen !== undefined}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  class="h-6 px-1.5"
+                  accessibilityLabel="Open Changes in the main view"
+                  testID="room-changes-open"
+                  onPress={() => props.onOpen?.()}
+                >
+                  <Icon name="ArrowUpRight" size={11} tone="muted" />
+                  <Text class="text-[11px] text-muted">Open</Text>
+                </Button>
+              </If>
             </View>
 
             <If when={candidates().length > 1}>
@@ -454,7 +474,7 @@ export function RoomChanges(props: { threadId: string; runs: Run[] }) {
             <If when={error().length > 0}>
               <View class="min-w-0 gap-1.5">
                 <Text
-                  testID="room-changes-error"
+                  testID={surface() ? "surface-changes-error" : "room-changes-error"}
                   class="text-[10px] leading-4 text-danger"
                 >
                   {error()}
@@ -476,7 +496,7 @@ export function RoomChanges(props: { threadId: string; runs: Run[] }) {
                 <View class="min-w-0 flex-row items-center gap-1.5">
                   <Icon name="GitBranch" size={11} tone="muted" />
                   <Text
-                    testID="room-changes-branch"
+                    testID={surface() ? "surface-changes-branch" : "room-changes-branch"}
                     class="min-w-0 flex-1 truncate font-mono text-[11px] font-medium text-ink"
                   >
                     {branchLabel(branch())}
@@ -494,7 +514,7 @@ export function RoomChanges(props: { threadId: string; runs: Run[] }) {
 
               <If when={totalChanges() === 0}>
                 <Text
-                  testID="room-changes-clean"
+                  testID={surface() ? "surface-changes-empty" : "room-changes-clean"}
                   class="text-[10px] leading-4 text-muted"
                 >
                   Working tree clean.
@@ -527,12 +547,22 @@ export function RoomChanges(props: { threadId: string; runs: Run[] }) {
                 />
               </If>
 
+              <If when={surface() && hasDiff()}>
+                <View testID="surface-changes-diffs" class="min-w-0 gap-2">
+                  <If when={stagedDiff().text.length > 0}>
+                    <DiffBlock title="Staged diff" testID="surface-changes-diff-staged" section={stagedDiff()} />
+                  </If>
+                  <If when={unstagedDiff().text.length > 0}>
+                    <DiffBlock title="Working tree diff" testID="surface-changes-diff-unstaged" section={unstagedDiff()} />
+                  </If>
+                </View>
+              </If>
               <View class="min-w-0 flex-row items-center gap-2">
                 <Button
                   variant="outline"
                   size="sm"
                   class="h-6 px-2"
-                  testID="room-changes-diff-open"
+                  testID={surface() ? "surface-changes-diff-open" : "room-changes-diff-open"}
                   disabled={!hasDiff()}
                   onPress={() => diffOpen.set(true)}
                 >
@@ -587,4 +617,10 @@ export function RoomChanges(props: { threadId: string; runs: Run[] }) {
       </Modal>
     </View>
   );
+}
+
+
+/** Full-width Changes Surface for the foreground Thread. */
+export function ChangesSurface(props: { threadId: string; runs: Run[] }) {
+  return <RoomChanges threadId={props.threadId} runs={props.runs} mode="surface" />;
 }

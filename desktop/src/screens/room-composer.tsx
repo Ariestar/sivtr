@@ -3,17 +3,20 @@ import { computed, effect, signal, Text, untracked, View, windowSize } from "nsh
 import { focusMode, refreshDesk } from "../app/attention-state";
 import { isReferenceHandoff, selectedTurns } from "../app/selection-state";
 import {
+  cancelThreadStream,
   continueRequestFields,
   deleteExecutionProfile,
   draftPatchFromProfile,
   emptyRoomDraft,
   ensureExecutionProfilesLoaded,
   executionProfiles,
+  joinCommandLine,
   readMcpServers,
   requestThreadRefresh,
   roomDrafts,
   saveExecutionProfile,
   startThreadStream,
+  streamJobs,
   turnReferenceAddress,
   updateRoomDraft,
   type ExecutionProfile,
@@ -31,12 +34,15 @@ import {
   type ThreadContinuePlan,
   type ThreadContinueStartResult,
 } from "../lib/thread";
+import type { AgentCatalogEntry } from "../lib/thread";
 import { cn } from "../lib/utils";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Icon } from "../ui/icon";
 import { TextInput } from "../ui/input";
 import { ScrollArea } from "../ui/scroll";
+import { toast } from "../ui/toast";
+import { AgentConnectModal } from "./agent-connect";
 
 function shortError(error: unknown, fallback: string): string {
   return errorTextOr(error, fallback).replace(/^Request failed \(\d+\):?\s*/, "");
@@ -55,6 +61,8 @@ export type RoomComposerProps = {
   activeRun: Run | null;
   canResume: boolean;
   focusRequest: number;
+  /** Local working directory recorded for this Thread, used as the default cwd. */
+  workspacePath?: string;
 };
 
 type ReferencePreviewState = {
@@ -76,18 +84,22 @@ export function RoomComposer(props: RoomComposerProps) {
     const base: RoomDraft = {
       ...emptyRoomDraft(),
       node: props.activeRun?.node_id || "local",
-      cwd: props.activeRun?.cwd ?? "",
-      provider: props.activeRun?.provider ?? "",
+      cwd: props.activeRun?.cwd || props.workspacePath || "",
+      provider: props.activeRun?.provider || "",
     };
-    return { ...base, ...(stored ?? {}) };
+    const merged: RoomDraft = { ...base, ...(stored ?? {}) };
+    if (!merged.cwd.trim() && props.workspacePath?.trim()) merged.cwd = props.workspacePath;
+    return merged;
   });
 
   const planBusy = signal(false);
   const streamBusy = signal(false);
   const terminalBusy = signal(false);
+  const stopping = signal(false);
   const error = signal("");
   const planResult = signal<ThreadContinuePlan | null>(null);
-  const settingsOpen = signal(untracked(() => !draft().command.trim()));
+  const agentModal = signal(false);
+  const settingsOpen = signal(false);
   const configure = signal(false);
   const selectedProfileId = signal("");
   const profileName = signal("");
@@ -96,6 +108,13 @@ export function RoomComposer(props: RoomComposerProps) {
   const previewState = signal<ReferencePreviewState | null>(null);
   let previewEpoch = 0;
   let previewSignatureSeen = "";
+
+  const runningJob = computed(() => {
+    const jobs = Object.values(streamJobs())
+      .filter((job) => job.threadId === props.threadId && job.status === "running")
+      .sort((left, right) => left.seq - right.seq);
+    return jobs[jobs.length - 1];
+  });
 
   void ensureExecutionProfilesLoaded();
 
@@ -208,10 +227,13 @@ export function RoomComposer(props: RoomComposerProps) {
     profile.provider ? `${profile.name} · ${profile.provider}` : profile.name;
   const configSummary = computed(() => {
     const current = draft();
-    const provider = current.provider.trim() || props.activeRun?.provider || "provider auto";
+    const provider = current.provider.trim() || props.activeRun?.provider || "Agent";
     const profile = executionProfiles().find((item) => item.id === selectedProfileId());
+    const connected = current.command.trim().length > 0;
     const mcpCount = readMcpServers(current.mcpServers).servers.length;
-    return `${profile ? `${profile.name} · ` : ""}${provider} · ${current.participant.trim() || "main"} · node ${current.node.trim() || "local"} · cwd ${current.cwd.trim() || "(none)"} · argv ${current.command.trim() || "(no command)"}${mcpCount > 0 ? ` · ${mcpCount} MCP` : ""}`;
+    const where = current.node.trim() && current.node.trim() !== "local" ? current.node.trim() : "Local";
+    const agentLabel = profile ? profile.name : connected ? provider : "No agent connected";
+    return `${agentLabel} · ${where}${connected ? "" : " · connect an agent"}${mcpCount > 0 ? ` · ${mcpCount} MCP` : ""}`;
   });
   const selectionBadge = computed(() => {
     const references = referenceAddresses()?.length ?? 0;
@@ -286,7 +308,7 @@ export function RoomComposer(props: RoomComposerProps) {
     settingsThread = threadId;
     const hasCommand = untracked(() => draft().command.trim().length > 0);
     untracked(() => {
-      settingsOpen.set(!hasCommand);
+      settingsOpen.set(false);
       configure.set(false);
       selectedProfileId.set("");
       profileName.set("");
@@ -446,6 +468,30 @@ export function RoomComposer(props: RoomComposerProps) {
     }
   }
 
+  async function connectAgent(agent: AgentCatalogEntry) {
+    if (!agent || agent.command.length === 0) {
+      throw new Error("This agent has no runnable ACP command");
+    }
+    const current = draft();
+    const mcp = readMcpServers(current.mcpServers);
+    const saved = await saveExecutionProfile({
+      name: agent.name,
+      provider: agent.provider,
+      argv: agent.command,
+      mcpServers: mcp.error ? [] : mcp.servers,
+    });
+    if (!saved.ok) throw new Error(saved.error);
+    patch({
+      provider: agent.provider,
+      command: joinCommandLine(agent.command),
+      ...(current.cwd.trim() || !props.workspacePath?.trim() ? {} : { cwd: props.workspacePath }),
+    });
+    selectedProfileId.set(saved.profile.id);
+    planResult.set(null);
+    agentModal.set(false);
+    toast.success(`${agent.name} connected`);
+  }
+
   function addMcpServer() {
     patch({
       mcpServers: [...draft().mcpServers, { name: "", command: "", args: "" }],
@@ -588,6 +634,20 @@ export function RoomComposer(props: RoomComposerProps) {
     }
   }
 
+  async function stopRunning() {
+    const job = runningJob();
+    if (!job || stopping() || job.cancelRequested) return;
+    stopping.set(true);
+    error.set("");
+    try {
+      await cancelThreadStream(job.jobId);
+    } catch (caught) {
+      error.set(shortError(caught, "Could not stop the running turn"));
+    } finally {
+      stopping.set(false);
+    }
+  }
+
   async function startTerminal() {
     if (terminalBusy()) return;
     error.set("");
@@ -636,7 +696,7 @@ export function RoomComposer(props: RoomComposerProps) {
   return (
     <View
       testID="room-composer"
-      class="shrink-0 flex-col gap-2 border-t border-rule bg-card px-4 py-3"
+      class="mx-3 mb-3 shrink-0 flex-col gap-2 rounded-xl border border-rule bg-card px-3 py-2.5"
     >
       <View class="flex-row flex-wrap items-center gap-2">
         <View class="flex-row rounded-md border border-rule bg-surface p-0.5">
@@ -673,24 +733,39 @@ export function RoomComposer(props: RoomComposerProps) {
             <Text class="text-[11px] font-medium">Terminal</Text>
           </View>
         </View>
-        <Text class="text-[12px] font-semibold text-ink">
-          {draft().mode === "agent"
-            ? props.canResume
-              ? "Resume agent session"
-              : "Start new session from Version"
-            : "Terminal session"}
-        </Text>
+        <If when={configExpanded() || draft().mode === "terminal"}>
+          <Text class="text-[12px] font-semibold text-ink">
+            {draft().mode === "agent"
+              ? props.canResume
+                ? "Resume agent session"
+                : "Start new session from Version"
+              : "Terminal session"}
+          </Text>
+        </If>
         <If when={selectionBadge().length > 0}>
           <Badge variant="warning" label={selectionBadge()} />
         </If>
         <View class="flex-1" />
-        <Text class="font-mono text-[10px] text-muted">
-          Version {shortHash(props.versionId || props.headVersion, 8)}
-        </Text>
+        <If when={configExpanded()}>
+          <Text class="font-mono text-[10px] text-muted">
+            Version {shortHash(props.versionId || props.headVersion, 8)}
+          </Text>
+        </If>
       </View>
 
       <If when={draft().mode === "agent"}>
         <View class="flex-row flex-wrap items-center gap-2">
+          <Button
+            variant={draft().command.trim() ? "ghost" : "outline"}
+            size="sm"
+            testID="agent-connect-open"
+            onPress={() => agentModal.set(true)}
+          >
+            <Icon name="Bot" size={12} tone="ink" />
+            <Text class="text-[12px] font-medium">
+              {draft().command.trim() ? "Change agent" : "Connect agent"}
+            </Text>
+          </Button>
           <Button variant="ghost" size="sm" testID="focus-run-settings" onPress={toggleSettings}>
             <Text class="text-[12px] text-muted">
               {configExpanded() ? "Hide settings" : "Execution settings"}
@@ -713,12 +788,16 @@ export function RoomComposer(props: RoomComposerProps) {
           accessibilityLabel="Continue prompt"
           multiline
           class="min-h-[60px] max-h-[90px]"
-          placeholder="Ask the agent to continue this Thread…"
+          placeholder={
+            draft().command.trim()
+              ? "Ask the agent anything…"
+              : "Connect an agent, then describe the work…"
+          }
           value={draft().prompt}
           onChange={(value) => patch({ prompt: value })}
         />
 
-        <If when={!focusMode() || details() || referenceTargets().length > 0}>
+        <If when={details() || referenceTargets().length > 0}>
           <ScrollArea testID="room-settings-scroll"
             class={windowSize().height < 720 ? "max-h-[126px] shrink-0" : "max-h-[216px] shrink-0"}
             contentClass="gap-2 pr-1">
@@ -1075,14 +1154,16 @@ export function RoomComposer(props: RoomComposerProps) {
           </ScrollArea>
         </If>
         <View class="flex-row flex-wrap items-center gap-3">
-          <CheckRow
-            testID="room-fresh"
-            checked={freshChecked()}
-            disabled={freshForced()}
-            onChange={(checked) => patch({ fresh: checked })}
-            label="Fresh session"
-            text="Fresh session (no resume)"
-          />
+          <If when={configExpanded()}>
+            <CheckRow
+              testID="room-fresh"
+              checked={freshChecked()}
+              disabled={freshForced()}
+              onChange={(checked) => patch({ fresh: checked })}
+              label="Fresh session"
+              text="Fresh session (no resume)"
+            />
+          </If>
           <CheckRow
             testID="continue-consent"
             checked={draft().consent}
@@ -1090,18 +1171,37 @@ export function RoomComposer(props: RoomComposerProps) {
             label="I consent to execution on this node target"
           />
           <View class="flex-1" />
-          <Button
-            variant="outline"
-            size="sm"
-            testID="continue-plan"
-            disabled={planBusy()}
-            busy={planBusy()}
-            onPress={() => {
-              void planContinue();
-            }}
-          >
-            <Text class="text-[12px] font-medium">Plan only</Text>
-          </Button>
+          <If when={configExpanded()}>
+            <Button
+              variant="outline"
+              size="sm"
+              testID="continue-plan"
+              disabled={planBusy()}
+              busy={planBusy()}
+              onPress={() => {
+                void planContinue();
+              }}
+            >
+              <Text class="text-[12px] font-medium">Plan only</Text>
+            </Button>
+          </If>
+          <If when={runningJob() !== undefined}>
+            <Button
+              variant="outline"
+              size="sm"
+              testID="composer-stop"
+              disabled={stopping() || runningJob()?.cancelRequested === true}
+              busy={stopping()}
+              onPress={() => {
+                void stopRunning();
+              }}
+            >
+              <Icon name="Ban" size={12} tone="ink" />
+              <Text class="text-[12px] font-medium">
+                {runningJob()?.cancelRequested ? "Stopping…" : "Stop"}
+              </Text>
+            </Button>
+          </If>
           <Button
             variant="primary"
             size="sm"
@@ -1218,6 +1318,21 @@ export function RoomComposer(props: RoomComposerProps) {
             </Text>
           </If>
         </View>
+      </If>
+
+      <If when={draft().mode === "agent"}>
+        <AgentConnectModal
+          open={agentModal()}
+          currentProvider={draft().provider}
+          currentCommand={draft().command}
+          onClose={() => agentModal.set(false)}
+          onConnect={connectAgent}
+          onAdvanced={() => {
+            agentModal.set(false);
+            if (focusMode()) configure.set(true);
+            else settingsOpen.set(true);
+          }}
+        />
       </If>
     </View>
   );

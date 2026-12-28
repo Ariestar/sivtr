@@ -552,4 +552,10 @@ describe("Thread desktop API contract", () => {
     expect((await call(valid)).status).toBe(200);
     expect(requests[0]).toEqual(valid);
   });
+
+  test("agent discovery accepts no caller-supplied fields", async () => {
+    expect((await call({ op: "agent_catalog" })).status).toBe(200);
+    expect(requests[0]).toEqual({ op: "agent_catalog" });
+    expect((await call({ op: "agent_catalog", command: ["sh"] })).status).toBe(400);
+  });
 });

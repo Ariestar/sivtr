@@ -1,9 +1,10 @@
 # sivtr desktop console (Native Shell)
 
-Native NSH (TSX + Rust extension) desktop workspace for sivtr. It is a client
-for the Thread model: Now, Inbox, Tasks, Threads, Archive, Replica and Settings.
-Public hosted share pages remain a separate Cloudflare
-Worker in `deploy/cloudflare-share`.
+Native NSH (TSX + Rust extension) attention-first ADE for sivtr. Navigator,
+Conversation Surface and one Live graph organize the foreground work; Home,
+Inbox, Tasks, History, Terminal, Replica and Settings remain secondary screens.
+Public hosted share pages remain a separate Cloudflare Worker in
+`deploy/cloudflare-share`.
 
 The app uses the native desktop language: the system UI font for chrome, labels
 and prose, IBM Plex Mono for data only, a resizable sidebar, a 48px toolbar
@@ -90,21 +91,24 @@ ext/sivtr-native/       Rust nshm: local daemon IPC bridge
 src/
   api/                  in-process /api/thread validation and contract tests
   ui/                   NSH primitives (buttons, icon, inputs, dialogs, tabs, toast, scroll, panels)
-  app/                  signal router (home/inbox/tasks/threads/archive/replica/settings), shell, Thread state, toolbar, command palette, commands
-  console/              Thread and Settings presentation models/controls
-  screens/              Now, Inbox, Tasks, Thread list, Thread Room and Replica,
-                        settings.tsx (cloud, storage, credentials, capture, editor/hotkey, MCP, embedding, archive)
+  app/                  attention-controller (Surface focus/Peek/Live graph), signal router, shell, Thread/attention state, toolbar, command palette, commands
+  console/              Thread/activity and Settings presentation models/controls
+  screens/              work-sidebar (Navigator), work-home, Thread Surface, Live graph/Peek, agent-connect, Composer, Inbox/Tasks,
+                        Terminal history, history list and Replica, settings.tsx (cloud, storage, credentials, capture, editor/hotkey, MCP, embedding, archive)
   lib/                  Thread client/types, daemon bridge, app config, local sivtr API helpers, utils
 ```
 
 ## Native shell behavior
 
-- **Now:** return to a pinned or recent Thread, filter by workspace or open the next actionable request. Background activity never selects a different Thread.
+- **Attention Shell:** three regions. **Navigator** (left) is the persistent work switcher: Needs you at the top, stable project/workspace groups of Threads, and a quiet collapsed Working summary at the bottom. **Surface** (centre) is the Conversation mainline; an explicitly promoted Activity, Terminal, Changes or expanded graph temporarily focuses here with a Back-to-Conversation bar. **Live graph** (right) is one topology over all agents, subagents, terminals and tool calls in the foreground Thread, plus a compact Changes summary; it is collapsible independently. There is no persistent Conversation/Terminal/Changes tab strip.
+- **Peek vs Focus:** the same Activity data has three graph scales — inline delegation summary, compact Live graph and expanded center graph. Clicking any node enters **Peek** in the rail without changing the central draft, scroll or Surface. Promote makes that node a temporary central focus; Escape/back unwinds one level. Version history and Fork/Merge/Split/Share live behind More/History rather than competing with the default workspace.
+- **Work / Home:** focused work chooser over active/recent Threads and Needs you. Background activity never selects another Thread. **History** remains the secondary Thread browser; Terminal history remains a global source view.
 - **Tasks** are optional, device-local groups of Threads. Unlinking or finishing a task never changes its Threads.
 - **Inbox** lists live ACP permission requests, unresolved root failures, and results explicitly watched for review. Inspect the tool details before granting a permission. A response is sent only to the original waiting call; it cannot be replayed. Quiet Threads remain accessible here but do not contribute to the attention badge.
-- **Return:** use the Inbox shortcut (Mod+Shift+I), inspect an activity, then use Return to focus (Mod+Shift+Backspace) to unwind. Drafts, selected Turns, view and position stay on this device for the session.
-- **Thread Room:** Focus hides both rails. Glance shows the activity tree or live lanes. Inspect follows parent and child calls; Escape returns one level. Version history is independent of execution lanes. Subagent detail depends on the provider emitting structured identifiers, never on guessing from message text.
-- **Agent:** specify local node, provider, participant, absolute working directory and ACP argv. Plan before sending. Concurrent participants must use non-overlapping directories. An independent new session gets only explicitly selected Turns, never the entire transcript. Use separate worktrees for concurrent writes; directory checks are not a sandbox.
+- **Return:** use the Inbox shortcut (Mod+Shift+I) or any interruption, then Return to focus (Mod+Shift+Backspace) to unwind. Navigator keeps your work structure stable; Surface/Peek, drafts, selected Turns, Version, page and position are restored on this device for the session.
+- **Thread Surface:** Conversation is a T3-informed transcript: right-aligned user bubbles, plain assistant prose with muted author metadata, grouped tool activity (`Ran 2 commands · Edited 1 file`), and a compact live Working row with composer Stop. Raw tool traces stay in Live graph/Peek. Focus (Zen) hides the periphery as an optional aid; the default layout already keeps background work quiet. Subagent detail depends on provider-emitted structured identifiers, never on guessing from message text.
+- **Connect agent:** the composer's **Connect agent** dialog asks the local daemon for an `agent_catalog` of installed coding agents (Claude Code, Codex, OpenCode, Cursor), non-interactive sign-in state and an ACP argv (`claude-agent-acp`, `codex-acp`, native `opencode acp`, `cursor-agent acp`, or a `bunx`/`npx` adapter fallback). Connecting saves a local Execution profile and fills provider/command/cwd; it never stores credentials or consent. Custom ACP commands remain under Execution settings.
+- **Agent:** specify local node, provider, participant, absolute working directory and ACP argv. Plan before sending. New Thread can record the project folder, which defaults the composer cwd. Concurrent participants must use non-overlapping directories. An independent new session gets only explicitly selected Turns, never the entire transcript. Use separate worktrees for concurrent writes; directory checks are not a sandbox.
 - **Execution profiles:** save a provider, explicit argv and optional local stdio MCP servers on this device. Do not enter credentials in saved arguments. Loading a profile clears consent. Changing the server list invalidates session reuse. The application never reads another program's MCP configuration.
 - **Handoff:** select Turns from another Thread, review their exact redacted text in the destination composer and confirm before sending. This starts an independent session. The server rechecks the digest and pinned addresses before dispatch. A local-only source cannot be copied into a cloud-backed destination. The reviewed text becomes part of the destination prompt.
 - **Changes:** expand the Git section for a local Run to inspect branch, staged, unstaged and untracked changes. This describes the working directory when inspected, not attribution to the agent. It does not apply patches or stage files.

@@ -1,7 +1,8 @@
 import { computed, signal, Text, View } from "nsh";
 import { errorTextOr } from "../console/common";
 import { threadCall, type Thread } from "../lib/thread";
-import { navigate, route } from "./router";
+import { focusThread } from "./attention-controller";
+import { route } from "./router";
 import {
   clearSelection,
   selectedTurns,
@@ -77,7 +78,7 @@ export function ThreadSelectionBar() {
       );
       requestThreadRefresh();
       if (created?.id) {
-        navigate({ name: "threads", threadId: created.id, tab: "workline" });
+        focusThread(created.id);
         if (mode === "share") requestThreadShare();
       }
     } catch (error) {
@@ -111,7 +112,7 @@ export function ThreadSelectionBar() {
       mergeOpen.set(false);
       toast.success("Merged selected Turns into a new Version");
       requestThreadRefresh();
-      navigate({ name: "threads", threadId: target, tab: "workline" });
+      focusThread(target);
     } catch (error) {
       toast.error(shortError(error, "Could not merge selected Turns"));
     } finally {

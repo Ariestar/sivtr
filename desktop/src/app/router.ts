@@ -50,12 +50,12 @@ export function canGoBack(): boolean {
 export function routeTitle(current: AppRoute): string {
   switch (current.name) {
     case "home":
-      return "Now";
+      return "Work";
     case "terminal": return "Terminal history";
     case "inbox": return "Inbox";
     case "tasks": return "Tasks";
     case "threads":
-      return current.archived ? "Archive" : "All Threads";
+      return current.archived ? "Archive" : "History";
     case "replica":
       return "Replica";
     case "settings":

@@ -1,6 +1,7 @@
 import { computed, effect, resource, signal, Text, untracked, View } from 'nsh';
 import { desk, deskError, interrupt, refreshDesk, returnStack, returnToFocus } from '../app/attention-state';
-import { navigate, route } from '../app/router';
+import { focusThread } from '../app/attention-controller';
+import { route } from '../app/router';
 import { requestContinueThread, requestThreadRefresh, streamJobs, threadRefreshVersion, updateRoomDraft } from '../app/thread-state';
 import { RouteToolbar } from '../app/toolbar';
 import { errorTextOr } from '../console/common';
@@ -564,7 +565,7 @@ export function AttentionScreen() {
                   testID={`task-thread-${task().id}-${id()}`}
                   role="button"
                   accessibilityLabel={threadTitle(id())}
-                  onPress={() => navigate({ name: 'threads', threadId: id() })}
+                  onPress={() => focusThread(id())}
                   class="min-w-0 flex-1 flex-row items-center gap-1.5 active:opacity-80"
                 >
                   <Icon name="Layers" size={12} tone="muted" />

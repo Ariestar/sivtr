@@ -54,3 +54,5 @@ session_*.log
 
 # Git worktree checkouts (linked repos live under worktrees/, never commit them)
 /worktrees/
+
+/.nsh/

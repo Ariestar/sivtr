@@ -1,5 +1,5 @@
 import { computed, effect, resource, signal, Text, View } from "nsh";
-import { navigate } from "../app/router";
+import { focusThread } from "../app/attention-controller";
 import {
   clearSelection,
   deselectTurns,
@@ -304,7 +304,7 @@ export function TerminalHistoryScreen() {
     const id = threadId.trim();
     if (!id) return;
     sendOpen.set(false);
-    navigate({ name: "threads", threadId: id, tab: "workline" });
+    focusThread(id);
   }
 
   function handoffTo(threadId: string) {

@@ -109,6 +109,8 @@ export type Turn = {
 export type ThreadShowResult = {
   op?: string;
   thread: Thread;
+  /** Local working directory stored on this node, if known. */
+  workspace_path?: string;
   version: ThreadVersion;
   is_head: boolean;
   total_turns: number;
@@ -223,6 +225,31 @@ export type ThreadContinueStartResult = {
   participant?: string;
 };
 
+export type AgentCatalogStatus =
+  | "ready"
+  | "sign_in"
+  | "needs_adapter"
+  | "not_installed"
+  | string;
+
+export type AgentCatalogEntry = {
+  id: string;
+  name: string;
+  provider: string;
+  description: string;
+  status: AgentCatalogStatus;
+  auth: "signed_in" | "signed_out" | "unknown" | string;
+  command: string[];
+  source?: "native" | "adapter" | "bunx" | "npx" | string | null;
+  cli_path?: string | null;
+  hint?: string;
+};
+
+export type AgentCatalog = {
+  op?: string;
+  agents: AgentCatalogEntry[];
+};
+
 export type TerminalStartResult = { id: string };
 export type TerminalReadResult = { text: string; done: boolean };
 export type TerminalInputResult = { id: string };
@@ -301,6 +328,11 @@ export function showThread(input: {
 
 export function getThreadVersions(thread: string): Promise<ThreadVersionsResult> {
   return threadApiRequest({ op: "thread_versions", thread });
+}
+
+/** Discover installed local coding agents and their non-interactive sign-in state. */
+export function getAgentCatalog(): Promise<AgentCatalog> {
+  return threadApiRequest({ op: "agent_catalog" });
 }
 
 export function syncStateLabel(state: SyncState): string {
