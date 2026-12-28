@@ -3,6 +3,7 @@ import { navigate } from "../app/router";
 import {
   clearSelection,
   deselectTurns,
+  handoffSelectionTo,
   isTurnSelected,
   selectTurns,
   selectTurn,
@@ -310,6 +311,7 @@ export function TerminalHistoryScreen() {
     if (selectionCount() === 0) return;
     const target = threadId.trim();
     if (!target) return;
+    if (!handoffSelectionTo(target)) return;
     openThread(target);
     toast.info(
       "Pinned Turn references handed to the Thread composer — nothing runs automatically.",

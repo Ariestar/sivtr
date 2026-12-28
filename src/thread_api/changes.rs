@@ -2,13 +2,16 @@
 //!
 //! The inspected directory is always the persisted Run cwd for the explicit
 //! Thread; request fields never supply a path. Only bounded read-only Git
-//! queries run, with external diff, textconv and fsmonitor disabled. Changes
-//! are reported as local working tree state, never attributed to an Agent.
+//! queries run, with external diff, textconv, fsmonitor and configured
+//! clean/process filters disabled. Changes are reported as local working tree
+//! state, never attributed to an Agent.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -26,6 +29,8 @@ const MAX_GIT_STDERR_BYTES: usize = 16 * 1024;
 const MAX_DETAIL_CHARS: usize = 600;
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 const WAIT_POLL: Duration = Duration::from_millis(10);
+const REAP_GRACE: Duration = Duration::from_millis(250);
+const MAX_FILTER_DRIVERS: usize = 64;
 
 const GIT_ENV_REMOVE: &[&str] = &[
     "GIT_DIR",
@@ -113,8 +118,10 @@ fn run_cwd(raw: &str) -> Result<PathBuf> {
 }
 
 fn inspect(thread_id: &str, run_id: &str, cwd: &Path) -> Result<Value> {
+    let filter_keys = configured_filter_overrides(cwd)?;
     let status_output = git_checked(
         cwd,
+        &filter_keys,
         &[
             "status",
             "--porcelain=v2",
@@ -143,12 +150,12 @@ fn inspect(thread_id: &str, run_id: &str, cwd: &Path) -> Result<Value> {
     let staged_diff = if !read_truncated && staged_total == 0 {
         DiffSection::empty()
     } else {
-        diff_section(cwd, &["--cached"], "staged diff")?
+        diff_section(cwd, &filter_keys, &["--cached"], "staged diff")?
     };
     let unstaged_diff = if !read_truncated && unstaged_total == 0 {
         DiffSection::empty()
     } else {
-        diff_section(cwd, &[], "working tree diff")?
+        diff_section(cwd, &filter_keys, &[], "working tree diff")?
     };
 
     Ok(json!({
@@ -186,7 +193,12 @@ fn inspect(thread_id: &str, run_id: &str, cwd: &Path) -> Result<Value> {
     }))
 }
 
-fn diff_section(cwd: &Path, extra: &[&str], action: &str) -> Result<DiffSection> {
+fn diff_section(
+    cwd: &Path,
+    filter_keys: &[String],
+    extra: &[&str],
+    action: &str,
+) -> Result<DiffSection> {
     let mut args = vec!["diff"];
     args.extend_from_slice(extra);
     args.extend_from_slice(&[
@@ -198,7 +210,7 @@ fn diff_section(cwd: &Path, extra: &[&str], action: &str) -> Result<DiffSection>
         "--unified=3",
         "--",
     ]);
-    let output = git_checked(cwd, &args, MAX_DIFF_BYTES, action)?;
+    let output = git_checked(cwd, filter_keys, &args, MAX_DIFF_BYTES, action)?;
     let (text, clipped) = bounded_text(&output.stdout, MAX_DIFF_BYTES);
     Ok(DiffSection {
         text,
@@ -229,8 +241,14 @@ struct GitOutput {
     stderr: String,
 }
 
-fn git_checked(cwd: &Path, args: &[&str], limit: usize, action: &str) -> Result<GitOutput> {
-    let output = run_git(cwd, args, limit)?;
+fn git_checked(
+    cwd: &Path,
+    filter_keys: &[String],
+    args: &[&str],
+    limit: usize,
+    action: &str,
+) -> Result<GitOutput> {
+    let output = run_git(cwd, filter_keys, args, limit)?;
     if output.timed_out {
         bail!("git {action} timed out after {}s", GIT_TIMEOUT.as_secs());
     }
@@ -247,7 +265,68 @@ fn git_checked(cwd: &Path, args: &[&str], limit: usize, action: &str) -> Result<
     Ok(output)
 }
 
-fn run_git(cwd: &Path, args: &[&str], limit: usize) -> Result<GitOutput> {
+fn configured_filter_overrides(cwd: &Path) -> Result<Vec<String>> {
+    let mut command = git_command(cwd);
+    command.args(["config", "--list", "--name-only", "-z"]);
+    let output = run_command(command, MAX_STATUS_BYTES, GIT_TIMEOUT)?;
+    if output.timed_out {
+        bail!(
+            "cannot inspect Git changes safely: reading Git configuration timed out after {}s",
+            GIT_TIMEOUT.as_secs()
+        );
+    }
+    if !output.success {
+        let code = output
+            .code
+            .map_or_else(|| "terminated".to_owned(), |code| format!("exit {code}"));
+        let detail = single_line(&output.stderr);
+        if detail.is_empty() {
+            bail!("cannot inspect Git changes safely: git config failed ({code})");
+        }
+        bail!("cannot inspect Git changes safely: git config failed ({code}): {detail}");
+    }
+    if output.truncated {
+        bail!("cannot inspect Git changes safely: Git configuration is too large");
+    }
+    parse_filter_overrides(&output.stdout)
+}
+
+fn parse_filter_overrides(bytes: &[u8]) -> Result<Vec<String>> {
+    let mut drivers = BTreeSet::new();
+    for raw in bytes.split(|byte| *byte == 0).filter(|raw| !raw.is_empty()) {
+        let key = std::str::from_utf8(raw)
+            .context("cannot inspect Git changes safely: non-UTF-8 Git configuration key")?;
+        let lower = key.to_ascii_lowercase();
+        let Some(rest) = lower.strip_prefix("filter.") else {
+            continue;
+        };
+        let suffix_len = if rest.ends_with(".clean") {
+            ".clean".len()
+        } else if rest.ends_with(".process") {
+            ".process".len()
+        } else {
+            continue;
+        };
+        let driver = &key["filter.".len()..key.len() - suffix_len];
+        ensure!(
+            !driver.is_empty() && !driver.contains('=') && !driver.chars().any(char::is_control),
+            "cannot inspect Git changes safely: invalid filter configuration key"
+        );
+        drivers.insert(driver.to_owned());
+        ensure!(
+            drivers.len() <= MAX_FILTER_DRIVERS,
+            "cannot inspect Git changes safely: too many configured filter drivers"
+        );
+    }
+    let mut keys = Vec::with_capacity(drivers.len() * 2);
+    for driver in drivers {
+        keys.push(format!("filter.{driver}.clean"));
+        keys.push(format!("filter.{driver}.process"));
+    }
+    Ok(keys)
+}
+
+fn git_command(cwd: &Path) -> Command {
     let mut command = Command::new("git");
     command
         .arg("--no-pager")
@@ -268,59 +347,170 @@ fn run_git(cwd: &Path, args: &[&str], limit: usize) -> Result<GitOutput> {
         .arg("color.ui=false")
         .arg("-c")
         .arg("core.quotepath=false")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat");
     for name in GIT_ENV_REMOVE {
         command.env_remove(*name);
     }
+    command
+}
+
+fn run_git(cwd: &Path, filter_keys: &[String], args: &[&str], limit: usize) -> Result<GitOutput> {
+    let mut command = git_command(cwd);
+    for key in filter_keys {
+        command.arg("-c").arg(format!("{key}="));
+        // These are per-process overrides. A required driver disabled above
+        // must not make Git reject an otherwise inspectable working file.
+        if let Some(prefix) = key.strip_suffix(".clean") {
+            command.arg("-c").arg(format!("{prefix}.required=false"));
+        }
+    }
+    command.args(args);
+    run_command(command, limit, GIT_TIMEOUT)
+}
+
+fn run_command(mut command: Command, limit: usize, timeout: Duration) -> Result<GitOutput> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = command.spawn().context("launch read-only git")?;
+    let pid = child.id();
     let stdout = child.stdout.take().context("capture git stdout")?;
     let stderr = child.stderr.take().context("capture git stderr")?;
-    let stdout_reader = std::thread::spawn(move || read_bounded(stdout, limit));
-    let stderr_reader = std::thread::spawn(move || read_bounded(stderr, MAX_GIT_STDERR_BYTES));
-    let deadline = Instant::now() + GIT_TIMEOUT;
-    let mut timed_out = false;
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    let _ = std::thread::spawn(move || {
+        let _ = stdout_tx.send(read_bounded(stdout, limit));
+    });
+    let _ = std::thread::spawn(move || {
+        let _ = stderr_tx.send(read_bounded(stderr, MAX_GIT_STDERR_BYTES));
+    });
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    timed_out = true;
+                    terminate_process_tree(pid);
                     let _ = child.kill();
-                    let _ = child.wait();
+                    reap_bounded(&mut child);
                     break None;
                 }
-                std::thread::sleep(WAIT_POLL);
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(WAIT_POLL.min(remaining));
             }
             Err(error) => {
+                terminate_process_tree(pid);
                 let _ = child.kill();
-                let _ = child.wait();
+                reap_bounded(&mut child);
                 return Err(error).context("wait for read-only git");
             }
         }
     };
-    let (stdout, truncated) = stdout_reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("git stdout reader panicked"))?;
-    let (stderr, _) = stderr_reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("git stderr reader panicked"))?;
+    let Some(status) = status else {
+        return Ok(timed_out_output(Vec::new(), false));
+    };
+    let Some((stdout, truncated)) = receive_bounded(stdout_rx, deadline, "stdout")? else {
+        terminate_process_tree(pid);
+        return Ok(timed_out_output(Vec::new(), false));
+    };
+    let Some((stderr, _)) = receive_bounded(stderr_rx, deadline, "stderr")? else {
+        terminate_process_tree(pid);
+        return Ok(timed_out_output(stdout, truncated));
+    };
     Ok(GitOutput {
         stdout,
         truncated,
-        timed_out,
-        success: status.is_some_and(|status| status.success()),
-        code: status.and_then(|status| status.code()),
+        timed_out: false,
+        success: status.success(),
+        code: status.code(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })
 }
 
-fn read_bounded<R: Read>(mut reader: R, limit: usize) -> (Vec<u8>, bool) {
+fn receive_bounded(
+    receiver: Receiver<std::io::Result<(Vec<u8>, bool)>>,
+    deadline: Instant,
+    stream: &str,
+) -> Result<Option<(Vec<u8>, bool)>> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match receiver.recv_timeout(remaining) {
+        Ok(result) => Ok(Some(result.with_context(|| format!("read git {stream}"))?)),
+        Err(RecvTimeoutError::Timeout) => Ok(None),
+        Err(RecvTimeoutError::Disconnected) => {
+            bail!("git {stream} reader stopped before reporting output")
+        }
+    }
+}
+
+fn timed_out_output(stdout: Vec<u8>, truncated: bool) -> GitOutput {
+    GitOutput {
+        stdout,
+        truncated,
+        timed_out: true,
+        success: false,
+        code: None,
+        stderr: String::new(),
+    }
+}
+
+fn terminate_process_tree(pid: u32) {
+    #[cfg(unix)]
+    {
+        if let Ok(pid) = i32::try_from(pid) {
+            // SAFETY: negative pid targets the child's own process group,
+            // created by `CommandExt::process_group`.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let pid_arg = pid.to_string();
+        let mut killer = Command::new("taskkill");
+        killer
+            .args(["/F", "/T", "/PID", pid_arg.as_str()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Ok(mut killer) = killer.spawn() {
+            let deadline = Instant::now() + REAP_GRACE;
+            while matches!(killer.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(WAIT_POLL);
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+    }
+}
+
+fn reap_bounded(child: &mut Child) {
+    let deadline = Instant::now() + REAP_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(WAIT_POLL);
+            }
+        }
+    }
+}
+
+fn read_bounded<R: Read>(mut reader: R, limit: usize) -> std::io::Result<(Vec<u8>, bool)> {
     let mut kept = Vec::new();
     let mut overflow = false;
     let mut buffer = [0u8; 16 * 1024];
@@ -340,10 +530,10 @@ fn read_bounded<R: Read>(mut reader: R, limit: usize) -> (Vec<u8>, bool) {
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(error) => return Err(error),
         }
     }
-    (kept, overflow)
+    Ok((kept, overflow))
 }
 
 fn bounded_text(bytes: &[u8], max_bytes: usize) -> (String, bool) {
@@ -598,19 +788,19 @@ mod tests {
     static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(1);
 
     struct TempRepo {
-        root: PathBuf,
+        root: tempfile::TempDir,
         cwd: PathBuf,
         seq: u64,
     }
 
     impl TempRepo {
         fn new(name: &str) -> Self {
-            let temp = std::env::temp_dir();
             let seq = FIXTURE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-            let root = temp.join(format!("sivtr-changes-{name}-{}-{seq}", std::process::id()));
-            let _ = fs::remove_dir_all(&root);
-            fs::create_dir_all(&root).expect("create fixture root");
-            let cwd = root.join("repo");
+            let root = tempfile::Builder::new()
+                .prefix(&format!("sivtr-changes-{name}-"))
+                .tempdir()
+                .expect("isolated fixture root");
+            let cwd = root.path().join("repo");
             fs::create_dir_all(&cwd).expect("create repo dir");
             Self { root, cwd, seq }
         }
@@ -620,22 +810,13 @@ mod tests {
         }
     }
 
-    impl Drop for TempRepo {
-        fn drop(&mut self) {
-            let temp = std::env::temp_dir();
-            if self.root.starts_with(&temp) {
-                let _ = fs::remove_dir_all(&self.root);
-            }
-        }
-    }
-
     fn git(cwd: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .args(args)
-            .output()
-            .expect("run git");
+        let mut command = Command::new("git");
+        command.arg("-C").arg(cwd).args(args);
+        for name in GIT_ENV_REMOVE {
+            command.env_remove(*name);
+        }
+        let output = command.output().expect("run git");
         assert!(
             output.status.success(),
             "git {:?} failed: {}",
@@ -804,7 +985,7 @@ mod tests {
         let untracked = result["untracked"].as_array().expect("untracked");
         assert!(!untracked.contains(&json!("from-b.txt")));
 
-        let plain = repo_a.root.join("plain");
+        let plain = repo_a.root.path().join("plain");
         fs::create_dir_all(&plain).expect("plain dir");
         insert_run(&conn, &thread_a, "plain-run", &plain);
         let error =
@@ -817,7 +998,7 @@ mod tests {
             super::execute(&conn, &fields(&thread_a, "relative-run")).expect_err("relative cwd");
         assert!(format!("{error:#}").contains("absolute"));
 
-        let missing = repo_a.root.join("missing-dir");
+        let missing = repo_a.root.path().join("missing-dir");
         insert_run(&conn, &thread_a, "missing-run", &missing);
         let error =
             super::execute(&conn, &fields(&thread_a, "missing-run")).expect_err("missing cwd");
@@ -832,20 +1013,32 @@ mod tests {
     }
 
     #[test]
-    fn disabled_external_diff_textconv_and_fsmonitor_never_run() {
+    fn disabled_external_diff_textconv_filters_and_fsmonitor_never_run() {
         let repo = TempRepo::new("disabled");
         init_repo(repo.cwd());
-        let marker = repo.root.join("marker.txt");
+        let marker = repo.root.path().join("marker.txt");
         let marker_sh = marker.to_string_lossy().replace('\\', "/");
         let bait = format!("printf ran >> '{}'", marker_sh.replace('\'', "'\\''"));
+        fs::write(
+            repo.cwd().join(".gitattributes"),
+            "*.special diff=evil\ncleanable.dat filter=cleaner\nprocessable.dat filter=processor\n",
+        )
+        .expect("write gitattributes");
+        fs::write(repo.cwd().join("weird.special"), "base\n").expect("write special");
+        fs::write(repo.cwd().join("cleanable.dat"), "clean base\n").expect("write cleanable");
+        fs::write(repo.cwd().join("processable.dat"), "process base\n").expect("write processable");
+        commit_all(repo.cwd(), "init bait");
+
         git(repo.cwd(), &["config", "diff.external", &bait]);
         git(repo.cwd(), &["config", "diff.evil.command", &bait]);
         git(repo.cwd(), &["config", "diff.evil.textconv", &bait]);
-        fs::write(repo.cwd().join(".gitattributes"), "*.special diff=evil\n")
-            .expect("write gitattributes");
-        fs::write(repo.cwd().join("weird.special"), "base\n").expect("write special");
-        commit_all(repo.cwd(), "init bait");
+        git(repo.cwd(), &["config", "filter.cleaner.clean", &bait]);
+        git(repo.cwd(), &["config", "filter.cleaner.required", "true"]);
+        git(repo.cwd(), &["config", "filter.processor.process", &bait]);
         fs::write(repo.cwd().join("weird.special"), "changed\n").expect("modify special");
+        fs::write(repo.cwd().join("cleanable.dat"), "clean changed\n").expect("modify cleanable");
+        fs::write(repo.cwd().join("processable.dat"), "process changed\n")
+            .expect("modify processable");
 
         let raw_diff = git(repo.cwd(), &["diff", "--", "weird.special"]);
         assert!(
@@ -854,18 +1047,166 @@ mod tests {
         );
         fs::remove_file(&marker).expect("clear marker");
         assert!(!raw_diff.contains("+changed"));
+        git(
+            repo.cwd(),
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--",
+                "cleanable.dat",
+                "processable.dat",
+            ],
+        );
+        assert!(
+            marker.exists(),
+            "bait clean/process filters should run when invoked directly"
+        );
+        fs::remove_file(&marker).expect("clear filter marker");
+        // Make the stat cache stale again so status/diff must consult filters.
+        fs::write(repo.cwd().join("cleanable.dat"), "clean changed again\n")
+            .expect("modify cleanable again");
+        fs::write(
+            repo.cwd().join("processable.dat"),
+            "process changed again\n",
+        )
+        .expect("modify processable again");
         git(repo.cwd(), &["config", "core.fsmonitor", &bait]);
+
+        let filter_keys = configured_filter_overrides(repo.cwd()).expect("filter overrides");
+        assert!(filter_keys.contains(&"filter.cleaner.clean".to_owned()));
+        assert!(filter_keys.contains(&"filter.processor.process".to_owned()));
 
         let (conn, thread_id, run_id) = setup_db(&repo);
         let result = super::execute(&conn, &fields(&thread_id, &run_id)).expect("inspect changes");
         assert!(
             !marker.exists(),
-            "external diff, textconv or fsmonitor executed"
+            "external diff, textconv, fsmonitor or filters executed"
         );
         let diff_text = text(&result["diff"]["unstaged"], "text");
         assert!(diff_text.contains("-base"));
         assert!(diff_text.contains("+changed"));
+        assert!(diff_text.contains("+clean changed again"));
+        assert!(diff_text.contains("+process changed again"));
         assert!(!repo.cwd().join(".git/index.lock").exists());
+    }
+
+    #[test]
+    fn filter_overrides_cover_configured_drivers_and_reject_unsafe_keys() {
+        let keys = parse_filter_overrides(
+            concat!(
+                "core.autocrlf\0",
+                "filter.Review.clean\0",
+                "filter.Review.process\0",
+                "filter.Review.clean\0",
+                "filter.Mixed.Case.clean\0",
+                "filter.only.smudge\0",
+            )
+            .as_bytes(),
+        )
+        .expect("parse filter keys");
+        assert_eq!(
+            keys,
+            vec![
+                "filter.Mixed.Case.clean".to_owned(),
+                "filter.Mixed.Case.process".to_owned(),
+                "filter.Review.clean".to_owned(),
+                "filter.Review.process".to_owned(),
+            ]
+        );
+        assert!(parse_filter_overrides(b"filter.\xff.clean\0").is_err());
+        assert!(parse_filter_overrides(b"filter..clean\0").is_err());
+
+        let mut many = Vec::new();
+        for index in 0..=MAX_FILTER_DRIVERS {
+            many.extend_from_slice(format!("filter.d{index}.clean\0").as_bytes());
+        }
+        assert!(parse_filter_overrides(&many).is_err());
+    }
+
+    #[test]
+    fn deadline_bounds_output_reads_when_child_keeps_pipes_open() {
+        let program;
+        let args: &[&str];
+        if cfg!(windows) {
+            program = "cmd";
+            args = &["/C", "start /B ping -n 4 127.0.0.1 1>NUL & exit 0"];
+        } else {
+            program = "sh";
+            args = &["-c", "(sleep 4) & exit 0"];
+        }
+        let mut command = Command::new(program);
+        command.args(args);
+        let started = Instant::now();
+        let output = run_command(command, 1024, Duration::from_millis(250))
+            .expect("run lingering pipe child");
+        let elapsed = started.elapsed();
+        assert!(
+            output.timed_out,
+            "lingering child holding pipes must time out"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "deadline did not bound pipe reads/reaping: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn fixture_git_ignores_inherited_git_location_variables() {
+        if std::env::var_os("SIVTR_CHANGES_ENV_CHILD").is_some() {
+            let foreign = TempRepo::new("foreign-env");
+            init_repo(foreign.cwd());
+            let foreign_config = foreign.cwd().join(".git/config");
+            let before = fs::read(&foreign_config).expect("read foreign config");
+            fs::write(foreign.cwd().join("keep.txt"), "keep\n").expect("write foreign file");
+            commit_all(foreign.cwd(), "foreign init");
+            let head_before = git(foreign.cwd(), &["rev-parse", "HEAD"]);
+
+            let target = TempRepo::new("target-env");
+            init_repo(target.cwd());
+            let after = fs::read(&foreign_config).expect("read foreign config after target init");
+            assert_eq!(
+                before, after,
+                "fixture init wrote config into the foreign repository"
+            );
+            fs::write(target.cwd().join("target.txt"), "target\n").expect("write target file");
+            commit_all(target.cwd(), "target init");
+            let head_after = git(foreign.cwd(), &["rev-parse", "HEAD"]);
+            assert_eq!(
+                head_before, head_after,
+                "fixture commit moved the foreign repository HEAD"
+            );
+            let target_head = git(target.cwd(), &["rev-parse", "HEAD"]);
+            assert!(!target_head.trim().is_empty());
+            return;
+        }
+
+        let foreign = TempRepo::new("env-foreign");
+        init_repo(foreign.cwd());
+        let foreign_config = foreign.cwd().join(".git/config");
+        let before = fs::read(&foreign_config).expect("read parent foreign config");
+        let exe = std::env::current_exe().expect("current test executable");
+        let output = Command::new(exe)
+            .args([
+                "--test-threads=1",
+                "fixture_git_ignores_inherited_git_location_variables",
+            ])
+            .env("SIVTR_CHANGES_ENV_CHILD", "1")
+            .env("GIT_DIR", foreign.cwd().join(".git"))
+            .env("GIT_WORK_TREE", foreign.cwd())
+            .env("GIT_INDEX_FILE", foreign.cwd().join(".git/index"))
+            .output()
+            .expect("run child fixture test");
+        assert!(
+            output.status.success(),
+            "child fixture test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let after = fs::read(&foreign_config).expect("read parent foreign config after child");
+        assert_eq!(
+            before, after,
+            "child fixture git wrote into the parent's foreign repository"
+        );
     }
 
     #[test]

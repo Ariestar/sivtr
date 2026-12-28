@@ -1,5 +1,5 @@
 import type { JSX } from "nsh";
-import { effect, keymap, resource, Scroll, signal, Text, View, windowSize } from "nsh";
+import { computed, effect, keymap, resource, Scroll, signal, Text, View, windowSize } from "nsh";
 import { Menu } from "nsh/desktop";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { APP_SHORTCUTS, applicationMenuItems, shortcutLabel } from "./commands";
@@ -41,6 +41,15 @@ const MOBILE_ITEMS: { key: NavKey; label: string; icon: IconName }[] = [
   { key: "replica", label: "Replica", icon: "Cloud" },
   { key: "settings", label: "Settings", icon: "Settings" },
 ];
+
+const nonQuietRequestCount = computed(
+  () => desk().requests.filter((request) => desk().policies[request.thread] !== "quiet").length,
+);
+
+function attentionAnnouncement(count: number): string {
+  if (count <= 0) return "No requests need attention";
+  return count === 1 ? "1 request needs attention" : `${count} requests need attention`;
+}
 
 function SidebarItem(props: {
   label: string;
@@ -301,6 +310,15 @@ export function AppShell() {
         </If>
       </View>
       <ThreadSelectionBar />
+      <View
+        testID="attention-live-region"
+        role="status"
+        accessibilityLiveRegion="polite"
+        accessibilityLabel={attentionAnnouncement(nonQuietRequestCount())}
+        style={{ position: "absolute", width: 1, height: 1, opacity: 0, overflow: "hidden", pointerEvents: "none" }}
+      >
+        <Text class="text-[11px]">{attentionAnnouncement(nonQuietRequestCount())}</Text>
+      </View>
       <ToastHost />
       <CommandPalette />
     </View>

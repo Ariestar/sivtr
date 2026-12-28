@@ -773,6 +773,7 @@ pub(crate) fn create_thread_with_turns_in_tx(
     turns: &[Turn],
     workspace_cwd: Option<&str>,
     message: &str,
+    run_id: Option<&str>,
 ) -> Result<(Thread, Version)> {
     let labels = optional_str_vec(fields, "labels")?.unwrap_or_default();
     let tags = optional_str_vec(fields, "tags")?.unwrap_or_default();
@@ -788,6 +789,7 @@ pub(crate) fn create_thread_with_turns_in_tx(
         tags,
         message,
         workspace_cwd,
+        run_id,
     )
 }
 
@@ -873,6 +875,7 @@ fn create_thread_row(
     tags: Vec<String>,
     message: &str,
     workspace_cwd: Option<&str>,
+    run_id: Option<&str>,
 ) -> Result<(Thread, Version)> {
     let now = store::now();
     let manifest = VersionManifest {
@@ -884,7 +887,7 @@ fn create_thread_row(
         message: message.to_string(),
         relation,
     };
-    let version = store::insert_version(conn, &manifest, &[], &[])?;
+    let version = store::insert_version_with_run(conn, &manifest, &[], &[], run_id)?;
     let policy = match optional_str(fields, "policy")? {
         Some(value) => ReplicationPolicy::parse(&value)?,
         None => ReplicationPolicy::CloudBacked,
@@ -968,6 +971,7 @@ pub fn thread_create(conn: &Connection, fields: &Map<String, Value>) -> Result<V
         tags,
         "initial version",
         cwd.as_deref(),
+        None,
     )?;
     tx.commit().context("commit thread creation")?;
     Ok(json!({

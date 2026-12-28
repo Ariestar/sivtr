@@ -200,6 +200,9 @@ function TerminalConsole(props: {
         untracked(() => {
           readError.set(shortError(error, "Could not read terminal output"));
         });
+        timer = setTimeout(() => {
+          void tick();
+        }, 500);
       }
     };
     void tick();
@@ -209,23 +212,24 @@ function TerminalConsole(props: {
     };
   });
 
-  const canControl = () =>
+  const canStop = () =>
     eligible() &&
     !done() &&
-    readError().length === 0 &&
     props.state !== "completed" &&
     props.state !== "failed" &&
     props.state !== "cancelled";
 
+  const canControl = () => canStop() && readError().length === 0;
+
   async function sendInput(withNewline: boolean) {
     if (!eligible() || !canControl() || sending()) return;
-    const raw = input();
-    if (!raw.trim()) {
+    const submitted = input();
+    const text =
+      withNewline && !/[\r\n]$/.test(submitted) ? `${submitted}\n` : submitted;
+    if (text.length === 0) {
       actionError.set("Enter terminal input");
       return;
     }
-    const text =
-      withNewline && !/[\r\n]$/.test(raw) ? `${raw}\n` : raw;
     sending.set(true);
     actionError.set("");
     try {
@@ -235,7 +239,9 @@ function TerminalConsole(props: {
         text,
         consent: true,
       });
-      untracked(() => input.set(""));
+      untracked(() => {
+        if (input() === submitted) input.set("");
+      });
       void refreshDesk();
     } catch (error) {
       actionError.set(shortError(error, "Terminal input failed"));
@@ -271,7 +277,7 @@ function TerminalConsole(props: {
           label={done() ? "done" : props.state || "running"}
         />
         <View class="flex-1" />
-        <If when={canControl()}>
+        <If when={canStop()}>
           <Button
             variant="danger-outline"
             size="sm"
@@ -328,7 +334,7 @@ function TerminalConsole(props: {
                 variant="primary"
                 size="sm"
                 testID="room-terminal-send"
-                disabled={sending() || input().trim().length === 0}
+                disabled={sending() || input().length === 0}
                 busy={sending()}
                 onPress={() => {
                   void sendInput(false);
@@ -541,6 +547,11 @@ function RoomInspector(props: {
                     <Text class="text-[10px] font-medium">Cancel run</Text>
                   </Button>
                   <If when={!!cancelError()}><Text class="text-[12px] text-danger">{cancelError()}</Text></If>
+                </If>
+                <If when={Boolean(jobState()?.error)}>
+                  <Text testID="room-inspect-job-error" class="min-w-0 shrink text-[10px] leading-4 text-danger">
+                    {jobState()?.error}
+                  </Text>
                 </If>
               </View>
             </If>

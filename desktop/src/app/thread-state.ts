@@ -205,7 +205,7 @@ async function pollThreadStream(
     }
     if (page.status === "error") {
       const raw = page.error ?? "ACP streaming failed";
-      const cancelled = current.cancelRequested || /cancel/i.test(raw);
+      const cancelled = "cancelled" in page && page.cancelled === true;
       setStreamJob(jobId, (job) => ({
         ...job,
         status: cancelled ? "cancelled" : "error",
@@ -227,7 +227,7 @@ async function pollThreadStream(
       /^Request failed \(\d+\):?\s*/,
       "",
     );
-    const cancelled = current.cancelRequested && /cancel/i.test(message);
+    const cancelled = current.cancelRequested;
     setStreamJob(jobId, (job) => ({
       ...job,
       status: cancelled ? "cancelled" : "error",
@@ -272,10 +272,18 @@ export function emptyRoomDraft(): RoomDraft {
 export const roomDrafts = signal<Record<string, RoomDraft>>({});
 
 export function updateRoomDraft(threadId: string, patch: Partial<RoomDraft>): void {
-  roomDrafts.update((current) => ({
-    ...current,
-    [threadId]: { ...emptyRoomDraft(), ...(current[threadId] ?? {}), ...patch },
-  }));
+  roomDrafts.update((current) => {
+    const previous: RoomDraft = { ...emptyRoomDraft(), ...(current[threadId] ?? {}) };
+    const modeChanged = patch.mode !== undefined && patch.mode !== previous.mode;
+    return {
+      ...current,
+      [threadId]: {
+        ...previous,
+        ...patch,
+        ...(modeChanged ? { consent: false } : {}),
+      },
+    };
+  });
 }
 
 /** MCP stdio server as sent to continue plan/start (`mcp_servers`). */
@@ -412,11 +420,10 @@ export function normalizeExecutionProfileInput(
   }
   const argv: string[] = [];
   for (const raw of input.argv) {
-    const arg = raw.trim();
-    if (!arg || arg.length > 512 || CONTROL_CHARS.test(arg)) {
+    if (raw.length > 512 || CONTROL_CHARS.test(raw)) {
       return { ok: false, error: "Profile argv contains invalid arguments" };
     }
-    argv.push(arg);
+    argv.push(raw);
   }
   if (input.mcpServers.length > 16) {
     return { ok: false, error: "Profile has too many MCP servers (max 16)" };
@@ -443,17 +450,14 @@ export function normalizeExecutionProfileInput(
     serverNames.add(serverName);
     if (
       server.args.length > 128 ||
-      server.args.some((arg) => {
-        const clean = arg.trim();
-        return !clean || clean.length > 4_096 || CONTROL_CHARS.test(clean);
-      })
+      server.args.some((arg) => arg.length > 4_096 || CONTROL_CHARS.test(arg))
     ) {
       return { ok: false, error: "Profile MCP server args are invalid" };
     }
     mcpServers.push({
       name: serverName,
       command: serverCommand,
-      args: server.args.map((arg) => arg.trim()),
+      args: [...server.args],
     });
   }
   return { ok: true, value: { name, provider, argv, mcpServers } };
@@ -474,9 +478,8 @@ function parseProfile(value: unknown): ExecutionProfile | null {
   const argv: string[] = [];
   for (const item of record.argv) {
     if (typeof item !== "string") return null;
-    const arg = item.trim();
-    if (!arg || arg.length > 512 || CONTROL_CHARS.test(arg)) return null;
-    argv.push(arg);
+    if (item.length > 512 || CONTROL_CHARS.test(item)) return null;
+    argv.push(item);
   }
   const rawServers = record.mcpServers;
   if (rawServers !== undefined && !Array.isArray(rawServers)) return null;
@@ -503,9 +506,8 @@ function parseProfile(value: unknown): ExecutionProfile | null {
     const args: string[] = [];
     for (const item of server.args) {
       if (typeof item !== "string") return null;
-      const arg = item.trim();
-      if (!arg || arg.length > 4_096 || CONTROL_CHARS.test(arg)) return null;
-      args.push(arg);
+      if (item.length > 4_096 || CONTROL_CHARS.test(item)) return null;
+      args.push(item);
     }
     servers.push({ name: serverName, command: serverCommand, args });
   }

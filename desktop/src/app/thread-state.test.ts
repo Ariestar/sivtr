@@ -9,7 +9,9 @@ import {
   parseExecutionProfiles,
   readMcpServers,
   removeExecutionProfile,
+  roomDrafts,
   turnReferenceAddress,
+  updateRoomDraft,
   upsertExecutionProfile,
   type ExecutionProfile,
 } from "./thread-state";
@@ -63,6 +65,87 @@ test("command line quoting restores arguments with spaces, quotes and backslashe
   const line = joinCommandLine(argv);
   expect(line).toBe('npx -y "a b" "say \\"hi\\"" "c\\\\d"');
   expect(splitCommandLine(line)).toEqual(argv);
+
+  const windows = ["git", "-C", "C:\\repo", "status"];
+  expect(splitCommandLine(joinCommandLine(windows))).toEqual(windows);
+  expect(splitCommandLine('git -C "C:\\repo" status')).toEqual(windows);
+  expect(splitCommandLine('--label "" tail')).toEqual(["--label", "", "tail"]);
+});
+
+test("MCP arguments preserve quoted empties and whitespace across profiles and drafts", () => {
+  const parsed = readMcpServers([
+    {
+      name: " fs ",
+      command: " npx ",
+      args: '--label "" tail " padded " "   "',
+    },
+  ]);
+  expect(parsed.error).toBe("");
+  expect(parsed.servers).toEqual([
+    {
+      name: "fs",
+      command: "npx",
+      args: ["--label", "", "tail", " padded ", "   "],
+    },
+  ]);
+  expect(readMcpServers(mcpRowsFromServers(parsed.servers))).toEqual(parsed);
+  expect(readMcpServers([{ name: "fs", command: "npx", args: "   " }]).servers).toEqual([
+    { name: "fs", command: "npx", args: [] },
+  ]);
+
+  const normalized = normalizeExecutionProfileInput({
+    name: " Padded ",
+    provider: " codex ",
+    argv: ["codex-acp", " padded argv ", "", "C:\\repo"],
+    mcpServers: [
+      { name: " fs ", command: " npx ", args: [" padded ", "   ", "", "--label"] },
+    ],
+  });
+  if (!normalized.ok) throw new Error(normalized.error);
+  expect(normalized.value).toEqual({
+    name: "Padded",
+    provider: "codex",
+    argv: ["codex-acp", " padded argv ", "", "C:\\repo"],
+    mcpServers: [
+      { name: "fs", command: "npx", args: [" padded ", "   ", "", "--label"] },
+    ],
+  });
+
+  const saved = parseExecutionProfiles(
+    JSON.stringify([{ id: "profile-args", ...normalized.value }]),
+  );
+  expect(saved).toEqual([{ id: "profile-args", ...normalized.value }]);
+
+  const patch = draftPatchFromProfile(saved[0] as ExecutionProfile);
+  expect(patch.command).toBe('codex-acp " padded argv " "" "C:\\\\repo"');
+  expect(splitCommandLine(patch.command ?? "")).toEqual(normalized.value.argv);
+  expect(readMcpServers(patch.mcpServers ?? [])).toEqual({
+    servers: normalized.value.mcpServers,
+    error: "",
+  });
+});
+
+test("mode switches clear draft consent at the shared draft boundary", () => {
+  roomDrafts.set({});
+  updateRoomDraft("thread-a", { mode: "terminal", consent: true, terminalCommand: "echo hi" });
+  expect(roomDrafts()["thread-a"]?.consent).toBe(false);
+  updateRoomDraft("thread-a", { consent: true });
+  expect(roomDrafts()["thread-a"]?.consent).toBe(true);
+
+  updateRoomDraft("thread-a", { prompt: "keep editing" });
+  expect(roomDrafts()["thread-a"]?.consent).toBe(true);
+
+  updateRoomDraft("thread-a", { mode: "agent", consent: true });
+  expect(roomDrafts()["thread-a"]?.mode).toBe("agent");
+  expect(roomDrafts()["thread-a"]?.consent).toBe(false);
+
+  updateRoomDraft("thread-a", { consent: true });
+  updateRoomDraft("thread-a", { mode: "agent" });
+  expect(roomDrafts()["thread-a"]?.consent).toBe(true);
+
+  updateRoomDraft("thread-a", { mode: "terminal" });
+  expect(roomDrafts()["thread-a"]?.consent).toBe(false);
+  roomDrafts.set({});
 });
 
 test("continue request fields use references instead of turns for cross-Thread selections", () => {

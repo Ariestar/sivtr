@@ -10,7 +10,7 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { desk, focusMode, inspectId, returnStack, returnToFocus } from "../app/attention-state";
+import { desk, focusMode, inspectId, returnStack, returnToFocus, roomPages, roomVersions, roomPositionKey } from "../app/attention-state";
 import { goBack, navigate, route } from "../app/router";
 import {
   deselectTurns,
@@ -361,8 +361,6 @@ function StreamJobCard(props: { job: ThreadStreamState; primary: boolean }) {
   );
 }
 
-const roomPages = new Map<string, number>();
-const roomVersions = new Map<string, string>();
 
 export function ThreadDetailScreen(props: { threadId: string }) {
   const viewingVersion = linkedSignal<string | undefined>(() => roomVersions.get(props.threadId));
@@ -373,7 +371,7 @@ export function ThreadDetailScreen(props: { threadId: string }) {
     else roomVersions.delete(id);
   });
   const turnContextKey = computed(
-    () => `${props.threadId}:${viewingVersion() ?? "head"}`,
+    () => roomPositionKey(props.threadId, viewingVersion()),
   );
   const turnBaseKey = computed(
     () => `${turnContextKey()}:${threadRefreshVersion()}`,
@@ -593,15 +591,32 @@ export function ThreadDetailScreen(props: { threadId: string }) {
   const shareModal = signal(false);
   const restoreTarget = signal<ThreadVersion | null>(null);
   const composerFocusRequest = signal(0);
+  const narrowRail = signal(false);
   let handledContinueRequest = untracked(() => continueDialogRequested());
   let handledShareRequest = untracked(() => threadShareRequested());
+
+  function requestComposerFocus() {
+    const narrow = untracked(() => windowSize().width < 820);
+    const hidden =
+      narrow &&
+      untracked(() => !focusMode() && (inspectId().length > 0 || narrowRail()));
+    if (narrow) {
+      inspectId.set("");
+      narrowRail.set(false);
+    }
+    const request = () => {
+      composerFocusRequest.update((value) => value + 1);
+    };
+    if (hidden) setTimeout(request, 0);
+    else request();
+  }
 
   effect(() => {
     const request = continueDialogRequested();
     if (request === 0 || request === handledContinueRequest) return;
     handledContinueRequest = request;
     if (route().name === "threads" && props.threadId) {
-      composerFocusRequest.update((value) => value + 1);
+      requestComposerFocus();
     }
   });
 
@@ -875,7 +890,6 @@ export function ThreadDetailScreen(props: { threadId: string }) {
       deleteModal() ||
       restoreTarget() !== null,
   );
-  const narrowRail = signal(false);
   const showRail = computed(() => {
     if (focusMode()) return false;
     if (inspectId().length > 0) return true;
@@ -995,6 +1009,7 @@ export function ThreadDetailScreen(props: { threadId: string }) {
   function viewVersion(version: ThreadVersion) {
     viewingVersion.set(version.id);
     inspectId.set("");
+    narrowRail.set(false);
   }
 
   function renderTimeline() {
@@ -1487,7 +1502,7 @@ export function ThreadDetailScreen(props: { threadId: string }) {
             testID="thread-continue"
             disabled={currentThread() === undefined}
             onPress={() => {
-              composerFocusRequest.update((value) => value + 1);
+              requestComposerFocus();
             }}
           >
             <Icon name="Play" size={12} tone="accent-ink" />

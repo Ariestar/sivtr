@@ -34,7 +34,7 @@ fn init(conn: &Connection) -> Result<()> {
     thread::init(conn)?;
     conn.execute_batch("
         CREATE TABLE IF NOT EXISTS studio.activities(
-          seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
+          seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
           thread TEXT NOT NULL, root TEXT NOT NULL, parent TEXT, participant TEXT NOT NULL,
           kind TEXT NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL,
           detail TEXT NOT NULL DEFAULT '', version TEXT, attention TEXT, edges TEXT NOT NULL DEFAULT '[]',
@@ -46,7 +46,19 @@ fn init(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS studio.attention_policy(thread TEXT PRIMARY KEY, policy TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS studio.tasks(id TEXT PRIMARY KEY, title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS studio.task_threads(task TEXT NOT NULL, thread TEXT NOT NULL, PRIMARY KEY(task,thread));
-    ").context("initialize local activity history")
+    ").context("initialize local activity history")?;
+    const HAS_REVISION: &str = "SELECT EXISTS(SELECT 1 FROM pragma_table_info('activities','studio') WHERE name='revision')";
+    if !conn.query_row(HAS_REVISION, [], |row| row.get::<_, bool>(0))? {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        if !tx.query_row(HAS_REVISION, [], |row| row.get::<_, bool>(0))? {
+            tx.execute_batch(
+                "ALTER TABLE studio.activities ADD COLUMN revision INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 pub(crate) fn recover(conn: &Connection) -> Result<()> {
@@ -173,7 +185,7 @@ pub(super) fn observe(conn: &Connection, root: &str, event: &Value) -> Result<()
         SELECT ?1,thread,id,coalesce(?3,id),participant,?4,coalesce(?5,'Tool'),?6,?7,?8,CASE WHEN ?6!='running' THEN unixepoch() END FROM studio.activities WHERE id=?2 AND ended_at IS NULL
         ON CONFLICT(id) DO UPDATE SET title=coalesce(?5,activities.title),parent=coalesce(?3,activities.parent),
         kind=CASE WHEN ?4!='tool' THEN ?4 ELSE activities.kind END, state=?6, ended_at=excluded.ended_at,
-        detail=substr(activities.detail || CASE WHEN ?7!='' THEN char(10)||?7 ELSE '' END,-8192),edges=CASE WHEN ?8='[]' THEN activities.edges ELSE ?8 END
+        revision=activities.revision+1, detail=substr(activities.detail || CASE WHEN ?7!='' THEN char(10)||?7 ELSE '' END,-8192),edges=CASE WHEN ?8='[]' THEN activities.edges ELSE ?8 END
         WHERE activities.ended_at IS NULL",params![key,root,parent,kind,title,state,detail,edges]).context("record agent tool activity")?;
     Ok(())
 }
@@ -264,7 +276,7 @@ fn activity_rows(
     task: Option<&str>,
     requests: &[Value],
 ) -> Result<Vec<Value>> {
-    let mut stmt=conn.prepare("SELECT a.id,a.thread,a.parent,a.kind,a.title,a.state,a.seq,a.detail,a.participant,a.version,a.edges,a.root FROM studio.activities a JOIN studio.threads t ON a.thread=t.id
+    let mut stmt=conn.prepare("SELECT a.id,a.thread,a.parent,a.kind,a.title,a.state,a.seq,a.detail,a.participant,a.version,a.edges,a.root,a.revision FROM studio.activities a JOIN studio.threads t ON a.thread=t.id
         WHERE t.deleted=0 AND (
             (?2 IS NULL AND (a.ended_at IS NULL OR a.attention IS NOT NULL OR a.seq IN (SELECT seq FROM studio.activities WHERE thread=?1 ORDER BY seq DESC LIMIT 300)))
             OR (?2 IS NOT NULL AND a.seq IN (SELECT seq FROM studio.activities WHERE thread IN (SELECT thread FROM studio.task_threads WHERE task=?2) ORDER BY seq DESC LIMIT 300))
@@ -279,7 +291,7 @@ fn activity_rows(
         let waiting = requests
             .iter()
             .any(|req| req["root"] == id || req["activity"] == id && req.get("root").is_some());
-        let mut a = json!({"id":id,"thread":thread,"kind":r.get::<_,String>(3)?,"title":r.get::<_,String>(4)?,"state":if waiting{"waiting"}else{&state},"seq":r.get::<_,i64>(6)?,"participant":r.get::<_,String>(8)?,"edges":serde_json::from_str::<Value>(&r.get::<_,String>(10)?)?});
+        let mut a = json!({"id":id,"thread":thread,"kind":r.get::<_,String>(3)?,"title":r.get::<_,String>(4)?,"state":if waiting{"waiting"}else{&state},"seq":r.get::<_,i64>(6)?,"revision":r.get::<_,i64>(12)?,"participant":r.get::<_,String>(8)?,"edges":serde_json::from_str::<Value>(&r.get::<_,String>(10)?)?});
         if let Some(p) = r.get::<_, Option<String>>(2)? {
             a["parent"] = json!(p);
         }
@@ -466,6 +478,30 @@ mod tests {
                 .context("missing thread")?
                 .to_owned(),
         ))
+    }
+
+    #[test]
+    fn detail_only_updates_advance_the_task_revision_without_leaking_output() -> Result<()> {
+        let (conn, thread) = fixture()?;
+        let root = start_root(&conn, &thread, "agent", "Root", "main")?;
+        let call = child(&root, "call");
+        for (revision, text) in ["first", "other"].into_iter().enumerate() {
+            observe(
+                &conn,
+                &root,
+                &json!({"sessionUpdate":"tool_call_update","toolCallId":"call","rawOutput":text}),
+            )?;
+            let global = snapshot(&conn, None)?;
+            let row = global["activities"]
+                .as_array()
+                .expect("activities")
+                .iter()
+                .find(|r| r["id"] == call)
+                .expect("tool");
+            assert_eq!(row["revision"], revision);
+            assert!(row.get("detail").is_none());
+        }
+        Ok(())
     }
 
     #[test]

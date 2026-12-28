@@ -123,7 +123,7 @@ portable-pty = "0.9"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-winapi = { version = "0.3", features = ["consoleapi", "fileapi", "handleapi", "namedpipeapi", "processenv", "processthreadsapi", "synchapi", "winbase", "wincon", "winerror", "winnt", "winuser", "windef", "minwindef"] }
+winapi = { version = "0.3", features = ["basetsd", "consoleapi", "fileapi", "handleapi", "jobapi2", "minwinbase", "minwindef", "namedpipeapi", "ntdef", "ntstatus", "processenv", "processthreadsapi", "synchapi", "winbase", "wincon", "winerror", "winnt", "winuser", "windef"] }
 
 # The TUI uses desktop appearance only when the terminal gives no signal.
 [target.'cfg(target_os = "macos")'.dependencies]

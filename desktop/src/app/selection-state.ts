@@ -13,6 +13,39 @@ export type SelectedTurn = {
 
 export const selectedTurns = signal<SelectedTurn[]>([]);
 
+/** Explicit reference-handoff intent from Terminal history into one destination Thread. */
+export type ReferenceHandoff = {
+  threadId: string;
+  keys: string[];
+};
+
+export const referenceHandoff = signal<ReferenceHandoff | null>(null);
+
+export function clearReferenceHandoff(): void {
+  referenceHandoff.set(null);
+}
+
+/** Mark the current selection as pinned references handed to `threadId`. */
+export function handoffSelectionTo(threadId: string): boolean {
+  const target = threadId.trim();
+  const keys = selectedTurns().map((item) => item.key);
+  if (!target || keys.length === 0) return false;
+  referenceHandoff.set({ threadId: target, keys });
+  return true;
+}
+
+/** True when `items` are the exact selection handed off as references to `threadId`. */
+export function isReferenceHandoff(
+  threadId: string,
+  items: SelectedTurn[] = selectedTurns(),
+): boolean {
+  const handoff = referenceHandoff();
+  if (!handoff || !threadId || handoff.threadId !== threadId) return false;
+  if (handoff.keys.length !== items.length) return false;
+  const keys = new Set(items.map((item) => item.key));
+  return handoff.keys.every((key) => keys.has(key));
+}
+
 export function selectionKey(
   threadId: string,
   versionId: string,
@@ -26,21 +59,31 @@ export function isTurnSelected(key: string): boolean {
 }
 
 export function selectTurn(item: SelectedTurn): void {
+  let changed = false;
   selectedTurns.update((current) => {
     const index = current.findIndex((candidate) => candidate.key === item.key);
-    if (index === -1) return [...current, item];
+    if (index === -1) {
+      changed = true;
+      return [...current, item];
+    }
     if (current[index] === item) return current;
+    changed = true;
     const next = [...current];
     next[index] = item;
     return next;
   });
+  if (changed) clearReferenceHandoff();
 }
 
 export function deselectTurn(key: string): void {
+  let changed = false;
   selectedTurns.update((current) => {
     const next = current.filter((item) => item.key !== key);
-    return next.length === current.length ? current : next;
+    if (next.length === current.length) return current;
+    changed = true;
+    return next;
   });
+  if (changed) clearReferenceHandoff();
 }
 
 export function toggleTurnSelection(item: SelectedTurn): void {
@@ -53,29 +96,37 @@ export function toggleTurnSelection(item: SelectedTurn): void {
 
 export function selectTurns(items: SelectedTurn[]): void {
   if (items.length === 0) return;
+  let changed = false;
   selectedTurns.update((current) => {
     const next = [...current];
     const seen = new Set(current.map((item) => item.key));
     for (const item of items) {
       if (seen.has(item.key)) continue;
       seen.add(item.key);
+      changed = true;
       next.push(item);
     }
-    return next;
+    return changed ? next : current;
   });
+  if (changed) clearReferenceHandoff();
 }
 
 export function deselectTurns(keys: Iterable<string>): void {
   const remove = new Set(keys);
   if (remove.size === 0) return;
+  let changed = false;
   selectedTurns.update((current) => {
     const next = current.filter((item) => !remove.has(item.key));
-    return next.length === current.length ? current : next;
+    if (next.length === current.length) return current;
+    changed = true;
+    return next;
   });
+  if (changed) clearReferenceHandoff();
 }
 
 export function clearSelection(): void {
   selectedTurns.set([]);
+  clearReferenceHandoff();
 }
 
 export function selectionSources(): {

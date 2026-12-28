@@ -1,7 +1,7 @@
 import type { InputRef } from "nsh";
 import { computed, effect, signal, Text, untracked, View, windowSize } from "nsh";
 import { focusMode, refreshDesk } from "../app/attention-state";
-import { selectedTurns } from "../app/selection-state";
+import { isReferenceHandoff, selectedTurns } from "../app/selection-state";
 import {
   continueRequestFields,
   deleteExecutionProfile,
@@ -130,10 +130,13 @@ export function RoomComposer(props: RoomComposerProps) {
     selectedTurns().filter((item) => item.threadId === props.threadId),
   );
 
+  // Terminal-history handoffs stay pinned references even in the source Thread.
+  const referenceIntent = computed(() => isReferenceHandoff(props.threadId, selectedTurns()));
+
   const seedTurnIds = computed<string[]>(() => {
     const threadId = props.threadId;
     const versionId = props.versionId;
-    if (!threadId || !versionId) return [];
+    if (!threadId || !versionId || referenceIntent()) return [];
     const allowed = new Set(props.versionTurnIds);
     if (allowed.size === 0) return [];
     const seen = new Set<string>();
@@ -148,8 +151,9 @@ export function RoomComposer(props: RoomComposerProps) {
   });
 
   const referenceTargets = computed(() => {
-    const threadId = props.threadId;
     const selected = selectedTurns();
+    if (referenceIntent()) return selected;
+    const threadId = props.threadId;
     return selected.some((item) => item.threadId !== threadId) ? selected : [];
   });
 
@@ -219,6 +223,35 @@ export function RoomComposer(props: RoomComposerProps) {
     return "";
   });
 
+  // Identity of the inputs a plan was requested for; late responses are dropped.
+  const inputRevision = computed(() => {
+    const current = draft();
+    const addresses = referenceAddresses();
+    const preview = visiblePreview();
+    return JSON.stringify([
+      props.threadId,
+      props.viewingVersion ?? null,
+      props.versionId,
+      props.headVersion,
+      props.versionTurnIds,
+      referenceIntent(),
+      current.mode,
+      current.prompt,
+      current.participant,
+      current.node,
+      current.cwd,
+      current.provider,
+      current.command,
+      current.fresh,
+      current.terminalCommand,
+      current.mcpServers,
+      selectedTurns().map((item) => item.key),
+      addresses,
+      preview ? [preview.signature, preview.digest, preview.confirmed] : null,
+      seedTurnIds(),
+    ]);
+  });
+
   let promptInput: InputRef | undefined;
   let handledFocusRequest = untracked(() => props.focusRequest);
 
@@ -231,6 +264,17 @@ export function RoomComposer(props: RoomComposerProps) {
     untracked(() => {
       previewBusy.set(false);
       previewState.set(null);
+      planResult.set(null);
+    });
+  });
+
+  let planRevisionSeen = "";
+  effect(() => {
+    // Discard a displayed plan when execution settings, selection or Version change.
+    const revision = inputRevision();
+    if (revision === planRevisionSeen) return;
+    planRevisionSeen = revision;
+    untracked(() => {
       planResult.set(null);
     });
   });
@@ -313,7 +357,7 @@ export function RoomComposer(props: RoomComposerProps) {
     if (addresses.length > 0) {
       const approved = visiblePreview();
       if (!approved) {
-        error.set("Preview the selected cross-Thread references before planning or sending");
+        error.set("Preview the selected Turn references before planning or sending");
         return null;
       }
       if (!approved.confirmed) {
@@ -431,7 +475,7 @@ export function RoomComposer(props: RoomComposerProps) {
       return;
     }
     if (addresses.length === 0) {
-      error.set("Select Turns from another Thread to preview references");
+      error.set("Select Turns to preview references");
       return;
     }
     if (addresses.length > 32) {
@@ -481,6 +525,7 @@ export function RoomComposer(props: RoomComposerProps) {
     error.set("");
     const base = continueFields();
     if (!base) return;
+    const revision = inputRevision();
     planBusy.set(true);
     try {
       const result = await threadCall<ThreadContinuePlan>({
@@ -488,9 +533,12 @@ export function RoomComposer(props: RoomComposerProps) {
         ...base,
         prompt: draft().prompt.trim() || undefined,
       });
+      if (revision !== inputRevision()) return;
       planResult.set(result);
     } catch (caught) {
-      error.set(shortError(caught, "Continue planning failed"));
+      if (revision === inputRevision()) {
+        error.set(shortError(caught, "Continue planning failed"));
+      }
     } finally {
       planBusy.set(false);
     }
@@ -933,7 +981,9 @@ export function RoomComposer(props: RoomComposerProps) {
                 <View class="flex-row flex-wrap items-center gap-2">
                   <Icon name="Link2" size={12} tone="warn" />
                   <Text class="text-[11px] font-semibold text-ink">
-                    Explicit cross-Thread references
+                    {referenceIntent()
+                      ? "Pinned terminal-history references"
+                      : "Explicit cross-Thread references"}
                   </Text>
                   <Badge
                     variant="warning"
@@ -959,6 +1009,15 @@ export function RoomComposer(props: RoomComposerProps) {
                 <Text class="text-[10px] leading-4 text-muted">
                   Review the text below. Sending starts a new session and saves this text in the destination Thread.
                 </Text>
+                <If when={referenceIntent()}>
+                  <Text
+                    testID="room-reference-handoff"
+                    class="text-[10px] leading-4 text-warn"
+                  >
+                    Pinned from Terminal history — these Turns stay references even in their
+                    own Thread; preview and confirm before sending.
+                  </Text>
+                </If>
                 <If
                   when={referenceAddresses() !== null}
                   else={

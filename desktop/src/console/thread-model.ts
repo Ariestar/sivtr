@@ -42,37 +42,55 @@ export function splitCommandLine(input: string): string[] {
   const result: string[] = [];
   let current = "";
   let quote: '"' | "'" | null = null;
-  let escaped = false;
-  for (const char of input.trim()) {
-    if (escaped) {
-      current += char;
-      escaped = false;
+  let started = false;
+  const chars = [...input];
+  for (let index = 0; index < chars.length; index += 1) {
+    const char = chars[index];
+    if (quote === "'") {
+      if (char === "'") quote = null;
+      else current += char;
       continue;
     }
-    if (char === "\\" && quote !== "'") {
-      escaped = true;
+    if (char === "\\") {
+      const next = chars[index + 1];
+      // Inside double quotes only `\"` and `\\` escape; other backslashes stay literal
+      // so Windows paths such as "C:\repo" survive. Outside quotes, shell-style
+      // escapes cover whitespace, quotes and backslash; ordinary backslashes stay.
+      const escapable = quote
+        ? next === '"' || next === "\\"
+        : next !== undefined &&
+          (/\s/.test(next) || next === '"' || next === "'" || next === "\\");
+      if (escapable) {
+        current += next;
+        index += 1;
+      } else {
+        current += char;
+      }
+      started = true;
       continue;
     }
-    if (quote) {
-      if (char === quote) quote = null;
+    if (quote === '"') {
+      if (char === '"') quote = null;
       else current += char;
       continue;
     }
     if (char === '"' || char === "'") {
       quote = char;
+      started = true;
       continue;
     }
     if (/\s/.test(char)) {
-      if (current) {
+      if (started) {
         result.push(current);
         current = "";
+        started = false;
       }
       continue;
     }
     current += char;
+    started = true;
   }
-  if (escaped) current += "\\";
-  if (current) result.push(current);
+  if (started) result.push(current);
   return result;
 }
 

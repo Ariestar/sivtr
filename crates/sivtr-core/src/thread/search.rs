@@ -210,11 +210,13 @@ pub fn search(conn: &Connection, fields: &Map<String, Value>) -> Result<Value> {
     // Terminal history is a reverse timeline, not a lexicographic list of content ids.
     if source_kind_filter.as_deref() == Some("terminal") && query_terms.is_empty() {
         hits.sort_by_cached_key(|hit| {
-            let time = hit["provenance"]["started_at"]
-                .as_str()
-                .or_else(|| hit["provenance"]["ended_at"].as_str())
-                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
-            std::cmp::Reverse((time, hit["position"].as_u64()))
+            let time = ["started_at", "ended_at"].iter().find_map(|key| {
+                chrono::DateTime::parse_from_rfc3339(hit["provenance"][*key].as_str()?).ok()
+            });
+            (
+                std::cmp::Reverse((time, hit["position"].as_u64())),
+                hit["ref"].as_str().unwrap_or_default().to_owned(),
+            )
         });
     } else {
         hits.sort_by(|left, right| {

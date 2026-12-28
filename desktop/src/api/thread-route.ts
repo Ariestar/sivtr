@@ -221,6 +221,16 @@ function optionalInteger(
   return value;
 }
 
+function commandArguments(value: unknown): string[] {
+  if (!Array.isArray(value) || !value.length || value.length > 128) fail("command must be a non-empty argv array");
+  return value.map((arg, index) => {
+    if (typeof arg !== "string" || arg.length > 512 || CONTROL.test(arg) || (!index && !arg.trim())) {
+      fail(`command[${index}] is invalid`);
+    }
+    return arg;
+  });
+}
+
 function stringArray(
   value: unknown,
   field: string,
@@ -350,8 +360,7 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       if (!ABSOLUTE_PATH.test(String(out.cwd))) fail("cwd must be an absolute path");
       if (body.consent !== true) fail("terminal requires explicit consent");
       out.consent = true;
-      putArray("command", 128, 512);
-      if (!Array.isArray(out.command) || !out.command.length) fail("terminal requires argv");
+      out.command = commandArguments(body.command);
       break;
     case "terminal_input":
       out.id = boundedString(body.id, "id", 128);
@@ -570,8 +579,7 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
       putString("provider", 128);
       putArray("turns", 512, 256);
       putText("prompt");
-      putArray("command", 128, 512);
-      if (!Array.isArray(out.command) || !out.command.length) fail("command must be a non-empty argv array");
+      out.command = commandArguments(body.command);
       if (body.mcp_servers !== undefined) {
         if (!Array.isArray(body.mcp_servers) || body.mcp_servers.length > 16) fail("Invalid MCP server list");
         const names = new Set<string>();

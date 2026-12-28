@@ -300,9 +300,10 @@ export function AttentionScreen() {
     const linked = task?.threads ?? [];
     const snapshot = desk().activities
       .filter((item) => linked.includes(item.thread))
-      .map((item) =>
-        `${item.id}:${item.kind}:${item.state}:${item.seq}:${item.title}:${item.detail?.length ?? 0}:${item.job ?? ''}:${item.version ?? ''}`,
-      )
+      .map((item) => {
+        const revision = (item as Activity & { revision?: number }).revision ?? '';
+        return `${item.id}:${item.kind}:${item.state}:${item.seq}:${item.title}:${item.detail?.length ?? 0}:${item.job ?? ''}:${item.version ?? ''}:${revision}`;
+      })
       .join('|');
     return `${id}\u001f${linked.join(',')}\u001f${threadRefreshVersion()}\u001f${activityRefresh()}\u001f${snapshot}`;
   });
@@ -410,13 +411,15 @@ export function AttentionScreen() {
 
   async function change(fields: Parameters<typeof editTask>[0], key: string) {
     await withPending(key, async () => {
+      const draftTitle = title();
+      const draftQuery = linkQuery();
       await editTask(fields);
-      if (!fields.id && title().trim() === (fields.title ?? '').trim()) {
+      if (!fields.id && title() === draftTitle) {
         title.set('');
       }
       if (fields.thread && fields.unlink !== true && linkFor() === fields.id) {
         linkFor.set('');
-        linkQuery.set('');
+        if (linkQuery() === draftQuery) linkQuery.set('');
       }
       await refreshDesk();
     }, 'Could not update task');
@@ -438,7 +441,8 @@ export function AttentionScreen() {
     const key = `new:${taskId}`;
     await withPending(key, async () => {
       newThreadError.set('');
-      const prompt = newThreadPrompt().trim();
+      const draftPrompt = newThreadPrompt();
+      const prompt = draftPrompt.trim();
       const task = desk().tasks.find((item) => item.id === taskId);
       const titleText = task?.title?.trim() || prompt || 'Untitled Thread';
       const result = await threadCall<{ thread: ThreadSummary }>({
@@ -452,11 +456,11 @@ export function AttentionScreen() {
       requestThreadRefresh();
       await editTask({ id: taskId, thread: created.id });
       rememberThreadTitle(created.id, created.title || titleText);
-      if (selectedTaskId() === taskId && newThreadPrompt().trim() === prompt) {
+      if (selectedTaskId() === taskId && newThreadPrompt() === draftPrompt) {
         newThreadPrompt.set('');
       }
       await refreshDesk();
-      if (route().name !== "tasks" || selectedTaskId() !== taskId) return;
+      if (route().name !== 'tasks' || selectedTaskId() !== taskId) return;
       interrupt({ name: 'threads', threadId: created.id });
       const focusComposer = () => {
         const current = route();

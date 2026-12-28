@@ -3166,10 +3166,16 @@ fn live_create_releases_cwd_reservation_on_failure_cancel_and_daemon_restart() {
         "command": ["codex-acp"],
         "prompt": "cancel this run",
     });
-    continue_with_driver(
-        &conn,
-        cancel_fields.as_object().expect("fields"),
-        &mut cancel_driver,
+    crate::acp::with_interaction(
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        |_| Ok(None),
+        || {
+            continue_with_driver(
+                &conn,
+                cancel_fields.as_object().expect("fields"),
+                &mut cancel_driver,
+            )
+        },
     )
     .expect_err("cancelled continue must return an error");
     let runs = store::list_runs_for_thread(&conn, &thread_id).expect("runs");
@@ -3196,16 +3202,22 @@ fn live_create_releases_cwd_reservation_on_failure_cancel_and_daemon_restart() {
     )
     .expect("live create after cancelled continue");
 
-    // A daemon restart reclaims a reservation left by a previous process.
-    let stale_id = store::reserve_cwd(&conn, "local", &cwd).expect("reserve stale cwd");
+    // A daemon restart reclaims a reservation whose owning execution stopped.
+    let stale = store::reserve_cwd(&conn, "local", &cwd).expect("reserve stale cwd");
+    let stale_id = stale.id().to_string();
     let reservations = store::list_cwd_reservations(&conn).expect("reservations");
     assert_eq!(reservations.len(), 1);
     assert_eq!(reservations[0].id, stale_id);
+    let stale_lock_path = std::path::PathBuf::from(&reservations[0].lock_path);
+    drop(stale);
+    // Simulate a crashed owner: the OS lock is gone but the lock file remains.
+    std::fs::write(&stale_lock_path, b"").expect("recreate abandoned lock file");
     let restarted = open_file(&db_path);
     store::recover_interrupted_runs(&restarted).expect("recover interrupted runs");
     assert!(store::list_cwd_reservations(&restarted)
         .expect("reservations")
         .is_empty());
+    assert!(!stale_lock_path.exists());
     let mut post_restart = acp_client(acp_new_session_script("sess-restarted", "ok"));
     let recovered = create_live_with_driver(
         &restarted,
@@ -3228,6 +3240,409 @@ fn live_create_releases_cwd_reservation_on_failure_cancel_and_daemon_restart() {
     assert!(store::list_cwd_reservations(&restarted)
         .expect("reservations")
         .is_empty());
+}
+
+#[test]
+fn daemon_recovery_preserves_active_live_create_reservation() {
+    let root = tempfile::tempdir().expect("temp");
+    let db_path = root.path().join("archive.db");
+    let repo = root.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    let cwd = repo.display().to_string();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let (reached_tx, reached_rx) = mpsc::channel::<String>();
+    let worker_db = db_path.clone();
+    let worker_cwd = cwd.clone();
+    let worker_release = Arc::clone(&release);
+    let handle = std::thread::spawn(move || -> anyhow::Result<Value> {
+        let conn = open_file(&worker_db);
+        let fields = json!({
+            "node": "local",
+            "cwd": worker_cwd,
+            "consent": true,
+            "provider": "codex",
+            "prompt": "active cli live create",
+            "command": ["codex-acp"],
+        });
+        let mut driver = GateDriver {
+            session_id: "sess-active-cli".to_string(),
+            response: "active answer".to_string(),
+            reached: reached_tx,
+            release: worker_release,
+        };
+        create_live_with_driver(&conn, fields.as_object().expect("fields"), &mut driver)
+    });
+    reached_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("active live create reached prompt");
+    let main_conn = open_file(&db_path);
+    let reservations = store::list_cwd_reservations(&main_conn).expect("reservations");
+    assert_eq!(reservations.len(), 1);
+    let active_id = reservations[0].id.clone();
+
+    // A daemon restart must not delete the active CLI's reservation.
+    let restarted = open_file(&db_path);
+    store::recover_interrupted_runs(&restarted).expect("recover interrupted runs");
+    let preserved = store::list_cwd_reservations(&restarted).expect("reservations");
+    assert_eq!(preserved.len(), 1);
+    assert_eq!(preserved[0].id, active_id);
+
+    // Overlapping work still conflicts while the owning execution is alive.
+    let blocked_fields = json!({
+        "node": "local",
+        "cwd": cwd,
+        "consent": true,
+        "provider": "codex",
+        "prompt": "blocked while active",
+        "command": ["codex-acp"],
+    });
+    let error = create_live_with_driver(
+        &restarted,
+        blocked_fields.as_object().expect("fields"),
+        &mut PanicDriver,
+    )
+    .expect_err("active reservation must still block overlapping create");
+    assert_eq!(
+        code_of(&error),
+        Some(ThreadErrorCode::RunConflict),
+        "{error:#}"
+    );
+
+    {
+        let (lock, condvar) = &*release;
+        *lock.lock().expect("release lock") = true;
+        condvar.notify_all();
+    }
+    let created = handle
+        .join()
+        .expect("worker join")
+        .expect("active live create result");
+    assert_eq!(created["mode"], json!("created"));
+    assert!(store::list_cwd_reservations(&restarted)
+        .expect("reservations")
+        .is_empty());
+}
+
+#[test]
+fn failed_cwd_reservation_cleanup_is_reclaimed_by_next_create() {
+    let root = tempfile::tempdir().expect("temp");
+    let db_path = root.path().join("archive.db");
+    let repo = root.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    let cwd = repo.display().to_string();
+    let main_conn = open_file(&db_path);
+
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let (reached_tx, reached_rx) = mpsc::channel::<String>();
+    let worker_db = db_path.clone();
+    let worker_cwd = cwd.clone();
+    let worker_release = Arc::clone(&release);
+    let handle = std::thread::spawn(move || -> anyhow::Result<Value> {
+        let conn = open_file(&worker_db);
+        let fields = json!({
+            "node": "local",
+            "cwd": worker_cwd,
+            "consent": true,
+            "provider": "codex",
+            "prompt": "cleanup failure request",
+            "command": ["codex-acp"],
+        });
+        let mut driver = GateDriver {
+            session_id: "sess-cleanup-fail".to_string(),
+            response: "cleanup answer".to_string(),
+            reached: reached_tx,
+            release: worker_release,
+        };
+        create_live_with_driver(&conn, fields.as_object().expect("fields"), &mut driver)
+    });
+    reached_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("live create reached prompt");
+    assert_eq!(
+        store::list_cwd_reservations(&main_conn)
+            .expect("reservations")
+            .len(),
+        1
+    );
+    main_conn
+        .execute_batch(
+            "CREATE TRIGGER studio.fail_reservation_delete
+             BEFORE DELETE ON thread_cwd_reservations
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated cleanup failure');
+             END;",
+        )
+        .expect("create cleanup failure trigger");
+    {
+        let (lock, condvar) = &*release;
+        *lock.lock().expect("release lock") = true;
+        condvar.notify_all();
+    }
+    let error = handle
+        .join()
+        .expect("worker join")
+        .expect_err("commit must fail while reservation cleanup is blocked");
+    assert!(
+        format!("{error:#}").contains("simulated cleanup failure"),
+        "{error:#}"
+    );
+    assert_eq!(
+        execute(&main_conn, json!({"op": "thread_list"})).expect("list")["total"],
+        json!(0),
+        "failed commit must not leave a partial Thread"
+    );
+    let leftover = store::list_cwd_reservations(&main_conn).expect("reservations");
+    assert_eq!(leftover.len(), 1, "failed cleanup leaves a durable row");
+    assert!(!leftover[0].lock_path.is_empty());
+    main_conn
+        .execute_batch("DROP TRIGGER studio.fail_reservation_delete;")
+        .expect("drop cleanup failure trigger");
+
+    // The abandoned reservation is reclaimed on the next create for this cwd.
+    let mut retry = acp_client(acp_new_session_script("sess-after-cleanup", "retry ok"));
+    let created = create_live_with_driver(
+        &main_conn,
+        &json!({
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "prompt": "retry after cleanup failure",
+            "command": ["codex-acp"],
+        })
+        .as_object()
+        .expect("fields")
+        .clone(),
+        &mut AcpClientDriver::new(&mut retry),
+    )
+    .expect("create after failed cleanup");
+    assert_eq!(created["mode"], json!("created"));
+    assert_eq!(created["run"]["status"], json!("idle"));
+    assert!(store::list_cwd_reservations(&main_conn)
+        .expect("reservations")
+        .is_empty());
+    assert_eq!(
+        execute(&main_conn, json!({"op": "thread_list"})).expect("list")["total"],
+        json!(1)
+    );
+}
+
+#[test]
+fn continue_commit_failure_records_failed_run_from_precommit_state() {
+    let conn = open();
+    let cwd = std::env::current_dir().expect("cwd").display().to_string();
+    let mut live = acp_client(acp_new_session_script("acp-commit-fail", "first answer"));
+    let created = create_live_with_driver(
+        &conn,
+        &json!({
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "prompt": "first request",
+            "command": ["codex-acp"],
+        })
+        .as_object()
+        .expect("fields")
+        .clone(),
+        &mut AcpClientDriver::new(&mut live),
+    )
+    .expect("live create");
+    let thread_id = created["thread"]["id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+    let run_id = created["run"]["id"].as_str().expect("run id").to_string();
+    let before = store::get_run(&conn, &run_id).expect("run before");
+    let head_before = store::get_thread(&conn, &thread_id)
+        .expect("thread")
+        .head_version;
+    let turns_before = turn_ids(&conn, &thread_id);
+    assert_eq!(before.last_version, head_before);
+    assert_eq!(before.session_id.as_deref(), Some("acp-commit-fail"));
+
+    conn.execute_batch(
+        "CREATE TRIGGER studio.fail_continue_commit
+         BEFORE UPDATE ON thread_runs
+         WHEN NEW.status = 'idle'
+         BEGIN
+             SELECT RAISE(ABORT, 'simulated continue commit failure');
+         END;",
+    )
+    .expect("create commit failure trigger");
+    let mut resume = acp_client(vec![
+        json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}),
+        json!({"jsonrpc": "2.0", "id": 2, "result": {}}),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "acp-commit-fail", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "lost answer"}}}
+        }),
+        json!({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}}),
+    ]);
+    let error = continue_with_driver(
+        &conn,
+        &json!({
+            "thread": thread_id,
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+            "prompt": "second request",
+        })
+        .as_object()
+        .expect("fields")
+        .clone(),
+        &mut AcpClientDriver::new(&mut resume),
+    )
+    .expect_err("commit failure must fail the continuation");
+    assert!(
+        format!("{error:#}").contains("simulated continue commit failure"),
+        "{error:#}"
+    );
+
+    let after = store::get_run(&conn, &run_id).expect("run after");
+    assert_eq!(after.status, RunStatus::Failed);
+    assert_eq!(after.last_version, before.last_version);
+    assert_eq!(after.session_id, before.session_id);
+    let persisted = store::read_version(&conn, &after.last_version)
+        .expect("failed run must point at an existing version");
+    assert_eq!(persisted.id, head_before);
+    assert_eq!(
+        store::get_thread(&conn, &thread_id)
+            .expect("thread")
+            .head_version,
+        head_before
+    );
+    assert_eq!(turn_ids(&conn, &thread_id), turns_before);
+    let shown = execute(&conn, json!({"op": "thread_show", "thread": thread_id})).expect("show");
+    assert_eq!(shown["runs"][0]["last_version"], json!(before.last_version));
+}
+
+#[test]
+fn live_created_initial_version_keeps_run_participant_ownership() {
+    let conn = open();
+    let cwd = std::env::current_dir().expect("cwd").display().to_string();
+    let mut main_live = acp_client(acp_new_session_script("acp-main-owner", "main answer"));
+    let main_created = create_live_with_driver(
+        &conn,
+        &json!({
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "prompt": "main first",
+            "command": ["codex-acp"],
+        })
+        .as_object()
+        .expect("fields")
+        .clone(),
+        &mut AcpClientDriver::new(&mut main_live),
+    )
+    .expect("main live create");
+    let main_thread = main_created["thread"]["id"]
+        .as_str()
+        .expect("main thread")
+        .to_string();
+    let main_run_id = main_created["run"]["id"]
+        .as_str()
+        .expect("main run")
+        .to_string();
+    let main_version_id = main_created["thread"]["head_version"]
+        .as_str()
+        .expect("main version")
+        .to_string();
+    let main_version = store::read_version(&conn, &main_version_id).expect("main version");
+    assert_eq!(main_version.run_id.as_deref(), Some(main_run_id.as_str()));
+    let main_turns_before = turn_ids(&conn, &main_thread);
+
+    // Unattributed human appends still belong to main and stay resumable.
+    let appended = append(&conn, &main_thread, "main human note");
+    assert_eq!(appended["version"]["run_id"], Value::Null);
+    let main_turns = turn_ids(&conn, &main_thread);
+    assert_eq!(main_turns.len(), main_turns_before.len() + 1);
+    let human_turn = main_turns.last().expect("human append turn").clone();
+    let main_plan = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": main_thread,
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect("main plan after human append");
+    assert_eq!(main_plan["plan"]["mode"], json!("resume_with_delta"));
+    assert_eq!(main_plan["plan"]["delta_turn_ids"], json!([human_turn]));
+
+    let mut alice_live = acp_client(acp_new_session_script("acp-alice-owner", "alice answer"));
+    let alice_created = create_live_with_driver(
+        &conn,
+        &json!({
+            "participant": "alice",
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "prompt": "alice first",
+            "command": ["codex-acp"],
+        })
+        .as_object()
+        .expect("fields")
+        .clone(),
+        &mut AcpClientDriver::new(&mut alice_live),
+    )
+    .expect("alice live create");
+    let alice_thread = alice_created["thread"]["id"]
+        .as_str()
+        .expect("alice thread")
+        .to_string();
+    let alice_run_id = alice_created["run"]["id"]
+        .as_str()
+        .expect("alice run")
+        .to_string();
+    let alice_version_id = alice_created["thread"]["head_version"]
+        .as_str()
+        .expect("alice version")
+        .to_string();
+    let alice_version = store::read_version(&conn, &alice_version_id).expect("alice version");
+    assert_eq!(alice_version.run_id.as_deref(), Some(alice_run_id.as_str()));
+    let alice_turn_count = turn_ids(&conn, &alice_thread).len();
+
+    // Merging alice's initial Turn at the end of main's Thread must not let
+    // main resume_with_delta and inject foreign output into its session.
+    let merged = execute(
+        &conn,
+        json!({
+            "op": "thread_merge",
+            "thread": main_thread,
+            "sources": [{"thread": alice_thread}],
+        }),
+    )
+    .expect("merge alice into main");
+    let merged_turns = merged["version"]["turns"].as_array().expect("merged turns");
+    assert!(merged_turns.len() > alice_turn_count);
+    let blocked_plan = execute(
+        &conn,
+        json!({
+            "op": "thread_continue_plan",
+            "thread": main_thread,
+            "node": "local",
+            "cwd": cwd,
+            "consent": true,
+            "provider": "codex",
+            "command": ["codex-acp"],
+        }),
+    )
+    .expect("main plan after merge");
+    assert_eq!(blocked_plan["plan"]["mode"], json!("replay"));
+    assert_eq!(blocked_plan["plan"]["reason"], json!("no_compatible_run"));
+    assert_eq!(blocked_plan["plan"]["delta_turn_ids"], json!([]));
+    assert_eq!(blocked_plan["plan"]["participant"], json!("main"));
 }
 
 #[test]
@@ -3798,4 +4213,165 @@ fn legacy_run_rows_migrate_to_main_participant_and_composite_active_index() {
         Some(ThreadErrorCode::RunConflict),
         "{error:#}"
     );
+}
+
+#[test]
+fn concurrent_init_serializes_participant_column_migration() {
+    let root = tempfile::tempdir().expect("temp");
+    let db_path = root.path().join("archive.db");
+    {
+        let conn = open_file(&db_path);
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS studio.thread_runs_one_running;
+             DROP TABLE studio.thread_runs;
+             CREATE TABLE studio.thread_runs(
+                id                  TEXT PRIMARY KEY,
+                thread_id           TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                base_version        TEXT NOT NULL,
+                last_version        TEXT NOT NULL,
+                provider            TEXT NOT NULL,
+                profile_fingerprint TEXT NOT NULL,
+                command             TEXT NOT NULL,
+                node_id             TEXT NOT NULL,
+                cwd                 TEXT NOT NULL,
+                session_id          TEXT,
+                status              TEXT NOT NULL CHECK(status IN ('running','idle','failed','cancelled')),
+                lease_until         TEXT,
+                error               TEXT,
+                created_at          TEXT NOT NULL,
+                updated_at          TEXT NOT NULL
+             );
+             CREATE INDEX studio.thread_runs_thread
+                ON thread_runs(thread_id, updated_at DESC);
+             CREATE UNIQUE INDEX studio.thread_runs_one_running
+                ON thread_runs(thread_id) WHERE status='running';
+             DROP TABLE studio.thread_cwd_reservations;
+             CREATE TABLE studio.thread_cwd_reservations(
+                id         TEXT PRIMARY KEY,
+                node_id    TEXT NOT NULL,
+                cwd        TEXT NOT NULL,
+                created_at TEXT NOT NULL
+             );",
+        )
+        .expect("legacy schema");
+    }
+
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let db_path = db_path.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || -> anyhow::Result<()> {
+            let conn = Connection::open(&db_path).expect("open migration db");
+            conn.busy_timeout(Duration::from_secs(5))
+                .expect("busy timeout");
+            barrier.wait();
+            store::init(&conn)
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("join init").expect("concurrent init");
+    }
+
+    let conn = open_file(&db_path);
+    store::init(&conn).expect("repeat migration");
+    let participant: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('thread_runs', 'studio') WHERE name='participant')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("participant column");
+    assert!(participant);
+    let lock_path: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('thread_cwd_reservations', 'studio') WHERE name='lock_path')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("lock_path column");
+    assert!(lock_path);
+    let index_columns: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM pragma_index_info('thread_runs_one_running', 'studio') ORDER BY seqno",
+            )
+            .expect("index info statement");
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .expect("index info rows")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("collect index columns")
+    };
+    assert_eq!(
+        index_columns,
+        vec!["thread_id".to_string(), "participant".to_string()]
+    );
+}
+
+#[test]
+fn local_handoff_refuses_changed_destination_before_writing_output() {
+    let conn = open();
+    let initial = execute(
+        &conn,
+        json!({"op":"thread_create","title":"private","text":"before","policy":"local-only"}),
+    )
+    .expect("local destination");
+    let thread_id = initial["thread"]["id"].as_str().expect("id");
+    let request = json!({"thread":thread_id,"node":"local","provider":"codex","command":["codex-acp"],
+        "cwd":std::env::current_dir().expect("cwd"),"consent":true,"fresh":true,"local_only_handoff":true,"prompt":"restricted reference"});
+    let mut client = acp_client(acp_new_session_script("handoff", "restricted output"));
+    let outcome = continue_with_driver_streaming(
+        &conn,
+        request.as_object().expect("request"),
+        &mut AcpClientDriver::new(&mut client),
+        &mut |_| {
+            execute(
+                &conn,
+                json!({"op":"thread_update","thread":thread_id,"policy":"cloud-backed"}),
+            )?;
+            Ok(())
+        },
+    )
+    .expect_err("policy changed during execution");
+    assert!(
+        format!("{outcome:#}").contains("no longer local-only"),
+        "{outcome:#}"
+    );
+    let after = store::get_thread(&conn, thread_id).expect("thread");
+    assert_eq!(after.head_version, initial["thread"]["head_version"]);
+    assert_eq!(
+        store::version_history_count(&conn, thread_id).expect("history"),
+        1
+    );
+    assert!(super::run::plan_continue(&conn, request.as_object().expect("fields")).is_err());
+}
+
+#[test]
+fn history_uses_valid_end_time_and_stable_tie_breaks() {
+    let conn = open();
+    for (name, started) in [
+        ("a", ""),
+        ("b", "bad timestamp"),
+        ("older", "2026-01-01T00:00:00Z"),
+    ] {
+        execute(&conn,json!({"op":"thread_create","title":name,"text":name,"provenance":{"source_kind":"terminal","started_at":started,"ended_at":"2026-01-03T00:00:00Z"}})).expect("terminal");
+    }
+    let page = |offset| {
+        execute(
+            &conn,
+            json!({"op":"thread_search","source_kind":"terminal","limit":1,"offset":offset}),
+        )
+        .expect("history")["hits"][0]
+            .clone()
+    };
+    let first = page(0);
+    let second = page(1);
+    assert_eq!(page(2)["thread_title"], "older");
+    assert!(first["ref"].as_str().expect("first") < second["ref"].as_str().expect("second"));
+    execute(
+        &conn,
+        json!({"op":"thread_update","thread":second["thread_id"],"title":"renamed"}),
+    )
+    .expect("change metadata");
+    assert_eq!(page(1)["ref"], second["ref"]);
 }

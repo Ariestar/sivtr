@@ -9,6 +9,7 @@ export type Activity = {
   state: string;
   detail?: string;
   seq: number;
+  revision?: number;
   edges?: { kind: string; target: string }[];
   job?: string;
   participant?: string;

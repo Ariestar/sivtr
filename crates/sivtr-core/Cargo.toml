@@ -39,7 +39,7 @@ zip = { version = "9.0.0", default-features = false, features = ["deflate"] }
 fs2 = "0.4"
 
 [target.'cfg(windows)'.dependencies]
-winapi = { version = "0.3", features = ["processenv", "winbase", "wincon", "handleapi", "processthreadsapi", "shellapi", "winuser"] }
+winapi = { version = "0.3", features = ["processenv", "winbase", "wincon", "handleapi", "jobapi2", "processthreadsapi", "shellapi", "winnt", "winuser"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

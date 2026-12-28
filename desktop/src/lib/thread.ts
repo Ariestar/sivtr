@@ -235,6 +235,7 @@ export type ThreadStreamPoll = {
   updates?: unknown[];
   next_cursor?: number;
   dropped?: number;
+  cancelled?: boolean;
   result?: unknown;
   error?: string;
 };

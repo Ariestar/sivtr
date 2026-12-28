@@ -154,6 +154,8 @@ fn start_continue_stream(conn: &Connection, fields: &Map<String, Value>) -> Resu
         bail!("`command` is required to start a streaming ACP continuation");
     }
     let plan = thread::plan_continue(conn, fields)?;
+    let worker_conn =
+        sivtr_core::archive::open().context("failed to open archive for streaming continuation")?;
     let participant = plan.participant.clone();
     let job_id;
     let cancel = Arc::new(AtomicBool::new(false));
@@ -196,85 +198,94 @@ fn start_continue_stream(conn: &Connection, fields: &Map<String, Value>) -> Resu
     let root = job_id.clone();
     let thread_id = plan.thread_id.clone();
     let worker_state = Arc::clone(&state);
-    std::thread::spawn(move || {
-        let outcome = (|| -> Result<Value> {
-            let conn = sivtr_core::archive::open()
-                .context("failed to open archive for streaming continuation")?;
-            let prompt_root = root.clone();
-            let prompt_cancel = cancel.clone();
-            let mut observation_error = None;
-            let result = sivtr_core::acp::with_interaction(
-                cancel.clone(),
-                move |params| {
-                    attention::permission(&prompt_root, &thread_id, &prompt_cancel, params)
-                },
-                || {
-                    thread::continue_streaming(&conn, &job_fields, &mut |update| {
-                        // A derived activity view must not abort an in-flight prompt.
-                        if observation_error.is_none() {
-                            observation_error = attention::observe(&conn, &root, update).err();
-                        }
-                        let mut state = worker_state
-                            .lock()
-                            .map_err(|_| anyhow::anyhow!("stream job state lock poisoned"))?;
-                        if state.cancel.load(Ordering::SeqCst) {
-                            bail!("stream continuation cancelled");
-                        }
-                        if state.updates.len() >= MAX_STREAM_UPDATES {
-                            state.updates.pop_front();
-                            state.dropped += 1;
-                        }
-                        state.updates.push_back(update.clone());
-                        Ok(())
-                    })
-                },
-            );
-            let finish = match &result {
-                Ok(value) => attention::finish(
-                    &conn,
-                    &root,
-                    "completed",
-                    if value["branch"] == true {
-                        "Saved to a separate version"
-                    } else {
-                        ""
+    let worker = std::thread::Builder::new()
+        .name("sivtr-acp".into())
+        .spawn(move || {
+            let outcome = (|| -> Result<Value> {
+                let conn = worker_conn;
+                let prompt_root = root.clone();
+                let prompt_cancel = cancel.clone();
+                let mut observation_error = None;
+                let result = sivtr_core::acp::with_interaction(
+                    cancel.clone(),
+                    move |params| {
+                        attention::permission(&prompt_root, &thread_id, &prompt_cancel, params)
                     },
-                    value.pointer("/version/id").and_then(Value::as_str),
-                ),
-                Err(error) => attention::finish(
-                    &conn,
-                    &root,
-                    if cancel.load(Ordering::Acquire) {
-                        "cancelled"
-                    } else {
-                        "failed"
+                    || {
+                        thread::continue_streaming(&conn, &job_fields, &mut |update| {
+                            // A derived activity view must not abort an in-flight prompt.
+                            if observation_error.is_none() {
+                                observation_error = attention::observe(&conn, &root, update).err();
+                            }
+                            let mut state = worker_state
+                                .lock()
+                                .map_err(|_| anyhow::anyhow!("stream job state lock poisoned"))?;
+                            if state.cancel.load(Ordering::SeqCst) {
+                                bail!("stream continuation cancelled");
+                            }
+                            if state.updates.len() >= MAX_STREAM_UPDATES {
+                                state.updates.pop_front();
+                                state.dropped += 1;
+                            }
+                            state.updates.push_back(update.clone());
+                            Ok(())
+                        })
                     },
-                    &format!("{error:#}"),
-                    None,
-                ),
-            };
-            if let Err(error) = finish {
-                observation_error = Some(error.context("could not finish activity"));
+                );
+                let finish = match &result {
+                    Ok(value) => attention::finish(
+                        &conn,
+                        &root,
+                        "completed",
+                        if value["branch"] == true {
+                            "Saved to a separate version"
+                        } else {
+                            ""
+                        },
+                        value.pointer("/version/id").and_then(Value::as_str),
+                    ),
+                    Err(error) => attention::finish(
+                        &conn,
+                        &root,
+                        if cancel.load(Ordering::Acquire) {
+                            "cancelled"
+                        } else {
+                            "failed"
+                        },
+                        &format!("{error:#}"),
+                        None,
+                    ),
+                };
+                if let Err(error) = finish {
+                    observation_error = Some(error.context("could not finish activity"));
+                }
+                if let Some(error) = observation_error {
+                    crate::output::warning(format!("Activity history incomplete: {error:#}"));
+                    return result.map(|mut value| {
+                        value["activity_warning"] =
+                            json!("Activity history incomplete; check daemon diagnostics");
+                        value
+                    });
+                }
+                result
+            })();
+            if let Ok(mut state) = worker_state.lock() {
+                match outcome {
+                    Ok(value) => state.result = Some(value),
+                    Err(error) => state.error = Some(format!("{error:#}")),
+                }
+                state.done = true;
+                state.done_at = Some(Instant::now());
             }
-            if let Some(error) = observation_error {
-                crate::output::warning(format!("Activity history incomplete: {error:#}"));
-                return result.map(|mut value| {
-                    value["activity_warning"] =
-                        json!("Activity history incomplete; check daemon diagnostics");
-                    value
-                });
-            }
-            result
-        })();
-        if let Ok(mut state) = worker_state.lock() {
-            match outcome {
-                Ok(value) => state.result = Some(value),
-                Err(error) => state.error = Some(format!("{error:#}")),
-            }
-            state.done = true;
-            state.done_at = Some(Instant::now());
-        }
-    });
+        });
+    if let Err(error) = worker {
+        STREAM_JOBS
+            .lock()
+            .map_err(|_| anyhow::anyhow!("stream job registry lock poisoned"))?
+            .remove(&job_id);
+        attention::finish(conn, &job_id, "failed", "Failed to start ACP worker", None)?;
+        return Err(error).context("start ACP worker");
+    }
     let mode = plan.mode;
     let reason = plan.reason.clone();
     Ok(json!({
@@ -344,6 +355,7 @@ fn poll_stream(fields: &Map<String, Value>) -> Result<Value> {
         "status": status,
         "updates": updates,
         "next_cursor": total,
+        "cancelled": state.done && state.error.is_some() && state.cancel.load(Ordering::Acquire),
         "dropped": state.dropped,
     });
     if let Some(error) = &state.error {

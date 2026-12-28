@@ -39,8 +39,13 @@ const READER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 
-static SESSIONS: LazyLock<Mutex<HashMap<String, Arc<Session>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Default)]
+struct Registry {
+    sessions: HashMap<String, Arc<Session>>,
+    reserved: usize,
+}
+
+static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
 
 #[derive(Default)]
 struct OutputBuffer {
@@ -267,25 +272,183 @@ struct Spawned {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn Child + Send + Sync>,
+    scope: ProcessScope,
     reader: Box<dyn Read + Send>,
 }
 
+struct OwnedProcess {
+    child: Box<dyn Child + Send + Sync>,
+    scope: ProcessScope,
+}
+
+/// Owned process-tree handle. On Unix the child is a session leader created by
+/// `portable-pty` (`setsid`), so its pid is also its process-group id. On
+/// Windows every spawned child is placed in a job object configured to kill
+/// all members when terminated or when the handle closes.
+#[cfg(unix)]
+struct ProcessScope {
+    pgid: libc::pid_t,
+}
+
+#[cfg(windows)]
+struct ProcessScope {
+    job: JobHandle,
+}
+
+#[cfg(windows)]
+struct JobHandle(winapi::um::winnt::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for JobHandle {}
+
+#[cfg(windows)]
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            let _ = unsafe { winapi::um::handleapi::CloseHandle(self.0) };
+        }
+    }
+}
+
+impl ProcessScope {
+    fn attach(child: &(dyn Child + Send + Sync)) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            let pid = child
+                .process_id()
+                .context("terminal process did not report a process id")?;
+            let pid = libc::pid_t::try_from(pid).context("terminal process id out of range")?;
+            let own_pid = unsafe { libc::getpid() };
+            let own_pgid = unsafe { libc::getpgrp() };
+            if pid <= 0 || pid == own_pid || pid == own_pgid {
+                bail!("refusing to own unsafe terminal process group {pid}");
+            }
+            Ok(Self { pgid: pid })
+        }
+        #[cfg(windows)]
+        {
+            let raw = child
+                .as_raw_handle()
+                .context("terminal process did not report a process handle")?;
+            let job = create_kill_on_close_job()?;
+            let assigned = unsafe { winapi::um::jobapi2::AssignProcessToJobObject(job.0, raw) };
+            if assigned == 0 {
+                let error = std::io::Error::last_os_error();
+                return Err(error).context("failed to assign terminal process to job object");
+            }
+            Ok(Self { job })
+        }
+    }
+
+    #[cfg(unix)]
+    fn terminate(&self) -> Result<()> {
+        let result = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
+        }
+        Err(error)
+            .with_context(|| format!("failed to terminate terminal process group {}", self.pgid))
+    }
+
+    #[cfg(windows)]
+    fn terminate(&self) -> Result<()> {
+        let ok = unsafe { winapi::um::jobapi2::TerminateJobObject(self.job.0, 1) };
+        if ok == 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(error).context("failed to terminate terminal job object");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn alive(&self) -> Result<bool> {
+        let result = unsafe { libc::kill(-self.pgid, 0) };
+        if result == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ESRCH) => Ok(false),
+            Some(libc::EPERM) => Ok(true),
+            _ => Err(error)
+                .with_context(|| format!("failed to inspect terminal process group {}", self.pgid)),
+        }
+    }
+
+    #[cfg(windows)]
+    fn alive(&self) -> Result<bool> {
+        use winapi::um::jobapi2::QueryInformationJobObject;
+        use winapi::um::winnt::{
+            JobObjectBasicAccountingInformation, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        };
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.job.0,
+                JobObjectBasicAccountingInformation,
+                std::ptr::addr_of_mut!(info).cast::<std::os::raw::c_void>(),
+                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(error).context("failed to query terminal job object");
+        }
+        Ok(info.ActiveProcesses > 0)
+    }
+}
+
+#[cfg(windows)]
+fn create_kill_on_close_job() -> Result<JobHandle> {
+    use winapi::um::jobapi2::{CreateJobObjectW, SetInformationJobObject};
+    use winapi::um::winnt::{
+        JobObjectExtendedLimitInformation, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+    if handle.is_null() {
+        let error = std::io::Error::last_os_error();
+        return Err(error).context("failed to create terminal job object");
+    }
+    let job = JobHandle(handle);
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let ok = unsafe {
+        SetInformationJobObject(
+            job.0,
+            JobObjectExtendedLimitInformation,
+            std::ptr::addr_of_mut!(limits).cast::<std::os::raw::c_void>(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if ok == 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(error).context("failed to configure terminal job object");
+    }
+    Ok(job)
+}
+
 struct ChildGuard {
-    child: Option<Box<dyn Child + Send + Sync>>,
+    owned: Option<OwnedProcess>,
 }
 
 impl ChildGuard {
-    fn new(child: Box<dyn Child + Send + Sync>) -> Self {
-        Self { child: Some(child) }
+    fn new(owned: OwnedProcess) -> Self {
+        Self { owned: Some(owned) }
     }
 
-    fn take(&mut self) -> Option<Box<dyn Child + Send + Sync>> {
-        self.child.take()
+    fn take(&mut self) -> Option<OwnedProcess> {
+        self.owned.take()
     }
 
     fn terminate(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            terminate_child(child.as_mut(), CHILD_REAP_TIMEOUT);
+        if let Some(owned) = self.owned.take() {
+            terminate_child(owned, CHILD_REAP_TIMEOUT);
         }
     }
 }
@@ -296,12 +459,70 @@ impl Drop for ChildGuard {
     }
 }
 
-fn terminate_child(child: &mut (dyn Child + Send + Sync), timeout: Duration) {
-    let _ = child.kill();
+fn terminate_child(owned: OwnedProcess, timeout: Duration) {
+    let OwnedProcess { mut child, scope } = owned;
+    let deadline = Instant::now() + timeout;
+    if let Err(error) = scope.terminate() {
+        eprintln!("sivtr: failed to terminate terminal process tree: {error:#}");
+    }
+    if let Err(error) = child.kill() {
+        eprintln!("sivtr: failed to kill terminal process: {error}");
+    }
+    let mut reaped = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                reaped = true;
+                break;
+            }
+            Err(error) => {
+                eprintln!("sivtr: failed to wait for terminal process: {error}");
+                reaped = true;
+                break;
+            }
+            Ok(None) if Instant::now() >= deadline => break,
+            Ok(None) => thread::sleep(WAIT_POLL),
+        }
+    }
+    loop {
+        match scope.alive() {
+            Ok(false) => return,
+            Ok(true) => {
+                if !reaped {
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => reaped = true,
+                        Ok(None) => {}
+                    }
+                }
+                if Instant::now() >= deadline {
+                    eprintln!("sivtr: terminal process tree did not exit within cleanup timeout");
+                    return;
+                }
+                if let Err(error) = scope.terminate() {
+                    eprintln!("sivtr: failed to terminate terminal process tree: {error:#}");
+                }
+                thread::sleep(WAIT_POLL);
+            }
+            Err(error) => {
+                eprintln!("sivtr: failed to confirm terminal process tree exit: {error:#}");
+                return;
+            }
+        }
+    }
+}
+
+fn terminate_unowned_child(mut child: Box<dyn Child + Send + Sync>, timeout: Duration) {
+    if let Err(error) = child.kill() {
+        eprintln!("sivtr: failed to kill terminal process: {error}");
+    }
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
+            Ok(Some(_)) => return,
+            Err(error) => {
+                eprintln!("sivtr: failed to wait for terminal process: {error}");
+                return;
+            }
             Ok(None) if Instant::now() >= deadline => return,
             Ok(None) => thread::sleep(WAIT_POLL),
         }
@@ -318,8 +539,14 @@ pub(super) fn execute(conn: &Connection, op: &str, fields: &Map<String, Value>) 
     }
 }
 
-fn registry() -> Result<MutexGuard<'static, HashMap<String, Arc<Session>>>> {
-    SESSIONS
+fn retry_pending_logged() {
+    if let Err(error) = retry_pending_completions() {
+        eprintln!("sivtr: {error:#}");
+    }
+}
+
+fn registry() -> Result<MutexGuard<'static, Registry>> {
+    REGISTRY
         .lock()
         .map_err(|_| anyhow::anyhow!("terminal session registry lock poisoned"))
 }
@@ -342,12 +569,64 @@ fn prune_sessions(sessions: &mut HashMap<String, Arc<Session>>, now: Instant) {
 }
 
 fn lookup(id: &str) -> Result<Arc<Session>> {
-    let mut sessions = registry()?;
-    prune_sessions(&mut sessions, Instant::now());
-    sessions
+    let mut registry = registry()?;
+    prune_sessions(&mut registry.sessions, Instant::now());
+    registry
+        .sessions
         .get(id)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("not_found: unknown terminal session `{id}`"))
+}
+
+/// A slot counted against `MAX_ACTIVE_SESSIONS` from before spawning until the
+/// session is registered or startup fails. Dropping it releases the slot.
+struct CapacityReservation {
+    held: bool,
+}
+
+impl CapacityReservation {
+    fn acquire(now: Instant) -> Result<Self> {
+        let mut registry = registry()?;
+        prune_sessions(&mut registry.sessions, now);
+        let active = registry
+            .sessions
+            .values()
+            .filter(|session| !session.is_done())
+            .count()
+            + registry.reserved;
+        if active >= MAX_ACTIVE_SESSIONS {
+            bail!("too many running terminal sessions (limit {MAX_ACTIVE_SESSIONS})");
+        }
+        registry.reserved += 1;
+        Ok(Self { held: true })
+    }
+
+    fn release(&mut self) {
+        if !self.held {
+            return;
+        }
+        self.held = false;
+        let mut registry = match REGISTRY.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        registry.reserved = registry.reserved.saturating_sub(1);
+    }
+
+    fn register(mut self, id: String, session: Arc<Session>) -> Result<()> {
+        let mut registry = registry()?;
+        prune_sessions(&mut registry.sessions, Instant::now());
+        registry.sessions.insert(id, session);
+        registry.reserved = registry.reserved.saturating_sub(1);
+        self.held = false;
+        Ok(())
+    }
+}
+
+impl Drop for CapacityReservation {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 fn require_consent(fields: &Map<String, Value>, op: &str) -> Result<()> {
@@ -437,7 +716,7 @@ fn command_field(fields: &Map<String, Value>) -> Result<Vec<String>> {
         let arg = item
             .as_str()
             .with_context(|| format!("`command[{index}]` must be a string"))?;
-        if arg.trim().is_empty() {
+        if index == 0 && arg.trim().is_empty() {
             bail!("`command[{index}]` must not be empty");
         }
         let chars = arg.chars().count();
@@ -457,6 +736,7 @@ fn command_field(fields: &Map<String, Value>) -> Result<Vec<String>> {
 }
 
 fn start(conn: &Connection, fields: &Map<String, Value>) -> Result<Value> {
+    retry_pending_logged();
     require_consent(fields, "terminal_start")?;
     let thread_id = thread_field(fields)?;
     let cwd = cwd_field(fields)?;
@@ -468,25 +748,16 @@ fn start(conn: &Connection, fields: &Map<String, Value>) -> Result<Value> {
         bail!("thread `{thread_id}` is deleted");
     }
 
-    {
-        let mut sessions = registry()?;
-        prune_sessions(&mut sessions, Instant::now());
-        let active = sessions
-            .values()
-            .filter(|session| !session.is_done())
-            .count();
-        if active >= MAX_ACTIVE_SESSIONS {
-            bail!("too many running terminal sessions (limit {MAX_ACTIVE_SESSIONS})");
-        }
-    }
+    let reservation = CapacityReservation::acquire(Instant::now())?;
 
     let Spawned {
         master,
         writer,
         child,
+        scope,
         reader,
     } = spawn_pty(&cwd, &argv)?;
-    let mut child_guard = ChildGuard::new(child);
+    let mut child_guard = ChildGuard::new(OwnedProcess { child, scope });
     let title = command_title(&argv);
     let id = match attention::start_root(conn, &thread_id, "terminal", &title, "") {
         Ok(id) => id,
@@ -506,7 +777,7 @@ fn start(conn: &Connection, fields: &Map<String, Value>) -> Result<Value> {
         child_guard.terminate();
         session.drop_writer();
         drop(master);
-        let _ = attention::finish(conn, &id, "failed", "failed to start terminal reader", None);
+        record_start_failure(conn, &id, "failed to start terminal reader");
         return Err(error).context("failed to start terminal reader thread");
     }
 
@@ -516,16 +787,15 @@ fn start(conn: &Connection, fields: &Map<String, Value>) -> Result<Value> {
         .spawn(move || run_waiter(master, child_guard, waiter_session))
     {
         session.drop_writer();
-        let _ = attention::finish(conn, &id, "failed", "failed to start terminal waiter", None);
+        record_start_failure(conn, &id, "failed to start terminal waiter");
         return Err(error).context("failed to start terminal waiter thread");
     }
 
-    if let Err(error) = registry().map(|mut sessions| {
-        prune_sessions(&mut sessions, Instant::now());
-        sessions.insert(id.clone(), Arc::clone(&session));
-    }) {
+    if let Err(error) = reservation.register(id.clone(), Arc::clone(&session)) {
         session.stop_requested.store(true, Ordering::SeqCst);
-        let _ = session.wait_done(STOP_WAIT_TIMEOUT);
+        if !session.wait_done(STOP_WAIT_TIMEOUT) {
+            eprintln!("sivtr: terminal session `{id}` did not stop after registration failure");
+        }
         return Err(error);
     }
 
@@ -563,10 +833,18 @@ fn spawn_pty(cwd: &Path, argv: &[String]) -> Result<Spawned> {
     // Closing our copy of the slave lets the reader reach EOF after the child
     // exits; the master stays alive in the waiter until the child is reaped.
     drop(pair.slave);
+    let scope = match ProcessScope::attach(child.as_ref()) {
+        Ok(scope) => scope,
+        Err(error) => {
+            terminate_unowned_child(child, CHILD_REAP_TIMEOUT);
+            return Err(error.context("failed to own terminal process tree"));
+        }
+    };
     Ok(Spawned {
         master: pair.master,
         writer,
         child,
+        scope,
         reader,
     })
 }
@@ -630,14 +908,14 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn run_waiter(master: Box<dyn MasterPty + Send>, mut guard: ChildGuard, session: Arc<Session>) {
-    let Some(mut child) = guard.take() else {
+    let Some(OwnedProcess { mut child, scope }) = guard.take() else {
         drop(master);
         complete_session(&session, "failed", "terminal process unavailable");
         return;
     };
     let mut status: Option<ExitStatus> = None;
     let mut wait_error: Option<String> = None;
-    let mut kill_sent = false;
+    let mut stop_signalled = false;
     loop {
         match child.try_wait() {
             Ok(Some(exit)) => {
@@ -645,11 +923,16 @@ fn run_waiter(master: Box<dyn MasterPty + Send>, mut guard: ChildGuard, session:
                 break;
             }
             Ok(None) => {
-                if session.stop_requested.load(Ordering::SeqCst) && !kill_sent {
-                    kill_sent = true;
+                if session.stop_requested.load(Ordering::SeqCst) && !stop_signalled {
+                    stop_signalled = true;
                     if let Err(error) = child.kill() {
                         wait_error.get_or_insert_with(|| {
                             format!("failed to stop terminal process: {error}")
+                        });
+                    }
+                    if let Err(error) = scope.terminate() {
+                        wait_error.get_or_insert_with(|| {
+                            format!("failed to stop terminal process tree: {error:#}")
                         });
                     }
                 }
@@ -658,10 +941,28 @@ fn run_waiter(master: Box<dyn MasterPty + Send>, mut guard: ChildGuard, session:
             Err(error) => {
                 wait_error
                     .get_or_insert_with(|| format!("failed to wait for terminal process: {error}"));
+                if let Err(error) = child.kill() {
+                    wait_error
+                        .get_or_insert_with(|| format!("failed to stop terminal process: {error}"));
+                }
+                if let Err(error) = scope.terminate() {
+                    wait_error.get_or_insert_with(|| {
+                        format!("failed to stop terminal process tree: {error:#}")
+                    });
+                }
+                if let Err(error) = child.wait() {
+                    eprintln!("sivtr: failed to reap terminal process: {error}");
+                }
                 break;
             }
         }
     }
+    // Never report the session stopped until every owned process in the
+    // process group / job has exited, including descendants left behind by
+    // the direct child.
+    drop(child);
+    confirm_owned_processes_exit(&scope, &mut wait_error);
+    drop(scope);
     let stop_at_exit = session.stop_requested.load(Ordering::SeqCst);
     session.drop_writer();
     drop(master);
@@ -677,20 +978,129 @@ fn run_waiter(master: Box<dyn MasterPty + Send>, mut guard: ChildGuard, session:
     complete_session(&session, state, &detail);
 }
 
+fn confirm_owned_processes_exit(scope: &ProcessScope, wait_error: &mut Option<String>) {
+    loop {
+        match scope.alive() {
+            Ok(false) => return,
+            Ok(true) => {
+                if let Err(error) = scope.terminate() {
+                    wait_error.get_or_insert_with(|| {
+                        format!("failed to stop terminal process tree: {error:#}")
+                    });
+                }
+                thread::sleep(WAIT_POLL);
+            }
+            Err(error) => {
+                wait_error.get_or_insert_with(|| {
+                    format!("failed to confirm terminal process tree exit: {error:#}")
+                });
+                thread::sleep(WAIT_POLL);
+            }
+        }
+    }
+}
+
 fn complete_session(session: &Session, state: &str, detail: &str) {
-    if let Err(error) = record_completion(&session.id, state, detail) {
+    if let Err(error) = persist_completion(None, &session.id, state, detail) {
         eprintln!(
-            "sivtr: terminal session `{}` completion write-back failed: {error:#}",
+            "sivtr: terminal session `{}` completion write-back failed (retained for retry): {error:#}",
             session.id
         );
     }
     session.mark_done();
 }
 
+fn persist_completion(
+    conn: Option<&Connection>,
+    id: &str,
+    state: &str,
+    detail: &str,
+) -> Result<()> {
+    let result = match conn {
+        Some(conn) => attention::finish(conn, id, state, detail, None),
+        None => record_completion(id, state, detail),
+    };
+    if result.is_ok() {
+        clear_pending_completion(id);
+    } else {
+        enqueue_pending_completion(id, state, detail);
+    }
+    result
+}
+
 fn record_completion(id: &str, state: &str, detail: &str) -> Result<()> {
     let conn =
         sivtr_core::archive::open().context("failed to open archive for terminal completion")?;
     attention::finish(&conn, id, state, detail, None)
+}
+
+fn record_start_failure(conn: &Connection, id: &str, detail: &str) {
+    if let Err(error) = persist_completion(Some(conn), id, "failed", detail) {
+        eprintln!(
+            "sivtr: terminal session `{id}` startup failure write-back failed (retained for retry): {error:#}"
+        );
+    }
+}
+
+#[derive(Clone)]
+struct PendingCompletion {
+    id: String,
+    state: String,
+    detail: String,
+}
+
+static PENDING_COMPLETIONS: LazyLock<Mutex<Vec<PendingCompletion>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn pending_completions() -> MutexGuard<'static, Vec<PendingCompletion>> {
+    PENDING_COMPLETIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn enqueue_pending_completion(id: &str, state: &str, detail: &str) {
+    let mut pending = pending_completions();
+    if let Some(existing) = pending.iter_mut().find(|item| item.id == id) {
+        existing.state = state.to_string();
+        existing.detail = detail.to_string();
+        return;
+    }
+    pending.push(PendingCompletion {
+        id: id.to_string(),
+        state: state.to_string(),
+        detail: detail.to_string(),
+    });
+}
+
+fn clear_pending_completion(id: &str) {
+    pending_completions().retain(|item| item.id != id);
+}
+
+fn retry_pending_completions() -> Result<()> {
+    let pending = {
+        let pending = pending_completions();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        pending.clone()
+    };
+    let conn = sivtr_core::archive::open()
+        .context("failed to open archive for terminal completion retry")?;
+    let mut failures = Vec::new();
+    for item in pending {
+        match attention::finish(&conn, &item.id, &item.state, &item.detail, None) {
+            Ok(()) => clear_pending_completion(&item.id),
+            Err(error) => failures.push(format!("terminal session `{}`: {error:#}", item.id)),
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        bail!(
+            "terminal completion write-back retry failed: {}",
+            failures.join("; ")
+        )
+    }
 }
 
 fn completion_detail(
@@ -765,6 +1175,7 @@ fn terminal_input_bytes(text: &str) -> Vec<u8> {
 }
 
 fn input(fields: &Map<String, Value>) -> Result<Value> {
+    retry_pending_logged();
     require_consent(fields, "terminal_input")?;
     let id = session_id(fields)?;
     let text = fields
@@ -786,6 +1197,7 @@ fn input(fields: &Map<String, Value>) -> Result<Value> {
 }
 
 fn read(fields: &Map<String, Value>) -> Result<Value> {
+    retry_pending_logged();
     let id = session_id(fields)?;
     let session = lookup(&id)?;
     let (text, done) = session.snapshot();
@@ -793,6 +1205,7 @@ fn read(fields: &Map<String, Value>) -> Result<Value> {
 }
 
 fn stop(fields: &Map<String, Value>) -> Result<Value> {
+    retry_pending_logged();
     let id = session_id(fields)?;
     let session = lookup(&id)?;
     if !session.is_done() {
@@ -813,7 +1226,8 @@ mod tests {
     static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(1);
 
     struct TerminalFixture {
-        root: PathBuf,
+        root: tempfile::TempDir,
+        home: PathBuf,
         cwd: PathBuf,
         thread_id: String,
         conn: Option<Connection>,
@@ -825,18 +1239,18 @@ mod tests {
         fn new(name: &str) -> Self {
             let env = EnvGuard::capture(&["SIVTR_HOME", "SIVTR_TERMINAL_HELPER_MODE"]);
             let seq = FIXTURE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-            let root = std::env::temp_dir().join(format!(
-                "sivtr-terminal-{name}-{}-{seq}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&root);
-            let home = root.join("sivtr");
-            let cwd = root.join("work");
+            let root = tempfile::Builder::new()
+                .prefix(&format!("sivtr-terminal-{name}-"))
+                .tempdir()
+                .expect("isolated fixture root");
+            let home = root.path().join("sivtr");
+            let cwd = root.path().join("work");
             fs::create_dir_all(&home).expect("create isolated home");
             fs::create_dir_all(&cwd).expect("create cwd");
             std::env::set_var("SIVTR_HOME", &home);
             let conn = sivtr_core::archive::open().expect("open archive");
-            sivtr_core::thread::init(&conn).expect("init thread store");
+            // Match daemon startup, including the attached activity schema.
+            super::attention::recover(&conn).expect("initialize terminal and activity stores");
             let thread_id = format!("thread-{name}-{seq}");
             conn.execute(
                 "INSERT INTO studio.threads(id,head_version,title,created_at,updated_at)
@@ -846,6 +1260,7 @@ mod tests {
             .expect("insert fixture thread");
             Self {
                 root,
+                home,
                 cwd,
                 thread_id,
                 conn: Some(conn),
@@ -883,7 +1298,6 @@ mod tests {
                 }
             }
             drop(self.conn.take());
-            let _ = fs::remove_dir_all(&self.root);
         }
     }
 
@@ -970,6 +1384,103 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn process_alive(pid: u32) -> bool {
+        let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if result == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    #[cfg(windows)]
+    fn process_alive(pid: u32) -> bool {
+        use winapi::um::handleapi::CloseHandle;
+        use winapi::um::minwinbase::STILL_ACTIVE;
+        use winapi::um::processthreadsapi::{GetExitCodeProcess, OpenProcess};
+        use winapi::um::winnt::PROCESS_QUERY_LIMITED_INFORMATION;
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        let _ = unsafe { CloseHandle(handle) };
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+
+    fn parse_helper_pid(text: &str, marker: &str) -> u32 {
+        let (_, rest) = text
+            .split_once(marker)
+            .unwrap_or_else(|| panic!("marker `{marker}` missing from `{text}`"));
+        let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+        digits
+            .parse()
+            .unwrap_or_else(|error| panic!("invalid pid after `{marker}` in `{text}`: {error}"))
+    }
+
+    struct ChildProcessGuard(std::process::Child);
+
+    impl ChildProcessGuard {
+        fn spawn_helper(mode: &str) -> Self {
+            let mut command =
+                std::process::Command::new(std::env::current_exe().expect("current test exe"));
+            command
+                .args([
+                    "--exact",
+                    "thread_api::terminal::tests::helper_terminal_process",
+                    "--nocapture",
+                ])
+                .env("SIVTR_TERMINAL_HELPER_MODE", mode)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            Self(command.spawn().expect("spawn independent helper"))
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+
+    impl Drop for ChildProcessGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    struct DummySessions {
+        ids: Vec<String>,
+    }
+
+    impl DummySessions {
+        fn fill(count: usize) -> Self {
+            let seq = FIXTURE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+            let mut ids = Vec::with_capacity(count);
+            let mut registry = super::registry().expect("registry lock");
+            for index in 0..count {
+                let id = format!("dummy-session-{}-{seq}-{index}", std::process::id());
+                let session = Arc::new(Session::new(id.clone(), Box::new(std::io::sink())));
+                registry.sessions.insert(id.clone(), session);
+                ids.push(id);
+            }
+            Self { ids }
+        }
+    }
+
+    impl Drop for DummySessions {
+        fn drop(&mut self) {
+            let mut registry = match super::REGISTRY.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            for id in &self.ids {
+                registry.sessions.remove(id);
+            }
+        }
+    }
+
     #[test]
     fn helper_terminal_process() {
         let Ok(mode) = std::env::var("SIVTR_TERMINAL_HELPER_MODE") else {
@@ -1001,6 +1512,26 @@ mod tests {
                 loop {
                     thread::sleep(Duration::from_secs(1));
                 }
+            }
+            "spawn" | "spawn-exit" => {
+                let exe = std::env::current_exe().expect("current test exe");
+                let mut child = std::process::Command::new(exe)
+                    .args([
+                        "--exact",
+                        "thread_api::terminal::tests::helper_terminal_process",
+                        "--nocapture",
+                    ])
+                    .env("SIVTR_TERMINAL_HELPER_MODE", "sleep")
+                    .spawn()
+                    .expect("spawn helper grandchild");
+                println!("helper-grandchild:{}", child.id());
+                let _ = stdout.flush();
+                if mode == "spawn-exit" {
+                    // Simulate a launcher exiting before its child; the PTY owner
+                    // must still terminate the descendant holding the output pipe.
+                    std::process::exit(0);
+                }
+                child.wait().expect("wait for terminal helper descendant");
             }
             "flood" => {
                 for index in 0..3_000 {
@@ -1081,7 +1612,7 @@ mod tests {
             .expect_err("missing cwd");
         assert!(format!("{error:#}").contains("cwd"), "{error:#}");
 
-        let file_cwd = fixture.root.join("not-a-directory.txt");
+        let file_cwd = fixture.root.path().join("not-a-directory.txt");
         fs::write(&file_cwd, "x").expect("write file");
         let file_fields = start_fields(
             &fixture.thread_id,
@@ -1102,7 +1633,7 @@ mod tests {
             (json!("echo hi"), "argv"),
             (json!([]), "empty"),
             (json!(["exe", 7]), "string"),
-            (json!(["exe", "   "]), "empty"),
+            (json!(["   ", "ok"]), "empty"),
             (json!(["exe", "bad\narg"]), "control"),
             (
                 json!(["exe", "a".repeat(MAX_COMMAND_ARG_CHARS + 1)]),
@@ -1119,6 +1650,16 @@ mod tests {
             );
         }
 
+        let exact = start_fields(
+            &fixture.thread_id,
+            &cwd,
+            json!(["exe", "", "   ", " ready "]),
+            json!(true),
+        );
+        assert_eq!(
+            super::command_field(&exact).expect("valid arguments"),
+            ["exe", "", "   ", " ready "]
+        );
         let mut too_many = vec![helper_command()[0].clone()];
         for index in 0..MAX_COMMAND_ARGS {
             too_many.push(format!("arg{index}"));
@@ -1131,20 +1672,22 @@ mod tests {
         let activities_tables: i64 = fixture
             .conn()
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='activities'",
+                "SELECT COUNT(*) FROM studio.sqlite_master WHERE type='table' AND name='activities'",
                 [],
                 |row| row.get(0),
             )
             .expect("count activities table");
-        if activities_tables > 0 {
-            let count: i64 = fixture
-                .conn()
-                .query_row("SELECT COUNT(*) FROM studio.activities", [], |row| {
-                    row.get(0)
-                })
-                .expect("count activities");
-            assert_eq!(count, 0);
-        }
+        assert_eq!(
+            activities_tables, 1,
+            "studio.activities table must exist before counting"
+        );
+        let count: i64 = fixture
+            .conn()
+            .query_row("SELECT COUNT(*) FROM studio.activities", [], |row| {
+                row.get(0)
+            })
+            .expect("count activities");
+        assert_eq!(count, 0);
 
         let long_id = "x".repeat(MAX_ID_CHARS + 1);
         let error = super::execute(
@@ -1312,5 +1855,229 @@ mod tests {
             "detail was not truncated: {detail}"
         );
         assert!(detail.contains("flood-02999"), "detail missing tail output");
+    }
+
+    #[test]
+    fn reserves_capacity_before_spawning_concurrent_sessions() {
+        let fixture = TerminalFixture::new("capacity");
+        let _dummies = DummySessions::fill(MAX_ACTIVE_SESSIONS - 1);
+        let cwd = fixture.cwd.to_string_lossy().into_owned();
+        std::env::set_var("SIVTR_TERMINAL_HELPER_MODE", "sleep");
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let barrier = Arc::clone(&barrier);
+            let cwd = cwd.clone();
+            let thread_id = fixture.thread_id.clone();
+            let command = helper_command();
+            let conn = sivtr_core::archive::open().expect("open worker archive");
+            handles.push(thread::spawn(move || {
+                let fields = start_fields(&thread_id, &cwd, json!(command), json!(true));
+                barrier.wait();
+                super::execute(&conn, "terminal_start", &fields)
+                    .map(|value| {
+                        value["id"]
+                            .as_str()
+                            .expect("terminal session id")
+                            .to_string()
+                    })
+                    .map_err(|error| format!("{error:#}"))
+            }));
+        }
+        let results: Vec<std::result::Result<String, String>> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("join terminal starter"))
+            .collect();
+        let started: Vec<&String> = results
+            .iter()
+            .filter_map(|result| result.as_ref().ok())
+            .collect();
+        let rejected: Vec<&String> = results
+            .iter()
+            .filter_map(|result| result.as_ref().err())
+            .collect();
+        assert_eq!(started.len(), 1, "results: {results:?}");
+        assert_eq!(rejected.len(), 1, "results: {results:?}");
+        assert!(
+            rejected[0].contains("too many running terminal sessions"),
+            "unexpected rejection: {}",
+            rejected[0]
+        );
+        let started_id = started[0].clone();
+        fixture
+            .started
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(started_id.clone());
+        {
+            let registry = super::registry().expect("registry lock");
+            assert_eq!(registry.reserved, 0);
+            let active = registry
+                .sessions
+                .values()
+                .filter(|session| !session.is_done())
+                .count();
+            assert_eq!(active, MAX_ACTIVE_SESSIONS);
+        }
+
+        super::execute(
+            fixture.conn(),
+            "terminal_stop",
+            &object(json!({"id": started_id})),
+        )
+        .expect("stop capacity session");
+
+        let missing = start_fields(
+            &fixture.thread_id,
+            &cwd,
+            json!(["sivtr-missing-terminal-binary-xyz"]),
+            json!(true),
+        );
+        super::execute(fixture.conn(), "terminal_start", &missing)
+            .expect_err("missing executable must release reservation");
+        {
+            let registry = super::registry().expect("registry lock");
+            assert_eq!(registry.reserved, 0);
+            let active = registry
+                .sessions
+                .values()
+                .filter(|session| !session.is_done())
+                .count();
+            assert_eq!(active, MAX_ACTIVE_SESSIONS - 1);
+        }
+
+        let replacement = start_helper(&fixture, "sleep");
+        wait_text(&fixture, &replacement, "helper-sleeping");
+        super::execute(
+            fixture.conn(),
+            "terminal_stop",
+            &object(json!({"id": replacement})),
+        )
+        .expect("stop replacement session");
+    }
+
+    #[test]
+    fn stops_owned_process_tree_without_touching_other_processes() {
+        let fixture = TerminalFixture::new("tree");
+        let outsider = ChildProcessGuard::spawn_helper("sleep");
+        let outsider_pid = outsider.pid();
+        assert!(process_alive(outsider_pid), "outsider should start alive");
+        let id = start_helper(&fixture, "spawn");
+        let value = wait_text(&fixture, &id, "helper-grandchild:");
+        let grandchild_pid = parse_helper_pid(
+            value["text"].as_str().expect("read text"),
+            "helper-grandchild:",
+        );
+        wait_text(&fixture, &id, "helper-sleeping");
+        assert!(
+            process_alive(grandchild_pid),
+            "grandchild should be running before stop"
+        );
+
+        let stopped = super::execute(fixture.conn(), "terminal_stop", &object(json!({"id": id})))
+            .expect("stop terminal tree");
+        assert_eq!(stopped["id"], json!(id));
+        assert_eq!(stopped["done"], json!(true));
+        assert!(
+            !process_alive(grandchild_pid),
+            "grandchild survived terminal_stop"
+        );
+        assert!(
+            process_alive(outsider_pid),
+            "terminal_stop touched a process it did not own"
+        );
+        let read = read_value(&fixture, &id);
+        assert_eq!(read["done"], json!(true));
+        let (state, _, _, _) = fixture.activity(&id);
+        assert_eq!(state, "cancelled");
+    }
+
+    #[test]
+    fn stops_descendants_left_by_an_exited_child() {
+        let fixture = TerminalFixture::new("leftover");
+        let id = start_helper(&fixture, "spawn-exit");
+        let value = wait_text(&fixture, &id, "helper-grandchild:");
+        let grandchild_pid = parse_helper_pid(
+            value["text"].as_str().expect("read text"),
+            "helper-grandchild:",
+        );
+        let read = wait_done(&fixture, &id);
+        assert_eq!(read["done"], json!(true));
+        assert!(
+            !process_alive(grandchild_pid),
+            "descendant left by exited child survived completion"
+        );
+        let (state, _, _, _) = fixture.activity(&id);
+        assert_eq!(state, "completed");
+    }
+
+    #[test]
+    fn retains_failed_completion_write_back_for_retry() {
+        let fixture = TerminalFixture::new("retry");
+        let id = start_helper(&fixture, "sleep");
+        wait_text(&fixture, &id, "helper-sleeping");
+        let blocker = fixture.root.path().join("blocked-home");
+        fs::write(&blocker, "not a directory").expect("write blocker");
+        std::env::set_var("SIVTR_HOME", &blocker);
+        let stop_result =
+            super::execute(fixture.conn(), "terminal_stop", &object(json!({"id": id})));
+        std::env::set_var("SIVTR_HOME", &fixture.home);
+        let stopped = stop_result.expect("stop terminal despite completion write failure");
+        assert_eq!(stopped["done"], json!(true));
+        let (state, _, _, _) = fixture.activity(&id);
+        assert_eq!(state, "running");
+        assert!(
+            pending_completions().iter().any(|item| item.id == id),
+            "failed completion outcome was not retained"
+        );
+
+        let _ = read_value(&fixture, &id);
+        let (state, detail, _, _) = fixture.activity(&id);
+        assert_eq!(state, "cancelled");
+        assert!(detail.contains("helper-sleeping"), "detail: {detail}");
+        assert!(
+            pending_completions().iter().all(|item| item.id != id),
+            "pending completion was not cleared after retry"
+        );
+    }
+
+    #[test]
+    fn retains_failed_startup_completion_for_retry() {
+        let fixture = TerminalFixture::new("startup-retry");
+        let id = super::attention::start_root(
+            fixture.conn(),
+            &fixture.thread_id,
+            "terminal",
+            "startup failure",
+            "",
+        )
+        .expect("start activity");
+        fixture
+            .conn()
+            .pragma_update(None, "query_only", true)
+            .expect("enable query_only");
+        record_start_failure(fixture.conn(), &id, "failed to start terminal reader");
+        fixture
+            .conn()
+            .pragma_update(None, "query_only", false)
+            .expect("disable query_only");
+        let (state, _, _, _) = fixture.activity(&id);
+        assert_eq!(state, "running");
+        assert!(
+            pending_completions().iter().any(|item| item.id == id),
+            "failed startup completion was not retained"
+        );
+
+        retry_pending_completions().expect("retry startup completion");
+        let (state, detail, _, _) = fixture.activity(&id);
+        assert_eq!(state, "failed");
+        assert!(
+            detail.contains("failed to start terminal reader"),
+            "detail: {detail}"
+        );
+        assert!(
+            pending_completions().iter().all(|item| item.id != id),
+            "pending startup completion was not cleared after retry"
+        );
     }
 }

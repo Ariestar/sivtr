@@ -183,6 +183,8 @@ pub enum ContinueMode {
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ContinuePlan {
+    #[serde(skip)]
+    local_only_handoff: bool,
     pub thread_id: String,
     pub participant: String,
     pub target_version: String,
@@ -577,6 +579,11 @@ pub fn plan_continue(conn: &Connection, fields: &Map<String, Value>) -> Result<C
     let (thread_id, _, _) = ops::resolve_thread_selector_public(fields)?;
     let thread = store::get_thread(conn, &thread_id)?;
     ensure!(!thread.deleted, "thread `{thread_id}` is deleted");
+    let local_only_handoff = optional_bool(fields, "local_only_handoff", false)?;
+    ensure!(
+        !local_only_handoff || (fresh && thread.policy == ReplicationPolicy::LocalOnly),
+        "forbidden_scope: a local-only handoff requires a fresh session in a local-only Thread"
+    );
     let target_version_id = match optional_str(fields, "version")? {
         Some(selector) => ops::resolve_version_selector(conn, &selector)?,
         None => thread.head_version.clone(),
@@ -640,6 +647,7 @@ pub fn plan_continue(conn: &Connection, fields: &Map<String, Value>) -> Result<C
     let seed_turn_ids = seed_turns_from_request(conn, &target, fields)?;
     let seed_text = render_turns_text(conn, &seed_turn_ids)?;
     Ok(ContinuePlan {
+        local_only_handoff,
         thread_id: thread.id.clone(),
         participant,
         target_version: target.id.clone(),
@@ -677,6 +685,7 @@ fn resume_plan_with_delta(
         ContinueMode::ResumeWithDelta
     };
     Ok(ContinuePlan {
+        local_only_handoff: false,
         thread_id: run.thread_id.clone(),
         participant: run.participant.clone(),
         target_version: target.id.clone(),
@@ -782,7 +791,7 @@ fn turns_from_events_for_run(
 
 fn mark_run_failed(conn: &Connection, run: &Run, message: String) {
     let mut failed = run.clone();
-    failed.status = if message.to_ascii_lowercase().contains("cancelled") {
+    failed.status = if crate::acp::interaction_cancelled() {
         RunStatus::Cancelled
     } else {
         RunStatus::Failed
@@ -790,26 +799,30 @@ fn mark_run_failed(conn: &Connection, run: &Run, message: String) {
     failed.error = Some(message);
     failed.lease_until = None;
     failed.updated_at = store::now();
-    let _ = store::update_run(conn, &failed);
+    if let Err(error) = store::update_run(conn, &failed) {
+        eprintln!("sivtr: failed to persist Run status: {error:#}");
+    }
 }
 
 /// Releases a durable cwd reservation when a live create unwinds without
-/// committing, including early returns, driver failures and panics.
+/// committing, including early returns, driver failures and panics. The lease
+/// keeps the ownership lock until the release attempt finishes; if deletion
+/// fails, dropping the lease frees the lock so the leftover row is reclaimed as
+/// abandoned by the next reconciliation instead of blocking the cwd forever.
 struct CwdReservationGuard<'a> {
     conn: &'a Connection,
-    id: String,
-    active: bool,
+    lease: Option<store::CwdReservationLease>,
 }
 
 impl Drop for CwdReservationGuard<'_> {
     fn drop(&mut self) {
-        if !self.active {
+        let Some(lease) = self.lease.take() else {
             return;
-        }
-        if let Err(error) = store::release_cwd_reservation(self.conn, &self.id) {
+        };
+        if let Err(error) = store::release_cwd_reservation(self.conn, lease.id()) {
             crate::diagnostics::warn(format!(
-                "failed to release cwd reservation `{}`: {error:#}",
-                self.id
+                "failed to release cwd reservation `{}`: {error:#}; it will be reclaimed once the lock is released",
+                lease.id()
             ));
         }
     }
@@ -853,12 +866,12 @@ pub fn create_live_with_driver_streaming(
                 prompt.trim().chars().take(80).collect()
             }
         });
+    let lease = store::reserve_cwd(conn, &node, &cwd)?;
+    let committed_reservation = lease.id().to_string();
     let mut reservation = CwdReservationGuard {
         conn,
-        id: store::reserve_cwd(conn, &node, &cwd)?,
-        active: true,
+        lease: Some(lease),
     };
-    let committed_reservation = reservation.id.clone();
     let result = (|| -> Result<Value> {
         driver.initialize().context("ACP initialize failed")?;
         let session_id = driver
@@ -886,6 +899,7 @@ pub fn create_live_with_driver_streaming(
                 &turns,
                 Some(cwd.as_str()),
                 "live thread",
+                Some(run_id.as_str()),
             )?;
             let now = store::now();
             let run = Run {
@@ -923,7 +937,7 @@ pub fn create_live_with_driver_streaming(
         }))
     })();
     let value = result?;
-    reservation.active = false;
+    reservation.lease = None;
     Ok(value)
 }
 
@@ -1100,7 +1114,6 @@ pub fn continue_with_driver_streaming(
         }
     };
     let events = events_from_acp(&recorded_prompt, &updates);
-    let turns = turns_from_events_for_run(conn, &plan.provider, &session_id, events)?;
     let message = match plan.mode {
         ContinueMode::Resume => "acp resume append",
         ContinueMode::ResumeWithDelta => "acp delta append",
@@ -1109,6 +1122,13 @@ pub fn continue_with_driver_streaming(
     let commit_result = store::with_immediate_tx(conn, |tx| {
         let thread = store::get_thread(tx, &plan.thread_id)?;
         ensure!(!thread.deleted, "thread `{}` is deleted", plan.thread_id);
+        // Policy is mutable while the agent runs. Check before materializing any
+        // content, under the same writer lock as the head and branch commits.
+        ensure!(
+            !plan.local_only_handoff || thread.policy == ReplicationPolicy::LocalOnly,
+            "forbidden_scope: destination is no longer local-only"
+        );
+        let turns = turns_from_events_for_run(tx, &plan.provider, &session_id, events)?;
         let (updated, version, branch) = ops::commit_run_output_in_tx(
             tx,
             &thread.id,
@@ -1117,17 +1137,21 @@ pub fn continue_with_driver_streaming(
             message,
             &run.id,
         )?;
-        run.last_version = version.id.clone();
-        run.session_id = Some(session_id.clone());
-        run.status = RunStatus::Idle;
-        run.error = None;
-        run.lease_until = None;
-        run.updated_at = store::now();
-        store::update_run(tx, &run)?;
-        Ok((updated, version, branch))
+        let mut committed_run = run.clone();
+        committed_run.last_version = version.id.clone();
+        committed_run.session_id = Some(session_id.clone());
+        committed_run.status = RunStatus::Idle;
+        committed_run.error = None;
+        committed_run.lease_until = None;
+        committed_run.updated_at = store::now();
+        store::update_run(tx, &committed_run)?;
+        Ok((updated, version, branch, committed_run))
     });
     let (updated, version, branch) = match commit_result {
-        Ok(value) => value,
+        Ok((updated, version, branch, committed_run)) => {
+            run = committed_run;
+            (updated, version, branch)
+        }
         Err(error) => {
             mark_run_failed(conn, &run, format!("{error:#}"));
             return Err(error);

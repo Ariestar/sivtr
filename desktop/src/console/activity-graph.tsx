@@ -309,11 +309,14 @@ export function ActivityGraph(props: {
   onSelect: (id: string) => void;
   compact?: boolean;
 }) {
-  const layout = computed(() =>
-    layoutActivities(props.activities ?? [], {
-      compact: Boolean(props.compact),
-    }),
-  );
+  let previousLanes = new Map<string, number>();
+  const layout = computed(() => {
+    const next = layoutActivities(props.activities ?? [], {
+      compact: Boolean(props.compact), previousLanes,
+    });
+    previousLanes = new Map(next.rows.map(row => [row.id, row.lane]));
+    return next;
+  });
   const selectedId = () => props.selected;
   const compact = () => Boolean(props.compact);
 

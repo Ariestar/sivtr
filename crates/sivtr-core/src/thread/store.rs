@@ -5,7 +5,11 @@
 //! content hashes before returning bytes to callers. Agent Runs live in a
 //! node-local table and are never part of Version manifests or sync payloads.
 
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+
 use anyhow::{bail, ensure, Context, Result};
+use fs2::FileExt;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
@@ -115,7 +119,8 @@ pub fn init(conn: &Connection) -> Result<()> {
             id         TEXT PRIMARY KEY,
             node_id    TEXT NOT NULL,
             cwd        TEXT NOT NULL,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            lock_path  TEXT NOT NULL DEFAULT ''
         );
         DROP TABLE IF EXISTS studio.thread_bindings;
         CREATE TABLE IF NOT EXISTS studio.thread_legacy_refs(
@@ -147,15 +152,24 @@ pub fn init(conn: &Connection) -> Result<()> {
         ",
     )
     .context("initialize thread schema")?;
-    ensure_studio_column(conn, "threads", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
-    ensure_studio_column(conn, "thread_versions", "run_id", "TEXT")?;
-    ensure_studio_column(
-        conn,
-        "thread_runs",
-        "participant",
-        "TEXT NOT NULL DEFAULT 'main'",
-    )?;
-    migrate_run_running_index(conn)?;
+    with_immediate_tx(conn, |tx| {
+        ensure_studio_column(tx, "threads", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_studio_column(tx, "thread_versions", "run_id", "TEXT")?;
+        ensure_studio_column(
+            tx,
+            "thread_runs",
+            "participant",
+            "TEXT NOT NULL DEFAULT 'main'",
+        )?;
+        ensure_studio_column(
+            tx,
+            "thread_cwd_reservations",
+            "lock_path",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        migrate_run_running_index(tx)?;
+        Ok(())
+    })?;
     migrate_drop_thread_space(conn)?;
     Ok(())
 }
@@ -866,14 +880,13 @@ pub(crate) fn running_runs_excluding(
         .collect())
 }
 
-/// Mark Runs left in `running` by a previous process as failed and drop any
-/// cwd reservations held by that process so a restart cannot leave a Thread or
-/// working directory permanently blocked.
+/// Mark Runs left in `running` by a previous process as failed and reclaim cwd
+/// reservations whose owning execution has stopped, while preserving
+/// reservations still held by a live process such as a CLI live create.
 pub fn recover_interrupted_runs(conn: &Connection) -> Result<usize> {
     init(conn)?;
     with_immediate_tx(conn, |tx| {
-        tx.execute("DELETE FROM studio.thread_cwd_reservations", [])
-            .context("clear cwd reservations on recovery")?;
+        reclaim_abandoned_cwd_reservations(tx)?;
         let changed = tx
             .execute(
                 "UPDATE studio.thread_runs
@@ -1022,19 +1035,44 @@ pub(crate) fn cwd_keys_overlap(left: &[String], right: &[String]) -> bool {
 }
 
 /// Durable working-directory reservation for an agent execution that has not
-/// committed its Thread/Run rows yet (live create).
+/// committed its Thread/Run rows yet (live create). `lock_path` names the
+/// OS-locked file whose holder proves the owning execution is still alive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CwdReservation {
     pub id: String,
     pub node_id: String,
     pub cwd: String,
     pub created_at: String,
+    pub lock_path: String,
+}
+
+/// A live cwd reservation whose OS file lock stays held for the lifetime of the
+/// executing agent. Dropping the lease unlocks and removes the lock file so a
+/// durable row left behind by a failed cleanup is reclaimed on the next
+/// reconciliation.
+pub struct CwdReservationLease {
+    id: String,
+    lock_path: PathBuf,
+    lock_file: Option<File>,
+}
+
+impl CwdReservationLease {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Drop for CwdReservationLease {
+    fn drop(&mut self) {
+        drop(self.lock_file.take());
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
 }
 
 pub fn list_cwd_reservations(conn: &Connection) -> Result<Vec<CwdReservation>> {
     let mut stmt = conn
         .prepare(
-            "SELECT id,node_id,cwd,created_at FROM studio.thread_cwd_reservations
+            "SELECT id,node_id,cwd,created_at,lock_path FROM studio.thread_cwd_reservations
              ORDER BY created_at, id",
         )
         .context("prepare cwd reservations")?;
@@ -1045,6 +1083,7 @@ pub fn list_cwd_reservations(conn: &Connection) -> Result<Vec<CwdReservation>> {
                 node_id: row.get(1)?,
                 cwd: row.get(2)?,
                 created_at: row.get(3)?,
+                lock_path: row.get(4)?,
             })
         })
         .context("query cwd reservations")?;
@@ -1052,22 +1091,140 @@ pub fn list_cwd_reservations(conn: &Connection) -> Result<Vec<CwdReservation>> {
         .context("read cwd reservations")
 }
 
+fn cwd_reservation_lock_path(conn: &Connection, id: &str) -> Result<PathBuf> {
+    let dir = match conn
+        .path()
+        .filter(|path| !path.is_empty() && *path != ":memory:")
+    {
+        Some(path) => {
+            let db_path = Path::new(path);
+            let absolute = if db_path.is_absolute() {
+                db_path.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .context("resolve current directory for cwd reservation lock")?
+                    .join(db_path)
+            };
+            PathBuf::from(format!("{}.cwd-locks", absolute.display()))
+        }
+        None => std::env::temp_dir().join("sivtr-cwd-locks"),
+    };
+    Ok(dir.join(format!("{id}.lock")))
+}
+
+fn lock_is_contended(error: &std::io::Error) -> bool {
+    error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+}
+
+/// Whether the reservation's owning execution still holds its OS lock. A
+/// missing lock file (including legacy rows with no lock path) means abandoned.
+fn reservation_owner_alive(reservation: &CwdReservation) -> Result<bool> {
+    if reservation.lock_path.is_empty() {
+        return Ok(false);
+    }
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&reservation.lock_path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            crate::diagnostics::warn(format!(
+                "failed to open cwd reservation lock `{}`: {error}; preserving reservation `{}`",
+                reservation.lock_path, reservation.id
+            ));
+            return Ok(true);
+        }
+    };
+    match file.try_lock_exclusive() {
+        Ok(()) => {
+            let _ = file.unlock();
+            Ok(false)
+        }
+        Err(error) if lock_is_contended(&error) => Ok(true),
+        Err(error) => {
+            crate::diagnostics::warn(format!(
+                "failed to probe cwd reservation lock `{}`: {error}; preserving reservation `{}`",
+                reservation.lock_path, reservation.id
+            ));
+            Ok(true)
+        }
+    }
+}
+
+fn reclaim_abandoned_cwd_reservations(conn: &Connection) -> Result<usize> {
+    let mut reclaimed = 0;
+    for reservation in list_cwd_reservations(conn)? {
+        // The database can be copied from another machine. Never open or unlink
+        // arbitrary paths recovered from a persisted row.
+        if !reservation.lock_path.is_empty() {
+            let id =
+                uuid::Uuid::parse_str(&reservation.id).context("invalid cwd reservation id")?;
+            let expected = cwd_reservation_lock_path(conn, &id.to_string())?;
+            anyhow::ensure!(
+                expected == Path::new(&reservation.lock_path),
+                "unexpected cwd reservation lock path"
+            );
+        }
+        if reservation_owner_alive(&reservation)? {
+            continue;
+        }
+        conn.execute(
+            "DELETE FROM studio.thread_cwd_reservations WHERE id=?1",
+            [reservation.id.as_str()],
+        )
+        .context("reclaim abandoned cwd reservation")?;
+        if !reservation.lock_path.is_empty() {
+            let _ = std::fs::remove_file(&reservation.lock_path);
+        }
+        reclaimed += 1;
+    }
+    Ok(reclaimed)
+}
+
 /// Atomically reserve a working directory before launching an agent. The
 /// overlap check and insert share one immediate transaction, so concurrent
-/// writers on the same database serialize and only one can hold the cwd.
-pub fn reserve_cwd(conn: &Connection, node_id: &str, cwd: &str) -> Result<String> {
+/// writers on the same database serialize and only one can hold the cwd. The
+/// returned lease keeps the ownership lock held while the agent executes.
+pub fn reserve_cwd(conn: &Connection, node_id: &str, cwd: &str) -> Result<CwdReservationLease> {
     let id = new_id();
-    with_immediate_tx(conn, |tx| {
+    let lock_path = cwd_reservation_lock_path(conn, &id)?;
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!("create cwd reservation lock directory {}", parent.display())
+        })?;
+    }
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .with_context(|| format!("open cwd reservation lock {}", lock_path.display()))?;
+    lock_file
+        .lock_exclusive()
+        .with_context(|| format!("lock cwd reservation {}", lock_path.display()))?;
+    let lock_text = lock_path.to_string_lossy().into_owned();
+    let reserved = with_immediate_tx(conn, |tx| {
         ensure_cwd_available(tx, cwd, None)?;
         tx.execute(
-            "INSERT INTO studio.thread_cwd_reservations(id,node_id,cwd,created_at)
-             VALUES (?1,?2,?3,?4)",
-            params![id, node_id, cwd, now()],
+            "INSERT INTO studio.thread_cwd_reservations(id,node_id,cwd,created_at,lock_path)
+             VALUES (?1,?2,?3,?4,?5)",
+            params![id, node_id, cwd, now(), lock_text],
         )
         .context("insert cwd reservation")?;
         Ok(())
-    })?;
-    Ok(id)
+    });
+    if let Err(error) = reserved {
+        drop(lock_file);
+        let _ = std::fs::remove_file(&lock_path);
+        return Err(error);
+    }
+    Ok(CwdReservationLease {
+        id,
+        lock_path,
+        lock_file: Some(lock_file),
+    })
 }
 
 pub fn release_cwd_reservation(conn: &Connection, id: &str) -> Result<()> {
@@ -1081,7 +1238,8 @@ pub fn release_cwd_reservation(conn: &Connection, id: &str) -> Result<()> {
 
 /// Reject a new active writer when another running Run or live-create
 /// reservation on this node uses the same or an ancestor/descendant canonical
-/// cwd.
+/// cwd. Reservations whose owning execution has stopped are reclaimed first so
+/// a failed cleanup cannot block the cwd.
 pub fn ensure_cwd_available(
     conn: &Connection,
     cwd: &str,
@@ -1100,6 +1258,7 @@ pub fn ensure_cwd_available(
             ));
         }
     }
+    reclaim_abandoned_cwd_reservations(conn)?;
     for reservation in list_cwd_reservations(conn)? {
         let existing = canonical_cwd_key(&reservation.cwd);
         if cwd_keys_overlap(&requested, &existing) {

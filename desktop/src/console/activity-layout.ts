@@ -40,6 +40,8 @@ export type ActivityEdgeRole =
   | "other";
 
 export type ActivityLayoutOptions = {
+  /** Last painted lanes, scoped to the mounted graph. */
+  previousLanes?: ReadonlyMap<string, number>;
   /** Compact tree presentation instead of the default git lane graph. */
   compact?: boolean;
   /** Available rail width in points; defaults to 290. */
@@ -446,12 +448,10 @@ function allocateLane(pending: Array<string | null>, forbid: number): number {
 }
 
 /**
- * Stable git-style lanes. Rows are processed in seq order and lane state only
- * depends on rows already seen, so appending later activities never moves an
- * existing row. A first child continues its parent's lane; later siblings fork
- * into a free lane. Lanes are released once their branch has no future child.
+ * Use child lookahead for an initial snapshot only. A live graph pins lanes
+ * from the previous paint; a late child forks around an occupied old lane.
  */
-function computeGraphGeometry(forest: Forest, maxLanes: number): GraphGeometry {
+function computeGraphGeometry(forest: Forest, maxLanes: number, previous?: ReadonlyMap<string, number>): GraphGeometry {
   const count = forest.items.length;
   const lane: number[] = new Array(count).fill(0);
   const visibleLane: number[] = new Array(count).fill(0);
@@ -488,7 +488,13 @@ function computeGraphGeometry(forest: Forest, maxLanes: number): GraphGeometry {
     const parent = forest.parentIndex[index];
     let chosen: number;
     let continued = false;
-    if (parent !== null && parent < index) {
+    const prior = previous?.get(forest.items[index].id);
+    if (prior !== undefined) {
+      chosen = prior;
+      while (pending.length <= chosen) pending.push(null);
+      continued = parent !== null && parent < index && pending[chosen] === forest.items[parent].id;
+      if (!continued) before[chosen] = null;
+    } else if (parent !== null && parent < index) {
       const parentLane = lane[parent];
       if (
         !firstChildTaken.has(parent) &&
@@ -689,7 +695,7 @@ export function layoutActivities(
       : maxIndentForWidth(width);
 
   const forest = buildForest(activities);
-  const graph = computeGraphGeometry(forest, maxLanes);
+  const graph = computeGraphGeometry(forest, maxLanes, options.previousLanes);
   const tree = computeTreeGeometry(forest, maxIndent);
   const count = forest.items.length;
   const order: number[] =
@@ -738,6 +744,14 @@ export function layoutActivities(
       ? tree.column[activityIndex]
       : graph.visibleLane[activityIndex];
 
+  const nextInLane = new Map<number, number>();
+  const connected = new Set<number>();
+  for (let i = 0; i < count; i++) {
+    const parent = forest.parentIndex[i];
+    const previous = nextInLane.get(graph.lane[i]);
+    if (parent !== null && parent === previous) connected.add(i);
+    nextInLane.set(graph.lane[i], i);
+  }
   const edges: ActivityGraphEdge[] = edgeDrafts(forest).map((draft) => {
     const fromRow = positionOf(draft.from);
     const toRow = positionOf(draft.to);
@@ -747,7 +761,7 @@ export function layoutActivities(
       toRow > fromRow ? "down" : toRow < fromRow ? "up" : "same";
     const drawn = draft.structural
       ? mode === "graph" &&
-        (graph.lane[draft.from] !== graph.lane[draft.to] || toRow < fromRow)
+        (!connected.has(draft.to) || toRow < fromRow)
       : true;
     const fromId = forest.items[draft.from].id;
     const toId = forest.items[draft.to].id;

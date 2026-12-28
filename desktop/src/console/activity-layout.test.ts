@@ -550,3 +550,14 @@ test("Glance keeps live and actionable paths without replaying resolved branches
   expect(glanceActivities(items, []).map(a => a.id)).toEqual(["a", "d", "e", "f"]);
   expect(glanceActivities(items, ["c"]).map(a => a.id)).toEqual(["a", "b", "c", "d", "e", "f"]);
 });
+
+
+test("a late child cannot displace an already painted independent root", () => {
+  const roots = [act("a",1),act("b",2)];
+  const before = layoutActivities(roots);
+  const previousLanes = new Map(before.rows.map(row => [row.id,row.lane]));
+  const next = layoutActivities([...roots,act("c",3,{parent:"a"})],{previousLanes});
+  expect(next.rows.map(row => row.lane)).toEqual([0,0,1]);
+  expect(next.rows[1]?.top).toEqual([]);
+  expect(next.edges[0]?.drawn).toBe(true);
+});

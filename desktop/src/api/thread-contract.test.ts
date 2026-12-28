@@ -365,6 +365,16 @@ describe("Thread desktop API contract", () => {
     }
   });
 
+  test("passes argv verbatim, including empty and whitespace-only arguments", async () => {
+    const command = ["printf", "[%s]", " ready ", "", " "];
+    for (const op of ["terminal_start", "thread_continue_plan", "thread_continue_stream_start"]) {
+      const base = { op, thread: "t", cwd: "/repo", consent: true, ...(op === "terminal_start" ? {} : {node:"local"}) };
+      expect((await call({...base,command})).status).toBe(200);
+      expect(requests.at(-1)?.command).toEqual(command);
+      expect((await call({...base,command:["printf", 2]})).status).toBe(400);
+    }
+  });
+
   test("validates terminal execution consent, cwd and argv fields", async () => {
     const start = await call({
       op: "terminal_start",

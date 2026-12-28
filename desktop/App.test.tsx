@@ -871,6 +871,7 @@ function fixture(options: {
         return {
           job_id: payload.job_id,
           status: "error",
+          cancelled: true,
           error: "cancelled by user",
           updates: [],
           next_cursor: cursor,
@@ -2260,7 +2261,15 @@ test("Terminal history selects a pinned command without starting a session", asy
   expect(calls.some(c => c.op === "terminal_start" || c.op === "thread_continue_stream_start")).toBe(false);
   await app.press("id:terminal-send-current");
   await app.waitFor("id:thread-detail");
-  await app.waitFor("id:room-seed-info");
+  await app.waitFor("id:room-reference-preview");
+  await app.press("id:nav-inbox");
+  await app.waitFor("id:attention-return");
+  await app.press("id:attention-return");
+  await app.waitFor("id:room-reference-preview");
+  expect(app.shows("id:room-seed-info")).toBe(false);
+  await app.press("id:room-reference-preview");
+  await app.waitFor("id:room-reference-confirm");
+  expect(calls.some(c => c.op === "attention_preview")).toBe(true);
   expect(calls.some(c => c.op === "terminal_start" || c.op === "thread_continue_stream_start")).toBe(false);
 });
 
@@ -2288,4 +2297,26 @@ test("700x600 keeps the timeline and Send visible even with execution settings o
   await app.press("id:room-narrow-graph");
   await app.waitFor("id:room-rail");
   expect(app.layout("id:room-rail")?.width ?? 0).toBeGreaterThan(650);
+});
+
+
+test("Nested interruptions restore each visit to the same Thread independently", async () => {
+  const { modules } = fixture({ manyTurns: true, attention: {
+    activities: [{ id: 'check-1', kind: 'check', title: 'Verify', state: 'failed', thread: 'thread-live', seq: 1 }],
+    requests: [{ id: 'review-1', kind: 'failure', question: 'Verify failed', thread: 'thread-live', activity: 'check-1', options: [] }],
+  }});
+  const app = await open('./App.tsx', { width: 1280, height: 900, modules });
+  await openThreadRoom(app);
+  await app.press('id:turn-page-next');
+  await app.waitUntil(() => app.texts('id:turn-page-info').join(' ').includes('2 of'));
+  await app.press('id:nav-inbox');
+  await app.waitFor('id:request-open-review-1');
+  await app.press('id:request-open-review-1');
+  await app.waitFor('id:turn-page-prev');
+  await app.press('id:turn-page-prev');
+  await app.waitUntil(() => app.texts('id:turn-page-info').join(' ').includes('1 of'));
+  await app.press('id:attention-return');
+  await app.waitFor('id:attention-screen');
+  await app.press('id:attention-return');
+  await app.waitUntil(() => app.texts('id:turn-page-info').join(' ').includes('2 of'));
 });
