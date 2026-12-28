@@ -6,7 +6,7 @@ import { APP_SHORTCUTS, applicationMenuItems } from "./commands";
 import { CommandPalette } from "./command-palette";
 import { ThreadSelectionBar } from "./selection-bar";
 import { activeNav, currentThreadId, navigate, navTarget, route, routeTitle } from "./router";
-import { sidebarOpen, sidebarWidth } from "./shell-state";
+import { sidebarOpen, sidebarWidth, openPalette } from "./shell-state";
 import { RouteToolbar } from "./toolbar";
 import {
   refreshCloudStatus,
@@ -14,9 +14,10 @@ import {
   syncSummary,
   threadRefreshVersion,
 } from "./thread-state";
-import { desk, focusMode, refreshDesk } from "./attention-state";
+import { desk, focusMode, interrupt, refreshDesk } from "./attention-state";
 import { cn } from "../lib/utils";
 import { Icon, type IconName } from "../ui/icon";
+import { ScrollArea } from "../ui/scroll";
 import { ToastHost } from "../ui/toast";
 import { WorkSidebar } from "../screens/work-sidebar";
 import { WorkHome } from "../screens/work-home";
@@ -25,42 +26,61 @@ import { TerminalHistoryScreen } from "../screens/terminal-history";
 import { ThreadsScreen } from "../screens/threads";
 import { SettingsScreen } from "../screens/settings";
 
-const MOBILE_ITEMS: { key: "home" | "inbox" | "threads" | "settings"; label: string; icon: IconName }[] = [
+const MOBILE_ITEMS: { key: "home" | "inbox" | "threads" | "terminal" | "tasks" | "replica" | "settings"; label: string; icon: IconName }[] = [
   { key: "home", label: "Work", icon: "Focus" },
   { key: "inbox", label: "Inbox", icon: "Activity" },
   { key: "threads", label: "History", icon: "History" },
+  { key: "terminal", label: "Terminal", icon: "Terminal" },
+  { key: "tasks", label: "Tasks", icon: "CheckCircle2" },
+  { key: "replica", label: "Replica", icon: "Cloud" },
   { key: "settings", label: "Settings", icon: "Settings" },
 ];
 
 function MobileNav() {
   return (
-    <View
-      class="h-12 shrink-0 flex-row items-center gap-1 border-t border-rule bg-sidebar px-2"
-      accessibilityLabel="Primary navigation"
-      role="navigation"
+    <ScrollArea
+      horizontal
       testID="mobile-nav"
+      class="h-12 shrink-0 border-t border-rule bg-sidebar"
+      contentClass="flex-row items-center gap-1 px-2"
     >
-      <Each of={MOBILE_ITEMS} key={(item) => item.key}>
-        {(item) => (
-          <View
-            testID={`mobile-nav-${item().key}`}
-            role="button"
-            accessibilityLabel={item().label}
-            accessibilityState={{ selected: activeNav(route()) === item().key }}
-            onPress={() => item().key === "inbox" ? navigate({ name: "inbox" }) : navigate(navTarget(item().key))}
-            class={cn(
-              "h-10 flex-1 flex-row items-center justify-center gap-1.5 rounded-md active:opacity-70",
-              activeNav(route()) === item().key ? "bg-selection text-ink" : "text-muted",
-            )}
-          >
-            <Icon name={item().icon} size={16} tone={activeNav(route()) === item().key ? "ink" : "muted"} />
-            <Text class={cn("text-[11px] font-medium", activeNav(route()) === item().key ? "text-ink" : "text-muted")}>
-              {item().label}
-            </Text>
-          </View>
-        )}
-      </Each>
-    </View>
+      <View
+        class="h-12 flex-row items-center gap-1"
+        accessibilityLabel="Primary navigation"
+        role="navigation"
+      >
+        <Each of={MOBILE_ITEMS} key={(item) => item.key}>
+          {(item) => (
+            <View
+              testID={`mobile-nav-${item().key}`}
+              role="button"
+              accessibilityLabel={item().label}
+              accessibilityState={{ selected: activeNav(route()) === item().key }}
+              onPress={() => item().key === "inbox" ? interrupt({ name: "inbox" }) : navigate(navTarget(item().key))}
+              class={cn(
+                "h-10 min-w-[66px] flex-1 flex-row items-center justify-center gap-1.5 rounded-md active:opacity-70",
+                activeNav(route()) === item().key ? "bg-selection text-ink" : "text-muted",
+              )}
+            >
+              <Icon name={item().icon} size={15} tone={activeNav(route()) === item().key ? "ink" : "muted"} />
+              <Text class={cn("text-[11px] font-medium", activeNav(route()) === item().key ? "text-ink" : "text-muted")}>
+                {item().label}
+              </Text>
+            </View>
+          )}
+        </Each>
+        <View
+          testID="mobile-nav-palette"
+          role="button"
+          accessibilityLabel="Open command palette"
+          onPress={() => openPalette()}
+          class="h-10 min-w-[66px] flex-1 flex-row items-center justify-center gap-1.5 rounded-md text-muted active:opacity-70"
+        >
+          <Icon name="Search" size={15} tone="muted" />
+          <Text class="text-[11px] font-medium text-muted">Search</Text>
+        </View>
+      </View>
+    </ScrollArea>
   );
 }
 

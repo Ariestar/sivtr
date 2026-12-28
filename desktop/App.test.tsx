@@ -2544,3 +2544,116 @@ test("Connect agent discovers installed agents and configures a real local ACP p
   expect(app.shows("id:agent-connect-open")).toBe(true);
   expect(app.texts("id:agent-connect-open").join(" ")).toContain("Change agent");
 });
+
+test("Switching Threads from History resets a promoted Surface and opens Conversation", async () => {
+  const { modules } = fixture();
+  const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await openThreadRoom(app);
+  await app.waitFor("id:room-changes-toggle");
+  await app.press("id:room-changes-toggle");
+  await app.waitFor("id:room-changes-open");
+  await app.press("id:room-changes-open");
+  await app.waitFor("id:surface-changes");
+
+  await app.press("id:nav-threads");
+  await app.waitFor("id:thread-list");
+  await app.press("id:thread-row-thread-fork");
+  await app.waitFor("id:thread-detail");
+  await app.waitFor("id:continue-prompt");
+  expect(app.shows("id:surface-focus")).toBe(false);
+  expect(app.shows("id:surface-changes")).toBe(false);
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Live graph");
+});
+
+test("Narrow navigation uses interrupt for Inbox and exposes Tasks, Terminal, Replica and Search", async () => {
+  const { modules } = fixture();
+  const app = await open("./App.tsx", { width: 700, height: 780, modules });
+  await openThreadRoom(app);
+  await app.waitFor("id:continue-prompt");
+  await app.type("id:continue-prompt", "narrow draft");
+  expect(app.shows("id:mobile-nav-tasks")).toBe(true);
+  expect(app.shows("id:mobile-nav-terminal")).toBe(true);
+  expect(app.shows("id:mobile-nav-replica")).toBe(true);
+  expect(app.shows("id:mobile-nav-palette")).toBe(true);
+
+  await app.press("id:mobile-nav-inbox");
+  await app.waitFor("id:attention-screen");
+  await app.press("id:attention-return");
+  await app.waitFor("id:thread-detail");
+  await app.waitFor("id:continue-prompt");
+  expect(app.value("id:continue-prompt")).toBe("narrow draft");
+
+  await app.press("id:mobile-nav-palette");
+  await app.waitFor("id:palette-item-goto-replica");
+  await app.keyboard.press("escape");
+});
+
+test("Narrow Live graph opens as an overlay, closes, and yields to a promoted Surface", async () => {
+  const { modules } = fixture({
+    attention: {
+      activities: [
+        { id: "act-root", thread: "thread-live", kind: "agent", title: "Plan patch", state: "running", seq: 1, participant: "main", edges: [] },
+        { id: "terminal-1", thread: "thread-live", kind: "terminal", title: "cargo test", state: "running", seq: 2, participant: "main", edges: [] },
+      ],
+    },
+  });
+  const app = await open("./App.tsx", { width: 700, height: 780, modules });
+  await openThreadRoom(app);
+  expect(app.shows("id:room-rail")).toBe(false);
+
+  await app.press("id:room-rail-toggle");
+  await app.waitFor("id:room-rail");
+  await app.press("id:room-rail-toggle");
+  await app.waitUntil(() => !app.shows("id:room-rail"));
+
+  await app.press("id:room-rail-toggle");
+  await app.waitFor("id:room-rail");
+  await app.press("id:room-graph-expand");
+  await app.waitFor("id:live-graph-surface");
+  await app.waitUntil(() => !app.shows("id:room-rail"));
+  expect(app.texts("id:surface-focus-title").join(" ")).toContain("Live graph");
+  await app.press("id:surface-back");
+  await app.waitFor("id:continue-prompt");
+  expect(app.shows("id:room-rail")).toBe(false);
+
+  await app.press("id:room-rail-toggle");
+  await app.waitFor("id:room-rail");
+  await app.waitFor("id:room-changes-toggle");
+  await app.press("id:room-changes-toggle");
+  await app.waitFor("id:room-changes-open");
+  await app.press("id:room-changes-open");
+  await app.waitFor("id:surface-changes");
+  await app.waitUntil(() => !app.shows("id:room-rail"));
+  await app.press("id:surface-back");
+  await app.waitFor("id:continue-prompt");
+});
+
+test("Peek exits Focus and Focus execution settings keep Fresh and Plan visible", async () => {
+  const { modules } = fixture({
+    attention: {
+      activities: [
+        { id: "act-root", thread: "thread-live", kind: "agent", title: "Plan patch", state: "running", seq: 1, participant: "main", edges: [] },
+      ],
+    },
+  });
+  const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await openThreadRoom(app);
+  await app.press("id:room-focus-toggle");
+  await app.waitUntil(() => !app.shows("id:room-rail"));
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Focus");
+
+  await app.press("id:focus-run-settings");
+  await app.waitFor("id:room-settings-scroll");
+  await app.waitFor("id:continue-plan");
+  expect(app.shows("id:room-fresh")).toBe(true);
+  expect(app.shows("id:continue-plan")).toBe(true);
+
+  await app.press("id:focus-run-settings");
+  await app.press("id:delegation-act-root");
+  await app.waitFor("id:room-inspector");
+  await app.waitFor("id:room-rail");
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Peek");
+  expect(app.texts("id:room-mode-badge").join(" ")).not.toContain("Focus");
+  expect(app.texts("id:room-focus-toggle").join(" ")).toContain("Focus");
+  expect(app.texts("id:room-focus-toggle").join(" ")).not.toContain("Exit Focus");
+});

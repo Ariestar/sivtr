@@ -425,7 +425,7 @@ function RoomInspector(props: {
   function inspect(id: string) {
     if (!id) return;
     if (props.onSelectActivity) props.onSelectActivity(id);
-    else inspectId.set(id);
+    else peek(id);
   }
 
   async function cancelJob(job: string) {

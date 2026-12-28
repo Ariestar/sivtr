@@ -733,7 +733,7 @@ export function RoomComposer(props: RoomComposerProps) {
             <Text class="text-[11px] font-medium">Terminal</Text>
           </View>
         </View>
-        <If when={settingsOpen() || draft().mode === "terminal"}>
+        <If when={configExpanded() || draft().mode === "terminal"}>
           <Text class="text-[12px] font-semibold text-ink">
             {draft().mode === "agent"
               ? props.canResume
@@ -746,7 +746,7 @@ export function RoomComposer(props: RoomComposerProps) {
           <Badge variant="warning" label={selectionBadge()} />
         </If>
         <View class="flex-1" />
-        <If when={settingsOpen()}>
+        <If when={configExpanded()}>
           <Text class="font-mono text-[10px] text-muted">
             Version {shortHash(props.versionId || props.headVersion, 8)}
           </Text>
@@ -1154,7 +1154,7 @@ export function RoomComposer(props: RoomComposerProps) {
           </ScrollArea>
         </If>
         <View class="flex-row flex-wrap items-center gap-3">
-          <If when={settingsOpen()}>
+          <If when={configExpanded()}>
             <CheckRow
               testID="room-fresh"
               checked={freshChecked()}
@@ -1171,7 +1171,7 @@ export function RoomComposer(props: RoomComposerProps) {
             label="I consent to execution on this node target"
           />
           <View class="flex-1" />
-          <If when={settingsOpen()}>
+          <If when={configExpanded()}>
             <Button
               variant="outline"
               size="sm"

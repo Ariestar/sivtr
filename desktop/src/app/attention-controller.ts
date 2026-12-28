@@ -1,5 +1,5 @@
 import { computed, signal } from 'nsh';
-import { desk, inspectId, registerViewAdapter } from './attention-state';
+import { desk, focusMode, inspectId, registerViewAdapter } from './attention-state';
 import { currentThreadId, navigate } from './router';
 
 /** The object temporarily focused in the central Surface of the current work. */
@@ -12,6 +12,8 @@ export const surfaceActivityId = signal('');
 export const surfaceTerminalId = signal('');
 /** Radar is peripheral; closing it must never dismiss the current work. */
 export const railVisible = signal(true);
+/** Narrow-window rail is an overlay; opening a central surface dismisses it. */
+export const narrowRail = signal(false);
 
 export const peekActivity = computed(() => {
   const id = inspectId();
@@ -27,6 +29,8 @@ export function focusThread(threadId: string): void {
   surfaceActivityId.set('');
   surfaceTerminalId.set('');
   inspectId.set('');
+  focusMode.set(false);
+  narrowRail.set(false);
   if (currentThreadId() !== target) navigate({ name: 'threads', threadId: target });
 }
 
@@ -36,6 +40,7 @@ export function showSurface(surface: WorkSurface): void {
   if (surface !== 'activity') surfaceActivityId.set('');
   if (surface !== 'terminal') surfaceTerminalId.set('');
   inspectId.set('');
+  narrowRail.set(false);
 }
 
 /** Promote an owned terminal into a central focus view. */
@@ -44,6 +49,7 @@ export function openTerminal(activityId = ''): void {
   workSurface.set('terminal');
   surfaceActivityId.set('');
   inspectId.set('');
+  narrowRail.set(false);
 }
 
 /** Look at an activity beside the work; do not replace the central object. */
@@ -51,6 +57,7 @@ export function peek(id: string): void {
   if (!id) return;
   inspectId.set(id);
   railVisible.set(true);
+  focusMode.set(false);
 }
 
 export function closePeek(): void {
@@ -74,6 +81,7 @@ export function promotePeek(): void {
   workSurface.set('activity');
   surfaceTerminalId.set('');
   inspectId.set('');
+  narrowRail.set(false);
 }
 
 /** Clear Thread-specific central/peek state when the foreground work changes. */
@@ -82,6 +90,7 @@ export function resetAttentionView(): void {
   surfaceActivityId.set('');
   surfaceTerminalId.set('');
   inspectId.set('');
+  narrowRail.set(false);
 }
 
 registerViewAdapter({
@@ -90,6 +99,7 @@ registerViewAdapter({
     surfaceActivityId: surfaceActivityId(),
     surfaceTerminalId: surfaceTerminalId(),
     railVisible: railVisible(),
+    narrowRail: narrowRail(),
   }),
   restore: value => {
     if (!value || typeof value !== 'object') return;
@@ -98,6 +108,7 @@ registerViewAdapter({
       surfaceActivityId: string;
       surfaceTerminalId: string;
       railVisible: boolean;
+      narrowRail: boolean;
     }>;
     if (view.workSurface && ['conversation', 'activity', 'terminal', 'changes', 'graph'].includes(view.workSurface)) {
       workSurface.set(view.workSurface);
@@ -105,6 +116,7 @@ registerViewAdapter({
     surfaceActivityId.set(typeof view.surfaceActivityId === 'string' ? view.surfaceActivityId : '');
     surfaceTerminalId.set(typeof view.surfaceTerminalId === 'string' ? view.surfaceTerminalId : '');
     railVisible.set(view.railVisible !== false);
+    narrowRail.set(view.narrowRail === true);
   },
   reset: () => resetAttentionView(),
 });

@@ -13,6 +13,8 @@ import {
 import { desk, focusMode, inspectId, returnStack, returnToFocus, roomPages, roomVersions, roomPositionKey } from "../app/attention-state";
 import {
   closePeek,
+  focusThread,
+  narrowRail,
   peek,
   peekOpen,
   railVisible,
@@ -23,7 +25,7 @@ import {
   toggleRadar,
   workSurface,
 } from "../app/attention-controller";
-import { goBack, navigate, route } from "../app/router";
+import { goBack, route } from "../app/router";
 import {
   deselectTurns,
   isTurnSelected,
@@ -342,7 +344,7 @@ function StreamJobCard(props: { job: ThreadStreamState; primary: boolean }) {
             size="sm"
             class="h-6 px-2"
             testID={`stream-inspect-${job().jobId}`}
-            onPress={() => inspectId.set(job().jobId)}
+            onPress={() => peek(job().jobId)}
           >
             <Text class="text-[10px] font-medium">Inspect</Text>
           </Button>
@@ -658,7 +660,6 @@ export function ThreadDetailScreen(props: { threadId: string }) {
   const shareModal = signal(false);
   const restoreTarget = signal<ThreadVersion | null>(null);
   const composerFocusRequest = signal(0);
-  const narrowRail = signal(false);
   let handledContinueRequest = untracked(() => continueDialogRequested());
   let handledShareRequest = untracked(() => threadShareRequested());
 
@@ -720,9 +721,7 @@ export function ThreadDetailScreen(props: { threadId: string }) {
   }
 
   function openOtherThread(threadId: string) {
-    inspectId.set("");
-    focusMode.set(false);
-    navigate({ name: "threads", threadId, tab: "workline" });
+    focusThread(threadId);
   }
 
   async function forkVersion(version: ThreadVersion) {
@@ -955,12 +954,28 @@ export function ThreadDetailScreen(props: { threadId: string }) {
       historyOpen(),
   );
   const showRail = computed(() => {
-    if (focusMode() || !railVisible()) return false;
-    return peekOpen() || windowSize().width >= 820 || narrowRail();
+    if (focusMode()) return false;
+    if (peekOpen()) return true;
+    return windowSize().width < 820 ? narrowRail() : railVisible();
   });
   function toggleRailPanel(): void {
-    if (windowSize().width < 820) narrowRail.update(value => !value);
-    else toggleRadar();
+    if (focusMode()) {
+      focusMode.set(false);
+      closePeek();
+      if (windowSize().width < 820) narrowRail.set(true);
+      else railVisible.set(true);
+      return;
+    }
+    if (windowSize().width < 820) {
+      if (showRail()) {
+        closePeek();
+        narrowRail.set(false);
+      } else {
+        narrowRail.set(true);
+      }
+    } else {
+      toggleRadar();
+    }
   }
   const roomModeLabel = computed(() => (peekOpen() ? "Peek" : focusMode() ? "Focus" : "Live graph"));
   const rootActivities = computed(() =>
@@ -1062,17 +1077,23 @@ export function ThreadDetailScreen(props: { threadId: string }) {
   });
 
   // Keep inspect/focus honest when the Room unmounts. Interrupt-driven
-  // navigation into another Thread or Inbox owns inspectId/focusMode itself.
+  // navigation into Inbox owns inspectId/focusMode itself; returning to the
+  // same Thread owns its restored view. Leaving to another route or Thread
+  // clears any promoted Surface so the next foreground starts in Conversation.
   effect(() => {
     return () => {
       const current = route();
       if (current.name === "inbox") return;
-      if (current.name === "threads" && Boolean(current.threadId)) return;
+      if (current.name === "threads" && current.threadId === props.threadId) return;
       untracked(() => {
-        inspectId.set("");
+        resetAttentionView();
         focusMode.set(false);
       });
     };
+  });
+
+  effect(() => {
+    if (windowSize().width >= 820) narrowRail.set(false);
   });
 
   effect(() => {

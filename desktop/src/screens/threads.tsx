@@ -30,6 +30,7 @@ import {
   workspaceFacets,
   workspaceSelection,
 } from "../app/thread-state";
+import { focusThread } from "../app/attention-controller";
 import { goBack, navigate, route } from "../app/router";
 import { SidebarToggle } from "../app/toolbar";
 import { errorTextOr } from "../console/common";
@@ -349,7 +350,7 @@ function ThreadsListScreen(props: { archived?: boolean }) {
       toast.success("Thread created with initial Version");
       requestThreadRefresh();
       if (created?.id) {
-        navigate({ name: "threads", threadId: created.id, tab: "workline" });
+        focusThread(created.id);
       }
     } catch (error) {
       toast.error(shortError(error, "Could not create Thread"));
@@ -370,7 +371,7 @@ function ThreadsListScreen(props: { archived?: boolean }) {
           (threadStreams()[thread.id]?.status === "running") ||
           thread.active_run?.status === "running"
         }
-        onPress={() => navigate({ name: "threads", threadId: thread.id, tab: "workline" })}
+        onPress={() => focusThread(thread.id)}
       />
     );
   }
@@ -381,7 +382,7 @@ function ThreadsListScreen(props: { archived?: boolean }) {
         thread={thread}
         selected={false}
         showWorkspace={showWorkspace}
-        onPress={() => navigate({ name: "threads", threadId: thread.id, tab: "workline" })}
+        onPress={() => focusThread(thread.id)}
       />
     );
   }
@@ -854,13 +855,7 @@ function HomeScreen() {
                   testID={`home-thread-${thread().id}`}
                   role="button"
                   accessibilityLabel={thread().title}
-                  onPress={() =>
-                    navigate({
-                      name: "threads",
-                      threadId: thread().id,
-                      tab: "workline",
-                    })
-                  }
+                  onPress={() => focusThread(thread().id)}
                   class="flex-row flex-wrap items-center gap-3 border-b border-rule py-3 hover:bg-surface active:opacity-90"
                 >
                   <Text class="min-w-0 flex-1 shrink truncate text-[13px] font-semibold text-ink">
@@ -904,13 +899,7 @@ function HomeScreen() {
                 testID={`home-recent-${thread().id}`}
                 role="button"
                 accessibilityLabel={thread().title}
-                onPress={() =>
-                  navigate({
-                    name: "threads",
-                    threadId: thread().id,
-                    tab: "workline",
-                  })
-                }
+                onPress={() => focusThread(thread().id)}
                 class="h-10 flex-row items-center gap-2 border-b border-rule px-1 hover:bg-surface active:opacity-80"
               >
                 <View class="h-1.5 w-1.5 rounded-full bg-muted" />
