@@ -1,6 +1,6 @@
 import { expect, test } from "nsh/test";
 import type { ThreadVersion } from "../lib/thread";
-import { buildVersionGraph, splitCommandLine } from "./thread-model";
+import { actionSummary, buildVersionGraph, splitCommandLine } from "./thread-model";
 
 function version(
   id: string,
@@ -56,8 +56,7 @@ test("splitCommandLine preserves quoted empty arguments and drops blank lines", 
   expect(splitCommandLine("a\"\"b")).toEqual(["ab"]);
 });
 
-test("splitCommandLine keeps Windows backslashes and shell-style escapes", () => {
-  expect(splitCommandLine('git -C "C:\\repo" status')).toEqual([
+test("splitCommandLine keeps Windows backslashes and shell-style escapes", () => {  expect(splitCommandLine('git -C "C:\\repo" status')).toEqual([
     "git",
     "-C",
     "C:\\repo",
@@ -73,4 +72,23 @@ test("splitCommandLine keeps Windows backslashes and shell-style escapes", () =>
   expect(splitCommandLine('"say \\"hi\\"" "c\\\\d"')).toEqual(['say "hi"', "c\\d"]);
   expect(splitCommandLine("two\\ words")).toEqual(["two words"]);
   expect(splitCommandLine('trail\\')).toEqual(["trail\\"]);
+});
+
+test("actionSummary groups tool activity into readable counts", () => {
+  const summary = actionSummary([
+    { key: "a", kind: "action", target: "shell", status: "completed" },
+    { key: "b", kind: "action", target: "shell", status: "failed" },
+    { key: "c", kind: "action", target: "tool: apply_patch", status: "completed" },
+    { key: "d", kind: "action", target: "tool: read_file", status: "completed" },
+    { key: "e", kind: "action", target: "mcp: docs/search", status: "completed" },
+    { key: "f", kind: "action", target: "agent: reviewer", status: "completed" },
+    { key: "g", kind: "message", role: "assistant", text: "done" },
+  ]);
+  expect(summary).toBe(
+    "Ran 2 commands · Edited 1 file · Read 1 file · Called 1 MCP tool · Delegated 1 agent · 1 failed",
+  );
+  expect(actionSummary([])).toBe("No activity");
+  expect(
+    actionSummary([{ key: "s", kind: "action", target: "tool: grep", status: "completed" }]),
+  ).toBe("Searched once");
 });

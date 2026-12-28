@@ -45,8 +45,15 @@ stable work memory; no configuration noise in the default surface.
   silently, stores credentials, or grants consent; the user still checks consent
   and sends explicitly.
 - The mainline shows user/assistant messages and compact delegation summaries.
-  Raw tool output and child traces stay in Live graph/Peek, never as default
-  mainline noise.
+  User prompts are quiet right-aligned bubbles; assistant replies are plain prose
+  with muted author metadata; tool activity is one summary line (T3-inspired:
+  `Ran 2 commands · Edited 1 file · 1 failed`) with a Details toggle. Raw tool
+  output and child traces stay in Live graph/Peek, never as default mainline
+  noise.
+- A running turn streams as a compact `Working` row with a Stop action in the
+  composer and the live Markdown reply; failed or stopped turns stay inline and
+  can be dismissed. The composer is a rounded prompt-first card; execution
+  settings remain hidden until requested.
 - Return stack keeps route, Surface, Activity, selection, reference handoff,
   page, version and scroll. Background polls never move focus or reorder work.
 - Preserve keyboard: Cmd/Ctrl+K palette, sidebar toggle, history/back; Escape

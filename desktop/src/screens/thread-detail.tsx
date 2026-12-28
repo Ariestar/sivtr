@@ -55,6 +55,7 @@ import { errorTextOr } from "../console/common";
 import { CheckRow } from "../console/controls";
 import {
   TURN_PAGE_SIZE,
+  actionSummary,
   provenanceLine,
   shortHash,
   segmentFields,
@@ -100,8 +101,32 @@ function shortError(error: unknown, fallback: string): string {
   return errorTextOr(error, fallback).replace(/^Request failed \(\d+\):?\s*/, "");
 }
 
+function turnClock(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
+
+function messageRoleLabel(role: string): string {
+  switch (role.trim().toLowerCase()) {
+    case "user":
+      return "You";
+    case "assistant":
+      return "Assistant";
+    case "system":
+      return "System";
+    case "reasoning":
+      return "Reasoning";
+    case "tool":
+      return "Tool";
+    default:
+      return role.trim() || "Message";
+  }
+}
+
 function SegmentView(props: { segment: TurnSegment }) {
   const view = () => segmentFields(props.segment);
+  const role = () => view().role.trim().toLowerCase();
   return (
     <View class="gap-1">
       <If when={view().kind === "attachment"}>
@@ -119,11 +144,24 @@ function SegmentView(props: { segment: TurnSegment }) {
           </If>
         </View>
       </If>
-      <If when={view().kind === "message"}>
-        <View class="gap-0.5">
+      <If when={view().kind === "message" && role() === "user"}>
+        <View testID="user-message" class="w-full min-w-0 flex-row justify-end">
+          <View class="max-w-[86%] gap-1 rounded-2xl border border-rule/70 bg-surface px-3.5 py-2.5">
+            <MarkdownView text={view().text} testID="message-markdown" />
+          </View>
+        </View>
+      </If>
+      <If when={view().kind === "message" && role() !== "user"}>
+        <View
+          testID="assistant-message"
+          class={cn(
+            "min-w-0 gap-1",
+            role() === "assistant" ? "px-0.5" : "rounded-lg border-l-2 border-rule bg-surface/40 py-1 pl-2.5 pr-1",
+          )}
+        >
           <View class="flex-row items-center gap-1.5">
-            <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
-              {view().role}
+            <Text class="text-[11px] font-medium text-muted">
+              {messageRoleLabel(role())}
             </Text>
             <If when={Boolean(view().label)}>
               <Text class="font-mono text-[10px] text-muted">{view().label}</Text>
@@ -178,8 +216,8 @@ function TurnCard(props: {
     <View
       testID={`turn-${turn().turn_id}`}
       class={cn(
-        "gap-2 border-b border-rule px-4 py-3 last:border-b-0",
-        props.selected && "bg-selection/50",
+        "gap-3 px-5 py-4",
+        props.selected && "bg-selection/40",
       )}
     >
       <View class="flex-row flex-wrap items-center gap-2">
@@ -201,33 +239,42 @@ function TurnCard(props: {
         <Text testID="turn-number" class="font-mono text-[11px] font-semibold text-muted">
           {props.number}
         </Text>
+        <If when={Boolean(turn().provenance.provider)}>
+          <Text class="text-[11px] text-muted">{turn().provenance.provider}</Text>
+        </If>
         <If when={Boolean(turn().provenance.source_kind && turn().provenance.source_kind !== "manual")}>
           <Text class="text-[11px] text-muted">{turn().provenance.source_kind}</Text>
+        </If>
+        <If when={turnClock(turn().created_at).length > 0}>
+          <Text class="font-mono text-[10px] text-muted/80">{turnClock(turn().created_at)}</Text>
         </If>
         <View class="flex-1" />
         <If when={Boolean(turn().derived_from)}>
           <Badge variant="warning" label={"derived " + shortHash(turn().derived_from, 8)} />
         </If>
-        <Text class="shrink-0 font-mono text-[10px] text-muted">{shortHash(turn().turn_id, 8)}</Text>
+        <Text class="shrink-0 font-mono text-[10px] text-muted/70">{shortHash(turn().turn_id, 8)}</Text>
       </View>
-      <View class="gap-2">
+      <View class="gap-3">
         <Each of={messages()} key={(segment) => segment.key}>
           {(segment) => <SegmentView segment={segment()} />}
         </Each>
       </View>
       <If when={actions().length > 0}>
-        <View class="gap-1.5 rounded-md border border-rule bg-surface/60 px-2.5 py-1.5">
+        <View class="gap-1.5">
           <View class="flex-row items-center gap-2">
-            <Icon name="Terminal" size={11} tone="muted" />
-            <Text class="min-w-0 flex-1 text-[11px] text-muted">
-              {actions().length} action{actions().length === 1 ? "" : "s"} kept off the mainline
+            <Icon name="Cpu" size={11} tone="muted" />
+            <Text
+              testID={`turn-actions-summary-${turn().turn_id}`}
+              class="min-w-0 flex-1 truncate text-[11px] leading-4 text-muted"
+            >
+              {actionSummary(actions())}
             </Text>
             <Button variant="ghost" size="sm" class="h-6 px-2" testID={"turn-actions-toggle-" + turn().turn_id} onPress={() => actionsOpen.update(value => !value)}>
-              <Text class="text-[11px] text-muted">{actionsOpen() ? "Hide" : "Show"}</Text>
+              <Text class="text-[11px] text-muted">{actionsOpen() ? "Hide" : "Details"}</Text>
             </Button>
           </View>
           <If when={actionsOpen()}>
-            <View class="gap-2">
+            <View class="gap-2 border-l-2 border-rule/70 pl-2.5">
               <Each of={actions()} key={(segment) => segment.key}>
                 {(segment) => <SegmentView segment={segment()} />}
               </Each>
@@ -260,20 +307,19 @@ function StreamJobCard(props: { job: ThreadStreamState; primary: boolean }) {
   const resultTurns = () => job().result?.version?.turns?.length ?? 0;
   const branch = () => job().result?.branch === true;
   const canInspect = () => desk().activities.some((item) => item.id === job().jobId);
+  const title = () =>
+    job().status === "running"
+      ? "Working"
+      : job().status === "error"
+        ? "Agent error"
+        : job().status === "cancelled"
+          ? "Stopped"
+          : "Assistant";
 
   return (
     <View
       testID={`stream-job-${job().jobId}`}
-      class={cn(
-        "gap-1 rounded-md border px-2.5 py-2",
-        job().status === "error"
-          ? "border-danger/30 bg-danger/10"
-          : job().status === "done"
-            ? "border-verified/30 bg-verified/10"
-            : job().status === "cancelled"
-              ? "border-warn/30 bg-warn/10"
-              : "border-rule bg-card",
-      )}
+      class="gap-1.5 px-1 py-1"
     >
       <View class="flex-row flex-wrap items-center gap-1.5">
         <Icon
@@ -282,28 +328,14 @@ function StreamJobCard(props: { job: ThreadStreamState; primary: boolean }) {
           tone={streamTone(job().status)}
           class={job().status === "running" ? "animate-spin" : undefined}
         />
-        <Text class="text-[12px] font-semibold text-ink">Live session stream</Text>
-        <Badge
-          variant={
-            job().status === "error"
-              ? "danger"
-              : job().status === "cancelled"
-                ? "warning"
-                : job().status === "done"
-                  ? "verified"
-                  : "default"
-          }
-          label={job().status}
-        />
+        <Text class="text-[12px] font-semibold text-ink">{title()}</Text>
         <If when={job().mode.length > 0}>
-          <Badge variant="default" label={job().mode} />
+          <Text class="font-mono text-[10px] text-muted">{job().mode}</Text>
         </If>
         <If when={job().participant.length > 0}>
-          <Badge variant="default" label={job().participant} />
+          <Text class="font-mono text-[10px] text-muted">{job().participant}</Text>
         </If>
-        <Text class="min-w-0 flex-1 shrink truncate font-mono text-[10px] text-muted">
-          {job().jobId}
-        </Text>
+        <View class="flex-1" />
         <If when={canInspect()}>
           <Button
             variant="ghost"
@@ -326,8 +358,9 @@ function StreamJobCard(props: { job: ThreadStreamState; primary: boolean }) {
               void cancelThreadStream(job().jobId);
             }}
           >
+            <Icon name="Ban" size={10} tone="ink" />
             <Text class="text-[10px] font-medium">
-              {job().cancelRequested ? "Cancelling…" : "Cancel"}
+              {job().cancelRequested ? "Stopping…" : "Stop"}
             </Text>
           </Button>
         </If>
@@ -343,12 +376,17 @@ function StreamJobCard(props: { job: ThreadStreamState; primary: boolean }) {
         </If>
       </View>
       <If when={job().text.length > 0}>
-        <ScrollArea class="max-h-24" contentClass="gap-0">
+        <ScrollArea class="max-h-32" contentClass="gap-0">
           <MarkdownView
             text={job().text}
             testID={primary() ? "stream-markdown" : `stream-markdown-${job().jobId}`}
           />
         </ScrollArea>
+      </If>
+      <If when={job().status === "running" && job().text.length === 0}>
+        <Text testID={`stream-waiting-${job().jobId}`} class="text-[12px] text-muted">
+          Waiting for the agent…
+        </Text>
       </If>
       <If when={job().error.length > 0}>
         <Text
@@ -368,7 +406,7 @@ function StreamJobCard(props: { job: ThreadStreamState; primary: boolean }) {
             {branch() ? " · saved to a separate version (parallel fork)" : ""}
           </Text>
           <If when={resultVersion().length > 0}>
-            <Text class="font-mono text-[10px] text-ink">
+            <Text class="font-mono text-[10px] text-muted">
               Version {shortHash(resultVersion(), 10)}
               {resultTurns() > 0 ? ` · ${resultTurns()} Turn(s)` : ""}
             </Text>
@@ -378,12 +416,6 @@ function StreamJobCard(props: { job: ThreadStreamState; primary: boolean }) {
       <If when={job().status === "cancelled"}>
         <Text class="text-[11px] leading-4 text-warn">
           Stream cancelled — no Turn committed.
-        </Text>
-      </If>
-      <If when={job().status === "running"}>
-        <Text class="text-[10px] leading-4 text-muted">
-          ACP session/update notifications stream here; the Turn and Version commit on
-          completion. Other jobs and Threads stay independent.
         </Text>
       </If>
       <If when={branch() && job().status === "done"}>
@@ -1532,8 +1564,8 @@ export function ThreadDetailScreen(props: { threadId: string }) {
             </If>
           </If>
           <If when={workSurface() === "conversation" && threadJobs().length > 0}>
-            <View testID="stream-panel" class="max-h-[190px] shrink-0 gap-1.5 overflow-hidden border-t border-rule bg-surface px-3 py-2">
-              <ScrollArea class="max-h-[170px]" contentClass="gap-1.5">
+            <View testID="stream-panel" class="max-h-[210px] shrink-0 gap-1 overflow-hidden border-t border-rule/60 bg-background px-5 py-2">
+              <ScrollArea class="max-h-[190px]" contentClass="gap-1">
                 <Each of={threadJobs()} key={(job) => job.jobId}>
                   {(job) => <StreamJobCard job={job()} primary={job().jobId === primaryJobId()} />}
                 </Each>

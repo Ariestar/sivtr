@@ -3,6 +3,7 @@ import { computed, effect, signal, Text, untracked, View, windowSize } from "nsh
 import { focusMode, refreshDesk } from "../app/attention-state";
 import { isReferenceHandoff, selectedTurns } from "../app/selection-state";
 import {
+  cancelThreadStream,
   continueRequestFields,
   deleteExecutionProfile,
   draftPatchFromProfile,
@@ -15,6 +16,7 @@ import {
   roomDrafts,
   saveExecutionProfile,
   startThreadStream,
+  streamJobs,
   turnReferenceAddress,
   updateRoomDraft,
   type ExecutionProfile,
@@ -93,6 +95,7 @@ export function RoomComposer(props: RoomComposerProps) {
   const planBusy = signal(false);
   const streamBusy = signal(false);
   const terminalBusy = signal(false);
+  const stopping = signal(false);
   const error = signal("");
   const planResult = signal<ThreadContinuePlan | null>(null);
   const agentModal = signal(false);
@@ -105,6 +108,13 @@ export function RoomComposer(props: RoomComposerProps) {
   const previewState = signal<ReferencePreviewState | null>(null);
   let previewEpoch = 0;
   let previewSignatureSeen = "";
+
+  const runningJob = computed(() => {
+    const jobs = Object.values(streamJobs())
+      .filter((job) => job.threadId === props.threadId && job.status === "running")
+      .sort((left, right) => left.seq - right.seq);
+    return jobs[jobs.length - 1];
+  });
 
   void ensureExecutionProfilesLoaded();
 
@@ -624,6 +634,20 @@ export function RoomComposer(props: RoomComposerProps) {
     }
   }
 
+  async function stopRunning() {
+    const job = runningJob();
+    if (!job || stopping() || job.cancelRequested) return;
+    stopping.set(true);
+    error.set("");
+    try {
+      await cancelThreadStream(job.jobId);
+    } catch (caught) {
+      error.set(shortError(caught, "Could not stop the running turn"));
+    } finally {
+      stopping.set(false);
+    }
+  }
+
   async function startTerminal() {
     if (terminalBusy()) return;
     error.set("");
@@ -672,7 +696,7 @@ export function RoomComposer(props: RoomComposerProps) {
   return (
     <View
       testID="room-composer"
-      class="shrink-0 flex-col gap-2 border-t border-rule bg-card px-4 py-3"
+      class="mx-3 mb-3 shrink-0 flex-col gap-2 rounded-xl border border-rule bg-card px-3 py-2.5"
     >
       <View class="flex-row flex-wrap items-center gap-2">
         <View class="flex-row rounded-md border border-rule bg-surface p-0.5">
@@ -764,7 +788,11 @@ export function RoomComposer(props: RoomComposerProps) {
           accessibilityLabel="Continue prompt"
           multiline
           class="min-h-[60px] max-h-[90px]"
-          placeholder="Ask the agent to continue this Thread…"
+          placeholder={
+            draft().command.trim()
+              ? "Ask the agent anything…"
+              : "Connect an agent, then describe the work…"
+          }
           value={draft().prompt}
           onChange={(value) => patch({ prompt: value })}
         />
@@ -1155,6 +1183,23 @@ export function RoomComposer(props: RoomComposerProps) {
               }}
             >
               <Text class="text-[12px] font-medium">Plan only</Text>
+            </Button>
+          </If>
+          <If when={runningJob() !== undefined}>
+            <Button
+              variant="outline"
+              size="sm"
+              testID="composer-stop"
+              disabled={stopping() || runningJob()?.cancelRequested === true}
+              busy={stopping()}
+              onPress={() => {
+                void stopRunning();
+              }}
+            >
+              <Icon name="Ban" size={12} tone="ink" />
+              <Text class="text-[12px] font-medium">
+                {runningJob()?.cancelRequested ? "Stopping…" : "Stop"}
+              </Text>
             </Button>
           </If>
           <Button

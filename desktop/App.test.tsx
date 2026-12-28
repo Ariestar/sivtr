@@ -312,8 +312,22 @@ function fixture(options: {
     policies?: Record<string, string>;
   };
   agents?: JsonObject[];
+  actionTurn?: boolean;
+  hangStream?: boolean;
 } = {}) {
   const state = baseFixture(options);
+  if (options.actionTurn) {
+    const turn = state.threads[0]?.turns[0];
+    const value = turn?.items[0]?.value as
+      | { parts?: JsonObject[] }
+      | undefined;
+    if (value?.parts) {
+      value.parts.push(
+        { seq: 3, kind: "action", actor: "agent", target: "shell", input: "cargo test --workspace", status: "failed" },
+        { seq: 4, kind: "action", actor: "agent", target: "tool: apply_patch", input: "patch", status: "completed" },
+      );
+    }
+  }
   if (options.richText) {
     const turn = state.threads[0]?.turns[1];
     const value = turn?.items[0]?.value as
@@ -942,7 +956,7 @@ function fixture(options: {
           next_cursor: 1,
         };
       }
-      if (cursor === 1) {
+      if (cursor === 1 && !options.hangStream) {
         return {
           job_id: payload.job_id,
           status: "running",
@@ -960,6 +974,14 @@ function fixture(options: {
             },
           ],
           next_cursor: 2,
+        };
+      }
+      if (options.hangStream && cursor >= 1) {
+        return {
+          job_id: payload.job_id,
+          status: "running",
+          updates: [],
+          next_cursor: cursor,
         };
       }
       const run = streamRunId ? runs.find((candidate) => candidate.id === streamRunId) : undefined;
@@ -1351,8 +1373,27 @@ test("Thread messages render Markdown and math", async () => {
   expect(rendered).toContain("E = mc²");
 });
 
-test("live ACP continuation streams updates into the Workline", async () => {
-  const { calls, modules } = fixture();
+test("Conversation uses T3-style user bubbles, plain assistant rows and grouped activity disclosure", async () => {
+  const { modules } = fixture({ actionTurn: true });
+  const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await openThreadRoom(app);
+  await app.waitFor("id:user-message");
+  await app.waitFor("id:assistant-message");
+  expect(app.texts("id:user-message").join("\n")).toContain("Inspect the patch");
+  expect(app.texts("id:user-message").join("\n")).not.toContain("handled:");
+  expect(app.texts("id:assistant-message").join("\n")).toContain("handled: Inspect the patch");
+  expect(app.texts().join("\n")).not.toContain("kept off the mainline");
+  await app.waitFor("id:turn-actions-summary-turn-1");
+  expect(app.texts("id:turn-actions-summary-turn-1").join(" ")).toBe(
+    "Ran 1 command · Edited 1 file · 1 failed",
+  );
+  expect(app.shows("id:turn-actions-toggle-turn-1")).toBe(true);
+  await app.press("id:turn-actions-toggle-turn-1");
+  await app.waitUntil(() => app.texts().join("\n").includes("cargo test --workspace"));
+  expect(app.texts().join("\n")).toContain("patch");
+});
+
+test("live ACP continuation streams updates into the Workline", async () => {  const { calls, modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
   await openThreadRoom(app);
   await app.waitFor("text:Fix the overview");
@@ -1375,6 +1416,31 @@ test("live ACP continuation streams updates into the Workline", async () => {
   expect(pollCursors.slice(0, 3)).toEqual([0, 1, 2]);
   expect(calls.some((call) => call.op === "thread_stream_poll" && Number(call.cursor) === 2)).toBe(true);
   await app.waitFor("text:streamed answer");
+});
+
+test("Running turn shows Working in the conversation and composer Stop cancels it", async () => {
+  const { calls, modules } = fixture({ hangStream: true });
+  const app = await open("./App.tsx", { width: 1280, height: 820, modules });
+  await openThreadRoom(app);
+  await app.waitFor("text:Fix the overview");
+  await app.press("id:focus-run-settings");
+  await app.type("id:continue-command", "codex-acp --stdio");
+  await app.type("id:continue-prompt", "work until stopped");
+  await app.press("id:continue-consent");
+  await app.press("id:continue-stream-start");
+  await app.waitUntil(() => calls.some((call) => call.op === "thread_continue_stream_start"));
+  await app.waitFor("id:stream-panel");
+  await app.waitFor("id:composer-stop");
+  expect(app.texts("id:stream-job-stream-job-1").join("\n")).toContain("Working");
+  await app.waitFor("id:stream-markdown");
+  expect(app.texts("id:stream-markdown").join(" ")).toContain("streamed");
+  await app.press("id:composer-stop");
+  await app.waitUntil(() =>
+    calls.some(
+      (call) => call.op === "thread_continue_stream_cancel" && call.job_id === "stream-job-1",
+    ),
+  );
+  await app.waitUntil(() => app.texts().join("\n").includes("Stream cancelled"));
 });
 
 test("narrow desktop width keeps Thread Room reachable with a back button", async () => {
