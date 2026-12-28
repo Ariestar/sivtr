@@ -962,6 +962,7 @@ fn run_waiter(master: Box<dyn MasterPty + Send>, mut guard: ChildGuard, session:
     // the direct child.
     drop(child);
     confirm_owned_processes_exit(&scope, &mut wait_error);
+    #[cfg(windows)]
     drop(scope);
     let stop_at_exit = session.stop_requested.load(Ordering::SeqCst);
     session.drop_writer();
