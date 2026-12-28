@@ -117,17 +117,20 @@ humantime = "2.4"
 tar = { version = "0.4.46", default-features = false }
 toml = "1"
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
 portable-pty = "0.9"
 
-[target.'cfg(windows)'.dependencies]
-winapi = { version = "0.3", features = ["consoleapi", "fileapi", "handleapi", "namedpipeapi", "processenv", "processthreadsapi", "synchapi", "winbase", "wincon", "winerror", "winnt", "winuser", "windef", "minwindef"] }
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
-# Desktop appearance probe for the auto light/dark palette. The TUI only calls
-# it off Windows (src/tui/theme.rs gates the call with cfg(not(windows))).
-[target.'cfg(not(windows))'.dependencies]
-dark-light = "3"
+[target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3", features = ["basetsd", "consoleapi", "fileapi", "handleapi", "jobapi2", "minwinbase", "minwindef", "namedpipeapi", "ntdef", "ntstatus", "processenv", "processthreadsapi", "synchapi", "winbase", "wincon", "winerror", "winnt", "winuser", "windef"] }
+
+# The TUI uses desktop appearance only when the terminal gives no signal.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSUserDefaults"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
+zbus = { version = "6.9.0", default-features = false, features = ["default-rt"] }
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }

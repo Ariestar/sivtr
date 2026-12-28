@@ -1,6 +1,6 @@
 import { expect, test } from "nsh/test";
 import type { ThreadVersion } from "../lib/thread";
-import { buildVersionGraph } from "./thread-model";
+import { buildVersionGraph, splitCommandLine } from "./thread-model";
 
 function version(
   id: string,
@@ -45,4 +45,32 @@ test("opens a second lane for a merge Version", () => {
   expect(graph.rows[0]?.lane).toBe(0);
   expect(graph.rows[0]?.edges.some((edge) => edge.to === 1)).toBe(true);
   expect(graph.rows.some((row) => row.through.includes(1))).toBe(true);
+});
+
+test("splitCommandLine preserves quoted empty arguments and drops blank lines", () => {
+  expect(splitCommandLine("")).toEqual([]);
+  expect(splitCommandLine("   \t  ")).toEqual([]);
+  expect(splitCommandLine('--label "" tail')).toEqual(["--label", "", "tail"]);
+  expect(splitCommandLine("'' \"\" a")).toEqual(["", "", "a"]);
+  expect(splitCommandLine('" padded "')).toEqual([" padded "]);
+  expect(splitCommandLine("a\"\"b")).toEqual(["ab"]);
+});
+
+test("splitCommandLine keeps Windows backslashes and shell-style escapes", () => {
+  expect(splitCommandLine('git -C "C:\\repo" status')).toEqual([
+    "git",
+    "-C",
+    "C:\\repo",
+    "status",
+  ]);
+  expect(splitCommandLine("git -C C:\\repo status")).toEqual([
+    "git",
+    "-C",
+    "C:\\repo",
+    "status",
+  ]);
+  expect(splitCommandLine("'C:\\repo'")).toEqual(["C:\\repo"]);
+  expect(splitCommandLine('"say \\"hi\\"" "c\\\\d"')).toEqual(['say "hi"', "c\\d"]);
+  expect(splitCommandLine("two\\ words")).toEqual(["two words"]);
+  expect(splitCommandLine('trail\\')).toEqual(["trail\\"]);
 });

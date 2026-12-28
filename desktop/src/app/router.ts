@@ -4,11 +4,14 @@ export type ThreadTab = "workline" | "history";
 
 export type AppRoute =
   | { name: "home" }
+  | { name: "inbox" }
+  | { name: "tasks" }
+  | { name: "terminal" }
   | { name: "threads"; threadId?: string; tab?: ThreadTab; archived?: boolean }
   | { name: "replica" }
   | { name: "settings" };
 
-export type NavKey = "home" | "threads" | "archive" | "replica" | "settings";
+export type NavKey = "inbox" | "tasks" | "terminal" | "home" | "threads" | "archive" | "replica" | "settings";
 
 export const DEFAULT_ROUTE: AppRoute = { name: "home" };
 
@@ -47,7 +50,10 @@ export function canGoBack(): boolean {
 export function routeTitle(current: AppRoute): string {
   switch (current.name) {
     case "home":
-      return "Home";
+      return "Now";
+    case "terminal": return "Terminal history";
+    case "inbox": return "Inbox";
+    case "tasks": return "Tasks";
     case "threads":
       return current.archived ? "Archive" : "All Threads";
     case "replica":
@@ -70,6 +76,9 @@ export function navTarget(key: NavKey): AppRoute {
   switch (key) {
     case "home":
       return { name: "home" };
+    case "inbox": return { name: "inbox" };
+    case "tasks": return { name: "tasks" };
+    case "terminal": return { name: "terminal" };
     case "threads":
       return { name: "threads" };
     case "archive":

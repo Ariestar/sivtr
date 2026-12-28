@@ -24,7 +24,7 @@ specification remains [thread-prd.md](thread-prd.md).
 - Runs live in `studio.thread_runs` only. They are never included in Version
   manifests, shares or cloud sync payloads. `Version.run_id` links output
   Versions to the Run that produced them; `thread_runs_one_running` enforces at
-  most one active Run per Thread.
+  most one active Run per Thread and participant. The default participant is `main`.
 
 ## Identity and refs
 
@@ -81,12 +81,12 @@ Invariants enforced by core:
   that Run's `last_version`. A head divergence preserves the external side as a
   fork candidate instead of overwriting the target head.
 - Continue plans `resume`, `resume_with_delta` or `replay`. A compatible Run
-  matches provider, profile fingerprint (ACP command + cwd), node, cwd and
+  matches participant, provider, profile fingerprint (ACP command + cwd), node, cwd and
   native session; its `last_version` Turn list must be a prefix of the target
   Version. Append-only changes send only delta Turns to the same native session
   (`resume_with_delta` via ACP `session/load`) so token prefix cache stays warm.
   Prefix-breaking edits, forks, composes and provider/device changes start a new
-  native session (`replay`, ACP `session/new`) seeded from selected Turns, never
+  native session (`replay`, ACP `session/new`) seeded only from explicitly selected Turns (none by default), never
   pretending to be the old session. Execution requires an explicit local node
   target, absolute cwd and `consent: true`.
 - Run output commits as a child of the planned target Version. If the head moved
@@ -107,6 +107,18 @@ Invariants enforced by core:
 - Unknown Thread/Version/Turn ids are errors with machine-readable
   `ThreadErrorCode` values (`head_conflict`, `run_conflict`, `run_missing`,
   `lease_conflict`, `corrupt_content`, etc.).
+
+## Local activity and attention contract
+
+The daemon accepts `attention_snapshot` (optional Thread id), `attention_task`, `attention_policy` and `attention_answer`. Only local clients can answer. An answer contains a request id and one offered option id. An invalid, stale or duplicate answer fails. Cancellation retires the receiver. Without an interaction handler ACP requests fail closed.
+
+ACP tools that need a product choice can issue the optional JSON-RPC request `_sivtr/request_decision` with `{question, context?, toolCallId?, options:[{kind:"choice",optionId,name}]}`. The selected option returns on that request's own id in the ACP selected/cancelled outcome shape. This is not a permission grant. Use standard `session/request_permission` for permissions. Ordinary prose is never parsed as a blocker. Provider-specific nested tool events can supply `parentToolCallId` or `_meta.parentToolCallId`, and optional arrays of tool call ids in `_meta.awaits`, `_meta.returns` or `_meta.references`. IDs are scoped to one root execution. The live view includes all open activities and the most recent 300 items of the selected Thread.
+
+### Handoff and local tools
+
+- `attention_preview` accepts 1–32 distinct local, fully pinned Turn addresses, not whole Threads or named remote scopes. The rendered, redacted text must fit in 128 KiB. Plan/start require the identical list and `reference_digest`, `fresh: true` and consent. A local-only source requires a local-only destination. The text is included in the new Turn; no original body or unselected Turns are copied.
+- `mcp_servers` is an optional list of local stdio servers (name, command, args). Normalized configuration affects the Run profile fingerprint. Another participant's new content does not silently extend a participant's session. Inspect the seed and supply any desired Turns explicitly.
+- `attention_task_activity` queries the most recent 300 activities of explicitly linked Threads. `attention_changes` is a local, on-demand read of a Run's own working directory. Neither interface starts an agent.
 
 ## Migration
 
@@ -149,24 +161,8 @@ migrate without thousands of per-session commits.
 
 ## Surfaces and removed legacy layer
 
-- The NSH desktop console is Home Shelf → All Threads / Archive → Thread Room
-  with `Workline` and top-tab `Versions` (continuous Canvas lane graph), focused
-  editor/share modals, and footer Replica / Settings views; there is no Space
-  entity, Space table, Space sidebar layer or Workspace navigation tree.
-  Home shows the Live Shelf (pinned + running cards) and Recent Threads. Opening
-  a Thread opens the Thread Room: compact header, Context rail, Workline /
-  Versions center, and Agents / Runs rail. The sidebar lists Home, All Threads,
-  Archive, and footer navigation. The Thread list has two sticky,
-  same-level, full-width section headers: `Main` (non-collapsible; pinned
-  Threads and Threads with a running agent Run, streaming first) and `Threads`
-  (collapsible) containing collapsible workspace groups, including
-  `No workspace`. Collapse state is remembered per device. Thread data syncs
-  across devices, but Runs are node-local. There are no `bound` or `imported` row
-  badges; migrated sources are regular Threads. Workspace filtering is multi-select. The old top-level
-  Library/Studio/Cloud/Shares product silos and the duplicate sidebar brand
-  are gone. Turn numbering starts at 1 and both the Thread list and Turn
-  timeline use offset-based Prev/Next pages with page counters. Thread actions
-  are flat in the header (no `More` menu).
+- The NSH desktop separates content, activity and attention. The local daemon stores activity roots, observed calls, links, policies and optional task membership outside replicated manifests. Pending permissions exist only while their ACP receiver is live. On restart, unfinished activities fail; child failures stay in the activity graph. Only unhandled root failures and watched completions become persistent inbox entries.
+- A Thread Room has Focus, Glance and Inspect views. Follow explicit parent and dependency links to inspect work; the Version graph remains a separate history. See [desktop behavior](../desktop/README.md#native-shell-behavior).
   Turn checkboxes and Select page feed a cross-Thread Selection bar for
   Compose / Merge / snapshot Share; Share always works on a Version snapshot
   (selection share composes a snapshot Thread first). Turn message bodies render

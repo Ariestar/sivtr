@@ -11,8 +11,6 @@
 //! Agent label colors live in a single table, [`provider_colors`]: one row
 //! per agent holding all four palette variants.
 
-#[cfg(not(windows))]
-use dark_light::Mode;
 use ratatui::prelude::{Color, Modifier, Style};
 use sivtr_core::agents::AgentProvider;
 use sivtr_core::config::ThemeMode;
@@ -494,16 +492,52 @@ fn colorref_rgb(color: u32) -> (u8, u8, u8) {
     )
 }
 
-/// Desktop appearance via `dark-light`. Skipped on Windows: the registry
-/// light/dark bit is not the PowerShell / Windows Terminal background.
+/// Only a positive light preference overrides the terminal's dark default.
+/// Windows' registry theme describes the desktop, not the console background.
 fn light_from_desktop_appearance() -> bool {
-    #[cfg(windows)]
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::{ns_string, NSUserDefaults};
+        // macOS omits AppleInterfaceStyle when using the light appearance.
+        NSUserDefaults::standardUserDefaults()
+            .stringForKey(ns_string!("AppleInterfaceStyle"))
+            .is_none_or(|style| !style.isEqualToString(ns_string!("Dark")))
+    }
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        // No session bus is normal on SSH/headless terminals. The XDG portal
+        // reports 0 for no preference, 1 for dark and 2 for light.
+        let scheme: zbus::Result<zbus::OwnedVariant> = zbus::block_on(async {
+            let reply = zbus::Connection::session()
+                .await?
+                .call_method(
+                    Some("org.freedesktop.portal.Desktop"),
+                    "/org/freedesktop/portal/desktop",
+                    Some("org.freedesktop.portal.Settings"),
+                    "ReadOne",
+                    &("org.freedesktop.appearance", "color-scheme"),
+                )
+                .await?;
+            reply.body().deserialize()
+        });
+        scheme.is_ok_and(|value| matches!(u32::try_from(value), Ok(2)))
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
     {
         false
-    }
-    #[cfg(not(windows))]
-    {
-        matches!(dark_light::detect(), Ok(Mode::Light))
     }
 }
 

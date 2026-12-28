@@ -108,9 +108,10 @@ async fn run_async() -> Result<()> {
     });
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
-    match sivtr_core::archive::open()
-        .and_then(|conn| sivtr_core::thread::store::recover_interrupted_runs(&conn))
-    {
+    match sivtr_core::archive::open().and_then(|conn| {
+        sivtr_core::thread::store::recover_interrupted_runs(&conn)?;
+        crate::thread_api::attention::recover(&conn)
+    }) {
         Ok(_) => {}
         Err(error) => crate::output::warning(format!("thread run recovery failed: {error:#}")),
     }
