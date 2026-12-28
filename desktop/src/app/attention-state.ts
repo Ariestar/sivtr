@@ -8,6 +8,10 @@ export const roomPages = new Map<string, number>();
 export const roomVersions = new Map<string, string>();
 export const roomPositionKey = (thread: string, version?: string) => `${thread}:${version ?? 'head'}`;
 
+type ViewAdapter = { capture: () => unknown; restore: (value: unknown) => void; reset: () => void };
+let viewAdapter: ViewAdapter = { capture: () => undefined, restore: () => {}, reset: () => {} };
+export function registerViewAdapter(adapter: ViewAdapter): void { viewAdapter = adapter; }
+
 export type ReturnEntry = {
   route: AppRoute;
   activity: string;
@@ -17,6 +21,7 @@ export type ReturnEntry = {
   scroll?: number;
   version?: string;
   page?: number;
+  view?: unknown;
 };
 
 export const desk = signal<Desk>({ activities: [], requests: [], policies: {}, tasks: [] });
@@ -57,8 +62,9 @@ export function interrupt(next: AppRoute, activity = '') {
   const version = thread ? roomVersions.get(thread) : undefined;
   const page = thread ? roomPages.get(roomPositionKey(thread, version)) ?? 1 : undefined;
   returnStack.update((stack) => [...stack.slice(-31), {
-    route: current, activity: inspectId(), focus: focusMode(), selection: selectedTurns(), handoff: referenceHandoff(), scroll, version, page,
+    route: current, activity: inspectId(), focus: focusMode(), selection: selectedTurns(), handoff: referenceHandoff(), scroll, version, page, view: viewAdapter.capture(),
   }]);
+  viewAdapter.reset();
   referenceHandoff.set(null);
   selectedTurns.set([]);
   focusMode.set(false);
@@ -83,6 +89,7 @@ export function returnToFocus() {
     rememberRoomScroll(threadId, saved.scroll);
   }
   replaceRoute(saved.route);
+  viewAdapter.restore(saved.view);
   inspectId.set(saved.activity);
   focusMode.set(saved.focus);
   referenceHandoff.set(saved.handoff);

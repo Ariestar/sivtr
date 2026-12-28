@@ -1,9 +1,9 @@
 # sivtr desktop console (Native Shell)
 
-Native NSH (TSX + Rust extension) desktop workspace for sivtr. It is a client
-for the Thread model: Now, Inbox, Tasks, Threads, Archive, Replica and Settings.
-Public hosted share pages remain a separate Cloudflare
-Worker in `deploy/cloudflare-share`.
+Native NSH (TSX + Rust extension) attention-first ADE for sivtr. Navigator,
+Surface and Radar organize the foreground work; Home, Inbox, Tasks, History,
+Terminal, Replica and Settings remain secondary screens. Public hosted share
+pages remain a separate Cloudflare Worker in `deploy/cloudflare-share`.
 
 The app uses the native desktop language: the system UI font for chrome, labels
 and prose, IBM Plex Mono for data only, a resizable sidebar, a 48px toolbar
@@ -90,20 +90,22 @@ ext/sivtr-native/       Rust nshm: local daemon IPC bridge
 src/
   api/                  in-process /api/thread validation and contract tests
   ui/                   NSH primitives (buttons, icon, inputs, dialogs, tabs, toast, scroll, panels)
-  app/                  signal router (home/inbox/tasks/threads/archive/replica/settings), shell, Thread state, toolbar, command palette, commands
-  console/              Thread and Settings presentation models/controls
-  screens/              Now, Inbox, Tasks, Thread list, Thread Room and Replica,
+  app/                  attention-controller (Surface/Peek/Radar), signal router, shell, Thread/attention state, toolbar, command palette, commands
+  console/              Thread/activity and Settings presentation models/controls
+  screens/              work-sidebar (Navigator), work-home, Thread Surface, Radar/Peek, Composer, Inbox/Tasks, Terminal history, history list and Replica,
                         settings.tsx (cloud, storage, credentials, capture, editor/hotkey, MCP, embedding, archive)
   lib/                  Thread client/types, daemon bridge, app config, local sivtr API helpers, utils
 ```
 
 ## Native shell behavior
 
-- **Now:** return to a pinned or recent Thread, filter by workspace or open the next actionable request. Background activity never selects a different Thread.
+- **Attention Shell:** three regions. **Navigator** (left) is the persistent work switcher: Needs you at the top, stable project/workspace groups of Threads, and a quiet collapsed Working summary at the bottom. **Surface** (centre) holds the foreground work: Conversation, Terminal, Changes, or a promoted Activity. **Radar** (right) shows peripheral activity and a compact Changes summary; it is collapsible independently.
+- **Peek vs Focus:** clicking an activity enters **Peek** in Radar without changing the central draft, scroll or Surface. Use Promote to make that Activity/Terminal the central Surface; Escape/back unwinds one level. Version history and Fork/Merge/Split/Share live behind More/History rather than competing with the default workspace.
+- **Work / Home:** focused work chooser over active/recent Threads and Needs you. Background activity never selects another Thread. **History** remains the secondary Thread browser; Terminal history remains a global source view.
 - **Tasks** are optional, device-local groups of Threads. Unlinking or finishing a task never changes its Threads.
 - **Inbox** lists live ACP permission requests, unresolved root failures, and results explicitly watched for review. Inspect the tool details before granting a permission. A response is sent only to the original waiting call; it cannot be replayed. Quiet Threads remain accessible here but do not contribute to the attention badge.
-- **Return:** use the Inbox shortcut (Mod+Shift+I), inspect an activity, then use Return to focus (Mod+Shift+Backspace) to unwind. Drafts, selected Turns, view and position stay on this device for the session.
-- **Thread Room:** Focus hides both rails. Glance shows the activity tree or live lanes. Inspect follows parent and child calls; Escape returns one level. Version history is independent of execution lanes. Subagent detail depends on the provider emitting structured identifiers, never on guessing from message text.
+- **Return:** use the Inbox shortcut (Mod+Shift+I) or any interruption, then Return to focus (Mod+Shift+Backspace) to unwind. Navigator keeps your work structure stable; Surface/Peek, drafts, selected Turns, Version, page and position are restored on this device for the session.
+- **Thread Surface:** Conversation shows user/assistant messages and compact delegation summaries; raw tool traces stay in Radar/Peek. Focus (Zen) hides the periphery as an optional aid; the default layout already keeps background work quiet. Subagent detail depends on provider-emitted structured identifiers, never on guessing from message text.
 - **Agent:** specify local node, provider, participant, absolute working directory and ACP argv. Plan before sending. Concurrent participants must use non-overlapping directories. An independent new session gets only explicitly selected Turns, never the entire transcript. Use separate worktrees for concurrent writes; directory checks are not a sandbox.
 - **Execution profiles:** save a provider, explicit argv and optional local stdio MCP servers on this device. Do not enter credentials in saved arguments. Loading a profile clears consent. Changing the server list invalidates session reuse. The application never reads another program's MCP configuration.
 - **Handoff:** select Turns from another Thread, review their exact redacted text in the destination composer and confirm before sending. This starts an independent session. The server rechecks the digest and pinned addresses before dispatch. A local-only source cannot be copied into a cloud-backed destination. The reviewed text becomes part of the destination prompt.

@@ -1,7 +1,16 @@
 import { RoomChanges } from "./room-changes";
 import { glanceActivities } from "../console/activity-layout";
 import { computed, effect, signal, Text, untracked, View, windowSize } from "nsh";
-import { desk, inspectId, refreshDesk } from "../app/attention-state";
+import { desk, inspectId, refreshDesk, interrupt } from "../app/attention-state";
+import {
+  closePeek,
+  openTerminal,
+  peek,
+  peekActivity,
+  peekOpen,
+  promotePeek,
+  surfaceActivityId,
+} from "../app/attention-controller";
 import {
   cancelThreadStream,
   streamJobs,
@@ -31,7 +40,6 @@ import { Button, IconButton } from "../ui/button";
 import { Icon, type IconName } from "../ui/icon";
 import { TextInput } from "../ui/input";
 import { ScrollArea } from "../ui/scroll";
-import { RoomVersionGraph } from "./room-versions";
 
 function shortError(error: unknown, fallback: string): string {
   return errorTextOr(error, fallback).replace(/^Request failed \(\d+\):?\s*/, "");
@@ -364,6 +372,7 @@ function RoomInspector(props: {
   versions: ThreadVersion[];
   headVersion: string;
   onViewVersion: (version: ThreadVersion) => void;
+  onSelectActivity?: (id: string) => void;
 }) {
   const activity = () => props.activity;
   const threadActivities = computed(() =>
@@ -414,7 +423,9 @@ function RoomInspector(props: {
   const detail = computed(() => activity().detail?.trim() ?? "");
 
   function inspect(id: string) {
-    if (id) inspectId.set(id);
+    if (!id) return;
+    if (props.onSelectActivity) props.onSelectActivity(id);
+    else inspectId.set(id);
   }
 
   async function cancelJob(job: string) {
@@ -780,6 +791,115 @@ function RoomInspector(props: {
   );
 }
 
+export function ActivityDetail(props: {
+  threadId: string;
+  activityId: string;
+  versions: ThreadVersion[];
+  headVersion: string;
+  onViewVersion: (version: ThreadVersion) => void;
+}) {
+  const rows = computed(() => {
+    const activity = desk().activities.find(
+      item => item.thread === props.threadId && item.id === props.activityId,
+    );
+    return activity ? [activity] : [];
+  });
+  return (
+    <View testID="activity-surface" class="min-h-0 flex-1 flex-col">
+      <If
+        when={rows().length > 0}
+        else={
+          <View testID="activity-surface-empty" class="flex-1 items-center justify-center gap-2 p-6">
+            <Text class="text-[13px] font-medium text-ink">Activity not available</Text>
+            <Text class="max-w-[360px] text-center text-[12px] leading-5 text-muted">
+              This activity is not in the local snapshot. Open Radar to choose another activity.
+            </Text>
+          </View>
+        }
+      >
+        <View testID="activity-surface-detail" class="min-h-0 flex-1 flex-col">
+          <Each of={rows()} key={activity => activity.id}>
+            {activity => (
+              <RoomInspector
+                activity={activity()}
+                threadId={props.threadId}
+                versions={props.versions}
+                headVersion={props.headVersion}
+                onViewVersion={props.onViewVersion}
+                onSelectActivity={id => surfaceActivityId.set(id)}
+              />
+            )}
+          </Each>
+        </View>
+      </If>
+    </View>
+  );
+}
+
+export function TerminalSurface(props: {
+  threadId: string;
+  activityId: string;
+  onSelect: (activityId: string) => void;
+}) {
+  const terminals = computed(() =>
+    desk().activities.filter(
+      activity => activity.thread === props.threadId && activity.kind === "terminal" && !activity.parent,
+    ),
+  );
+  const selected = computed(() => {
+    const id = props.activityId || terminals()[0]?.id || "";
+    return terminals().find(activity => activity.id === id);
+  });
+  return (
+    <View testID="terminal-surface" class="min-h-0 flex-1 flex-col">
+      <View testID="terminal-surface-list" class="shrink-0 flex-row flex-wrap gap-1 border-b border-rule px-4 py-2">
+        <If when={terminals().length === 0}>
+          <Text class="text-[11px] text-muted">No terminals yet</Text>
+        </If>
+        <Each of={terminals()} key={activity => activity.id}>
+          {activity => (
+            <Button
+              variant={selected()?.id === activity().id ? "default" : "outline"}
+              size="sm"
+              testID={"terminal-surface-item-" + activity().id}
+              onPress={() => props.onSelect(activity().id)}
+            >
+              <Icon name="Terminal" size={11} tone={selected()?.id === activity().id ? "accent-ink" : "muted"} />
+              <Text class="text-[11px]">{activity().title}</Text>
+            </Button>
+          )}
+        </Each>
+      </View>
+      <If
+        when={selected() !== undefined}
+        else={
+          <View testID="terminal-surface-empty" class="flex-1 items-center justify-center gap-2 p-6">
+            <Icon name="Terminal" size={20} tone="muted" />
+            <Text class="text-[13px] font-medium text-ink">No terminal selected</Text>
+            <Text class="max-w-[360px] text-center text-[12px] leading-5 text-muted">
+              Start a terminal from the composer, then read output and send input here.
+            </Text>
+          </View>
+        }
+      >
+        <Each of={selected() ? [selected()!] : []} key={activity => activity.id}>
+          {activity => (
+            <View class="min-h-0 flex-1 flex-col p-4">
+              <TerminalConsole
+                threadId={props.threadId}
+                id={activity().id}
+                kind={activity().kind}
+                state={activity().state}
+                parent={activity().parent}
+              />
+            </View>
+          )}
+        </Each>
+      </If>
+    </View>
+  );
+}
+
 export type RoomRailProps = {
   runs: Run[];
   threadId: string;
@@ -795,39 +915,39 @@ export type RoomRailProps = {
   onForkVersion: (version: ThreadVersion) => void;
 };
 
-/** Right-hand Thread Room rail: Glance (compact activity tree + Git Graph) or Inspect. */
+/** Radar by default; Peek shows one activity beside the foreground without changing it. */
 export function RoomRail(props: RoomRailProps) {
   const threadActivities = computed(() =>
-    desk().activities.filter((activity) => activity.thread === props.threadId),
+    desk().activities.filter(activity => activity.thread === props.threadId),
   );
   const selected = computed<Activity | undefined>(() => {
-    const id = inspectId();
-    if (!id) return undefined;
-    return threadActivities().find((activity) => activity.id === id);
+    const activity = peekActivity();
+    return activity && activity.thread === props.threadId ? activity : undefined;
   });
-  const inspectActive = () => inspectId().trim().length > 0;
-  const policy = computed<Policy>(
-    () => desk().policies[props.threadId] ?? "background",
+  const policy = computed<Policy>(() => desk().policies[props.threadId] ?? "background");
+  const requestCount = computed(() =>
+    policy() === "quiet"
+      ? 0
+      : desk().requests.filter(request => request.thread === props.threadId).length,
   );
-  const requestCount = computed(
-    () => policy() === "quiet" ? 0 : desk().requests.filter((request) => request.thread === props.threadId).length,
-  );
-  const gitGraphOpen = signal(true);
   const compact = signal(false);
   const expanded = signal(false);
-  const summary = computed(() => glanceActivities(
-    threadActivities(), desk().requests.filter(r => r.thread === props.threadId).map(r => r.activity),
-  ));
+  const summary = computed(() =>
+    glanceActivities(
+      threadActivities(),
+      desk().requests.filter(request => request.thread === props.threadId).map(request => request.activity),
+    ),
+  );
   const policyBusy = signal("");
   const policyError = signal("");
 
-  function inspectBack() {
+  function peekBack() {
     const current = selected();
     const parent = current?.parent;
-    if (parent && threadActivities().some((activity) => activity.id === parent)) {
-      inspectId.set(parent);
+    if (parent && threadActivities().some(activity => activity.id === parent)) {
+      peek(parent);
     } else {
-      inspectId.set("");
+      closePeek();
     }
   }
 
@@ -845,7 +965,7 @@ export function RoomRail(props: RoomRailProps) {
     }
   }
 
-  function renderInspectBody() {
+  function renderPeekBody() {
     const activity = selected();
     if (!activity) {
       return (
@@ -854,20 +974,15 @@ export function RoomRail(props: RoomRailProps) {
           <Text class="text-[11px] leading-4 text-muted">
             This activity is not part of the Thread's local snapshot.
           </Text>
-          <Button
-            variant="outline"
-            size="sm"
-            testID="room-inspect-not-found-back"
-            onPress={() => inspectId.set("")}
-          >
-            <Text class="text-[11px] font-medium">Back to mainline</Text>
+          <Button variant="outline" size="sm" testID="room-peek-not-found-back" onPress={() => closePeek()}>
+            <Text class="text-[11px] font-medium">Back to Radar</Text>
           </Button>
         </View>
       );
     }
     return (
-      <Each of={[activity]} key={(item) => `${item.thread}:${item.id}`}>
-        {(item) => (
+      <Each of={[activity]} key={item => item.thread + ":" + item.id}>
+        {item => (
           <RoomInspector
             activity={item()}
             threadId={props.threadId}
@@ -887,181 +1002,114 @@ export function RoomRail(props: RoomRailProps) {
     >
       <View class="h-10 shrink-0 flex-row items-center gap-1.5 border-b border-rule px-3">
         <If
-          when={inspectActive()}
+          when={peekOpen()}
           else={
             <>
               <Icon name="Activity" size={13} tone="muted" />
-              <Text
-                testID="room-mode-label"
-                class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted"
-              >
-                Glance
+              <Text testID="room-mode-label" class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
+                Radar
               </Text>
-              <Text class="text-[10px] tabular-nums text-muted">
-                {threadActivities().length} activities
-              </Text>
+              <Text class="text-[10px] tabular-nums text-muted">{threadActivities().length}</Text>
               <View class="flex-1" />
               <If when={requestCount() > 0}>
-                <Badge variant="warning" label={`${requestCount()} request(s)`} />
+                <View role="button" testID="room-radar-inbox" onPress={() => interrupt({ name: "inbox" })}>
+                  <Badge variant="warning" label={String(requestCount()) + " waiting"} />
+                </View>
               </If>
             </>
           }
         >
           <IconButton
             icon="ArrowLeft"
-            label="Back to parent or mainline"
-            testID="room-inspect-back"
+            label="Back to parent or Radar"
+            testID="room-peek-back"
             class="h-7 w-7"
             iconSize={13}
-            onPress={inspectBack}
+            onPress={peekBack}
           />
           <Icon name="Eye" size={13} tone="muted" />
-          <Text
-            testID="room-mode-label"
-            class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted"
-          >
-            Inspect
+          <Text testID="room-mode-label" class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
+            Peek
           </Text>
           <View class="flex-1" />
           <IconButton
-            icon="X"
-            label="Back to mainline"
-            testID="room-inspect-close"
+            icon="ArrowUpRight"
+            label="Open in Surface"
+            testID="room-peek-promote"
             class="h-7 w-7"
             iconSize={13}
-            onPress={() => inspectId.set("")}
+            onPress={() => promotePeek()}
+          />
+          <IconButton
+            icon="X"
+            label="Close peek"
+            testID="room-peek-close"
+            class="h-7 w-7"
+            iconSize={13}
+            onPress={() => closePeek()}
           />
         </If>
       </View>
 
       <View class="min-h-0 flex-1 flex-col">
-        <If when={inspectActive()}>{renderInspectBody()}</If>
-        <If when={!inspectActive()}>
+        <If when={peekOpen()}>{renderPeekBody()}</If>
+        <If when={!peekOpen()}>
           <View testID="room-glance" class="min-h-0 flex-1 flex-col">
             <View class="min-h-0 flex-1 flex-col">
               <View class="flex-row items-center justify-between border-b border-rule px-3 py-2">
-                <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
-                  Activity
-                </Text>
+                <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">Activity</Text>
                 <Button testID="activity-view-toggle" size="sm" variant="ghost" onPress={() => compact.set(!compact())}>
-                  <Text class="text-[11px] text-muted">{compact() ? 'Show lanes' : 'Show tree'}</Text>
+                  <Text class="text-[11px] text-muted">{compact() ? "Show lanes" : "Show tree"}</Text>
                 </Button>
               </View>
-              <ScrollArea
-                testID="room-rail-scroll"
-                class="min-h-0 flex-1"
-                contentClass="gap-0"
-              >
+              <ScrollArea testID="room-rail-scroll" class="min-h-0 flex-1" contentClass="gap-0">
                 <ActivityGraph
                   activities={expanded() ? threadActivities() : summary()}
                   selected={inspectId() || undefined}
-                  onSelect={(id) => inspectId.set(id)}
+                  onSelect={id => peek(id)}
                   compact={compact()}
                 />
               </ScrollArea>
               <If when={summary().length < threadActivities().length}>
                 <Button size="sm" variant="ghost" testID="activity-show-resolved" onPress={() => expanded.set(!expanded())}>
-                  <Text class="text-[11px] text-muted">{expanded() ? "Collapse finished paths" : `Show ${threadActivities().length - summary().length} finished calls`}</Text>
+                  <Text class="text-[11px] text-muted">
+                    {expanded() ? "Collapse finished paths" : "Show " + (threadActivities().length - summary().length) + " finished calls"}
+                  </Text>
                 </Button>
               </If>
             </View>
-            <View
-              testID="room-git-toggle"
-              role="button"
-              accessibilityLabel={
-                gitGraphOpen() ? "Collapse Versions" : "Expand Versions"
-              }
-              accessibilityState={{ expanded: gitGraphOpen() }}
-              onPress={() => gitGraphOpen.set(!gitGraphOpen())}
-              class="shrink-0 flex-row items-center justify-between border-y border-rule px-3 py-2 active:opacity-80"
-            >
-              <View class="flex-row items-center gap-1.5">
-                <Icon
-                  name={gitGraphOpen() ? "ChevronDown" : "ChevronRight"}
-                  size={12}
-                  tone="muted"
-                />
-                <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
-                  Versions
-                </Text>
+            <RoomChanges threadId={props.threadId} runs={props.runs} />
+            <View testID="room-policy" class="shrink-0 gap-1 border-t border-rule px-3 py-2">
+              <View class="flex-row items-center justify-between">
+                <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">Background policy</Text>
+                <If when={policyBusy().length > 0}><Text class="text-[10px] text-muted">saving…</Text></If>
               </View>
-              <Text class="text-[10px] tabular-nums text-muted">
-                {props.versions.length}
-              </Text>
-            </View>
-            <If when={gitGraphOpen()}>
-              <View
-                testID="room-git-graph"
-                class="min-h-0 flex-1 min-w-0 flex-col"
-              >
-                <ScrollArea
-                  testID="thread-versions"
-                  class="min-h-0 flex-1"
-                  contentClass="gap-0"
-                >
-                  <RoomVersionGraph
-                    versions={props.versions}
-                    loading={props.versionsLoading}
-                    errorMessage={props.versionsError}
-                    headVersion={props.headVersion}
-                    viewingVersion={props.viewingVersion}
-                    actionBusy={props.actionBusy}
-                    onRetry={props.onRetryVersions}
-                    onView={props.onViewVersion}
-                    onRestore={props.onRestoreVersion}
-                    onFork={props.onForkVersion}
-                  />
-                </ScrollArea>
-              </View>
-            </If>
-          </View>
-        </If>
-      </View>
-
-      <RoomChanges threadId={props.threadId} runs={props.runs} />
-      <View testID="room-policy" class="shrink-0 gap-1 border-t border-rule px-3 py-2">
-        <View class="flex-row items-center justify-between">
-          <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
-            Background policy
-          </Text>
-          <If when={policyBusy().length > 0}>
-            <Text class="text-[10px] text-muted">saving…</Text>
-          </If>
-        </View>
-        <View class="flex-row items-center gap-1">
-          <Each of={POLICY_OPTIONS} key={(item) => item}>
-            {(item) => (
-              <View
-                testID={`room-policy-${item()}`}
-                role="button"
-                accessibilityLabel={`Background policy ${policyLabel(item())}`}
-                accessibilityState={{ selected: policy() === item() }}
-                onPress={() => {
-                  void choosePolicy(item());
-                }}
-                class={cn(
-                  "h-6 flex-1 flex-row items-center justify-center rounded-sm border active:opacity-80",
-                  policy() === item()
-                    ? "border-rule bg-selection text-ink"
-                    : "border-rule bg-card text-muted hover:bg-surface",
-                )}
-              >
-                <Text
-                  class={cn(
-                    "text-[11px]",
-                    policy() === item() ? "font-medium text-ink" : "text-muted",
+              <View class="flex-row items-center gap-1">
+                <Each of={POLICY_OPTIONS} key={item => item}>
+                  {item => (
+                    <View
+                      testID={"room-policy-" + item()}
+                      role="button"
+                      accessibilityLabel={"Background policy " + policyLabel(item())}
+                      accessibilityState={{ selected: policy() === item() }}
+                      onPress={() => { void choosePolicy(item()); }}
+                      class={cn(
+                        "h-6 flex-1 flex-row items-center justify-center rounded-sm border active:opacity-80",
+                        policy() === item() ? "border-rule bg-selection text-ink" : "border-rule bg-card text-muted hover:bg-surface",
+                      )}
+                    >
+                      <Text class={cn("text-[11px]", policy() === item() ? "font-medium text-ink" : "text-muted")}>
+                        {policyLabel(item())}
+                      </Text>
+                    </View>
                   )}
-                >
-                  {policyLabel(item())}
-                </Text>
+                </Each>
               </View>
-            )}
-          </Each>
-        </View>
-        <If when={policyError().length > 0}>
-          <Text testID="room-policy-error" class="text-[10px] leading-4 text-danger">
-            {policyError()}
-          </Text>
+              <If when={policyError().length > 0}>
+                <Text testID="room-policy-error" class="text-[10px] leading-4 text-danger">{policyError()}</Text>
+              </If>
+            </View>
+          </View>
         </If>
       </View>
     </View>

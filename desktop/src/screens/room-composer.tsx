@@ -87,7 +87,7 @@ export function RoomComposer(props: RoomComposerProps) {
   const terminalBusy = signal(false);
   const error = signal("");
   const planResult = signal<ThreadContinuePlan | null>(null);
-  const settingsOpen = signal(untracked(() => !draft().command.trim()));
+  const settingsOpen = signal(false);
   const configure = signal(false);
   const selectedProfileId = signal("");
   const profileName = signal("");
@@ -208,10 +208,11 @@ export function RoomComposer(props: RoomComposerProps) {
     profile.provider ? `${profile.name} · ${profile.provider}` : profile.name;
   const configSummary = computed(() => {
     const current = draft();
-    const provider = current.provider.trim() || props.activeRun?.provider || "provider auto";
+    const provider = current.provider.trim() || props.activeRun?.provider || "Agent";
     const profile = executionProfiles().find((item) => item.id === selectedProfileId());
     const mcpCount = readMcpServers(current.mcpServers).servers.length;
-    return `${profile ? `${profile.name} · ` : ""}${provider} · ${current.participant.trim() || "main"} · node ${current.node.trim() || "local"} · cwd ${current.cwd.trim() || "(none)"} · argv ${current.command.trim() || "(no command)"}${mcpCount > 0 ? ` · ${mcpCount} MCP` : ""}`;
+    const where = current.node.trim() && current.node.trim() !== "local" ? current.node.trim() : "Local";
+    return `${profile ? profile.name : provider} · ${where}${current.command.trim() ? "" : " · setup needed"}${mcpCount > 0 ? ` · ${mcpCount} MCP` : ""}`;
   });
   const selectionBadge = computed(() => {
     const references = referenceAddresses()?.length ?? 0;
@@ -286,7 +287,7 @@ export function RoomComposer(props: RoomComposerProps) {
     settingsThread = threadId;
     const hasCommand = untracked(() => draft().command.trim().length > 0);
     untracked(() => {
-      settingsOpen.set(!hasCommand);
+      settingsOpen.set(false);
       configure.set(false);
       selectedProfileId.set("");
       profileName.set("");
@@ -673,20 +674,24 @@ export function RoomComposer(props: RoomComposerProps) {
             <Text class="text-[11px] font-medium">Terminal</Text>
           </View>
         </View>
-        <Text class="text-[12px] font-semibold text-ink">
-          {draft().mode === "agent"
-            ? props.canResume
-              ? "Resume agent session"
-              : "Start new session from Version"
-            : "Terminal session"}
-        </Text>
+        <If when={settingsOpen() || draft().mode === "terminal"}>
+          <Text class="text-[12px] font-semibold text-ink">
+            {draft().mode === "agent"
+              ? props.canResume
+                ? "Resume agent session"
+                : "Start new session from Version"
+              : "Terminal session"}
+          </Text>
+        </If>
         <If when={selectionBadge().length > 0}>
           <Badge variant="warning" label={selectionBadge()} />
         </If>
         <View class="flex-1" />
-        <Text class="font-mono text-[10px] text-muted">
-          Version {shortHash(props.versionId || props.headVersion, 8)}
-        </Text>
+        <If when={settingsOpen()}>
+          <Text class="font-mono text-[10px] text-muted">
+            Version {shortHash(props.versionId || props.headVersion, 8)}
+          </Text>
+        </If>
       </View>
 
       <If when={draft().mode === "agent"}>
@@ -718,7 +723,7 @@ export function RoomComposer(props: RoomComposerProps) {
           onChange={(value) => patch({ prompt: value })}
         />
 
-        <If when={!focusMode() || details() || referenceTargets().length > 0}>
+        <If when={details() || referenceTargets().length > 0}>
           <ScrollArea testID="room-settings-scroll"
             class={windowSize().height < 720 ? "max-h-[126px] shrink-0" : "max-h-[216px] shrink-0"}
             contentClass="gap-2 pr-1">
@@ -1075,14 +1080,16 @@ export function RoomComposer(props: RoomComposerProps) {
           </ScrollArea>
         </If>
         <View class="flex-row flex-wrap items-center gap-3">
-          <CheckRow
-            testID="room-fresh"
-            checked={freshChecked()}
-            disabled={freshForced()}
-            onChange={(checked) => patch({ fresh: checked })}
-            label="Fresh session"
-            text="Fresh session (no resume)"
-          />
+          <If when={settingsOpen()}>
+            <CheckRow
+              testID="room-fresh"
+              checked={freshChecked()}
+              disabled={freshForced()}
+              onChange={(checked) => patch({ fresh: checked })}
+              label="Fresh session"
+              text="Fresh session (no resume)"
+            />
+          </If>
           <CheckRow
             testID="continue-consent"
             checked={draft().consent}
@@ -1090,18 +1097,20 @@ export function RoomComposer(props: RoomComposerProps) {
             label="I consent to execution on this node target"
           />
           <View class="flex-1" />
-          <Button
-            variant="outline"
-            size="sm"
-            testID="continue-plan"
-            disabled={planBusy()}
-            busy={planBusy()}
-            onPress={() => {
-              void planContinue();
-            }}
-          >
-            <Text class="text-[12px] font-medium">Plan only</Text>
-          </Button>
+          <If when={settingsOpen()}>
+            <Button
+              variant="outline"
+              size="sm"
+              testID="continue-plan"
+              disabled={planBusy()}
+              busy={planBusy()}
+              onPress={() => {
+                void planContinue();
+              }}
+            >
+              <Text class="text-[12px] font-medium">Plan only</Text>
+            </Button>
+          </If>
           <Button
             variant="primary"
             size="sm"

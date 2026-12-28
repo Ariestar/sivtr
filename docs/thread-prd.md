@@ -10,7 +10,14 @@ cloud drive primitives where they satisfy this contract. Cloud/key decisions fol
 
 ## 1. Positioning
 
-Sivtr is a **cloud-native, offline-capable Thread version workspace**.
+Sivtr is an **attention-first ADE** over a local-first, optionally cloud-replicated
+Thread graph. The desktop shell is Navigator / Surface / Radar (see
+[attention-shell.md](attention-shell.md)); Threads, Versions, Runs and references
+are the durable work substrate beneath that shell.
+
+Historically this PRD framed the product as a cloud-native Thread version
+workspace. That model still describes the storage, versioning and replication
+contract below; the product framing is now the attention-first desktop.
 
 - Every terminal or agent unit of work is captured as a **Thread**.
 - Threads are versioned, forkable, composable, searchable, shareable and

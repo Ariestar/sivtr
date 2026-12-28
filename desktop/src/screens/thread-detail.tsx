@@ -11,6 +11,19 @@ import {
   windowSize,
 } from "nsh";
 import { desk, focusMode, inspectId, returnStack, returnToFocus, roomPages, roomVersions, roomPositionKey } from "../app/attention-state";
+import {
+  closePeek,
+  openTerminal,
+  peek,
+  peekOpen,
+  railVisible,
+  resetAttentionView,
+  showSurface,
+  surfaceActivityId,
+  surfaceTerminalId,
+  toggleRadar,
+  workSurface,
+} from "../app/attention-controller";
 import { goBack, navigate, route } from "../app/router";
 import {
   deselectTurns,
@@ -74,7 +87,10 @@ import { ScrollArea } from "../ui/scroll";
 import { Segmented } from "../ui/tabs";
 import { toast } from "../ui/toast";
 import { RoomComposer } from "./room-composer";
-import { RoomRail } from "./room-activity";
+import { ActivityDetail, RoomRail, TerminalSurface } from "./room-activity";
+import { ChangesSurface } from "./room-changes";
+import { RoomVersionGraph } from "./room-versions";
+import { ReturnButton } from "./attention";
 
 function shortError(error: unknown, fallback: string): string {
   return errorTextOr(error, fallback).replace(/^Request failed \(\d+\):?\s*/, "");
@@ -151,11 +167,14 @@ function TurnCard(props: {
 }) {
   const turn = () => props.turn;
   const segments = () => turnSegments(turn());
+  const messages = () => segments().filter(segment => segmentFields(segment).kind !== "action");
+  const actions = () => segments().filter(segment => segmentFields(segment).kind === "action");
+  const actionsOpen = signal(false);
   return (
     <View
       testID={`turn-${turn().turn_id}`}
       class={cn(
-        "gap-2.5 border-b border-rule px-4 py-3 last:border-b-0",
+        "gap-2 border-b border-rule px-4 py-3 last:border-b-0",
         props.selected && "bg-selection/50",
       )}
     >
@@ -175,31 +194,43 @@ function TurnCard(props: {
             <Icon name="Check" size={11} tone="accent-ink" />
           </If>
         </View>
-        <Text
-          testID="turn-number"
-          class="font-mono text-[12px] font-semibold text-ink"
-        >
+        <Text testID="turn-number" class="font-mono text-[11px] font-semibold text-muted">
           {props.number}
         </Text>
-        <Badge variant="default" label={turn().provenance.source_kind || "turn"} />
-        <Text class="min-w-0 flex-1 shrink truncate text-[11px] text-muted">
-          {provenanceLine(turn().provenance)}
-        </Text>
-        <If when={Boolean(turn().derived_from)}>
-          <Badge
-            variant="warning"
-            label={`derived from ${shortHash(turn().derived_from, 8)}`}
-          />
+        <If when={Boolean(turn().provenance.source_kind && turn().provenance.source_kind !== "manual")}>
+          <Text class="text-[11px] text-muted">{turn().provenance.source_kind}</Text>
         </If>
-        <Text class="shrink-0 font-mono text-[10px] text-muted">
-          {shortHash(turn().turn_id, 8)}
-        </Text>
+        <View class="flex-1" />
+        <If when={Boolean(turn().derived_from)}>
+          <Badge variant="warning" label={"derived " + shortHash(turn().derived_from, 8)} />
+        </If>
+        <Text class="shrink-0 font-mono text-[10px] text-muted">{shortHash(turn().turn_id, 8)}</Text>
       </View>
       <View class="gap-2">
-        <Each of={segments()} key={(segment) => segment.key}>
+        <Each of={messages()} key={(segment) => segment.key}>
           {(segment) => <SegmentView segment={segment()} />}
         </Each>
       </View>
+      <If when={actions().length > 0}>
+        <View class="gap-1.5 rounded-md border border-rule bg-surface/60 px-2.5 py-1.5">
+          <View class="flex-row items-center gap-2">
+            <Icon name="Terminal" size={11} tone="muted" />
+            <Text class="min-w-0 flex-1 text-[11px] text-muted">
+              {actions().length} action{actions().length === 1 ? "" : "s"} kept off the mainline
+            </Text>
+            <Button variant="ghost" size="sm" class="h-6 px-2" testID={"turn-actions-toggle-" + turn().turn_id} onPress={() => actionsOpen.update(value => !value)}>
+              <Text class="text-[11px] text-muted">{actionsOpen() ? "Hide" : "Show"}</Text>
+            </Button>
+          </View>
+          <If when={actionsOpen()}>
+            <View class="gap-2">
+              <Each of={actions()} key={(segment) => segment.key}>
+                {(segment) => <SegmentView segment={segment()} />}
+              </Each>
+            </View>
+          </If>
+        </View>
+      </If>
     </View>
   );
 }
@@ -596,19 +627,10 @@ export function ThreadDetailScreen(props: { threadId: string }) {
   let handledShareRequest = untracked(() => threadShareRequested());
 
   function requestComposerFocus() {
-    const narrow = untracked(() => windowSize().width < 820);
-    const hidden =
-      narrow &&
-      untracked(() => !focusMode() && (inspectId().length > 0 || narrowRail()));
-    if (narrow) {
-      inspectId.set("");
-      narrowRail.set(false);
-    }
-    const request = () => {
-      composerFocusRequest.update((value) => value + 1);
-    };
-    if (hidden) setTimeout(request, 0);
-    else request();
+    showSurface("conversation");
+    closePeek();
+    narrowRail.set(false);
+    composerFocusRequest.update((value) => value + 1);
   }
 
   effect(() => {
@@ -675,6 +697,7 @@ export function ThreadDetailScreen(props: { threadId: string }) {
     );
     const created = result?.thread as Thread | undefined;
     if (created?.id) {
+      historyOpen.set(false);
       openOtherThread(created.id);
     }
   }
@@ -795,6 +818,7 @@ export function ThreadDetailScreen(props: { threadId: string }) {
     if (result) {
       restoreTarget.set(null);
       viewingVersion.set(undefined);
+      historyOpen.set(false);
     }
   }
 
@@ -877,7 +901,9 @@ export function ThreadDetailScreen(props: { threadId: string }) {
   const archived = computed(() => thread()?.archived ?? false);
   const deleted = computed(() => thread()?.deleted ?? false);
 
-  // --- Room modes: Focus / Glance / Inspect --------------------------------
+  // --- Attention Surface: Conversation / Terminal / Changes / Activity ------
+  const moreModal = signal(false);
+  const historyOpen = signal(false);
   const modalOpen = computed(
     () =>
       forkModal() ||
@@ -888,23 +914,41 @@ export function ThreadDetailScreen(props: { threadId: string }) {
       shareConfirm() ||
       archiveModal() ||
       deleteModal() ||
-      restoreTarget() !== null,
+      restoreTarget() !== null ||
+      moreModal() ||
+      historyOpen(),
   );
   const showRail = computed(() => {
-    if (focusMode()) return false;
-    if (inspectId().length > 0) return true;
-    return windowSize().width >= 820 || narrowRail();
+    if (focusMode() || !railVisible()) return false;
+    return peekOpen() || windowSize().width >= 820 || narrowRail();
   });
-  const roomModeLabel = computed(() =>
-    inspectId().length > 0 ? "Inspect" : focusMode() ? "Focus" : "Glance",
+  function toggleRailPanel(): void {
+    if (windowSize().width < 820) narrowRail.update(value => !value);
+    else toggleRadar();
+  }
+  const roomModeLabel = computed(() => (peekOpen() ? "Peek" : focusMode() ? "Focus" : "Radar"));
+  const rootActivities = computed(() =>
+    desk().activities.filter(activity => activity.thread === props.threadId && !activity.parent).slice(-4),
+  );
+  const promotedActivity = computed(() =>
+    desk().activities.find(activity => activity.thread === props.threadId && activity.id === surfaceActivityId()),
   );
 
   function toggleFocus() {
     if (focusMode()) {
       focusMode.set(false);
     } else {
-      inspectId.set("");
+      closePeek();
       focusMode.set(true);
+    }
+  }
+
+  function openActivityInSurface(activityId: string) {
+    const activity = desk().activities.find(item => item.id === activityId);
+    if (activity?.kind === "terminal") openTerminal(activityId);
+    else {
+      surfaceActivityId.set(activityId);
+      showSurface("activity");
     }
   }
 
@@ -926,8 +970,12 @@ export function ThreadDetailScreen(props: { threadId: string }) {
   }
 
   function unwindEscape() {
-    if (inspectId().length > 0) {
+    if (peekOpen()) {
       unwindInspect();
+      return;
+    }
+    if (workSurface() !== "conversation") {
+      showSurface("conversation");
       return;
     }
     if (viewingVersion() !== undefined) {
@@ -940,7 +988,7 @@ export function ThreadDetailScreen(props: { threadId: string }) {
   effect(() => {
     const blocked = modalOpen();
     const hasLayer =
-      inspectId().length > 0 || viewingVersion() !== undefined || focusMode();
+      peekOpen() || workSurface() !== "conversation" || viewingVersion() !== undefined || focusMode();
     if (blocked || !hasLayer) return;
     return keymap.bind(
       "escape",
@@ -1008,8 +1056,10 @@ export function ThreadDetailScreen(props: { threadId: string }) {
 
   function viewVersion(version: ThreadVersion) {
     viewingVersion.set(version.id);
-    inspectId.set("");
+    closePeek();
     narrowRail.set(false);
+    historyOpen.set(false);
+    showSurface("conversation");
   }
 
   function renderTimeline() {
@@ -1052,6 +1102,32 @@ export function ThreadDetailScreen(props: { threadId: string }) {
               label="Back to head"
               onPress={() => viewingVersion.set(undefined)}
             />
+          </View>
+        </If>
+        <If when={rootActivities().length > 0}>
+          <View testID="delegation-summary" class="mx-4 mt-3 gap-1.5 rounded-lg border border-rule bg-surface px-3 py-2">
+            <View class="flex-row items-center gap-2">
+              <Text class="text-[10px] font-medium uppercase tracking-[0.08em] text-muted">In this work</Text>
+              <View class="flex-1" />
+              <Button variant="ghost" size="sm" testID="delegation-open-radar" onPress={() => { if (!railVisible()) toggleRadar(); }}>
+                <Text class="text-[11px] text-muted">Radar</Text>
+              </Button>
+            </View>
+            <Each of={rootActivities()} key={activity => activity.id}>
+              {activity => (
+                <View
+                  testID={"delegation-" + activity().id}
+                  role="button"
+                  accessibilityLabel={activity().title}
+                  onPress={() => openActivityInSurface(activity().id)}
+                  class="h-6 flex-row items-center gap-2 rounded px-1 hover:bg-card active:opacity-80"
+                >
+                  <View class={cn("h-1.5 w-1.5 shrink-0 rounded-full", activity().state === "running" ? "bg-verified" : activity().state === "waiting" ? "bg-warn" : activity().state === "failed" ? "bg-danger" : "bg-muted/50")} />
+                  <Text class="min-w-0 flex-1 truncate text-[12px] text-ink">{activity().title}</Text>
+                  <Text class="shrink-0 text-[10px] text-muted">{activity().state}</Text>
+                </View>
+              )}
+            </Each>
           </View>
         </If>
         <View class="mt-2" testID="turn-list">
@@ -1317,198 +1393,67 @@ export function ThreadDetailScreen(props: { threadId: string }) {
           class="absolute left-0 right-0 top-0 z-30 h-[2px] bg-accent/60 animate-pulse"
         />
       </If>
-      <View class="shrink-0 flex-row flex-wrap items-center gap-2 border-b border-rule px-4 py-2.5">
-        <IconButton
-          icon="ArrowLeft"
-          label="Back"
-          testID="thread-back"
-          class="h-7 w-7"
-          iconSize={14}
-          onPress={() => returnStack().length ? returnToFocus() : goBack({ name: "threads" })}
-        />
-        <Text
-          testID="thread-title"
-          class="min-w-0 max-w-[320px] shrink truncate text-[15px] font-semibold text-ink"
-        >
-          {currentThread()?.title ?? "Loading Thread…"}
-        </Text>
-        <If when={currentThread() !== undefined}>
-          <Badge
-            variant={deleted() ? "danger" : archived() ? "warning" : "default"}
-            label={
-              deleted()
-                ? "Deleted"
-                : archived()
-                  ? "Archived"
-                  : effectiveThreadSyncLabel(
-                      currentThread()?.sync_state ?? "pending",
-                      currentThread()?.policy ?? "cloud-backed",
-                    )
-            }
+
+      <View class="shrink-0 border-b border-rule">
+        <View class="flex-row flex-wrap items-center gap-2 px-4 py-2.5">
+          <IconButton
+            icon="ArrowLeft"
+            label="Back"
+            testID="thread-back"
+            class="h-7 w-7"
+            iconSize={14}
+            onPress={() => returnStack().length ? returnToFocus() : goBack({ name: "threads" })}
           />
-          <Text class="max-w-[220px] shrink truncate rounded-full border border-rule bg-card px-2 py-0.5 text-[10px] text-muted">
-            {currentThread()?.project?.trim() ||
-              currentThread()?.workspace_key?.trim() ||
-              "No workspace"}
-          </Text>
-          <Text class="shrink-0 rounded-full border border-rule bg-card px-2 py-0.5 font-mono text-[10px] text-muted">
-            {isHead() ? "Head " : "Version "}
-            {shortHash(showForThread()?.version?.id ?? headVersion(), 8)}
-          </Text>
-        </If>
-        <View
-          testID="room-mode-badge"
-          class="shrink-0 flex-row items-center gap-1 rounded-full border border-rule bg-surface px-2 py-0.5"
-        >
-          <Icon
-            name={
-              inspectId().length > 0
-                ? "Eye"
-                : focusMode()
-                  ? "Focus"
-                  : "Activity"
-            }
-            size={10}
-            tone="muted"
-          />
-          <Text class="font-mono text-[10px] text-muted">{roomModeLabel()}</Text>
+          <View class="min-w-0 flex-1 flex-row items-center gap-2">
+            <Text testID="thread-title" class="min-w-0 max-w-[360px] shrink truncate text-[14px] font-semibold text-ink">
+              {currentThread()?.title ?? "Loading Thread…"}
+            </Text>
+            <Text class="min-w-0 max-w-[200px] shrink truncate text-[11px] text-muted">
+              {currentThread()?.project?.trim() || currentThread()?.workspace_key?.trim() || ""}
+            </Text>
+            <If when={archived() || deleted()}>
+              <Badge variant={deleted() ? "danger" : "warning"} label={deleted() ? "Deleted" : "Archived"} />
+            </If>
+            <If when={activeRun()?.status === "running"}>
+              <View class="flex-row items-center gap-1 rounded-full bg-verified/10 px-1.5 py-0.5">
+                <View class="h-1.5 w-1.5 rounded-full bg-verified" />
+                <Text class="text-[10px] text-muted">working</Text>
+              </View>
+            </If>
+          </View>
+          <If when={returnStack().length > 0}><ReturnButton /></If>
+          <Button variant="ghost" size="sm" testID="room-focus-toggle" onPress={toggleFocus}>
+            <Icon name={focusMode() ? "PanelLeftOpen" : "Focus"} size={12} tone="ink" />
+            <Text class="text-[12px] font-medium">{focusMode() ? "Exit Focus" : "Focus"}</Text>
+          </Button>
+          <Button variant="ghost" size="sm" testID="room-rail-toggle" onPress={toggleRailPanel}>
+            <Icon name="Activity" size={12} tone="ink" />
+            <Text class="text-[12px] font-medium">{showRail() ? "Hide Radar" : "Radar"}</Text>
+          </Button>
+          <Button variant="outline" size="sm" testID="room-more" onPress={() => moreModal.set(true)}>
+            <Text class="text-[12px] font-medium">More</Text>
+          </Button>
         </View>
-        <View class="flex-1" />
-        <View class="flex-row flex-wrap items-center gap-1.5">
-          <If when={windowSize().width < 820 && !focusMode()}>
-            <Button variant="ghost" size="sm" testID="room-narrow-graph" onPress={() => { inspectId.set(""); narrowRail.set(!showRail()); }}>
-              <Text class="text-[12px]">{showRail() ? "Conversation" : "Activity"}</Text>
+        <View class="flex-row flex-wrap items-center gap-1 px-4 pb-2" testID="surface-tabs">
+          <Button variant={workSurface() === "conversation" ? "default" : "ghost"} size="sm" testID="surface-conversation" onPress={() => showSurface("conversation")}>
+            <Text class="text-[12px] font-medium">Conversation</Text>
+          </Button>
+          <Button variant={workSurface() === "terminal" ? "default" : "ghost"} size="sm" testID="surface-terminal" onPress={() => showSurface("terminal")}>
+            <Icon name="Terminal" size={11} tone={workSurface() === "terminal" ? "accent-ink" : "muted"} />
+            <Text class="text-[12px] font-medium">Terminal</Text>
+          </Button>
+          <Button variant={workSurface() === "changes" ? "default" : "ghost"} size="sm" testID="surface-changes" onPress={() => showSurface("changes")}>
+            <Icon name="GitCompare" size={11} tone={workSurface() === "changes" ? "accent-ink" : "muted"} />
+            <Text class="text-[12px] font-medium">Changes</Text>
+          </Button>
+          <If when={workSurface() === "activity"}>
+            <Button variant="default" size="sm" testID="surface-activity" onPress={() => showSurface("activity")}>
+              <Icon name="Activity" size={11} tone="accent-ink" />
+              <Text class="text-[12px] font-medium">{promotedActivity()?.title || "Activity"}</Text>
             </Button>
           </If>
-          <Button
-            variant="outline"
-            size="sm"
-            testID="room-focus-toggle"
-            onPress={toggleFocus}
-          >
-            <Icon
-              name={focusMode() ? "PanelLeftOpen" : "Focus"}
-              size={12}
-              tone="ink"
-            />
-            <Text class="text-[12px] font-medium">
-              {focusMode() ? "Exit Focus" : "Focus"}
-            </Text>
-          </Button>
-          <If when={!focusMode()}>
-          <IconButton
-            icon="GitMerge"
-            label="Merge / cherry-pick"
-            testID="thread-merge"
-            class="h-7 w-7"
-            iconSize={13}
-            disabled={actionBusy() !== null || currentThread() === undefined}
-            onPress={() => {
-              mergeSource.set("");
-              mergeTurns.set("");
-              mergeModal.set(true);
-            }}
-          />
-          <IconButton
-            icon="Layers"
-            label="Compose new Thread"
-            testID="thread-compose"
-            class="h-7 w-7"
-            iconSize={13}
-            onPress={() => {
-              composeSources.set(props.threadId);
-              composeTitle.set("");
-              composeModal.set(true);
-            }}
-          />
-          <IconButton
-            icon="Scissors"
-            label="Split Version"
-            testID="thread-split"
-            class="h-7 w-7"
-            iconSize={13}
-            onPress={() => {
-              splitTurns.set("");
-              splitTitle.set("");
-              splitModal.set(true);
-            }}
-          />
-          <IconButton
-            icon="Bookmark"
-            label={archived() ? "Unarchive Thread" : "Archive Thread"}
-            testID="thread-archive"
-            class="h-7 w-7"
-            iconSize={13}
-            disabled={actionBusy() !== null}
-            onPress={() => archiveModal.set(true)}
-          />
-          <IconButton
-            icon="Trash2"
-            label={deleted() ? "Undelete Thread" : "Delete Thread"}
-            testID="thread-delete"
-            class="h-7 w-7"
-            iconSize={13}
-            disabled={actionBusy() !== null}
-            onPress={() => deleteModal.set(true)}
-          />
-          <Button
-            variant="outline"
-            size="sm"
-            testID="thread-pin"
-            disabled={actionBusy() !== null || currentThread() === undefined}
-            onPress={() => {
-              const next = !currentThread()?.pinned;
-              void runAction(
-                "pin",
-                { op: "thread_update", thread: props.threadId, pinned: next },
-                next ? "Thread pinned" : "Thread unpinned",
-              );
-            }}
-          >
-            <Icon name="Pin" size={12} tone="ink" />
-            <Text class="text-[12px] font-medium">
-              {currentThread()?.pinned ? "Unpin" : "Pin"}
-            </Text>
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            testID="thread-fork"
-            disabled={actionBusy() !== null || currentThread() === undefined}
-            onPress={() => {
-              forkTitle.set("");
-              forkModal.set(true);
-            }}
-          >
-            <Icon name="GitFork" size={12} tone="ink" />
-            <Text class="text-[12px] font-medium">Fork</Text>
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            testID="thread-share-open"
-            onPress={() => {
-              sharePreview.set(null);
-              shareCreated.set(null);
-              shareModal.set(true);
-            }}
-          >
-            <Icon name="Share2" size={12} tone="ink" />
-            <Text class="text-[12px] font-medium">Share</Text>
-          </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            testID="thread-continue"
-            disabled={currentThread() === undefined}
-            onPress={() => {
-              requestComposerFocus();
-            }}
-          >
-            <Icon name="Play" size={12} tone="accent-ink" />
-            <Text class="text-[12px] font-medium">Continue</Text>
-          </Button>
-          </If>
+          <View class="flex-1" />
+          <Text testID="room-mode-badge" class="shrink-0 font-mono text-[10px] text-muted">{roomModeLabel()}</Text>
         </View>
       </View>
 
@@ -1516,10 +1461,7 @@ export function ThreadDetailScreen(props: { threadId: string }) {
         <If when={!showRail() || windowSize().width >= 820}>
         <View class="flex-1 min-h-0 min-w-0 flex-col">
           <If when={showFailed()}>
-            <ErrorState
-              message={shortError(showError(), "Could not load Thread")}
-              onRetry={() => requestThreadRefresh()}
-            />
+            <ErrorState message={shortError(showError(), "Could not load Thread")} onRetry={() => requestThreadRefresh()} />
           </If>
           <If when={loadingFirst()}>
             <View class="flex-1 gap-2 p-4">
@@ -1529,35 +1471,48 @@ export function ThreadDetailScreen(props: { threadId: string }) {
             </View>
           </If>
           <If when={showForThread() !== undefined && !showFailed()}>
-            {renderTimeline()}
+            <If when={workSurface() === "conversation"}>{renderTimeline()}</If>
+            <If when={workSurface() === "activity"}>
+              <ActivityDetail
+                threadId={props.threadId}
+                activityId={surfaceActivityId()}
+                versions={versions()}
+                headVersion={headVersion()}
+                onViewVersion={viewVersion}
+              />
+            </If>
+            <If when={workSurface() === "terminal"}>
+              <TerminalSurface
+                threadId={props.threadId}
+                activityId={surfaceTerminalId()}
+                onSelect={(id) => openTerminal(id)}
+              />
+            </If>
+            <If when={workSurface() === "changes"}>
+              <ChangesSurface threadId={props.threadId} runs={showForThread()?.runs ?? []} />
+            </If>
           </If>
-          <If when={threadJobs().length > 0}>
-            <View
-              testID="stream-panel"
-              class="max-h-[190px] shrink-0 gap-1.5 overflow-hidden border-t border-rule bg-surface px-3 py-2"
-            >
+          <If when={workSurface() === "conversation" && threadJobs().length > 0}>
+            <View testID="stream-panel" class="max-h-[190px] shrink-0 gap-1.5 overflow-hidden border-t border-rule bg-surface px-3 py-2">
               <ScrollArea class="max-h-[170px]" contentClass="gap-1.5">
                 <Each of={threadJobs()} key={(job) => job.jobId}>
-                  {(job) => (
-                    <StreamJobCard
-                      job={job()}
-                      primary={job().jobId === primaryJobId()}
-                    />
-                  )}
+                  {(job) => <StreamJobCard job={job()} primary={job().jobId === primaryJobId()} />}
                 </Each>
               </ScrollArea>
             </View>
           </If>
-          <RoomComposer
-            threadId={props.threadId}
-            viewingVersion={viewingVersion()}
-            versionId={selectionVersionId()}
-            headVersion={headVersion()}
-            versionTurnIds={showForThread()?.version.turns ?? []}
-            activeRun={activeRun()}
-            canResume={canResume()}
-            focusRequest={composerFocusRequest()}
-          />
+          <If when={workSurface() === "conversation" || workSurface() === "terminal"}>
+            <RoomComposer
+              threadId={props.threadId}
+              viewingVersion={viewingVersion()}
+              versionId={selectionVersionId()}
+              headVersion={headVersion()}
+              versionTurnIds={showForThread()?.version.turns ?? []}
+              activeRun={activeRun()}
+              canResume={canResume()}
+              focusRequest={composerFocusRequest()}
+            />
+          </If>
         </View>
         </If>
         <If when={showRail()}>
@@ -1573,12 +1528,86 @@ export function ThreadDetailScreen(props: { threadId: string }) {
             onRetryVersions={() => requestThreadRefresh()}
             onViewVersion={viewVersion}
             onRestoreVersion={(version) => restoreTarget.set(version)}
-            onForkVersion={(version) => {
-              void forkVersion(version);
-            }}
+            onForkVersion={(version) => { void forkVersion(version); }}
           />
         </If>
       </View>
+
+      <Modal
+        open={moreModal()}
+        title="Thread actions"
+        description="Advanced work actions stay out of the default path."
+        onOpenChange={(open) => { if (!open) moreModal.set(false); }}
+        footer={
+          <Button variant="outline" onPress={() => moreModal.set(false)}>
+            <Text class="text-[13px] font-medium">Close</Text>
+          </Button>
+        }
+      >
+        <ScrollArea class="max-h-[420px]" contentClass="gap-2 p-3" testID="room-more-menu">
+          <View class="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+            <Button variant="outline" testID="thread-continue" onPress={() => { moreModal.set(false); requestComposerFocus(); }}>
+              <Icon name="Play" size={12} tone="ink" /><Text class="text-[12px] font-medium">Continue</Text>
+            </Button>
+            <Button variant="outline" testID="thread-pin" disabled={actionBusy() !== null || currentThread() === undefined} onPress={() => { moreModal.set(false); const next = !currentThread()?.pinned; void runAction("pin", { op: "thread_update", thread: props.threadId, pinned: next }, next ? "Thread pinned" : "Thread unpinned"); }}>
+              <Icon name="Pin" size={12} tone="ink" /><Text class="text-[12px] font-medium">{currentThread()?.pinned ? "Unpin" : "Pin"}</Text>
+            </Button>
+            <Button variant="outline" testID="thread-share-open" onPress={() => { moreModal.set(false); sharePreview.set(null); shareCreated.set(null); shareModal.set(true); }}>
+              <Icon name="Share2" size={12} tone="ink" /><Text class="text-[12px] font-medium">Share</Text>
+            </Button>
+            <Button variant="outline" testID="thread-fork" disabled={actionBusy() !== null || currentThread() === undefined} onPress={() => { moreModal.set(false); forkTitle.set(""); forkModal.set(true); }}>
+              <Icon name="GitFork" size={12} tone="ink" /><Text class="text-[12px] font-medium">Fork</Text>
+            </Button>
+            <Button variant="outline" testID="thread-merge" disabled={actionBusy() !== null || currentThread() === undefined} onPress={() => { moreModal.set(false); mergeSource.set(""); mergeTurns.set(""); mergeModal.set(true); }}>
+              <Icon name="GitMerge" size={12} tone="ink" /><Text class="text-[12px] font-medium">Merge</Text>
+            </Button>
+            <Button variant="outline" testID="thread-compose" onPress={() => { moreModal.set(false); composeSources.set(props.threadId); composeTitle.set(""); composeModal.set(true); }}>
+              <Icon name="Layers" size={12} tone="ink" /><Text class="text-[12px] font-medium">Compose</Text>
+            </Button>
+            <Button variant="outline" testID="thread-split" onPress={() => { moreModal.set(false); splitTurns.set(""); splitTitle.set(""); splitModal.set(true); }}>
+              <Icon name="Scissors" size={12} tone="ink" /><Text class="text-[12px] font-medium">Split</Text>
+            </Button>
+            <Button variant="outline" testID="thread-archive" disabled={actionBusy() !== null} onPress={() => { moreModal.set(false); archiveModal.set(true); }}>
+              <Icon name="Bookmark" size={12} tone="ink" /><Text class="text-[12px] font-medium">{archived() ? "Unarchive" : "Archive"}</Text>
+            </Button>
+            <Button variant="outline" testID="thread-delete" disabled={actionBusy() !== null} onPress={() => { moreModal.set(false); deleteModal.set(true); }}>
+              <Icon name="Trash2" size={12} tone="ink" /><Text class="text-[12px] font-medium">{deleted() ? "Undelete" : "Delete"}</Text>
+            </Button>
+            <Button variant="outline" testID="thread-versions-open" onPress={() => { moreModal.set(false); historyOpen.set(true); }}>
+              <Icon name="History" size={12} tone="ink" /><Text class="text-[12px] font-medium">Version history</Text>
+            </Button>
+          </View>
+        </ScrollArea>
+      </Modal>
+
+      <Modal
+        open={historyOpen()}
+        title="Version history"
+        description="Immutable snapshots. Restoring or forking creates a new Version."
+        onOpenChange={historyOpen.set}
+        footer={
+          <Button variant="outline" testID="versions-close" onPress={() => historyOpen.set(false)}>
+            <Text class="text-[13px] font-medium">Close</Text>
+          </Button>
+        }
+      >
+        <View testID="thread-versions-modal" class="h-[460px]">
+          <ScrollArea testID="thread-versions" class="h-[460px]" contentClass="gap-0">
+            <RoomVersionGraph
+              versions={versions()}
+              loading={versionsLoading()}
+              errorMessage={versionsErrorMessage()}
+              headVersion={headVersion()}
+              viewingVersion={viewingVersion()}
+              actionBusy={actionBusy()}
+              onRetry={() => requestThreadRefresh()}
+              onView={viewVersion}
+              onRestore={(version) => restoreTarget.set(version)}
+              onFork={(version) => { void forkVersion(version); }}
+            />
+          </ScrollArea>
+        </View>
+      </Modal>
 
       <Modal
         open={shareModal()}

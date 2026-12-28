@@ -1142,7 +1142,15 @@ async function openThreadRoom(
   await app.waitFor("id:thread-detail");
 }
 
-test("opens on Now, opens Thread Room, no Space or Workspace hierarchy, and numbers from #1", async () => {
+async function openThreadAction(app: Awaited<ReturnType<typeof open>>, testID: string) {
+  if (!app.shows("id:room-more-menu")) {
+    await app.press("id:room-more");
+    await app.waitFor("id:room-more-menu");
+  }
+  await app.press("id:" + testID);
+}
+
+test("opens on Work, Navigator keeps projects and Needs you, and opens Thread Surface from #1", async () => {
   const { modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
   await app.waitFor("id:home-screen");
@@ -1153,59 +1161,57 @@ test("opens on Now, opens Thread Room, no Space or Workspace hierarchy, and numb
   expect(app.shows("id:nav-inbox")).toBe(true);
   expect(app.shows("id:nav-tasks")).toBe(true);
   expect(app.shows("id:nav-threads")).toBe(true);
-  expect(app.shows("id:nav-archive")).toBe(true);
+  expect(app.shows("id:nav-terminal")).toBe(true);
   expect(app.shows("id:nav-replica")).toBe(true);
   expect(app.shows("id:nav-settings")).toBe(true);
+  expect(app.shows("id:needs-section")).toBe(true);
+  expect(app.shows("id:project-group-demo")).toBe(true);
+  expect(app.shows("id:work-thread-thread-live")).toBe(true);
   expect(app.shows("id:nav-library")).toBe(false);
   expect(app.shows("id:nav-shares")).toBe(false);
   expect(app.shows("id:nav-cloud")).toBe(false);
   expect(app.layout("id:app-sidebar")?.height ?? 0).toBeGreaterThan(600);
 
-  expect(app.texts()).not.toContain("sivtr");
-  const texts = app.texts();
-  expect(texts).toContain("Now");
-  expect(texts).toContain("IN PROGRESS");
-  expect(texts).toContain("PICK UP WHERE YOU LEFT OFF");
-  expect(texts).toContain("All Threads");
-  expect(texts).toContain("Archive");
-  expect(texts).toContain("Replica");
-  expect(texts).toContain("Settings");
+  const texts = app.texts().join("\n");
+  expect(texts).toContain("NEEDS YOU");
+  expect(texts).toContain("Pick up where you left off");
   expect(texts).toContain("Fix the overview");
   expect(texts).toContain("Review the patch");
   expect(texts).not.toContain("Spaces");
-  expect(texts).not.toContain("Workspaces");
-  expect(texts).not.toContain("Space settings");
-  expect(texts).not.toContain("Policy & keys");
-  expect(texts).not.toContain("Library");
   expect(texts).not.toContain("Open Studio");
 
   await app.press("id:home-thread-thread-live");
   await app.waitFor("id:thread-detail");
   await app.waitFor("text:Fix the overview");
-  await app.waitFor("id:run-banner");
+  expect(app.shows("id:surface-conversation")).toBe(true);
+  expect(app.shows("id:surface-terminal")).toBe(true);
+  expect(app.shows("id:surface-changes")).toBe(true);
   expect(app.shows("id:thread-context-rail")).toBe(false);
   expect(app.shows("id:thread-runs-rail")).toBe(false);
+  expect(app.shows("id:run-banner")).toBe(false);
+  expect(app.shows("id:activity-graph")).toBe(true);
   const roomTexts = app.texts().join("\n");
-  expect(roomTexts).toContain("Agent Run");
-  expect(roomTexts).toContain("acp-sess-1");
-  expect(roomTexts).toContain("/home/dev/demo/app");
   expect(roomTexts.indexOf("#1")).toBeGreaterThanOrEqual(0);
   expect(roomTexts.indexOf("#1")).toBeLessThan(roomTexts.indexOf("#2"));
   expect(roomTexts).not.toContain("#0");
   expect(roomTexts).toContain("Inspect the patch");
   expect(roomTexts).toContain("handled: Inspect the patch");
 
+  await app.press("id:focus-run-settings");
+  await app.waitFor("id:run-banner");
+  await app.waitFor("id:continue-command");
+  expect(app.texts().join("\n")).toContain("Agent Run");
+  expect(app.texts().join("\n")).toContain("acp-sess-1");
+
   await app.press("id:thread-back");
   await app.waitFor("id:home-screen");
   await app.press("id:home-recent-thread-fork");
   await app.waitFor("id:thread-detail");
   await app.waitUntil(() => app.texts().join("\n").includes("Review the patch"));
+  await app.press("id:focus-run-settings");
   await app.waitFor("text:No agent Run yet");
-  const unbound = app.texts().join("\n");
-  expect(unbound).toContain("new agent session");
-  expect(unbound).toContain("diagram.png");
-  expect(unbound.indexOf("#1")).toBeGreaterThanOrEqual(0);
-  expect(unbound.indexOf("#1")).toBeLessThan(unbound.indexOf("#2"));
+  expect(app.texts().join("\n")).toContain("new agent session");
+  expect(app.texts().join("\n")).toContain("diagram.png");
 });
 
 test("Thread list and Turn timeline switch pages with Prev/Next controls", async () => {
@@ -1255,25 +1261,24 @@ test("Thread list and Turn timeline switch pages with Prev/Next controls", async
   expect(texts).not.toContain("#1");
 });
 
-test("Run banner, pinning and continue planning include node, cwd, provider, command and prompt", async () => {
+test("Execution settings, pinning and continue planning stay explicit", async () => {
   const { calls, modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
   await openThreadRoom(app);
+  expect(app.shows("id:run-banner")).toBe(false);
+  await app.press("id:focus-run-settings");
   await app.waitFor("id:run-banner");
   await app.waitFor("text:Agent Run");
-  expect(app.texts().join("\n")).toContain("acp-sess-1");
-
-  await app.press("id:thread-pin");
-  await app.waitUntil(() =>
-    calls.some((call) => call.op === "thread_update" && call.pinned === false),
-  );
-
-  await app.press("id:thread-continue");
-  await app.waitFor("text:Resume agent session");
   const bannerTexts = app.texts().join("\n");
-  expect(bannerTexts).toContain("Agent Run");
+  expect(bannerTexts).toContain("acp-sess-1");
   expect(bannerTexts).toContain("codex · session acp-sess-1");
   expect(bannerTexts).toContain("node local · cwd /home/dev/demo/app");
+
+  await app.press("id:room-more");
+  await app.waitFor("id:room-more-menu");
+  await openThreadAction(app, "thread-pin");
+  await app.waitUntil(() => calls.some((call) => call.op === "thread_update" && call.pinned === false));
+
   await app.type("id:continue-command", "codex-acp --stdio");
   await app.type("id:continue-prompt", "continue with the next patch");
   await app.press("id:continue-consent");
@@ -1306,8 +1311,7 @@ test("live ACP continuation streams updates into the Workline", async () => {
   await openThreadRoom(app);
   await app.waitFor("text:Fix the overview");
 
-  await app.press("id:thread-continue");
-  await app.waitFor("text:Resume agent session");
+  await app.press("id:focus-run-settings");
   await app.type("id:continue-command", "codex-acp --stdio");
   await app.type("id:continue-prompt", "stream the next patch");
   await app.press("id:continue-consent");
@@ -1323,16 +1327,7 @@ test("live ACP continuation streams updates into the Workline", async () => {
     .filter((call) => call.op === "thread_stream_poll")
     .map((call) => Number(call.cursor));
   expect(pollCursors.slice(0, 3)).toEqual([0, 1, 2]);
-  expect(
-    calls.some(
-      (call) => call.op === "thread_stream_poll" && Number(call.cursor) === 0,
-    ),
-  ).toBe(true);
-  expect(
-    calls.some(
-      (call) => call.op === "thread_stream_poll" && Number(call.cursor) === 1,
-    ),
-  ).toBe(true);
+  expect(calls.some((call) => call.op === "thread_stream_poll" && Number(call.cursor) === 2)).toBe(true);
   await app.waitFor("text:streamed answer");
 });
 
@@ -1352,6 +1347,7 @@ test("unconfigured cloud shows local state without cloud-backed or pending label
   const { modules } = fixture({ cloudConfigured: false });
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
   await openThreadRoom(app);
+  await app.press("id:focus-run-settings");
   await app.waitFor("id:run-banner");
   const texts = app.texts().join("\n");
   expect(texts).not.toContain("cloud-backed");
@@ -1453,6 +1449,14 @@ test("Thread list groups Main and collapsible workspace Threads with multi-selec
   expect(app.shows("id:workspace-group-demo")).toBe(true);
   expect(app.shows("id:workspace-group-other")).toBe(true);
 
+  if (!app.shows("id:workspace-group-demo")) {
+    await app.press("id:threads-section-toggle");
+    await app.waitFor("id:workspace-group-demo");
+  }
+  if (!app.shows("id:thread-row-thread-imported-1")) {
+    await app.press("id:workspace-toggle-demo");
+    await app.waitFor("id:thread-row-thread-imported-1");
+  }
   await app.press("id:threads-section-toggle");
   await app.waitUntil(() => !app.shows("id:workspace-group-demo"));
   expect(app.shows("id:workspace-group-other")).toBe(false);
@@ -1461,10 +1465,10 @@ test("Thread list groups Main and collapsible workspace Threads with multi-selec
   await app.waitFor("id:workspace-group-demo");
 
   await app.press("id:workspace-toggle-demo");
-  await app.waitUntil(() => !app.texts().join("\n").includes("Imported session 1"));
+  await app.waitUntil(() => !app.shows("id:thread-row-thread-imported-1"));
   expect(app.texts().join("\n")).toContain("Review the patch");
   await app.press("id:workspace-toggle-demo");
-  await app.waitFor("text:Imported session 1");
+  await app.waitFor("id:thread-row-thread-imported-1");
 
   await app.press("id:workspace-filter");
   await app.waitFor("id:workspace-option-demo");
@@ -1478,11 +1482,11 @@ test("Thread list groups Main and collapsible workspace Threads with multi-selec
         (call.workspaces as string[])[0] === "other",
     ),
   );
-  await app.waitUntil(() => !app.texts().join("\n").includes("Imported session 1"));
-  expect(app.texts().join("\n")).toContain("Review the patch");
+  await app.waitUntil(() => !app.shows("id:thread-row-thread-imported-1"));
+  expect(app.shows("id:thread-row-thread-fork")).toBe(true);
 
   await app.press("id:workspace-all");
-  await app.waitFor("text:Imported session 1");
+  await app.waitFor("id:thread-row-thread-imported-1");
 });
 
 test("sidebar toggle is available on Threads and Settings and Settings nav stays fixed", async () => {
@@ -1536,11 +1540,12 @@ test("fork, Version graph history, restore, merge, compose and split call the Th
   await openThreadRoom(app);
   await app.waitFor("text:Fix the overview");
 
-  await app.waitFor("id:room-git-graph");
+  await openThreadAction(app, "thread-versions-open");
+  await app.waitFor("id:thread-versions-modal");
   await app.waitFor("id:version-graph");
   expect(app.shows("id:version-graph-canvas")).toBe(true);
-  expect(app.shows(`id:version-${HASH(2)}`)).toBe(true);
-  expect(app.shows(`id:version-${HASH(1)}`)).toBe(true);
+  expect(app.shows("id:version-" + HASH(2))).toBe(true);
+  expect(app.shows("id:version-" + HASH(1))).toBe(true);
   const versionsTexts = app.texts().join("\n");
   expect(versionsTexts).toContain("Head");
   expect(versionsTexts).toContain("Merge");
@@ -1549,13 +1554,6 @@ test("fork, Version graph history, restore, merge, compose and split call the Th
   expect(versionsTexts).toContain("bookmark:1 note");
   expect(versionsTexts).toContain("cherry-pick one turn");
   expect(versionsTexts).toContain("root version");
-
-  await app.press("id:room-git-toggle");
-  await app.waitUntil(() => !app.shows("id:room-git-graph"));
-  expect(app.shows("id:version-graph")).toBe(false);
-  await app.press("id:room-git-toggle");
-  await app.waitFor("id:room-git-graph");
-  await app.waitFor("id:version-graph-canvas");
 
   await app.press("id:restore-version-20000000");
   await app.waitFor("text:Restore earlier Version?");
@@ -1570,7 +1568,7 @@ test("fork, Version graph history, restore, merge, compose and split call the Th
     ),
   ).toBe(true);
 
-  await app.press("id:thread-merge");
+  await openThreadAction(app, "thread-merge");
   await app.waitFor("text:Merge / cherry-pick Turns");
   await app.type("id:merge-source", "thread-fork");
   await app.type("id:merge-turns", "turn-1");
@@ -1581,7 +1579,7 @@ test("fork, Version graph history, restore, merge, compose and split call the Th
   expect((mergeCall?.sources as JsonObject[])[0]?.thread).toBe("thread-fork");
   expect((mergeCall?.sources as JsonObject[])[0]?.turns).toEqual(["turn-1"]);
 
-  await app.press("id:thread-compose");
+  await openThreadAction(app, "thread-compose");
   await app.waitFor("id:compose-sources");
   await app.type("id:compose-title", "Composed next");
   await app.press("id:compose-confirm");
@@ -1595,7 +1593,7 @@ test("fork, Version graph history, restore, merge, compose and split call the Th
   await app.waitFor("id:home-screen");
   await app.press("id:home-thread-thread-live");
   await app.waitFor("id:thread-detail");
-  await app.press("id:thread-split");
+  await openThreadAction(app, "thread-split");
   await app.waitFor("text:Split Version into new Thread");
   await app.type("id:split-turns", "turn-1");
   await app.type("id:split-title", "Split branch");
@@ -1611,7 +1609,7 @@ test("fork, Version graph history, restore, merge, compose and split call the Th
   await app.waitFor("id:home-screen");
   await app.press("id:home-thread-thread-live");
   await app.waitFor("id:thread-detail");
-  await app.press("id:thread-fork");
+  await openThreadAction(app, "thread-fork");
   await app.waitFor("text:Fork Thread");
   await app.type("id:fork-title", "Branch experiment");
   await app.press("id:fork-confirm");
@@ -1628,7 +1626,7 @@ test("Version snapshot share previews redacted disclosure and confirms the exact
   const { calls, modules } = fixture();
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
   await openThreadRoom(app);
-  await app.press("id:thread-share-open");
+  await openThreadAction(app, "thread-share-open");
   await app.waitFor("id:thread-share");
   const shareTexts = app.texts().join("\n");
   expect(shareTexts).toContain("Version-scoped snapshot share");
@@ -1735,46 +1733,40 @@ test('Inbox returns to the interrupted view and tasks stay independent', async (
   await app.waitUntil(() => calls.some(c => c.op === 'attention_task' && c.done === true));
   await app.press('id:task-add-1');
   await app.waitUntil(() => app.texts().join("\n").includes("Fix the overview"));
-  await app.press('text:Fix the overview');
+  await app.press('id:task-link-1-thread-live');
   await app.waitUntil(() => calls.some(c => c.op === 'attention_task' && c.thread === 'thread-live' && c.unlink !== true));
   await app.waitUntil(() => app.texts().join("\n").includes("Unlink"));
-  await app.press('text:Unlink');
+  await app.press('id:task-unlink-1-thread-live');
   await app.waitUntil(() => calls.some(c => c.op === 'attention_task' && c.thread === 'thread-live' && c.unlink === true));
 });
 
-test("Now filters active and recent Threads by workspace chips and opens Inbox", async () => {
-  const { calls, modules } = fixture({ multiWorkspace: true });
+test("Navigator groups work by project and keeps Needs you in the attention layer", async () => {
+  const { modules } = fixture({ multiWorkspace: true, attention: {
+    requests: [{ id: "needs-1", kind: "decision", thread: "thread-fork", activity: "run-1", question: "Confirm the patch?", options: [] }],
+  }});
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
   await app.waitFor("id:home-screen");
-  await app.waitFor("id:home-thread-thread-live");
-  await app.waitFor("id:home-recent-thread-fork");
-  expect(app.shows("id:home-filter-all")).toBe(true);
-  expect(app.shows("id:home-filter-demo")).toBe(true);
-  expect(app.shows("id:home-filter-other")).toBe(true);
-
-  await app.press("id:home-filter-demo");
-  await app.waitUntil(() => !app.shows("id:home-thread-thread-live"));
-  await app.waitFor("id:home-shelf-empty");
-  await app.waitFor("id:home-recent-thread-fork");
-  expect(
-    calls.some(
-      (call) =>
-        call.op === "thread_list" &&
-        call.active === true &&
-        Array.isArray(call.workspaces) &&
-        (call.workspaces as string[]).join(",") === "other",
-    ),
-  ).toBe(true);
-
-  await app.press("id:home-filter-all");
-  await app.waitFor("id:home-thread-thread-live");
-  await app.press("id:home-filter-other");
-  await app.waitUntil(() => !app.shows("id:home-recent-thread-fork"));
-  await app.waitFor("id:home-thread-thread-live");
-  expect(app.texts().join("\n")).toContain("No other Threads yet.");
-
-  await app.press("id:home-inbox");
-  await app.waitFor("id:inbox-empty");
+  await app.waitFor("id:work-thread-thread-live");
+  await app.waitFor("id:work-thread-thread-fork");
+  expect(app.shows("id:project-group-demo")).toBe(true);
+  expect(app.shows("id:project-group-other")).toBe(true);
+  await app.waitFor("id:needs-request-needs-1");
+  expect(app.texts("id:needs-section").join(" ")).toContain("Confirm the patch?");
+  await app.type("id:work-filter", "Review");
+  await app.waitUntil(() => !app.shows("id:work-thread-thread-live"));
+  await app.waitFor("id:work-thread-thread-fork");
+  await app.press("id:work-filter-clear");
+  await app.waitFor("id:work-thread-thread-live");
+  await app.press("id:project-toggle-demo");
+  await app.waitUntil(() => !app.shows("id:work-thread-thread-live"));
+  await app.press("id:project-toggle-demo");
+  await app.waitFor("id:work-thread-thread-live");
+  await app.press("id:needs-request-needs-1");
+  await app.waitFor("id:attention-screen");
+  await app.press("id:attention-return");
+  await app.waitFor("id:home-screen");
+  await app.press("id:nav-inbox");
+  await app.waitFor("id:attention-screen");
   await app.press("id:attention-return");
   await app.waitFor("id:home-screen");
 });
@@ -1813,8 +1805,7 @@ test('Inbox gates permission answers behind disclosure review and inspection ret
   });
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
   await app.waitFor("id:home-screen");
-  await app.waitUntil(() => app.texts().join("\n").includes("Needs your attention"));
-  expect(app.texts().join("\n")).toContain("Run cargo test?");
+  await app.waitUntil(() => app.texts().join("\n").includes("Run cargo test?"));
 
   await app.press("id:nav-inbox");
   await app.waitFor("id:attention-screen");
@@ -1835,7 +1826,7 @@ test('Inbox gates permission answers behind disclosure review and inspection ret
   await app.press("id:request-open-req-perm");
   await app.waitFor("id:thread-detail");
   await app.waitFor("id:room-inspector");
-  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Inspect");
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Peek");
   expect(app.texts().join("\n")).toContain("Fix the overview");
   await app.press("id:attention-return");
   await app.waitFor("id:attention-screen");
@@ -1891,7 +1882,7 @@ test("Interrupting a focused Room draft from Inbox returns to the same draft, se
   await app.press("id:room-focus-toggle");
   await app.waitFor("id:room-rail");
   await app.waitFor("id:app-sidebar");
-  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Glance");
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Radar");
   await app.press("id:nav-home");
   await app.waitFor("id:home-screen");
   await app.press("id:home-thread-thread-live");
@@ -1912,7 +1903,7 @@ test("Focus mode hides rail and sidebar, Escape returns to Glance, and route cha
   await openThreadRoom(app);
   await app.waitFor("id:room-rail");
   await app.waitFor("id:app-sidebar");
-  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Glance");
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Radar");
 
   await app.press("id:room-focus-toggle");
   await app.waitUntil(() => !app.shows("id:room-rail"));
@@ -1925,7 +1916,7 @@ test("Focus mode hides rail and sidebar, Escape returns to Glance, and route cha
   await app.keyboard.press("escape");
   await app.waitFor("id:room-rail");
   await app.waitFor("id:app-sidebar");
-  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Glance");
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Radar");
 
   await app.press("id:room-focus-toggle");
   await app.waitUntil(() => !app.shows("id:room-rail"));
@@ -1935,7 +1926,7 @@ test("Focus mode hides rail and sidebar, Escape returns to Glance, and route cha
   await app.press("id:home-thread-thread-live");
   await app.waitFor("id:thread-detail");
   await app.waitFor("id:room-rail");
-  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Glance");
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Radar");
 });
 
 test("Glance activity graph inspects parent and child calls, Version results and parallel forks", async () => {
@@ -1989,18 +1980,17 @@ test("Glance activity graph inspects parent and child calls, Version results and
   await app.press("id:activity-show-resolved");
   await app.waitFor("id:activity-row-act-check");
   expect(app.shows("id:activity-graph-canvas")).toBe(true);
-  expect(app.texts("id:room-mode-label").join(" ")).toContain("GLANCE");
+  expect(app.texts("id:room-mode-label").join(" ")).toContain("RADAR");
   const glanceTexts = app.texts().join("\n");
   expect(glanceTexts).toContain("Plan patch");
   expect(glanceTexts).toContain("Apply patch");
   expect(glanceTexts).toContain("Verify tests");
-  expect(app.shows("id:room-git-graph")).toBe(true);
-  expect(app.shows("id:version-graph-canvas")).toBe(true);
+  expect(app.shows("id:room-changes-toggle")).toBe(true);
 
   await app.press("id:activity-row-act-root");
   await app.waitFor("id:room-inspector");
-  expect(app.texts("id:room-mode-label").join(" ")).toContain("INSPECT");
-  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Inspect");
+  expect(app.texts("id:room-mode-label").join(" ")).toContain("PEEK");
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Peek");
   const rootTexts = app.texts().join("\n");
   expect(rootTexts).toContain("Plan patch");
   expect(rootTexts).toContain("Planning the patch");
@@ -2028,14 +2018,14 @@ test("Glance activity graph inspects parent and child calls, Version results and
   expect(app.texts().join("\n")).toContain("head unchanged");
   expect(app.shows("id:room-parallel-view-20000000")).toBe(true);
 
-  await app.press("id:room-inspect-back");
+  await app.press("id:room-peek-back");
   await app.waitUntil(() => app.texts("id:room-inspector").join("\n").includes("Apply patch"));
-  await app.press("id:room-inspect-back");
+  await app.press("id:room-peek-back");
   await app.waitUntil(() => app.texts("id:room-inspector").join("\n").includes("Plan patch"));
-  await app.press("id:room-inspect-back");
+  await app.press("id:room-peek-back");
   await app.waitFor("id:room-glance");
   await app.waitFor("id:activity-graph");
-  expect(app.texts("id:room-mode-label").join(" ")).toContain("GLANCE");
+  expect(app.texts("id:room-mode-label").join(" ")).toContain("RADAR");
 
   await app.press("id:activity-row-act-root");
   await app.waitFor("id:room-result-view-20000000");
@@ -2103,8 +2093,7 @@ test("Terminal composer starts a consent-gated session and Inspect reads, inputs
   const app = await open("./App.tsx", { width: 1280, height: 820, modules });
   await openThreadRoom(app);
   await app.waitFor("id:room-composer");
-  await app.waitFor("id:live-act-agent");
-  expect(app.texts().join("\n")).toContain("Background");
+  expect(app.shows("id:working-toggle")).toBe(true);
   await app.press("id:room-mode-terminal");
   await app.waitFor("id:room-terminal-command");
   expect(app.texts().join("\n")).toContain("Terminal session");
@@ -2137,7 +2126,7 @@ test("Terminal composer starts a consent-gated session and Inspect reads, inputs
   expect(app.shows("id:room-terminal-output")).toBe(false);
   expect(app.shows("id:room-terminal-input")).toBe(false);
   expect(app.shows("id:room-terminal-stop")).toBe(false);
-  await app.press("id:room-inspect-close");
+  await app.press("id:room-peek-close");
   await app.waitFor("id:room-glance");
 
   await app.press("id:activity-row-terminal-1");
@@ -2203,8 +2192,10 @@ test("Review handoff previews selected pinned turns and never continues the targ
   await openThreadRoom(app,"thread-fork");
   await app.press("id:turn-select-turn-file");
   await app.press("id:thread-back");
+  await app.waitFor("id:home-screen");
   await app.press("id:home-thread-thread-live");
   await app.waitFor("id:room-reference-preview");
+  await app.press("id:focus-run-settings");
   await app.type("id:continue-command", "codex-acp --stdio");
   await app.type("id:continue-prompt", "review this");
   await app.press("id:continue-consent");
@@ -2274,31 +2265,31 @@ test("Terminal history selects a pinned command without starting a session", asy
 });
 
 
-test("700x600 keeps the timeline and Send visible even with execution settings open", async () => {
-  const {modules} = fixture();
+test("700x600 keeps the conversation and Send visible with execution settings open", async () => {
+  const { modules } = fixture();
   const app = await open("./App.tsx", {width:700, height:600, modules});
   await openThreadRoom(app);
   const checkRoom = () => {
     const timeline = app.layout("id:thread-timeline");
     const send = app.layout("id:continue-stream-start");
-    const settings = app.layout("id:room-settings-scroll");
     expect(timeline?.height ?? 0).toBeGreaterThan(48);
-    expect(settings?.height ?? 0).toBeGreaterThan(0);
     expect(send?.height ?? 0).toBeGreaterThan(16);
     expect((send?.y ?? 600) + (send?.height ?? 0)).toBeLessThanOrEqual(600);
   };
   await app.waitFor("id:continue-stream-start");
+  checkRoom();
+  await app.press("id:focus-run-settings");
+  await app.waitFor("id:room-settings-scroll");
   checkRoom();
   await app.press("id:room-focus-toggle");
   await app.press("id:focus-run-settings");
   await app.waitFor("id:room-settings-scroll");
   checkRoom();
   await app.press("id:room-focus-toggle");
-  await app.press("id:room-narrow-graph");
+  await app.press("id:room-rail-toggle");
   await app.waitFor("id:room-rail");
   expect(app.layout("id:room-rail")?.width ?? 0).toBeGreaterThan(650);
 });
-
 
 test("Nested interruptions restore each visit to the same Thread independently", async () => {
   const { modules } = fixture({ manyTurns: true, attention: {
@@ -2319,4 +2310,44 @@ test("Nested interruptions restore each visit to the same Thread independently",
   await app.waitFor('id:attention-screen');
   await app.press('id:attention-return');
   await app.waitUntil(() => app.texts('id:turn-page-info').join(' ').includes('2 of'));
+});
+
+
+test("Attention Shell switches Surface objects, Peek/Promote and hides execution settings by default", async () => {
+  const { modules } = fixture({ attention: { activities: [
+    { id: "act-root", thread: "thread-live", kind: "agent", title: "Plan patch", state: "running", seq: 1, participant: "main", detail: "Planning the patch", edges: [] },
+    { id: "terminal-1", thread: "thread-live", kind: "terminal", title: "cargo test", state: "running", seq: 2, participant: "main", edges: [] },
+  ] } });
+  const app = await open("./App.tsx", { width: 1280, height: 860, modules });
+  await openThreadRoom(app);
+  expect(app.shows("id:continue-command")).toBe(false);
+  expect(app.shows("id:run-banner")).toBe(false);
+  await app.type("id:continue-prompt", "keep this draft");
+  await app.waitFor("id:activity-row-act-root");
+  await app.press("id:activity-row-act-root");
+  await app.waitFor("id:room-inspector");
+  await app.waitFor("id:room-peek-promote");
+  expect(app.texts("id:room-mode-label").join(" ")).toContain("PEEK");
+  expect(app.value("id:continue-prompt")).toBe("keep this draft");
+  await app.press("id:room-peek-promote");
+  await app.waitFor("id:activity-surface");
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Radar");
+  await app.press("id:surface-conversation");
+  await app.waitFor("id:continue-prompt");
+  expect(app.value("id:continue-prompt")).toBe("keep this draft");
+  await app.press("id:surface-terminal");
+  await app.waitFor("id:terminal-surface");
+  await app.waitFor("id:terminal-surface-item-terminal-1");
+  await app.press("id:surface-changes");
+  await app.waitFor("id:surface-changes");
+  await app.waitFor("id:surface-changes-branch");
+  expect(app.texts("id:surface-changes-branch").join(" ")).toContain("feature/search");
+  await app.press("id:surface-conversation");
+  await app.press("id:room-rail-toggle");
+  await app.waitUntil(() => !app.shows("id:room-rail"));
+  await app.press("id:room-rail-toggle");
+  await app.waitFor("id:room-rail");
+  await app.press("id:focus-run-settings");
+  await app.waitFor("id:room-settings-scroll");
+  await app.waitFor("id:continue-command");
 });
