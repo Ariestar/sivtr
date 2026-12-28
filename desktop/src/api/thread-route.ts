@@ -17,6 +17,7 @@ import { threadRequest } from "../lib/daemon";
  * `thread_stream_poll`.
  */
 const THREAD_OPS = [
+  "agent_catalog",
   "attention_snapshot",
   "attention_policy",
   "attention_answer",
@@ -56,6 +57,7 @@ const THREAD_OPS = [
 type ThreadOp = (typeof THREAD_OPS)[number];
 
 const FIELDS: Record<ThreadOp, readonly string[]> = {
+  agent_catalog: [],
   thread_list: [
     "query",
     "workspaces",
@@ -323,6 +325,8 @@ function sanitizeRequest(op: ThreadOp, body: JsonObject): JsonObject {
   };
 
   switch (op) {
+    case "agent_catalog":
+      break;
     case "attention_snapshot":
       putString("thread", 256);
       break;

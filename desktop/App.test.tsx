@@ -32,6 +32,7 @@ type FixtureThread = {
   tags: string[];
   project: string;
   workspace_key?: string;
+  workspace_path?: string;
   forked_from?: { thread_id: string; version_id: string } | null;
   pinned?: boolean;
   archived: boolean;
@@ -310,6 +311,7 @@ function fixture(options: {
     requests?: JsonObject[];
     policies?: Record<string, string>;
   };
+  agents?: JsonObject[];
 } = {}) {
   const state = baseFixture(options);
   if (options.richText) {
@@ -433,6 +435,7 @@ function fixture(options: {
     const page = all.slice(offset, limit === 0 ? undefined : offset + limit);
     return {
       thread,
+      workspace_path: thread.workspace_path ?? "/home/dev/demo/app",
       version,
       is_head: version.id === thread.head_version,
       total_turns: all.length,
@@ -461,6 +464,46 @@ function fixture(options: {
   function handleThread(payload: JsonObject): JsonObject {
     calls.push(payload);
     const op = payload.op;
+    if (op === "agent_catalog") {
+      return {
+        op,
+        agents: options.agents ?? [
+          {
+            id: "claude",
+            name: "Claude Code",
+            provider: "claude",
+            description: "Anthropic's Claude Code agent using the existing local sign-in.",
+            status: "ready",
+            auth: "signed_in",
+            command: ["bunx", "@agentclientprotocol/claude-agent-acp"],
+            source: "bunx",
+            hint: "The ACP adapter runs through bunx; the first launch may download it.",
+          },
+          {
+            id: "opencode",
+            name: "OpenCode",
+            provider: "opencode",
+            description: "OpenCode server with its native ACP endpoint.",
+            status: "sign_in",
+            auth: "signed_out",
+            command: ["opencode", "acp"],
+            source: "native",
+            hint: "Run `opencode auth login` in a terminal, then Refresh.",
+          },
+          {
+            id: "cursor",
+            name: "Cursor Agent",
+            provider: "cursor",
+            description: "Cursor CLI with its native ACP endpoint.",
+            status: "not_installed",
+            auth: "unknown",
+            command: [],
+            source: null,
+            hint: "Install the Cursor CLI (`cursor-agent`) and make it available on PATH.",
+          },
+        ],
+      };
+    }
     if (op === 'attention_snapshot') return {activities, requests, policies, tasks};
     if (op === 'attention_task_activity') {
       const task = tasks.find(item => item.id === payload.id);
@@ -656,6 +699,8 @@ function fixture(options: {
         labels: [],
         tags: [],
         project: "demo",
+        workspace_key: String(payload.cwd ?? "demo"),
+        workspace_path: typeof payload.cwd === "string" ? payload.cwd : "",
         forked_from: null,
           archived: false,
         deleted: false,
@@ -1183,9 +1228,10 @@ test("opens on Work, Navigator keeps projects and Needs you, and opens Thread Su
   await app.press("id:home-thread-thread-live");
   await app.waitFor("id:thread-detail");
   await app.waitFor("text:Fix the overview");
-  expect(app.shows("id:surface-conversation")).toBe(true);
-  expect(app.shows("id:surface-terminal")).toBe(true);
-  expect(app.shows("id:surface-changes")).toBe(true);
+  await app.waitFor("id:room-rail");
+  expect(app.shows("id:surface-tabs")).toBe(false);
+  expect(app.shows("id:surface-focus")).toBe(false);
+  expect(app.shows("id:continue-prompt")).toBe(true);
   expect(app.shows("id:thread-context-rail")).toBe(false);
   expect(app.shows("id:thread-runs-rail")).toBe(false);
   expect(app.shows("id:run-banner")).toBe(false);
@@ -1882,7 +1928,7 @@ test("Interrupting a focused Room draft from Inbox returns to the same draft, se
   await app.press("id:room-focus-toggle");
   await app.waitFor("id:room-rail");
   await app.waitFor("id:app-sidebar");
-  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Radar");
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Live graph");
   await app.press("id:nav-home");
   await app.waitFor("id:home-screen");
   await app.press("id:home-thread-thread-live");
@@ -1903,7 +1949,7 @@ test("Focus mode hides rail and sidebar, Escape returns to Glance, and route cha
   await openThreadRoom(app);
   await app.waitFor("id:room-rail");
   await app.waitFor("id:app-sidebar");
-  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Radar");
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Live graph");
 
   await app.press("id:room-focus-toggle");
   await app.waitUntil(() => !app.shows("id:room-rail"));
@@ -1916,7 +1962,7 @@ test("Focus mode hides rail and sidebar, Escape returns to Glance, and route cha
   await app.keyboard.press("escape");
   await app.waitFor("id:room-rail");
   await app.waitFor("id:app-sidebar");
-  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Radar");
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Live graph");
 
   await app.press("id:room-focus-toggle");
   await app.waitUntil(() => !app.shows("id:room-rail"));
@@ -1926,7 +1972,7 @@ test("Focus mode hides rail and sidebar, Escape returns to Glance, and route cha
   await app.press("id:home-thread-thread-live");
   await app.waitFor("id:thread-detail");
   await app.waitFor("id:room-rail");
-  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Radar");
+  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Live graph");
 });
 
 test("Glance activity graph inspects parent and child calls, Version results and parallel forks", async () => {
@@ -1980,7 +2026,7 @@ test("Glance activity graph inspects parent and child calls, Version results and
   await app.press("id:activity-show-resolved");
   await app.waitFor("id:activity-row-act-check");
   expect(app.shows("id:activity-graph-canvas")).toBe(true);
-  expect(app.texts("id:room-mode-label").join(" ")).toContain("RADAR");
+  expect(app.texts("id:room-mode-label").join(" ")).toContain("LIVE GRAPH");
   const glanceTexts = app.texts().join("\n");
   expect(glanceTexts).toContain("Plan patch");
   expect(glanceTexts).toContain("Apply patch");
@@ -2025,7 +2071,7 @@ test("Glance activity graph inspects parent and child calls, Version results and
   await app.press("id:room-peek-back");
   await app.waitFor("id:room-glance");
   await app.waitFor("id:activity-graph");
-  expect(app.texts("id:room-mode-label").join(" ")).toContain("RADAR");
+  expect(app.texts("id:room-mode-label").join(" ")).toContain("LIVE GRAPH");
 
   await app.press("id:activity-row-act-root");
   await app.waitFor("id:room-result-view-20000000");
@@ -2313,36 +2359,75 @@ test("Nested interruptions restore each visit to the same Thread independently",
 });
 
 
-test("Attention Shell switches Surface objects, Peek/Promote and hides execution settings by default", async () => {
+test("Attention Shell keeps one conversation mainline and one unified live graph of agents, terminals and tools", async () => {
   const { modules } = fixture({ attention: { activities: [
     { id: "act-root", thread: "thread-live", kind: "agent", title: "Plan patch", state: "running", seq: 1, participant: "main", detail: "Planning the patch", edges: [] },
-    { id: "terminal-1", thread: "thread-live", kind: "terminal", title: "cargo test", state: "running", seq: 2, participant: "main", edges: [] },
+    { id: "act-tool", thread: "thread-live", parent: "act-root", kind: "tool", title: "Apply patch", state: "running", seq: 2, participant: "main", edges: [] },
+    { id: "terminal-1", thread: "thread-live", kind: "terminal", title: "cargo test", state: "running", seq: 3, participant: "main", edges: [] },
   ] } });
   const app = await open("./App.tsx", { width: 1280, height: 860, modules });
   await openThreadRoom(app);
+  expect(app.shows("id:surface-tabs")).toBe(false);
+  expect(app.shows("id:surface-focus")).toBe(false);
   expect(app.shows("id:continue-command")).toBe(false);
   expect(app.shows("id:run-banner")).toBe(false);
   await app.type("id:continue-prompt", "keep this draft");
+
+  // The live graph unifies agents, tool calls and terminals; selecting a node only Peeks.
   await app.waitFor("id:activity-row-act-root");
+  await app.waitFor("id:activity-row-act-tool");
+  await app.waitFor("id:activity-row-terminal-1");
   await app.press("id:activity-row-act-root");
   await app.waitFor("id:room-inspector");
   await app.waitFor("id:room-peek-promote");
   expect(app.texts("id:room-mode-label").join(" ")).toContain("PEEK");
   expect(app.value("id:continue-prompt")).toBe("keep this draft");
+
+  // Inline delegation is another scale of the same graph: it also Peeks instead of replacing main.
+  await app.press("id:delegation-act-root");
+  await app.waitFor("id:room-inspector");
+  expect(app.shows("id:continue-prompt")).toBe(true);
+
   await app.press("id:room-peek-promote");
   await app.waitFor("id:activity-surface");
-  expect(app.texts("id:room-mode-badge").join(" ")).toContain("Radar");
-  await app.press("id:surface-conversation");
+  await app.waitFor("id:surface-focus");
+  expect(app.texts("id:surface-focus-title").join(" ")).toContain("Plan patch");
+  await app.press("id:surface-back");
   await app.waitFor("id:continue-prompt");
+  await app.waitFor("id:thread-timeline");
   expect(app.value("id:continue-prompt")).toBe("keep this draft");
-  await app.press("id:surface-terminal");
+
+  // Terminal is a node in the graph, not a peer tab competing with Conversation.
+  await app.press("id:activity-row-terminal-1");
+  await app.waitFor("id:room-inspect-terminal");
+  await app.waitFor("id:room-peek-promote");
+  await app.press("id:room-peek-promote");
   await app.waitFor("id:terminal-surface");
-  await app.waitFor("id:terminal-surface-item-terminal-1");
-  await app.press("id:surface-changes");
+  await app.waitFor("id:room-terminal-output");
+  expect(app.shows("id:room-composer")).toBe(false);
+  await app.press("id:surface-back");
+  await app.waitFor("id:continue-prompt");
+
+  // Expanded graph is the third scale; selecting a node still Peeks beside it.
+  await app.press("id:room-graph-expand");
+  await app.waitFor("id:live-graph-surface");
+  await app.waitFor("id:activity-row-terminal-1");
+  await app.press("id:activity-row-terminal-1 >> nth=0");
+  await app.waitFor("id:room-inspector");
+  await app.press("id:surface-back");
+  await app.waitFor("id:continue-prompt");
+
+  // Changes is opened from the side summary into focused work, then returned from.
+  await app.waitFor("id:room-changes-toggle");
+  await app.press("id:room-changes-toggle");
+  await app.waitFor("id:room-changes-open");
+  await app.press("id:room-changes-open");
   await app.waitFor("id:surface-changes");
   await app.waitFor("id:surface-changes-branch");
   expect(app.texts("id:surface-changes-branch").join(" ")).toContain("feature/search");
-  await app.press("id:surface-conversation");
+  await app.press("id:surface-back");
+  await app.waitFor("id:continue-prompt");
+
   await app.press("id:room-rail-toggle");
   await app.waitUntil(() => !app.shows("id:room-rail"));
   await app.press("id:room-rail-toggle");
@@ -2350,4 +2435,46 @@ test("Attention Shell switches Surface objects, Peek/Promote and hides execution
   await app.press("id:focus-run-settings");
   await app.waitFor("id:room-settings-scroll");
   await app.waitFor("id:continue-command");
+});
+
+test("Connect agent discovers installed agents and configures a real local ACP profile", async () => {
+  const { modules } = fixture();
+  const app = await open("./App.tsx", { width: 1280, height: 860, modules });
+  await openThreadRoom(app);
+  await app.waitFor("id:room-config-summary");
+  expect(app.texts("id:room-config-summary").join(" ")).toContain("No agent connected");
+  expect(app.shows("id:agent-connect-open")).toBe(true);
+
+  await app.press("id:agent-connect-open");
+  await app.waitFor("id:agent-connect-modal");
+  await app.waitFor("id:agent-card-claude");
+  const modalTexts = app.texts("id:agent-connect-modal").join("\n");
+  expect(modalTexts).toContain("Claude Code");
+  expect(modalTexts).toContain("Ready");
+  expect(modalTexts).toContain("Signed in");
+  expect(modalTexts).toContain("OpenCode");
+  expect(modalTexts).toContain("Sign in first");
+  expect(modalTexts).toContain("Cursor Agent");
+  expect(modalTexts).toContain("Not installed");
+  expect(app.texts("id:agent-command-claude").join(" ")).toBe(
+    "bunx @agentclientprotocol/claude-agent-acp",
+  );
+
+  await app.press("id:connect-agent-claude");
+  await app.waitUntil(() => !app.shows("id:agent-connect-modal"));
+  await app.waitUntil(() =>
+    app.texts("id:room-config-summary").join(" ").includes("Claude Code"),
+  );
+
+  await app.press("id:focus-run-settings");
+  await app.waitFor("id:room-settings-scroll");
+  await app.waitFor("id:continue-command");
+  expect(app.value("id:continue-command")).toBe(
+    "bunx @agentclientprotocol/claude-agent-acp",
+  );
+  expect(app.value("id:continue-provider")).toBe("claude");
+  expect(app.value("id:continue-cwd")).toBe("/home/dev/demo/app");
+  expect(app.texts().join("\n")).toContain("Claude Code · claude");
+  expect(app.shows("id:agent-connect-open")).toBe(true);
+  expect(app.texts("id:agent-connect-open").join(" ")).toContain("Change agent");
 });

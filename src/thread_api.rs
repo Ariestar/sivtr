@@ -4,6 +4,7 @@
 //! node ACP execution is handled inside the core envelope with node/cwd/consent
 //! validation, so CLI, daemon and direct callers share one implementation.
 
+pub(crate) mod agents;
 pub(crate) mod attention;
 mod changes;
 mod references;
@@ -92,6 +93,7 @@ pub fn execute_request(conn: &Connection, request: Value) -> Result<Value> {
         references::prepare(conn, &mut fields)?;
     }
     match op.as_str() {
+        "agent_catalog" => agents::execute(&fields),
         "attention_preview" => references::preview(conn, &fields),
         "attention_changes" => changes::execute(conn, &fields),
         "attention_task_activity" => attention::task_activity(conn, &fields),

@@ -11,8 +11,8 @@ cloud drive primitives where they satisfy this contract. Cloud/key decisions fol
 ## 1. Positioning
 
 Sivtr is an **attention-first ADE** over a local-first, optionally cloud-replicated
-Thread graph. The desktop shell is Navigator / Surface / Radar (see
-[attention-shell.md](attention-shell.md)); Threads, Versions, Runs and references
+Thread graph. The desktop shell is Navigator / Conversation Surface / one Live
+graph (see [attention-shell.md](attention-shell.md)); Threads, Versions, Runs and references
 are the durable work substrate beneath that shell.
 
 Historically this PRD framed the product as a cloud-native Thread version

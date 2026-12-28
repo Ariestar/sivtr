@@ -4,11 +4,11 @@ import { computed, effect, signal, Text, untracked, View, windowSize } from "nsh
 import { desk, inspectId, refreshDesk, interrupt } from "../app/attention-state";
 import {
   closePeek,
-  openTerminal,
   peek,
   peekActivity,
   peekOpen,
   promotePeek,
+  showSurface,
   surfaceActivityId,
 } from "../app/attention-controller";
 import {
@@ -812,7 +812,7 @@ export function ActivityDetail(props: {
           <View testID="activity-surface-empty" class="flex-1 items-center justify-center gap-2 p-6">
             <Text class="text-[13px] font-medium text-ink">Activity not available</Text>
             <Text class="max-w-[360px] text-center text-[12px] leading-5 text-muted">
-              This activity is not in the local snapshot. Open Radar to choose another activity.
+              This activity is not in the local snapshot. Open Live graph to choose another activity.
             </Text>
           </View>
         }
@@ -836,40 +836,58 @@ export function ActivityDetail(props: {
   );
 }
 
+/** Full topology for the Thread's single live graph: agents, subagents, terminals and tools. */
+export function ActivityGraphSurface(props: { threadId: string }) {
+  const threadActivities = computed(() =>
+    desk().activities.filter(activity => activity.thread === props.threadId),
+  );
+  const compact = signal(false);
+  return (
+    <View testID="live-graph-surface" class="min-h-0 flex-1 flex-col">
+      <View class="shrink-0 flex-row flex-wrap items-center gap-2 border-b border-rule px-4 py-2">
+        <Icon name="Layers3" size={13} tone="muted" />
+        <Text class="text-[12px] font-medium text-ink">Live graph</Text>
+        <Text class="text-[11px] text-muted">
+          {threadActivities().length} agent, terminal and tool activities in one topology
+        </Text>
+        <View class="flex-1" />
+        <Button
+          testID="live-graph-surface-toggle"
+          size="sm"
+          variant="ghost"
+          onPress={() => compact.set(!compact())}
+        >
+          <Text class="text-[11px] text-muted">{compact() ? "Show lanes" : "Show tree"}</Text>
+        </Button>
+      </View>
+      <ScrollArea testID="live-graph-surface-scroll" class="min-h-0 flex-1" contentClass="gap-0 py-2">
+        <ActivityGraph
+          activities={threadActivities()}
+          selected={inspectId() || undefined}
+          onSelect={id => peek(id)}
+          compact={compact()}
+        />
+      </ScrollArea>
+      <Text class="shrink-0 border-t border-rule px-4 py-2 text-[10px] leading-4 text-muted">
+        Select any node to Peek at it in the side rail without leaving this topology.
+      </Text>
+    </View>
+  );
+}
+
 export function TerminalSurface(props: {
   threadId: string;
   activityId: string;
-  onSelect: (activityId: string) => void;
 }) {
-  const terminals = computed(() =>
-    desk().activities.filter(
-      activity => activity.thread === props.threadId && activity.kind === "terminal" && !activity.parent,
-    ),
-  );
   const selected = computed(() => {
-    const id = props.activityId || terminals()[0]?.id || "";
-    return terminals().find(activity => activity.id === id);
+    const terminals = desk().activities.filter(
+      activity => activity.thread === props.threadId && activity.kind === "terminal" && !activity.parent,
+    );
+    const id = props.activityId || terminals[0]?.id || "";
+    return terminals.find(activity => activity.id === id);
   });
   return (
     <View testID="terminal-surface" class="min-h-0 flex-1 flex-col">
-      <View testID="terminal-surface-list" class="shrink-0 flex-row flex-wrap gap-1 border-b border-rule px-4 py-2">
-        <If when={terminals().length === 0}>
-          <Text class="text-[11px] text-muted">No terminals yet</Text>
-        </If>
-        <Each of={terminals()} key={activity => activity.id}>
-          {activity => (
-            <Button
-              variant={selected()?.id === activity().id ? "default" : "outline"}
-              size="sm"
-              testID={"terminal-surface-item-" + activity().id}
-              onPress={() => props.onSelect(activity().id)}
-            >
-              <Icon name="Terminal" size={11} tone={selected()?.id === activity().id ? "accent-ink" : "muted"} />
-              <Text class="text-[11px]">{activity().title}</Text>
-            </Button>
-          )}
-        </Each>
-      </View>
       <If
         when={selected() !== undefined}
         else={
@@ -877,7 +895,7 @@ export function TerminalSurface(props: {
             <Icon name="Terminal" size={20} tone="muted" />
             <Text class="text-[13px] font-medium text-ink">No terminal selected</Text>
             <Text class="max-w-[360px] text-center text-[12px] leading-5 text-muted">
-              Start a terminal from the composer, then read output and send input here.
+              Start a terminal from the composer, then choose its node in the Live graph to read output and send input.
             </Text>
           </View>
         }
@@ -915,7 +933,7 @@ export type RoomRailProps = {
   onForkVersion: (version: ThreadVersion) => void;
 };
 
-/** Radar by default; Peek shows one activity beside the foreground without changing it. */
+/** Live graph by default; Peek shows one activity beside the foreground without changing it. */
 export function RoomRail(props: RoomRailProps) {
   const threadActivities = computed(() =>
     desk().activities.filter(activity => activity.thread === props.threadId),
@@ -975,7 +993,7 @@ export function RoomRail(props: RoomRailProps) {
             This activity is not part of the Thread's local snapshot.
           </Text>
           <Button variant="outline" size="sm" testID="room-peek-not-found-back" onPress={() => closePeek()}>
-            <Text class="text-[11px] font-medium">Back to Radar</Text>
+            <Text class="text-[11px] font-medium">Back to Live graph</Text>
           </Button>
         </View>
       );
@@ -1007,7 +1025,7 @@ export function RoomRail(props: RoomRailProps) {
             <>
               <Icon name="Activity" size={13} tone="muted" />
               <Text testID="room-mode-label" class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
-                Radar
+                Live graph
               </Text>
               <Text class="text-[10px] tabular-nums text-muted">{threadActivities().length}</Text>
               <View class="flex-1" />
@@ -1016,12 +1034,20 @@ export function RoomRail(props: RoomRailProps) {
                   <Badge variant="warning" label={String(requestCount()) + " waiting"} />
                 </View>
               </If>
+              <IconButton
+                icon="Layers3"
+                label="Expand live graph"
+                testID="room-graph-expand"
+                class="h-7 w-7"
+                iconSize={13}
+                onPress={() => showSurface("graph")}
+              />
             </>
           }
         >
           <IconButton
             icon="ArrowLeft"
-            label="Back to parent or Radar"
+            label="Back to parent or Live graph"
             testID="room-peek-back"
             class="h-7 w-7"
             iconSize={13}
@@ -1062,6 +1088,9 @@ export function RoomRail(props: RoomRailProps) {
                   <Text class="text-[11px] text-muted">{compact() ? "Show lanes" : "Show tree"}</Text>
                 </Button>
               </View>
+              <Text class="border-b border-rule/70 px-3 py-1.5 text-[10px] leading-4 text-muted">
+                Agents, subagents, terminals and tool calls share one graph. Select a node to Peek.
+              </Text>
               <ScrollArea testID="room-rail-scroll" class="min-h-0 flex-1" contentClass="gap-0">
                 <ActivityGraph
                   activities={expanded() ? threadActivities() : summary()}
@@ -1078,7 +1107,11 @@ export function RoomRail(props: RoomRailProps) {
                 </Button>
               </If>
             </View>
-            <RoomChanges threadId={props.threadId} runs={props.runs} />
+            <RoomChanges
+              threadId={props.threadId}
+              runs={props.runs}
+              onOpen={() => showSurface("changes")}
+            />
             <View testID="room-policy" class="shrink-0 gap-1 border-t border-rule px-3 py-2">
               <View class="flex-row items-center justify-between">
                 <Text class="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">Background policy</Text>

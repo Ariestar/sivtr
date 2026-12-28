@@ -13,7 +13,6 @@ import {
 import { desk, focusMode, inspectId, returnStack, returnToFocus, roomPages, roomVersions, roomPositionKey } from "../app/attention-state";
 import {
   closePeek,
-  openTerminal,
   peek,
   peekOpen,
   railVisible,
@@ -87,7 +86,12 @@ import { ScrollArea } from "../ui/scroll";
 import { Segmented } from "../ui/tabs";
 import { toast } from "../ui/toast";
 import { RoomComposer } from "./room-composer";
-import { ActivityDetail, RoomRail, TerminalSurface } from "./room-activity";
+import {
+  ActivityDetail,
+  ActivityGraphSurface,
+  RoomRail,
+  TerminalSurface,
+} from "./room-activity";
 import { ChangesSurface } from "./room-changes";
 import { RoomVersionGraph } from "./room-versions";
 import { ReturnButton } from "./attention";
@@ -926,13 +930,44 @@ export function ThreadDetailScreen(props: { threadId: string }) {
     if (windowSize().width < 820) narrowRail.update(value => !value);
     else toggleRadar();
   }
-  const roomModeLabel = computed(() => (peekOpen() ? "Peek" : focusMode() ? "Focus" : "Radar"));
+  const roomModeLabel = computed(() => (peekOpen() ? "Peek" : focusMode() ? "Focus" : "Live graph"));
   const rootActivities = computed(() =>
     desk().activities.filter(activity => activity.thread === props.threadId && !activity.parent).slice(-4),
   );
   const promotedActivity = computed(() =>
     desk().activities.find(activity => activity.thread === props.threadId && activity.id === surfaceActivityId()),
   );
+  const promotedTerminal = computed(() =>
+    desk().activities.find(activity => activity.thread === props.threadId && activity.id === surfaceTerminalId()),
+  );
+  const focusedSurfaceTitle = computed(() => {
+    switch (workSurface()) {
+      case "graph":
+        return "Live graph";
+      case "changes":
+        return "Changes";
+      case "terminal":
+        return promotedTerminal()?.title || "Terminal";
+      case "activity":
+        return promotedActivity()?.title || "Activity";
+      default:
+        return "Conversation";
+    }
+  });
+  const focusedSurfaceKind = computed(() => {
+    switch (workSurface()) {
+      case "graph":
+        return "Agents, terminals and tools";
+      case "changes":
+        return "Read-only Git state";
+      case "terminal":
+        return "Terminal session";
+      case "activity":
+        return promotedActivity()?.kind || "Activity";
+      default:
+        return "";
+    }
+  });
 
   function toggleFocus() {
     if (focusMode()) {
@@ -944,12 +979,7 @@ export function ThreadDetailScreen(props: { threadId: string }) {
   }
 
   function openActivityInSurface(activityId: string) {
-    const activity = desk().activities.find(item => item.id === activityId);
-    if (activity?.kind === "terminal") openTerminal(activityId);
-    else {
-      surfaceActivityId.set(activityId);
-      showSurface("activity");
-    }
+    peek(activityId);
   }
 
   function unwindInspect() {
@@ -1110,7 +1140,7 @@ export function ThreadDetailScreen(props: { threadId: string }) {
               <Text class="text-[10px] font-medium uppercase tracking-[0.08em] text-muted">In this work</Text>
               <View class="flex-1" />
               <Button variant="ghost" size="sm" testID="delegation-open-radar" onPress={() => { if (!railVisible()) toggleRadar(); }}>
-                <Text class="text-[11px] text-muted">Radar</Text>
+                <Text class="text-[11px] text-muted">Live graph</Text>
               </Button>
             </View>
             <Each of={rootActivities()} key={activity => activity.id}>
@@ -1421,6 +1451,7 @@ export function ThreadDetailScreen(props: { threadId: string }) {
               </View>
             </If>
           </View>
+          <Text testID="room-mode-badge" class="shrink-0 font-mono text-[10px] text-muted">{roomModeLabel()}</Text>
           <If when={returnStack().length > 0}><ReturnButton /></If>
           <Button variant="ghost" size="sm" testID="room-focus-toggle" onPress={toggleFocus}>
             <Icon name={focusMode() ? "PanelLeftOpen" : "Focus"} size={12} tone="ink" />
@@ -1428,33 +1459,39 @@ export function ThreadDetailScreen(props: { threadId: string }) {
           </Button>
           <Button variant="ghost" size="sm" testID="room-rail-toggle" onPress={toggleRailPanel}>
             <Icon name="Activity" size={12} tone="ink" />
-            <Text class="text-[12px] font-medium">{showRail() ? "Hide Radar" : "Radar"}</Text>
+            <Text class="text-[12px] font-medium">{showRail() ? "Hide graph" : "Live graph"}</Text>
           </Button>
           <Button variant="outline" size="sm" testID="room-more" onPress={() => moreModal.set(true)}>
             <Text class="text-[12px] font-medium">More</Text>
           </Button>
         </View>
-        <View class="flex-row flex-wrap items-center gap-1 px-4 pb-2" testID="surface-tabs">
-          <Button variant={workSurface() === "conversation" ? "default" : "ghost"} size="sm" testID="surface-conversation" onPress={() => showSurface("conversation")}>
-            <Text class="text-[12px] font-medium">Conversation</Text>
-          </Button>
-          <Button variant={workSurface() === "terminal" ? "default" : "ghost"} size="sm" testID="surface-terminal" onPress={() => showSurface("terminal")}>
-            <Icon name="Terminal" size={11} tone={workSurface() === "terminal" ? "accent-ink" : "muted"} />
-            <Text class="text-[12px] font-medium">Terminal</Text>
-          </Button>
-          <Button variant={workSurface() === "changes" ? "default" : "ghost"} size="sm" testID="surface-changes" onPress={() => showSurface("changes")}>
-            <Icon name="GitCompare" size={11} tone={workSurface() === "changes" ? "accent-ink" : "muted"} />
-            <Text class="text-[12px] font-medium">Changes</Text>
-          </Button>
-          <If when={workSurface() === "activity"}>
-            <Button variant="default" size="sm" testID="surface-activity" onPress={() => showSurface("activity")}>
-              <Icon name="Activity" size={11} tone="accent-ink" />
-              <Text class="text-[12px] font-medium">{promotedActivity()?.title || "Activity"}</Text>
+        <If when={workSurface() !== "conversation"}>
+          <View testID="surface-focus" class="flex-row flex-wrap items-center gap-2 px-4 pb-2">
+            <Button variant="ghost" size="sm" testID="surface-back" onPress={() => showSurface("conversation")}>
+              <Icon name="ArrowLeft" size={11} tone="ink" />
+              <Text class="text-[12px] font-medium">Conversation</Text>
             </Button>
-          </If>
-          <View class="flex-1" />
-          <Text testID="room-mode-badge" class="shrink-0 font-mono text-[10px] text-muted">{roomModeLabel()}</Text>
-        </View>
+            <Icon
+              name={
+                workSurface() === "terminal"
+                  ? "Terminal"
+                  : workSurface() === "changes"
+                    ? "GitCompare"
+                    : workSurface() === "graph"
+                      ? "Layers3"
+                      : "Activity"
+              }
+              size={12}
+              tone="muted"
+            />
+            <Text testID="surface-focus-title" class="min-w-0 max-w-[360px] shrink truncate text-[12px] font-semibold text-ink">
+              {focusedSurfaceTitle()}
+            </Text>
+            <Text class="min-w-0 truncate text-[11px] text-muted">{focusedSurfaceKind()}</Text>
+            <View class="flex-1" />
+            <Text class="text-[10px] text-muted">Esc returns to Conversation</Text>
+          </View>
+        </If>
       </View>
 
       <View class="flex-1 min-h-0 min-w-0 flex-row">
@@ -1481,11 +1518,13 @@ export function ThreadDetailScreen(props: { threadId: string }) {
                 onViewVersion={viewVersion}
               />
             </If>
+            <If when={workSurface() === "graph"}>
+              <ActivityGraphSurface threadId={props.threadId} />
+            </If>
             <If when={workSurface() === "terminal"}>
               <TerminalSurface
                 threadId={props.threadId}
                 activityId={surfaceTerminalId()}
-                onSelect={(id) => openTerminal(id)}
               />
             </If>
             <If when={workSurface() === "changes"}>
@@ -1501,7 +1540,7 @@ export function ThreadDetailScreen(props: { threadId: string }) {
               </ScrollArea>
             </View>
           </If>
-          <If when={workSurface() === "conversation" || workSurface() === "terminal"}>
+          <If when={workSurface() === "conversation"}>
             <RoomComposer
               threadId={props.threadId}
               viewingVersion={viewingVersion()}
@@ -1511,6 +1550,7 @@ export function ThreadDetailScreen(props: { threadId: string }) {
               activeRun={activeRun()}
               canResume={canResume()}
               focusRequest={composerFocusRequest()}
+              workspacePath={showForThread()?.workspace_path ?? ""}
             />
           </If>
         </View>

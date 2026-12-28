@@ -191,6 +191,7 @@ function ThreadsListScreen(props: { archived?: boolean }) {
   const newModal = signal(false);
   const newTitle = signal("");
   const newText = signal("");
+  const newCwd = signal("");
   const newBusy = signal(false);
   let handledNewRequest = 0;
 
@@ -310,6 +311,7 @@ function ThreadsListScreen(props: { archived?: boolean }) {
     handledNewRequest = request;
     newTitle.set("");
     newText.set("");
+    newCwd.set("");
     newModal.set(true);
   });
 
@@ -337,11 +339,13 @@ function ThreadsListScreen(props: { archived?: boolean }) {
         op: "thread_create",
         title: title || undefined,
         text: text || undefined,
+        cwd: newCwd().trim() || undefined,
       });
       const created = result.thread;
       newModal.set(false);
       newTitle.set("");
       newText.set("");
+      newCwd.set("");
       toast.success("Thread created with initial Version");
       requestThreadRefresh();
       if (created?.id) {
@@ -710,6 +714,19 @@ function ThreadsListScreen(props: { archived?: boolean }) {
               value={newText()}
               onChange={newText.set}
             />
+          </View>
+          <View class="gap-1">
+            <Text class="text-[12px] font-medium text-ink">Project folder (optional)</Text>
+            <TextInput
+              testID="new-thread-cwd"
+              accessibilityLabel="Project folder"
+              placeholder="C:\path\to\project or /path/to/project"
+              value={newCwd()}
+              onChange={newCwd.set}
+            />
+            <Text class="text-[10px] leading-4 text-muted">
+              The absolute working directory a connected agent will use for this Thread.
+            </Text>
           </View>
         </View>
       </Modal>

@@ -2,8 +2,8 @@ import { computed, signal } from 'nsh';
 import { desk, inspectId, registerViewAdapter } from './attention-state';
 import { currentThreadId, navigate } from './router';
 
-/** The object occupying the central Surface of the current work. */
-export type WorkSurface = 'conversation' | 'activity' | 'terminal' | 'changes';
+/** The object temporarily focused in the central Surface of the current work. */
+export type WorkSurface = 'conversation' | 'activity' | 'terminal' | 'changes' | 'graph';
 
 export const workSurface = signal<WorkSurface>('conversation');
 /** Activity promoted into the central Surface. */
@@ -30,7 +30,7 @@ export function focusThread(threadId: string): void {
   if (currentThreadId() !== target) navigate({ name: 'threads', threadId: target });
 }
 
-/** Switch the central object without discarding the current radar. */
+/** Focus a central object (or return to Conversation) without discarding the live graph. */
 export function showSurface(surface: WorkSurface): void {
   workSurface.set(surface);
   if (surface !== 'activity') surfaceActivityId.set('');
@@ -38,6 +38,7 @@ export function showSurface(surface: WorkSurface): void {
   inspectId.set('');
 }
 
+/** Promote an owned terminal into a central focus view. */
 export function openTerminal(activityId = ''): void {
   surfaceTerminalId.set(activityId);
   workSurface.set('terminal');
@@ -98,7 +99,7 @@ registerViewAdapter({
       surfaceTerminalId: string;
       railVisible: boolean;
     }>;
-    if (view.workSurface && ['conversation', 'activity', 'terminal', 'changes'].includes(view.workSurface)) {
+    if (view.workSurface && ['conversation', 'activity', 'terminal', 'changes', 'graph'].includes(view.workSurface)) {
       workSurface.set(view.workSurface);
     }
     surfaceActivityId.set(typeof view.surfaceActivityId === 'string' ? view.surfaceActivityId : '');

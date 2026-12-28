@@ -350,7 +350,7 @@ bun install --frozen-lockfile
 bun run build
 ```
 
-The desktop app is an attention-first ADE: persistent **Navigator** on the left for projects and Threads, **Needs You** for human decisions, **Surface** in the center for the current work (Conversation, Terminal, Changes or promoted Activity), and a collapsible **Radar** on the right for peripheral activity. Clicking an activity opens Peek without stealing the main view; promote it only when you choose to dive in. Return restores your draft, selection, Version and reading position. Parallel participants need non-overlapping working directories.
+The desktop app is an attention-first ADE: persistent **Navigator** on the left for projects and Threads, **Needs You** for human decisions, the **Conversation** mainline in the center (no parallel Conversation/Terminal/Changes tab strip), and a collapsible **Live graph** on the right that unifies agents, subagents, terminals and tool calls, with Changes as a compact side summary. Clicking a node opens Peek without stealing the main view; promote it only when you choose to dive in, and return with one Back action. **Connect agent** discovers local CLIs/ACP adapters and saves a local Execution profile. Return restores your draft, selection, Version and reading position. Parallel participants need non-overlapping working directories.
 
 Desktop console (Native Shell / NSH 0.11.0; on Windows install with `scoop install nsh`):
 

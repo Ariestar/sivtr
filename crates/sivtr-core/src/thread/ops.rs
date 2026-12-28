@@ -847,8 +847,10 @@ pub fn thread_show(conn: &Connection, fields: &Map<String, Value>) -> Result<Val
         .first()
         .cloned()
         .or_else(|| runs.first().cloned());
+    let workspace_path = store::thread_workspace_path(conn, &thread_id)?;
     Ok(json!({
         "thread": thread,
+        "workspace_path": workspace_path,
         "version": version,
         "is_head": is_head,
         "total_turns": total_turns,

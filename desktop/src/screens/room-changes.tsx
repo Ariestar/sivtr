@@ -245,7 +245,12 @@ function DiffBlock(props: {
  * read until the rail section is opened; changes are local state, never
  * attributed to an agent.
  */
-export function RoomChanges(props: { threadId: string; runs: Run[]; mode?: "rail" | "surface" }) {
+export function RoomChanges(props: {
+  threadId: string;
+  runs: Run[];
+  mode?: "rail" | "surface";
+  onOpen?: () => void;
+}) {
   const surface = () => props.mode === "surface";
   const open = signal(props.mode === "surface");
   const reloadVersion = signal(0);
@@ -414,6 +419,19 @@ export function RoomChanges(props: { threadId: string; runs: Run[]; mode?: "rail
               >
                 <Icon name="RefreshCw" size={11} tone="muted" />
               </Button>
+              <If when={!surface() && props.onOpen !== undefined}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  class="h-6 px-1.5"
+                  accessibilityLabel="Open Changes in the main view"
+                  testID="room-changes-open"
+                  onPress={() => props.onOpen?.()}
+                >
+                  <Icon name="ArrowUpRight" size={11} tone="muted" />
+                  <Text class="text-[11px] text-muted">Open</Text>
+                </Button>
+              </If>
             </View>
 
             <If when={candidates().length > 1}>
